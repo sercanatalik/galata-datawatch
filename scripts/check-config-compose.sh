@@ -108,6 +108,13 @@ printf '\n[venue.hyperliquid]\nseries = ["candles"]\n' >> "$r/var/datawatch.over
 out="$(compose "$r")" && say "an overlay declaring a committed table was accepted"
 [[ "$out" == *REFUSED*venue.hyperliquid* ]] || say "a table in both is not refused by its name: $out"
 [[ "$(digest "$r/var/datawatch.local.toml")" == "$before" ]] || say "a refused composition changed the document"
+# The risk limits in both (add-risk-controls D6): the committed file is public,
+# so a [risk] there beside the overlay's is refused by name, never merged.
+r="$(fresh riskboth)"
+printf '\n[risk]\nmax_var_99_usd = 1.0\n' >> "$r/config/datawatch.toml"
+printf '%s\n[risk]\nmax_var_99_usd = 25000.0\n' "$OVERLAY" > "$r/var/datawatch.overlay.toml"
+out="$(compose "$r")" && say "a [risk] table in both the committed file and the overlay was accepted"
+[[ "$out" == *REFUSED*risk* ]] || say "a [risk] table in both is not refused by its name: $out"
 r="$(fresh bare)"
 printf 'stray = 1\n%s' "$OVERLAY" > "$r/var/datawatch.overlay.toml"
 out="$(compose "$r")" && say "an overlay with a key outside any table was accepted"

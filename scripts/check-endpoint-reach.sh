@@ -126,6 +126,10 @@ EXPOSE_ALLOWED = {
     # (`access.rs`). Added 2026-11-26 with `add-galata-markets`.
     "crates/galata-markets/src/main.rs",
     "crates/galata-markets/src/access.rs",
+    # galata-risk: its bus password, to the connection, and its galata-markets
+    # token, to the requests it makes (`main.rs`). Added 2026-11-28 with
+    # `add-risk-controls`.
+    "crates/galata-risk/src/main.rs",
     # Where a vault's bytes become a `Secret`, which is the same job
     # `config/source.rs` does for the environment. Added 2026-09-23 with
     # `VaultSecrets`.

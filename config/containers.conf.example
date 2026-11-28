@@ -39,9 +39,11 @@
 #           largest the limits allow (1.9 million rows, 167 MB) took the
 #           container to 536 MiB, idle is 30 MiB, and ten live clients on
 #           every instrument 115; 2G holds three of the largest at once.
+#   risk    galata-risk (add-risk-controls): a handful of positions, a year of
+#           daily bars per held factor, one small matrix; 256M is generous.
 #
 # With galata-vault's container (1G) and galata-watcher's two (1G each), the
-# deployment's containers may hold 20.5G together, and 32.5G while
+# deployment's containers may hold 20.75G together, and 32.5G while
 # scripts/build-images.sh's builder (12G) is up.
 #
 # service              cpus  memory
@@ -49,5 +51,6 @@ flows                  4     12G
 nats                   1     1G
 capture:hyperliquid    2     2G
 markets                2     2G
+risk                   1     256M
 ledger:hyperliquid     1     512M
 ledger:derive-xyz      1     512M

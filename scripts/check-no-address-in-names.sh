@@ -64,6 +64,7 @@ allowed() {
         galata-datawatch/src/bin/galata-bus.rs)               ;; # bus-admin's password, to the connection
         galata-markets/src/main.rs)                           ;; # galata-markets' bus password, to the connection
         galata-markets/src/access.rs)                         ;; # a client's token, compared with what a request presents
+        galata-risk/src/main.rs)                              ;; # galata-risk's bus password and markets token, to the connections (add-risk-controls)
         galata-datawatch-vault/src/lib.rs)                    ;; # the vault's answer, into the loader
         *) return 1 ;;
     esac

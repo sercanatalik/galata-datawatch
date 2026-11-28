@@ -25,11 +25,17 @@ COPY crates ./crates
 RUN cargo build --release --locked -p galata-markets --bin galata-markets \
  && mkdir /out \
  && cp target/release/galata-markets /out/
+# galata-risk (add-risk-controls), a service of its own from this image: built
+# alone, so galata-markets' build above is the same with or without it. It
+# fetches galata-quant from GitHub by its tag.
+RUN cargo build --release --locked -p galata-risk --bin galata-risk \
+ && cp target/release/galata-risk /out/
 
 FROM debian:bookworm-slim
 RUN useradd --uid 10001 --create-home galata \
  && mkdir -p /app/var /app/config && chown -R galata /app
 COPY --from=build /out/galata-markets /usr/local/bin/galata-markets
+COPY --from=build /out/galata-risk /usr/local/bin/galata-risk
 # How a secret enters: over standard input, never `-e` (see the script).
 COPY --chmod=755 deploy/container/with-secrets /usr/local/bin/with-secrets
 # The tree this image was built from. `install-services.sh --status` reports

@@ -32,7 +32,10 @@ use std::fmt::Write as _;
 /// `accounts.` arrived with the ledger's publication
 /// (`add-realtime-account-ledger`): each venue's ledger publishes its own
 /// accounts there, and nobody else publishes under it.
-pub const ROOTS: [&str; 3] = ["markets.", "status.", "accounts."];
+///
+/// `risk.` arrived with the book's risk (`add-risk-controls`): galata-risk
+/// publishes each measurement of the book there, and nobody else does.
+pub const ROOTS: [&str; 4] = ["markets.", "status.", "accounts.", "risk."];
 
 /// One identity's authority.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,6 +112,15 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
             subscribe: vec![format!("{}.>", ledger_inbox(venue))],
         });
     }
+    // **galata-risk** (`add-risk-controls`, design D1): it publishes the
+    // book's measurements and limit changes under `risk.>` and nothing else,
+    // subscribes to no subject, and hears only its own inbox, where the
+    // broker's acknowledgements arrive — as a ledger does for `accounts.>`.
+    grants.push(Grant {
+        identity: GALATA_RISK.into(),
+        publish: vec!["risk.>".into()],
+        subscribe: vec![format!("{GALATA_RISK_INBOX}.>")],
+    });
     // **The one identity that administers streams**, used only by the broker's
     // own start (`galata-bus`) to apply `streams::table`. It may create, update
     // and read the declared streams by name — not delete one, not publish or
@@ -142,6 +154,7 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
         crate::streams::MARKET_STREAM,
         crate::streams::STATUS_STREAM,
         crate::streams::ACCOUNT_STREAM,
+        crate::streams::RISK_STREAM,
     ] {
         markets.push(format!("$JS.API.STREAM.INFO.{stream}"));
         // An unnamed consumer — an ordered replay — is created on the stream's
@@ -154,6 +167,11 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
     markets.push(format!(
         "$JS.API.STREAM.MSG.GET.{}",
         crate::streams::ACCOUNT_STREAM
+    ));
+    // And the risk stream's newest measurement (`add-risk-controls`).
+    markets.push(format!(
+        "$JS.API.STREAM.MSG.GET.{}",
+        crate::streams::RISK_STREAM
     ));
     grants.push(Grant {
         identity: GALATA_MARKETS.into(),
@@ -178,6 +196,12 @@ pub fn ledger_inbox(venue: &str) -> String {
 
 /// The identity galata-markets reads the bus as.
 pub const GALATA_MARKETS: &str = "markets";
+
+/// galata-risk's identity (`add-risk-controls`): the one publisher of `risk.>`.
+pub const GALATA_RISK: &str = "risk";
+
+/// The inbox prefix galata-risk connects with, and the only one it may hear on.
+pub const GALATA_RISK_INBOX: &str = "_INBOX_RISK";
 
 /// The inbox prefix [`GALATA_MARKETS`] connects with, and the only one it may
 /// hear replies — and the messages its consumers deliver — on.
@@ -341,6 +365,20 @@ mod tests {
     }
 
     #[test]
+    fn risk_publishes_its_root_alone_and_subscribes_to_nothing() {
+        let grants = table(&["hyperliquid"], &["hyperliquid"]);
+        let risk = grants.iter().find(|g| g.identity == GALATA_RISK).unwrap();
+        assert_eq!(risk.publish, vec!["risk.>"]);
+        assert_eq!(risk.subscribe, vec![format!("{GALATA_RISK_INBOX}.>")]);
+        assert!(
+            grants
+                .iter()
+                .filter(|g| g.identity != GALATA_RISK)
+                .all(|g| !g.publish.iter().any(|s| s.starts_with("risk.")))
+        );
+    }
+
+    #[test]
     fn one_venue_cannot_publish_anothers_subjects() {
         // The whole point: the server refuses it, rather than a reviewer
         // noticing.
@@ -410,7 +448,7 @@ mod tests {
             .iter()
             .find(|g| g.identity == GALATA_MARKETS)
             .unwrap();
-        for stream in ["MARKETS", "STATUS", "ACCOUNTS"] {
+        for stream in ["MARKETS", "STATUS", "ACCOUNTS", "RISK"] {
             let info = format!("$JS.API.STREAM.INFO.{stream}");
             assert!(markets.publish.contains(&info), "missing {info}");
             let unnamed = format!("$JS.API.CONSUMER.CREATE.{stream}");
@@ -420,19 +458,26 @@ mod tests {
                 assert!(markets.publish.contains(&subject), "missing {subject}");
             }
         }
-        // An account's newest set: the account stream's own message get, and
-        // no other stream's.
-        let get = "$JS.API.STREAM.MSG.GET.ACCOUNTS".to_string();
-        assert!(markets.publish.contains(&get), "missing {get}");
+        // An account's newest set and the book's newest measurement: the
+        // account and risk streams' own message get, and no other stream's.
+        let gets = [
+            "$JS.API.STREAM.MSG.GET.ACCOUNTS".to_string(),
+            "$JS.API.STREAM.MSG.GET.RISK".to_string(),
+        ];
+        for get in &gets {
+            assert!(markets.publish.contains(get), "missing {get}");
+        }
         for subject in &markets.publish {
             assert!(
                 subject.starts_with("$JS.API.CONSUMER.")
                     || subject.starts_with("$JS.API.STREAM.INFO.")
-                    || *subject == get,
+                    || gets.contains(subject),
                 "it administers no stream and publishes no data: {subject}"
             );
             assert!(
-                !subject.starts_with("accounts.") && !subject.starts_with("markets."),
+                !subject.starts_with("accounts.")
+                    && !subject.starts_with("markets.")
+                    && !subject.starts_with("risk."),
                 "it publishes no data: {subject}"
             );
         }

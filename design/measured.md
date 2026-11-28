@@ -6573,3 +6573,28 @@ time                         galata-signals 7.5 s
   back, so for 1d that may be far back. Until it holds 33 joint returns, a
   horizon is written absent with that reason. That is the joint sample's
   rule, not a fault.
+
+## Derive's delta — 2026-11-28
+
+`add-risk-controls` task 4.1, read through galata-markets from the owner's
+Derive subaccount (`position_state`). The amounts and figures are the
+owner's and are not recorded here; what the reading settles is the unit.
+
+**Derive states delta per contract, not for the position.**
+- A perpetual states a delta of exactly 1.0 whatever its amount.
+- A short put states the delta of one put (about −0.4 at the time), not the
+  amount times that.
+
+So a position's exposure in its underlying is amount × delta, and galata-risk
+counts Derive positions so (`book::units`). Derive's index is valued at the
+Hyperliquid mark of the underlying, a proxy each published measurement
+states.
+
+**The first measurement** (`galata-risk --print-once`, then the deployed
+service) covered both venues, and needed no position marked unmeasured:
+- a Derive perpetual and two short options on one underlying netted to
+  nearly nothing;
+- one Hyperliquid position carried almost all of the VaR.
+
+No limit is set: the owner wants risk reported, not limited. Every limit
+reads `not_set`.

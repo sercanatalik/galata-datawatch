@@ -20,6 +20,7 @@ pub mod live;
 pub mod metadata;
 pub mod periods;
 pub mod prices;
+pub mod risk;
 pub mod rows;
 pub mod status;
 
@@ -103,6 +104,7 @@ pub fn routes(markets: Shared) -> Router {
 /// narrows it to have a client without the grant.
 pub fn routes_granting(markets: Shared, grant: access::AccountGrant) -> Router {
     let accounts = accounts::routes(markets.clone(), grant);
+    let risk = risk::routes(markets.clone(), access::RiskGrant::default());
     Router::new()
         .route("/v1/tape/{kind}", get(history::tape))
         .route("/v1/candles", get(periods::candles))
@@ -116,6 +118,7 @@ pub fn routes_granting(markets: Shared, grant: access::AccountGrant) -> Router {
         )
         .with_state(markets)
         .merge(accounts)
+        .merge(risk)
 }
 
 /// **The service as it is served**: `/health` and `/v1/health` open, every

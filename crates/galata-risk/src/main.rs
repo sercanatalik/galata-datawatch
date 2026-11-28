@@ -1,0 +1,272 @@
+//! `galata-risk`: measure the book, evaluate the limits, publish.
+//!
+//! Read from the environment, as a service in its container is started:
+//!
+//! ```text
+//!   galata-risk --markets <url> [--print-once]
+//!
+//!   GALATA_CONFIG                 the composed document: [broker] url, [risk]
+//!   GALATA_MARKETS_TOKEN_RISK     its galata-markets token (a secret)
+//!   GALATA_BROKER_PASSWORD_RISK   its broker password (a secret)
+//! ```
+//!
+//! Every 30 seconds it reads the book; it measures when a position changed,
+//! and at least every five minutes for the prices. Each factor's daily history
+//! is read once a UTC day, so Σ moves at the daily close. The one place this
+//! crate reads the clock.
+
+use std::collections::BTreeMap;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use galata_broker::{GALATA_RISK, GALATA_RISK_INBOX, password_var};
+use galata_datawatch::config::{ConfigSource, EnvSecrets, FileSource, SecretSource};
+use galata_risk::book::{self, Holding, Unmeasured};
+use galata_risk::limits::{self, Limits};
+use galata_risk::markets::Markets;
+use galata_risk::measure::{self, Daily};
+use galata_risk::message;
+
+const POLL: Duration = Duration::from_secs(30);
+const MARKS: Duration = Duration::from_secs(5 * 60);
+/// How much daily history Σ is estimated from: at λ 0.94 a day 400 days back
+/// weighs 0.94⁴⁰⁰ ≈ 2e-11 of the newest, so more would change nothing.
+const HISTORY_DAYS: i64 = 400;
+const DAY: i64 = 86_400_000_000;
+
+fn now_micros() -> i64 {
+    jiff::Timestamp::now().as_microsecond()
+}
+
+/// A secret, through the one door secrets are read by.
+fn secret(name: &str) -> Result<String, String> {
+    EnvSecrets
+        .secret(name)
+        .map(|s| s.expose().to_string())
+        .map_err(|e| e.to_string())
+}
+
+/// `--markets <url>`: where galata-markets answers. Not a secret, so an
+/// argument rather than the environment.
+fn markets_url() -> Result<String, String> {
+    let args: Vec<String> = std::env::args().collect();
+    args.iter()
+        .position(|a| a == "--markets")
+        .and_then(|k| args.get(k + 1).cloned())
+        .ok_or_else(|| "usage: galata-risk --markets <url> [--print-once]".to_string())
+}
+
+struct Config {
+    broker_url: String,
+    limits: Limits,
+}
+
+fn config() -> Result<Config, String> {
+    let (text, origin) = FileSource::from_env("config/datawatch.toml")
+        .and_then(|f| f.read())
+        .map_err(|e| e.to_string())?;
+    let path = format!("{origin:?}");
+    let doc: toml::Table = toml::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
+    let broker_url = doc
+        .get("broker")
+        .and_then(|b| b.get("url"))
+        .and_then(|u| u.as_str())
+        .ok_or_else(|| {
+            format!("{path} declares no [broker] url: galata-risk publishes to the bus")
+        })?
+        .to_string();
+    let limits = Limits::parse(doc.get("risk").and_then(|r| r.as_table()))?;
+    Ok(Config { broker_url, limits })
+}
+
+/// The three limits' figures: VaR, gross, and the largest factor's share. A
+/// position that could not be valued withholds every figure it would be in.
+fn figures(
+    book: &book::Book,
+    risk: &Result<measure::Risk, Vec<Unmeasured>>,
+) -> [Result<f64, Vec<Unmeasured>>; 3] {
+    let withheld = |more: &[Unmeasured]| {
+        let mut r = book.unmeasured.clone();
+        r.extend(more.iter().cloned());
+        r
+    };
+    let var = match risk {
+        Ok(r) if book.unmeasured.is_empty() => Ok(r.var_99_usd),
+        Ok(_) => Err(withheld(&[])),
+        Err(why) => Err(withheld(why)),
+    };
+    let gross = book.gross_usd.ok_or_else(|| book.unmeasured.clone());
+    let share = match risk {
+        Ok(r) if book.unmeasured.is_empty() => {
+            Ok(r.shares.iter().map(|s| s.share_pct).fold(0.0, f64::max))
+        }
+        Ok(_) => Err(withheld(&[])),
+        Err(why) => Err(withheld(why)),
+    };
+    [var, gross, share]
+}
+
+/// `--print-once`: measure the book once and print the measurement it would
+/// publish, with no bus — for an operator, and for checking a deployment
+/// before it publishes.
+async fn print_once() -> Result<(), String> {
+    let cfg = config()?;
+    let markets = Markets::new(&markets_url()?, secret("GALATA_MARKETS_TOKEN_RISK")?);
+    let holdings = markets.holdings().await?;
+    let mut history = BTreeMap::new();
+    let (figures, _) = measure_once(
+        &markets,
+        &holdings,
+        &mut history,
+        now_micros(),
+        &cfg.limits,
+        &[],
+    )
+    .await?;
+    println!("{}", serde_json::to_string_pretty(&figures).expect("JSON"));
+    Ok(())
+}
+
+async fn run() -> Result<(), String> {
+    let cfg = config()?;
+    let markets = Markets::new(&markets_url()?, secret("GALATA_MARKETS_TOKEN_RISK")?);
+    let password = secret(&password_var(GALATA_RISK))?;
+    let bus = async_nats::ConnectOptions::new()
+        .user_and_password(GALATA_RISK.into(), password)
+        .custom_inbox_prefix(GALATA_RISK_INBOX)
+        .connect(&cfg.broker_url)
+        .await
+        .map_err(|e| format!("the bus at {}: {e}", cfg.broker_url))?;
+    let js = async_nats::jetstream::new(bus);
+    // Where the limits stood when this process last published: a restart is
+    // not a change.
+    let mut before = markets.last_states().await.unwrap_or_default();
+    tracing::info!(states = ?before, "starting from the last published limit states");
+
+    let mut history: BTreeMap<String, (i64, Vec<Daily>)> = BTreeMap::new();
+    let mut last_book: Option<Vec<Holding>> = None;
+    let mut last_measured = std::time::Instant::now() - MARKS;
+    loop {
+        match markets.holdings().await {
+            Err(e) => tracing::warn!(error = %e, "the book could not be read; trying again"),
+            Ok(holdings) => {
+                let changed = last_book.as_ref() != Some(&holdings);
+                if changed || last_measured.elapsed() >= MARKS {
+                    let now = now_micros();
+                    match measure_once(&markets, &holdings, &mut history, now, &cfg.limits, &before)
+                        .await
+                    {
+                        Err(e) => {
+                            tracing::warn!(error = %e, "the book could not be measured; trying again")
+                        }
+                        Ok((figures_msg, states)) => {
+                            publish(&js, message::FIGURES, &figures_msg).await?;
+                            for (limit, from, _) in limits::changes(&before, &states) {
+                                let to = &states
+                                    .iter()
+                                    .find(|(n, _)| *n == limit)
+                                    .expect("a change names a limit")
+                                    .1;
+                                publish(
+                                    &js,
+                                    message::LIMITS,
+                                    &message::change(now, &limit, &from, to),
+                                )
+                                .await?;
+                                tracing::info!(%limit, %from, to = to.word(), "a limit changed state");
+                            }
+                            before = states
+                                .iter()
+                                .map(|(n, s)| (n.clone(), s.word().to_string()))
+                                .collect();
+                            last_book = Some(holdings);
+                            last_measured = std::time::Instant::now();
+                        }
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+async fn measure_once(
+    markets: &Markets,
+    holdings: &[Holding],
+    history: &mut BTreeMap<String, (i64, Vec<Daily>)>,
+    now: i64,
+    limits: &Limits,
+    before: &[(String, String)],
+) -> Result<(serde_json::Value, Vec<(String, limits::State)>), String> {
+    let mut factors: Vec<String> = holdings
+        .iter()
+        .filter_map(|h| book::factor(h).ok())
+        .collect();
+    factors.sort();
+    factors.dedup();
+    let prices = markets.prices(&factors).await?;
+    let book = book::book(holdings, &prices);
+    // Each held factor's history, read once a UTC day.
+    let today = now - now.rem_euclid(DAY);
+    for f in book.exposures.keys() {
+        if history.get(f).is_none_or(|(day, _)| *day != today) {
+            history.insert(
+                f.clone(),
+                (today, markets.daily(f, now, HISTORY_DAYS).await?),
+            );
+        }
+    }
+    let held: BTreeMap<String, Vec<Daily>> = book
+        .exposures
+        .keys()
+        .filter_map(|f| history.get(f).map(|(_, h)| (f.clone(), h.clone())))
+        .collect();
+    let risk = measure::risk(&book, &held);
+    let [var, gross, share] = figures(&book, &risk);
+    let states = limits::evaluate_all(limits, [&var, &gross, &share], before);
+    Ok((
+        message::figures(now, &code(), &book, &risk, &states),
+        states,
+    ))
+}
+
+fn code() -> String {
+    format!("galata-risk@{}", env!("CARGO_PKG_VERSION"))
+}
+
+async fn publish(
+    js: &async_nats::jetstream::Context,
+    subject: &str,
+    body: &serde_json::Value,
+) -> Result<(), String> {
+    js.publish(subject.to_string(), body.to_string().into())
+        .await
+        .map_err(|e| format!("publishing {subject}: {e}"))?
+        .await
+        .map_err(|e| format!("{subject} was not acknowledged: {e}"))?;
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+    // The workspace's reqwest brings no crypto provider; install ring's, as
+    // galata-datawatch's boot does.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let once = std::env::args().any(|a| a == "--print-once");
+    match if once {
+        print_once().await
+    } else {
+        run().await
+    } {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            tracing::error!(error = %e, "galata-risk stopped");
+            ExitCode::FAILURE
+        }
+    }
+}

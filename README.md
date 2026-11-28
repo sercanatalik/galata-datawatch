@@ -245,6 +245,7 @@ published crates link none of it.
 | `galata-watch` | judge the record's freshness and completeness, per venue |
 | `galata-retain` | report, and optionally delete, what a retention horizon would expire |
 | `galata-signals-commit` | check one run of computed signals against the dataset's schema and write it to the tape |
+| `galata-risk` | measure the whole book across every venue from galata-markets with galata-quant (1-day VaR 99%, gross, each factor's share), evaluate the owner's three limits from the overlay's `[risk]`, and publish to `risk.>`; `--print-once` measures once with no bus (`add-risk-controls`) |
 | `galata-quant-signals` | compute `varcov`'s EWMA horizons (30m, 1d, 1w) and what is derived from their Σ with [galata-quant](https://github.com/sercanatalik/galata-quant), and write them to the tape; refuses a run already there |
 | `galata-bus` | the broker's process: applies the stream table once the server answers, and is `nats-server` meanwhile |
 | `galata-margin` | advise where to place an option on Derive and its perpetual hedge, and what each placement costs against the owner's book ([Margin advice](#margin-advice)); acts on nothing |
@@ -667,7 +668,7 @@ venue transport (`scripts/check-markets-no-transport.sh`).
 
 **Every request but `/health` and `/v1/health` carries a client's token**, as
 `Authorization: Bearer <token>`. The clients are a table in the code
-(`controlboard`, `watcher`, `operator`), each token held in the vault as
+(`controlboard`, `watcher`, `operator`, `risk`), each token held in the vault as
 `GALATA_MARKETS_TOKEN_<CLIENT>`. No token and a token not issued are refused
 alike, and the refusal names no client.
 
@@ -679,6 +680,8 @@ alike, and the refusal names no client.
 | `/v1/venues` | each venue, its dexes, and its capture's latest health | JSON |
 | `/v1/instruments?venue&base&contract_type&active&at` | each instrument's reference data, in the one format | JSON |
 | `/v1/instruments/{venue}/{ticker}` | the same, and what the tape holds for it | JSON |
+| `/v1/risk` | the book's newest risk measurement across every venue, from galata-risk (`add-risk-controls`); to the clients granted risk data | JSON |
+| `/v1/risk/live` | every measurement and limit change, resumable by `Last-Event-ID` | server-sent events |
 | `/v1/health` | every service's state and findings, judged when asked; no token | JSON |
 | `/health` | that it answers; no token | text |
 
@@ -1107,6 +1110,7 @@ rendered from one tracked template and restarted whenever they exit.
 | `capture:<venue>` | outbound only | its venue's configuration and credentials |
 | `flows` (cereyan) | `127.0.0.1:4200` | nothing |
 | `markets` | this Mac's tailnet name, port 8780 | the `markets` broker password and its clients' tokens |
+| `risk` | nothing (it calls out) | the `risk` broker password and its galata-markets token |
 
 ```sh
 cargo build --release --workspace --bins           # every binary, never one: the lane runs them in place
@@ -1198,6 +1202,7 @@ scripts/install-services.sh --status                     # CONTAINER: state, ima
 | `nats` | `galata-nats` | its server configuration, the generated authorization file and a volume of its own | this Mac's tailnet name, port 4222 |
 | `flows` | `galata-flows` | the archive, the tape, the status folder (the record judge's report) and a volume of its own | nowhere |
 | `markets` | `galata-markets` | the archive, the tape, the status folder and the ledger's projection, **read-only**; never the ledger's record | this Mac's tailnet name, port 8780 |
+| `risk` | `galata-markets` (it builds `galata-risk`) | the composed configuration only; the book is read from galata-markets | none |
 
 - **The limits are stated, never defaulted.** A container given none gets
   4 CPUs and 1 GiB whatever it runs. A service's line states both, and a

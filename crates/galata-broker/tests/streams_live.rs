@@ -36,11 +36,11 @@ async fn messages_settle(client: &async_nats::Client, stream: &str, want: u64) -
 }
 
 #[tokio::test]
-async fn a_first_apply_creates_the_three_streams_as_declared() {
+async fn a_first_apply_creates_every_stream_as_declared() {
     let broker = Broker::start();
     let client = admin(&broker).await;
     let outcomes = streams::apply(&client).await;
-    assert_eq!(outcomes.len(), 3, "{outcomes:?}");
+    assert_eq!(outcomes.len(), streams::table().len(), "{outcomes:?}");
     assert!(
         outcomes
             .iter()

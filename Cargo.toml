@@ -17,6 +17,9 @@ members = [
     # Not published: the market-data signals computed in Rust over the tape,
     # with galata-quant's arithmetic (`add-galata-quant`).
     "crates/galata-signals",
+    # Not published: the book's risk across every venue (`add-risk-controls`),
+    # a service in a container of its own.
+    "crates/galata-risk",
 ]
 
 # Declared once, and taken once — every member says `license.workspace = true`.

@@ -1,0 +1,37 @@
+[package]
+name = "galata-risk"
+version.workspace = true
+description = "The book's risk across every venue, from galata-markets, measured with galata-quant and published to the bus"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+# Not published: a service, and it links galata-quant by git tag
+# (add-risk-controls, design D1).
+publish = false
+
+[[bin]]
+name = "galata-risk"
+path = "src/main.rs"
+
+[dependencies]
+galata-quant = { git = "https://github.com/sercanatalik/galata-quant", tag = "v0.2.0" }
+galata-broker = { version = "0.1.0", path = "../galata-broker" }
+galata-datawatch = { version = "0.1.0", path = "../galata-datawatch", default-features = false }
+nalgebra = { version = "0.35", default-features = false, features = ["std"] }
+async-nats.workspace = true
+reqwest = { workspace = true, features = ["stream"] }
+# The workspace's reqwest brings no crypto provider of its own; galata-risk
+# installs ring's, as galata-datawatch and galata-margin do, though it speaks
+# plain HTTP on the tailnet.
+rustls.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tokio = { workspace = true }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+jiff = { version = "0.2.37", default-features = false, features = ["std", "tzdb-bundle-always"] }
+
+[dev-dependencies]

@@ -479,7 +479,25 @@ case "$service" in
             /bin/bash "$ROOT/scripts/lib/hand-secrets.sh" "${secrets[@]}" -- \
             "${CONTAINER_RUN[@]}" with-secrets "${secrets[@]}" -- galata-markets
         ;;
+    risk)
+        # galata-risk (add-risk-controls): the configuration (its [broker]
+        # url, the [risk] limits from the overlay), its broker password and
+        # its galata-markets token on standard input, and galata-markets'
+        # tailnet address. It publishes no port: it reads galata-markets and
+        # publishes to the bus, and nothing reaches it. From the markets
+        # image, which builds it.
+        use_config
+        config_mount "$(container_name risk)"
+        secrets=("$(password_var risk)" GALATA_MARKETS_TOKEN_RISK)
+        only=(--only "${secrets[0]}" --only "${secrets[1]}")
+        tailnet="$(tailnet_address 2>&1)" || refuse "$tailnet"
+        in_container risk "$MARKETS_IMAGE" -i "${CONFIG_MOUNT[@]}"
+        from_vault risk "${only[@]}" -- \
+            /bin/bash "$ROOT/scripts/lib/hand-secrets.sh" "${secrets[@]}" -- \
+            "${CONTAINER_RUN[@]}" with-secrets "${secrets[@]}" -- galata-risk \
+            --markets "http://$tailnet:$MARKETS_PORT"
+        ;;
     *)
-        refuse "usage: run-service.sh [--check] nats | capture <venue> | ledger <venue> | flows | markets"
+        refuse "usage: run-service.sh [--check] nats | capture <venue> | ledger <venue> | flows | markets | risk"
         ;;
 esac

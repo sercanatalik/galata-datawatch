@@ -176,6 +176,10 @@ pub const STATUS_STREAM: &str = "STATUS";
 /// The account stream's name: every ledger's accounts, complete.
 pub const ACCOUNT_STREAM: &str = "ACCOUNTS";
 
+/// The book's risk (`add-risk-controls`): every measurement and limit change
+/// galata-risk publishes, kept as account data is.
+pub const RISK_STREAM: &str = "RISK";
+
 /// The streams, in the order the broker's start applies them.
 pub fn table() -> Vec<Stream> {
     vec![
@@ -189,6 +193,13 @@ pub fn table() -> Vec<Stream> {
         Stream {
             name: ACCOUNT_STREAM,
             subjects: vec!["accounts.>".into()],
+            max_age: ACCOUNTS_KEPT,
+            max_bytes: -1,
+            max_messages_per_subject: -1,
+        },
+        Stream {
+            name: RISK_STREAM,
+            subjects: vec!["risk.>".into()],
             max_age: ACCOUNTS_KEPT,
             max_bytes: -1,
             max_messages_per_subject: -1,

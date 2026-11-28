@@ -68,6 +68,7 @@ required() {
         printf 'nats\t%s\n' "$name"
         case "$id" in
             markets) printf 'markets\t%s\n' "$name" ;;
+            risk) printf 'risk\t%s\n' "$name" ;;
             datawatch-*)
                 venue="${id#datawatch-}"
                 if grep -qx -- "$venue" <<< "$venues"; then printf 'capture:%s\t%s\n' "$venue" "$name"; fi ;;
@@ -77,6 +78,8 @@ required() {
     while read -r name; do
         [[ "$name" == GALATA_MARKETS_TOKEN_* ]] && printf 'markets\t%s\n' "$name"
     done < <(markets_secrets)
+    # galata-risk presents its own (add-risk-controls).
+    printf 'risk\tGALATA_MARKETS_TOKEN_RISK\n'
     while read -r venue; do
         [[ -n "$venue" ]] || continue
         if names="$(python3 "$ROOT/scripts/lib/ledger_vars.py" "$CONFIG" "$venue" 2>/dev/null)"; then

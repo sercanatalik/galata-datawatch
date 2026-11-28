@@ -42,8 +42,8 @@ import sys, pathlib
 path = pathlib.Path(sys.argv[1])
 text = path.read_text()
 path.write_text(text.replace(
-    'pub const ROOTS: [&str; 3] = ["markets.", "status.", "accounts."];',
-    'pub const ROOTS: [&str; 4] = ["markets.", "status.", "accounts.", "views."];',
+    'pub const ROOTS: [&str; 4] = ["markets.", "status.", "accounts.", "risk."];',
+    'pub const ROOTS: [&str; 5] = ["markets.", "status.", "accounts.", "risk.", "views."];',
     1,
 ))
 PLANTPY

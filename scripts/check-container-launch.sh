@@ -483,6 +483,29 @@ line="$(GALATA_VAULT_BIN="$scratch/vault-bin" GALATA_CONTAINER_BIN="$stubs/up/co
 [[ "$line" == *"REFUSED"*"no CPU or memory limit for markets"* ]] \
     || say "galata-markets, with no line in containers.conf, is not refused by its name and the missing limit: $line"
 
+# galata-risk (add-risk-controls): from the markets image, its broker password
+# and its galata-markets token over standard input, told galata-markets'
+# tailnet address, and publishing no port — nothing reaches it.
+cp "$scratch/var/tokens/capture-hyperliquid.gvt" "$scratch/var/tokens/risk.gvt"
+chmod 600 "$scratch/var/tokens/risk.gvt"
+printf 'risk    1     256M\n' > "$scratch/containers.conf"
+line="$(GALATA_VAULT_BIN="$scratch/vault-bin" GALATA_CONTAINER_BIN="$stubs/up/container" \
+        GALATA_CONTAINERS_CONF="$scratch/containers.conf" GALATA_TAILSCALE_BIN="$stubs/ts-up/tailscale" \
+        /bin/bash "$scratch/scripts/run-service.sh" --check risk 2>&1 || true)"
+if [[ "$line" != ready:* ]]; then
+    say "galata-risk, listed in containers.conf, does not check as ready in a root with everything in place: $line"
+else
+    has() { [[ "$line" == *"$1"* ]] || say "galata-risk's container line lacks '$1': $2"; }
+    has " run --rm --name galata-risk --cpus 1 --memory 256M " "it runs under its own name with the limits its line states"
+    has "hand-secrets.sh GALATA_BROKER_PASSWORD_RISK GALATA_MARKETS_TOKEN_RISK -- " "both its secrets are handed over standard input, by name"
+    has " with-secrets GALATA_BROKER_PASSWORD_RISK GALATA_MARKETS_TOKEN_RISK -- galata-risk --markets http://" "the image's entrypoint receives the names, then becomes galata-risk, told where galata-markets answers"
+    has " galata-markets:latest " "it runs from the markets image, which builds it"
+    [[ "$line" == *"--publish"* ]] && say "galata-risk's container publishes a port: nothing is to reach it"
+    [[ "$line" =~ -e\ +\"?GALATA_(BROKER_PASSWORD|MARKETS_TOKEN) ]] && say "one of galata-risk's secrets is passed with -e"
+    [[ "$line" == *"/var/archive"* || "$line" == *"/var/tape"* || "$line" == *"/var/ledger"* ]] \
+        && say "galata-risk is given a root of the record: it reads galata-markets alone"
+fi
+
 # --- 4. the build context --------------------------------------------------
 if [[ -f "$ROOT/.dockerignore" ]]; then
     grep -qxE 'var/?' "$ROOT/.dockerignore" \

@@ -24,6 +24,39 @@ both `ConnectionPolicy` variants gain `reply_secs`.
 
 ### Added
 
+**`galata-risk`** (new, not published)
+
+- **The book's risk across every venue** (`add-risk-controls`): reads every
+  account's positions, prices and daily candles from galata-markets alone,
+  nets positions by factor (a Derive option by its stated delta, per
+  contract), measures galata-quant's EWMA Σ over the held factors and the
+  1-day VaR at 99% with each factor's component and share, evaluates the
+  three limits in the overlay's `[risk]` (`within`, `breached` with a 95%
+  recovery band, `unmeasured` naming why), and publishes each measurement to
+  `risk.book.figures` and each change of a limit's state to
+  `risk.book.limits` as broker identity `risk`. Runs from the markets image;
+  `--print-once` measures once with no bus.
+
+**`galata-markets`**
+
+- **`/v1/risk` and `/v1/risk/live`** (`add-risk-controls`): the newest
+  measurement, and every measurement and limit change as server-sent events
+  resumable by `Last-Event-ID`, from the `RISK` stream, to the clients
+  granted risk data. `risk` is a client, and is granted account data.
+
+**`galata-broker`**
+
+- **BREAKING: the `risk.` root** (`add-risk-controls`): `ROOTS` gains
+  `risk.` (now `[&str; 4]`); `grants::table` grants `risk` publishing under
+  `risk.>` and its own inbox alone, and galata-markets consumers and the
+  newest-message read on the new `RISK` stream (`risk.>`, seven days).
+  `GALATA_RISK`, `GALATA_RISK_INBOX`, `streams::RISK_STREAM`.
+
+**`galata-datawatch`**
+
+- **BREAKING:** `config::Config` gains `risk`, the `[risk]` table held as
+  written for galata-risk alone, which a struct literal must name.
+
 **`galata-signals`** (new, not published)
 
 - **The EWMA covariance in Rust** (`add-galata-quant`): `galata-quant-signals

@@ -20,14 +20,49 @@ use axum::response::{IntoResponse, Response};
 use galata_datawatch::config::{ConfigError, Secret, SecretSource};
 
 /// The clients galata-markets serves.
-pub const CLIENTS: [&str; 3] = ["controlboard", "watcher", "operator"];
+pub const CLIENTS: [&str; 4] = ["controlboard", "watcher", "operator", "risk"];
 
 /// **The clients granted account data** (`add-markets-accounts`, design D2):
 /// the owner's amounts, positions and orders, served by alias. Checked after
 /// the token, by [`require_account_grant`], on the account routes alone. The
 /// watcher is the first to call them; controlboard and operator are granted
 /// now so that their own changes need none here.
-pub const ACCOUNT_CLIENTS: [&str; 3] = ["watcher", "controlboard", "operator"];
+/// galata-risk is granted it too (`add-risk-controls`): it measures the book
+/// from the positions.
+pub const ACCOUNT_CLIENTS: [&str; 4] = ["watcher", "controlboard", "operator", "risk"];
+
+/// **The clients granted risk data** (`add-risk-controls`, `risk-data-access`):
+/// the book's figures and limit states, which say how large the book is. The
+/// watcher alerts on them, controlboard shows them, and galata-risk reads its
+/// own last states back at its start.
+pub const RISK_CLIENTS: [&str; 4] = ["watcher", "controlboard", "operator", "risk"];
+
+/// The clients a risk route answers: [`RISK_CLIENTS`] on the service, a
+/// narrower list in a test that needs a client without the grant.
+#[derive(Debug, Clone, Copy)]
+pub struct RiskGrant(pub &'static [&'static str]);
+
+impl Default for RiskGrant {
+    fn default() -> RiskGrant {
+        RiskGrant(&RISK_CLIENTS)
+    }
+}
+
+/// The layer on the risk routes, inside [`require_token`].
+pub async fn require_risk_grant(
+    State(grant): State<RiskGrant>,
+    request: Request,
+    next: Next,
+) -> Response {
+    match request.extensions().get::<Client>() {
+        Some(Client(client)) if grant.0.contains(client) => next.run(request).await,
+        _ => (
+            StatusCode::FORBIDDEN,
+            "this client is not granted risk data\n",
+        )
+            .into_response(),
+    }
+}
 
 /// The clients an account route answers: [`ACCOUNT_CLIENTS`] on the service,
 /// a narrower list in a test that needs a client without the grant.

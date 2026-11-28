@@ -55,8 +55,9 @@ pub mod subscriber;
 pub use account::{AccountPublisher, Acknowledged, JetStreamPublisher};
 pub use encode::{DecodeError, EncodeError, decode, encode};
 pub use grants::{
-    BUS_ADMIN, BUS_ADMIN_INBOX, GALATA_MARKETS, GALATA_MARKETS_INBOX, Grant, Grants, ROOTS,
-    ledger_identity, ledger_inbox, password_var, to_nats_config,
+    BUS_ADMIN, BUS_ADMIN_INBOX, GALATA_MARKETS, GALATA_MARKETS_INBOX, GALATA_RISK,
+    GALATA_RISK_INBOX, Grant, Grants, ROOTS, ledger_identity, ledger_inbox, password_var,
+    to_nats_config,
 };
 pub use identity::BrokerIdentity;
 pub use publisher::{ConnectRefusal, NatsPublisher, NullPublisher, PublishError, Publisher};

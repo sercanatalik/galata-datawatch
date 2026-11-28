@@ -732,6 +732,14 @@ pub struct Config {
     /// runs.
     #[serde(default)]
     pub margin: Option<toml::Table>,
+    /// The book's risk limits, **held as written and read by galata-risk
+    /// alone** (`add-risk-controls` D6), as `margin` is for galata-margin:
+    /// that crate does not publish, and it parses the block strictly, its
+    /// keys, their bounds and the unknown keys it refuses. Held in this
+    /// machine's overlay, never in the committed file: the values say how
+    /// large the book is. Absent means no limit is evaluated.
+    #[serde(default)]
+    pub risk: Option<toml::Table>,
 }
 
 /// What a caller must answer about an adapter, so this module can refuse a
@@ -1648,6 +1656,30 @@ dexes = ["", "xyz"]
                 .unwrap()
                 .margin,
             None
+        );
+    }
+
+    #[test]
+    fn every_tool_loads_a_document_with_risk_limits_and_keeps_them_as_written() {
+        // add-risk-controls D6: the limits are galata-risk's to parse; every
+        // other binary reads the same composed document and must accept them.
+        let text = format!("{GOOD}\n[risk]\nmax_var_99_usd = 25000.0\nmax_gross_usd = 400000\n");
+        let c = Config::load_from_str(&text, origin(), &NoLedger)
+            .expect("a [risk] table must not stop capture");
+        let risk = c.risk.expect("held as written");
+        assert_eq!(
+            risk.get("max_var_99_usd").and_then(|v| v.as_float()),
+            Some(25000.0)
+        );
+        assert_eq!(
+            risk.get("max_gross_usd").and_then(|v| v.as_integer()),
+            Some(400000)
+        );
+        assert!(
+            Config::load_from_str(GOOD, origin(), &NoLedger)
+                .unwrap()
+                .risk
+                .is_none()
         );
     }
 

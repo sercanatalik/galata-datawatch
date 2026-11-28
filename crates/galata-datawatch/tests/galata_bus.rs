@@ -144,11 +144,12 @@ fn it_applies_the_streams_and_then_is_the_server() {
     let config = write_config(dir.path(), port, None);
     let (mut child, log) = start(port, &config);
 
-    let applied = wait_for(&log, "stream applied", 3, Duration::from_secs(20));
+    let declared = galata_broker::streams::table().len();
+    let applied = wait_for(&log, "stream applied", declared, Duration::from_secs(20));
     assert_eq!(
         applied.len(),
-        3,
-        "the helper applied the three streams: {applied:?}"
+        declared,
+        "the helper applied every declared stream: {applied:?}"
     );
 
     // The process launchd would signal IS the server now: exec, not a parent.
@@ -169,7 +170,7 @@ fn it_applies_the_streams_and_then_is_the_server() {
                 .unwrap();
         admin_view::names(&client).await
     });
-    assert_eq!(streams_seen, vec!["ACCOUNTS", "MARKETS", "STATUS"]);
+    assert_eq!(streams_seen, vec!["ACCOUNTS", "MARKETS", "RISK", "STATUS"]);
 
     sigterm(&child);
     let status =
