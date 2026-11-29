@@ -57,6 +57,14 @@ impl Returns {
         self.pick(&keep)
     }
 
+    /// The rows of these instruments only.
+    pub fn only(&self, tickers: &[String]) -> Returns {
+        let keep: Vec<usize> = (0..self.ts.len())
+            .filter(|k| tickers.contains(&self.ticker[*k]))
+            .collect();
+        self.pick(&keep)
+    }
+
     /// The rows with a return (`drop_nulls`).
     pub fn present(&self) -> Returns {
         let keep: Vec<usize> = (0..self.ts.len())

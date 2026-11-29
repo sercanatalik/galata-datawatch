@@ -47,17 +47,24 @@ class Horizon:
     lam: float = 0.94
     deseasonalise: bool = False
     min_obs: int = 500
+    #: The instruments the horizon covers; None covers every instrument with bars.
+    instruments: tuple[str, ...] | None = None
 
     @classmethod
     def declared(cls, name: str, table: dict) -> "Horizon":
         if name not in WIDTH_US:
             raise ValueError(f"varcov.{name}: not a width this calculator builds ({', '.join(WIDTH_US)})")
-        known = {"bars", "corr", "model", "dist", "lam", "deseasonalise", "min_obs"}
+        known = {"bars", "corr", "model", "dist", "lam", "deseasonalise", "min_obs", "instruments"}
         unknown = set(table) - known
         if unknown:
             raise ValueError(f"varcov.{name}: unknown key(s) {', '.join(sorted(unknown))}")
         if table.get("corr") not in ("dcc", "cdcc", "ccc", "ewma"):
             raise ValueError(f"varcov.{name}: corr must be dcc, cdcc, ccc or ewma")
+        if "instruments" in table:
+            names = table["instruments"]
+            if not isinstance(names, list) or len(set(names)) != len(names) or len(names) < 2 or not all(isinstance(n, str) and n for n in names):
+                raise ValueError(f"varcov.{name}: instruments must name at least two tickers, each once")
+            table = {**table, "instruments": tuple(sorted(names))}
         return cls(name=name, **table)
 
     @property
@@ -114,6 +121,8 @@ def compute(horizons: list[Horizon], tape: Path, run: Run) -> Run:
     stored = stored_asof(tape)
     for hz in horizons:
         returns = gr.timeseries.returns(bars(hz.name, hz.bars), kind="log")
+        if hz.instruments is not None:
+            returns = returns.filter(pl.col("ticker").is_in(list(hz.instruments)))
         try:
             tickers, joint, _ = gr.models.corr.joint(returns)
         except Refused as refusal:

@@ -36,6 +36,16 @@ deseasonalise = true
 bars = "1m"
 corr = "ewma"
 lam = 0.94
+# The 30m universe, chosen by the operator on 2026-11-29. A 30m bar is kept
+# only when all thirty of its 1m bars traded, and the joint sample needs every
+# instrument's return in the same half hour: with BABA, SKHX, AMD and BRENTOIL
+# in it (added 2026-11-28) there was no joint return at all, and the horizon
+# was silent from 2026-11-28 16:30. Over the week before, of 332 half hours
+# BTC/ETH/HYPE had a return in every one, CL 238, GOLD and XYZ100 179, NVDA
+# 170; ANT 169, SILVER 133, BRENTOIL 37, SKHX 17, AMD 10, BABA none. These
+# seven reached 119 joint returns that week. A half hour one of them did not
+# trade is written absent, naming it. 1d and 1w cover every instrument.
+instruments = ["BTC", "ETH", "HYPE", "CL", "XYZ100", "GOLD", "NVDA"]
 
 [varcov.1h]
 # GARCH-t deseasonalised: the study's 1h finding (α+β≈1 is the daily cycle).

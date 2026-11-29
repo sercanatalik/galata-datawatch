@@ -42,6 +42,7 @@ fn horizon(name: &str) -> Horizon {
         name: name.into(),
         bars: "1d".into(),
         lam: 0.94,
+        instruments: None,
     }
 }
 
@@ -195,4 +196,89 @@ fn one_run_is_one_commit_and_two_runs_store_a_horizon_once() {
     )
     .unwrap();
     assert_eq!(done, Committed::Nothing);
+}
+
+fn declared(name: &str, instruments: &[&str]) -> Horizon {
+    let mut names: Vec<String> = instruments.iter().map(|s| s.to_string()).collect();
+    names.sort();
+    Horizon {
+        instruments: Some(names),
+        ..horizon(name)
+    }
+}
+
+#[test]
+fn a_declared_universe_leaves_a_thin_market_out() {
+    // SOL is thin: its bars stop 20 days early. Declared out, the horizon
+    // reaches the last close on BTC and ETH alone.
+    let mut bars = daily(&[("BTC", 0), ("ETH", 0), ("SOL", 0)], 120);
+    bars.get_mut("SOL").unwrap().truncate(100);
+    let r = bars::log_returns(&bars);
+    let out = varcov::compute(
+        &declared("1d", &["BTC", "ETH"]),
+        &r,
+        None,
+        &run(T0 + 121 * DAY),
+    );
+    assert!(out.said.starts_with("1d: 2 instruments"), "{}", out.said);
+    assert!(out.rows.iter().all(|r| r.asof_micros == T0 + 120 * DAY));
+    assert!(
+        out.rows
+            .iter()
+            .all(|r| r.ticker_i != "SOL" && r.ticker_j.as_deref() != Some("SOL"))
+    );
+}
+
+#[test]
+fn a_close_the_joint_sample_does_not_reach_is_written_absent_naming_who_has_no_return() {
+    // Every instrument in the universe, SOL with no bar at the last close.
+    let mut bars = daily(&[("BTC", 0), ("ETH", 0), ("SOL", 0)], 120);
+    bars.get_mut("SOL").unwrap().pop();
+    let r = bars::log_returns(&bars);
+    let out = varcov::compute(&horizon("1d"), &r, None, &run(T0 + 121 * DAY));
+    assert!(
+        out.said.starts_with("1d: absent, no joint return at"),
+        "{}",
+        out.said
+    );
+    assert!(out.said.ends_with("SOL has none"), "{}", out.said);
+    let cov: Vec<_> = out
+        .rows
+        .iter()
+        .filter(|r| r.signal == "varcov" && r.measure == "covariance")
+        .collect();
+    assert_eq!(cov.len(), 6, "every pair of the universe, absent");
+    assert!(
+        cov.iter()
+            .all(|r| r.value.is_none() && r.absent.as_deref().is_some_and(|a| a.contains("SOL")))
+    );
+    assert!(
+        out.rows.iter().all(|r| r.asof_micros == T0 + 120 * DAY),
+        "at the newest close"
+    );
+    // The next run says nothing new until another bar closes.
+    let again = varcov::compute(
+        &horizon("1d"),
+        &r,
+        Some(T0 + 120 * DAY),
+        &run(T0 + 122 * DAY),
+    );
+    assert!(
+        again.rows.is_empty() && again.said.contains("nothing new"),
+        "{}",
+        again.said
+    );
+}
+
+#[test]
+fn a_declared_instrument_with_no_bars_is_named() {
+    let r = bars::log_returns(&daily(&[("BTC", 0), ("ETH", 0)], 120));
+    let out = varcov::compute(
+        &declared("1d", &["BTC", "ETH", "BABA"]),
+        &r,
+        None,
+        &run(T0 + 121 * DAY),
+    );
+    assert!(out.said.ends_with("BABA has none"), "{}", out.said);
+    assert!(out.rows.iter().all(|r| r.value.is_none()));
 }

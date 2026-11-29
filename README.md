@@ -997,7 +997,9 @@ cd py && CEREYAN_HOME=~/.cereyan-galata uv run cereyan serve . --no-open
   the one implementation of proven arithmetic: galata-research's
   `gr.models.corr` calls the same code through its Python bindings. It is the
   flow the lane's image registers while `derive-the-signals` is set aside; the
-  fitted horizons (5m, 1h, 4h) follow in galata-quant's next slice.
+  fitted horizons (5m, 1h, 4h) follow in galata-quant's next slice. A
+  horizon may declare its `instruments` (30m covers seven liquid markets);
+  a close where one of them has no return is written absent, naming it.
 - **Signals are computed outside the lane and committed by Rust.**
   `py/signals` holds the calculators (numpy, arch and galata-research, pinned
   by commit), in an environment of their own: cereyan runs every engine under

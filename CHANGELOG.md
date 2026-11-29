@@ -69,6 +69,13 @@ both `ConnectionPolicy` variants gain `reply_secs`.
   of 2026-11-18's overlapping segments, one run committed three times. The
   lane's image registers it as `derive-the-covariance`. `deny.toml` allows
   galata-quant's repository as the one git source.
+- **A horizon declares its instruments, and a short joint is absent**
+  (`add-galata-quant` D9). `signals.toml` may name a horizon's
+  `instruments`; `varcov.30m` covers BTC, ETH, HYPE, CL, XYZ100, GOLD and
+  NVDA, since a thin market in its universe left no joint return at all. The
+  cursor is the newest close any covered instrument has a return at; a close
+  the joint sample does not reach is written absent, naming the instruments
+  without a return there, where it had said nothing to do.
 
 **`galata-markets`** (new, not published)
 

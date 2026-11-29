@@ -14,6 +14,10 @@ pub struct Horizon {
     pub bars: String,
     /// The decay.
     pub lam: f64,
+    /// The instruments it covers; `None` covers every instrument the tape
+    /// holds bars for (add-galata-quant, measured 2026-11-29: a thin market
+    /// in the 30m universe leaves no joint sample at all).
+    pub instruments: Option<Vec<String>>,
 }
 
 /// What `signals.toml` declares for `varcov`.
@@ -59,6 +63,7 @@ pub fn read(text: &str) -> Result<Declared, String> {
         "lam",
         "deseasonalise",
         "min_obs",
+        "instruments",
     ];
     let mut out = Declared::default();
     let tables: BTreeMap<&String, &toml::Value> = varcov.iter().collect();
@@ -104,10 +109,36 @@ pub fn read(text: &str) -> Result<Declared, String> {
                 .or_else(|| v.as_integer().map(|i| i as f64))
                 .ok_or_else(|| format!("varcov.{name}: lam is not a number"))?,
         };
+        let instruments = match table.get("instruments") {
+            None => None,
+            Some(v) => {
+                let list = v
+                    .as_array()
+                    .ok_or_else(|| format!("varcov.{name}: instruments is not a list"))?;
+                let mut names = Vec::new();
+                for x in list {
+                    let t = x.as_str().filter(|t| !t.is_empty()).ok_or_else(|| {
+                        format!("varcov.{name}: instruments: {x} is not a ticker")
+                    })?;
+                    if names.iter().any(|n| n == t) {
+                        return Err(format!("varcov.{name}: instruments names {t} twice"));
+                    }
+                    names.push(t.to_string());
+                }
+                if names.len() < 2 {
+                    return Err(format!(
+                        "varcov.{name}: instruments must name at least two, for a covariance"
+                    ));
+                }
+                names.sort();
+                Some(names)
+            }
+        };
         out.ewma.push(Horizon {
             name: name.clone(),
             bars: bars.to_string(),
             lam,
+            instruments,
         });
     }
     Ok(out)
@@ -116,6 +147,44 @@ pub fn read(text: &str) -> Result<Declared, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_horizon_may_declare_its_instruments() {
+        let d = read(
+            "[varcov.30m]\nbars = \"1m\"\ncorr = \"ewma\"\ninstruments = [\"ETH\", \"BTC\"]\n[varcov.1d]\nbars = \"1d\"\ncorr = \"ewma\"\n",
+        )
+        .unwrap();
+        let by = |n: &str| {
+            d.ewma
+                .iter()
+                .find(|h| h.name == n)
+                .unwrap()
+                .instruments
+                .clone()
+        };
+        assert_eq!(by("30m"), Some(vec!["BTC".into(), "ETH".into()]));
+        assert_eq!(by("1d"), None, "absent: every instrument on the tape");
+        for bad in [
+            "instruments = \"BTC\"",
+            "instruments = [\"BTC\"]",
+            "instruments = [\"BTC\", \"BTC\"]",
+            "instruments = [\"BTC\", 1]",
+        ] {
+            let text = format!("[varcov.30m]\nbars = \"1m\"\ncorr = \"ewma\"\n{bad}\n");
+            assert!(read(&text).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_committed_declaration_reads() {
+        let d = read(include_str!("../../../py/signals/signals.toml")).unwrap();
+        let h30 = d.ewma.iter().find(|h| h.name == "30m").unwrap();
+        assert!(
+            h30.instruments
+                .as_ref()
+                .is_some_and(|i| i.contains(&"BTC".to_string()))
+        );
+    }
 
     #[test]
     fn the_ewma_horizons_are_taken_and_the_fitted_named() {

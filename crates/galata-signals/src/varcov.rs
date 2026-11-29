@@ -131,26 +131,81 @@ fn when(micros: i64) -> String {
 }
 
 /// One horizon's rows, given its returns and the newest asof stored for it.
+///
+/// The horizon's universe is its declared instruments, or every instrument
+/// with returns. Its newest closed bar is the newest close at which any of
+/// them has a return: the cursor. When the joint sample does not reach it —
+/// an instrument has no return at that close, or none at all — the horizon
+/// is written absent at that close, naming the instruments without one,
+/// rather than said to have nothing new (add-galata-quant, measured
+/// 2026-11-29: a thin market held the 30m horizon silent for a day).
 pub fn compute(hz: &Horizon, returns: &Returns, stored: Option<i64>, run: &Run) -> Outcome {
-    let skipped = |why: String| Outcome {
-        rows: Vec::new(),
-        said: format!("{}: skipped, {why}", hz.name),
+    let (universe, returns) = match &hz.instruments {
+        Some(declared) => (declared.clone(), returns.only(declared)),
+        None => {
+            let mut all: Vec<String> = returns.ticker.clone();
+            all.sort();
+            all.dedup();
+            (all, returns.clone())
+        }
     };
-    let full = match joint_of(returns) {
-        Ok(j) => j,
-        Err(why) => return skipped(why),
-    };
-    if full.rows() == 0 {
-        return skipped("no joint returns".to_string());
-    }
-    let last = full.rows() - 1;
-    let asof = full.close_ts[last];
-    if stored.is_some_and(|s| asof <= s) {
+    let returns = &returns;
+    let Some(newest) = (0..returns.ts.len())
+        .filter(|k| returns.value[*k].is_some())
+        .map(|k| returns.close_ts[k])
+        .max()
+    else {
         return Outcome {
             rows: Vec::new(),
-            said: format!("{}: nothing new since {}", hz.name, when(asof)),
+            said: format!("{}: skipped, no returns", hz.name),
+        };
+    };
+    if stored.is_some_and(|s| newest <= s) {
+        return Outcome {
+            rows: Vec::new(),
+            said: format!("{}: nothing new since {}", hz.name, when(newest)),
         };
     }
+    let full = joint_of(returns);
+    let reaches = full
+        .as_ref()
+        .ok()
+        .filter(|j| j.rows() > 0)
+        .is_some_and(|j| j.close_ts[j.rows() - 1] == newest && j.width() == universe.len());
+    let full = match (full, reaches) {
+        (Ok(j), true) => j,
+        (full, _) => {
+            let has: std::collections::BTreeSet<&String> = (0..returns.ts.len())
+                .filter(|k| returns.close_ts[*k] == newest && returns.value[*k].is_some())
+                .map(|k| &returns.ticker[k])
+                .collect();
+            let without: Vec<&str> = universe
+                .iter()
+                .filter(|t| !has.contains(t))
+                .map(String::as_str)
+                .collect();
+            let why = match full {
+                Err(refused) if without.is_empty() => refused,
+                _ => format!(
+                    "no joint return at {}: {} {} none",
+                    when(newest),
+                    without.join(", "),
+                    if without.len() == 1 { "has" } else { "have" }
+                ),
+            };
+            let base = Base {
+                hz,
+                run,
+                asof: newest,
+            };
+            return Outcome {
+                rows: absent(&base, &universe, &why),
+                said: format!("{}: absent, {why}", hz.name),
+            };
+        }
+    };
+    let last = full.rows() - 1;
+    let asof = full.close_ts[last];
     let base = Base { hz, run, asof };
     let tickers = full.tickers.clone();
     let bar_open = full.ts[last];
