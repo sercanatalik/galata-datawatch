@@ -170,7 +170,17 @@ fn it_applies_the_streams_and_then_is_the_server() {
                 .unwrap();
         admin_view::names(&client).await
     });
-    assert_eq!(streams_seen, vec!["ACCOUNTS", "MARKETS", "RISK", "STATUS"]);
+    assert_eq!(
+        streams_seen,
+        vec![
+            "ACCOUNTS",
+            "KV_WATCHLIST",
+            "LISTINGS",
+            "MARKETS",
+            "RISK",
+            "STATUS"
+        ]
+    );
 
     sigterm(&child);
     let status =

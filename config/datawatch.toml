@@ -90,6 +90,11 @@ walk_candles = ["1h", "4h", "1d"]
 # after the fact, so the trades can be fetched later. The top of book as it
 # moved can be fetched from nowhere, which is why `quotes` stays.
 series = ["quotes", "candles", "funding"]
+# PINNED: always captured, and removed only by an edit here and a restart.
+# Markets to come and go belong on the shared watchlist instead -- added and
+# removed through galata-markets' /v1/watchlist, and followed within seconds
+# with no restart (`dynamic-watchlist-on-bus`). Keep this list to the core
+# majors: the watchlist lives on the bus, not in this committed file.
 instruments = [
   # The main perp dex. Continuous — this venue never closes.
   { ticker = "BTC" },
@@ -192,9 +197,11 @@ instruments = [
 #   # venue pushes no bars.
 #   series = ["quotes"]
 #   # THE VENUE'S OWN NAMES, each one option: <CCY>-<YYYYMMDD>-<STRIKE>-<C|P>,
-#   # a fractional strike spelled with `_` (ADA-20261127-0_15-C). AT MOST 50,
-#   # counted apart from every other venue's instruments. A name twice, a name
-#   # of another shape, or a fifty-first is refused at load.
+#   # a fractional strike spelled with `_` (ADA-20261127-0_15-C). These are
+#   # PINNED: always captured. Options to come and go are added to the shared
+#   # watchlist through galata-markets instead, and followed while capture
+#   # runs. No cap of galata's own: the venue states none. A name twice, or a
+#   # name of another shape, is refused at load.
 #   #
 #   # The index of each underlying named here is captured beside its options
 #   # (as BTC-USD, ETH-USD) without being declared, and is not counted. So is
@@ -215,10 +222,11 @@ instruments = [
 # rest are captured. While running, an option leaves at the hour the venue
 # states -- 08:00 UTC for crypto, 21:00 for equities, 19:30 for crude -- and
 # the status file lists it under `left` with its reason and time. If EVERY
-# declared option has expired the process exits non-zero, naming each.
+# declared option has expired the process says so, naming each, and runs with
+# nothing subscribed until an option is added to the watchlist.
 #
-# NOTHING ROLLS A SLOT. Replacing an expired option is an edit here and a
-# restart, and until then the slot is empty.
+# NOTHING ROLLS A SLOT. Replacing an expired option is an add to the
+# watchlist, or an edit here and a restart.
 #
 # MEASURED 2026-11-24, 50 OPTIONS AND 4 INDEXES FOR 630 s: the venue sends
 # every ticker every second whether or not anything changed -- 27.5 KB/s,

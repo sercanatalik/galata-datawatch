@@ -20,6 +20,7 @@
 //!   dataset    Series · Kind · Addressing   what may be declared, what is written
 //!   event      Envelope · Event · Gap       two clocks, and a stream position
 //!   token      Token · Num                  numbers as the venue spelled them
+//!   watchlist  Entry · Listing · key        what is watched, and what could be
 //! ```
 //!
 //! [galata-datawatch]: https://github.com/sercanatalik/galata-datawatch
@@ -30,6 +31,7 @@ pub mod dataset;
 pub mod event;
 pub mod identity;
 pub mod token;
+pub mod watchlist;
 
 pub use dataset::{Addressing, Kind, Series};
 pub use event::{

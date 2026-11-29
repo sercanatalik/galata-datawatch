@@ -19,8 +19,9 @@ use std::time::{Duration, Instant};
 
 use galata_broker::grants;
 
-/// The venues the test broker's permissions are generated for.
-pub const VENUES: [&str; 1] = ["hyperliquid"];
+/// The venues the test broker's permissions are generated for: two, so one
+/// capture can be shown another's listings refused.
+pub const VENUES: [&str; 2] = ["hyperliquid", "derive-xyz"];
 
 /// The venues whose ledger the test broker admits: two, so a ledger can be
 /// shown another's subjects refused.

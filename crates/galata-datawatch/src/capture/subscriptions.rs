@@ -106,6 +106,17 @@ impl Held {
         self.outcomes.retain(|s, _| self.declared.contains(s));
     }
 
+    /// Replace the declared set **because the watchlist changed**
+    /// (`venue-instrument-set`), keeping what left the set: an instrument
+    /// removed or expired stays on the status surface with its reason, unless
+    /// the new set names it again — added back, it is followed again.
+    pub fn redeclare(&mut self, declared: Vec<Subscription>) {
+        self.retired
+            .retain(|ticker, _| !declared.iter().any(|s| &s.ticker == ticker));
+        self.declared = declared;
+        self.outcomes.retain(|s, _| self.declared.contains(s));
+    }
+
     /// What is declared and not yet held.
     ///
     /// A refused subscription is **not** retried here: the venue said no, and

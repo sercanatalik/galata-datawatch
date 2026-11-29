@@ -24,6 +24,7 @@ pub mod session;
 pub mod status;
 pub mod subscriptions;
 pub mod walk;
+pub mod watchlist;
 
 pub use clock::{Clock, SystemClock, TestClock};
 pub use coverage::Coverage;
@@ -33,7 +34,9 @@ pub use cursor::Pass;
 pub use import::{ImportError, ImportedPage, verified_pages};
 #[cfg(feature = "capture")]
 pub use poll::{Polls, Refusal};
-pub use run::{Capture, CaptureError, Fetch, FetchFailure, FetchResult, WalkRequest, Wiring};
+pub use run::{
+    Capture, CaptureError, Fetch, FetchFailure, FetchResult, Rebuild, WalkRequest, Wiring,
+};
 pub use session::{Act, Session};
 pub use status::{Connection, PairState, PairStatus, Status, StatusFile};
 pub use subscriptions::{Held, Outcome, Retirement};

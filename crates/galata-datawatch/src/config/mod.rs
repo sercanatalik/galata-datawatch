@@ -760,9 +760,10 @@ pub trait Adapters {
     fn known(&self, venue: &str) -> bool;
     /// What it does implement, for a refusal that says what to do next.
     fn known_names(&self) -> Vec<&'static str>;
-    /// The most instruments one capture of a venue may be declared, where the
-    /// venue states a cap. **`None` is no cap.**
-    fn max_instruments(&self, venue: &str) -> Option<u32> {
+    /// The venue's own limit on subscriptions, where it states one: a declared
+    /// set whose instruments times its series pass it is refused. **`None` is
+    /// no limit**, and no limit of galata's own is ever applied.
+    fn subscription_limit(&self, venue: &str) -> Option<u32> {
         let _ = venue;
         None
     }
@@ -1030,16 +1031,17 @@ impl Config {
                     });
                 }
             }
-            if let Some(cap) = adapters.max_instruments(name)
-                && venue.instruments.len() > cap as usize
+            let wanted = venue.instruments.len() * venue.series.len().max(1);
+            if let Some(limit) = adapters.subscription_limit(name)
+                && wanted > limit as usize
             {
                 return Err(ConfigError::Instruments {
                     origin: origin.clone(),
                     venue: name.clone(),
                     detail: format!(
-                        "{} instruments are declared, and this venue's capture follows at most \
-                         {cap}. Another venue's instruments are not counted, and neither is \
-                         anything this venue captures beside the set",
+                        "{} instruments are declared, {wanted} subscriptions with their series, \
+                         and the venue's own limit allows {limit}. Another venue's instruments \
+                         are not counted",
                         venue.instruments.len()
                     ),
                 });
@@ -1520,7 +1522,8 @@ instruments = [
         Config::load_from_str(text, origin(), &Fake)
     }
 
-    /// A venue that states a cap of two and names that must begin with `OK`.
+    /// A venue that states a limit of six subscriptions — two instruments at
+    /// `GOOD`'s three series — and names that must begin with `OK`.
     struct Capped;
 
     impl Adapters for Capped {
@@ -1533,8 +1536,8 @@ instruments = [
         fn known_names(&self) -> Vec<&'static str> {
             Fake.known_names()
         }
-        fn max_instruments(&self, _venue: &str) -> Option<u32> {
-            Some(2)
+        fn subscription_limit(&self, _venue: &str) -> Option<u32> {
+            Some(6)
         }
         fn instrument_problem(&self, _venue: &str, ticker: &str) -> Option<String> {
             (!ticker.starts_with("OK")).then(|| format!("{ticker:?} does not begin with OK"))
@@ -1549,7 +1552,7 @@ instruments = [
     }
 
     #[test]
-    fn a_set_at_the_venues_cap_loads_and_one_over_is_refused_with_both_numbers() {
+    fn a_set_at_the_venues_own_limit_loads_and_one_over_is_refused_with_both_numbers() {
         let two = with_instruments("  { ticker = \"OK1\" },\n  { ticker = \"OK2\" },\n");
         assert!(Config::load_from_str(&two, origin(), &Capped).is_ok());
 
@@ -1561,11 +1564,15 @@ instruments = [
             .to_string();
         assert!(refusal.contains("[venue.hyperliquid]"), "{refusal}");
         assert!(refusal.contains("3 instruments"), "{refusal}");
-        assert!(refusal.contains("at most 2"), "{refusal}");
+        assert!(refusal.contains("9 subscriptions"), "{refusal}");
+        assert!(
+            refusal.contains("the venue's own limit allows 6"),
+            "{refusal}"
+        );
     }
 
     #[test]
-    fn a_venue_that_states_no_cap_loads_a_set_of_any_size() {
+    fn a_venue_that_states_no_limit_loads_a_set_of_any_size() {
         let many: String = (0..200)
             .map(|i| format!("  {{ ticker = \"T{i}\" }},\n"))
             .collect();

@@ -41,8 +41,8 @@ impl Adapters for Resolver {
     fn known_names(&self) -> Vec<&'static str> {
         adapters::known()
     }
-    fn max_instruments(&self, venue: &str) -> Option<u32> {
-        adapters::max_instruments(venue)
+    fn subscription_limit(&self, venue: &str) -> Option<u32> {
+        adapters::subscription_limit(venue)
     }
     fn instrument_problem(&self, venue: &str, ticker: &str) -> Option<String> {
         adapters::instrument_problem(venue, ticker)
@@ -104,6 +104,7 @@ async fn serve(listen: &str) -> Result<(), String> {
     markets.archive = config.paths.archive.clone();
     markets.normalisers = normalisers;
     markets.health = galata_markets::health::Sources::from_config(&config);
+    markets.pinned = galata_markets::watchlist::pinned_of(&config);
     // The ledger's projection, mounted read-only where one is declared: account
     // history up to its bound (add-markets-accounts, design D7).
     markets.ledger_tape = config
@@ -128,6 +129,10 @@ async fn serve(listen: &str) -> Result<(), String> {
             .await
             .map_err(|e| format!("the bus could not be asked for: {e}"))?;
             tokio::spawn(status::follow(client.clone(), markets.statuses.clone()));
+            tokio::spawn(galata_markets::watchlist::follow_listings(
+                client.clone(),
+                markets.listings.clone(),
+            ));
             markets.bus = Some(client);
         }
         None => tracing::warn!(

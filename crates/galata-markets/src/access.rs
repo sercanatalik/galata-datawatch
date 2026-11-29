@@ -64,6 +64,41 @@ pub async fn require_risk_grant(
     }
 }
 
+/// **The clients granted watchlist writes** (`watchlist-api`): adding to and
+/// removing from the shared watchlist. galata-desk (`controlboard`) and the
+/// operator; the watcher and galata-risk only read it.
+pub const WATCHLIST_CLIENTS: [&str; 2] = ["controlboard", "operator"];
+
+/// The clients a watchlist write answers: [`WATCHLIST_CLIENTS`] on the
+/// service, a narrower list in a test.
+#[derive(Debug, Clone, Copy)]
+pub struct WatchlistGrant(pub &'static [&'static str]);
+
+impl Default for WatchlistGrant {
+    fn default() -> WatchlistGrant {
+        WatchlistGrant(&WATCHLIST_CLIENTS)
+    }
+}
+
+/// The layer on the watchlist's writes, inside [`require_token`]: a client
+/// not granted them is refused as forbidden, and nothing changes.
+pub async fn require_watchlist_grant(
+    State(grant): State<WatchlistGrant>,
+    request: Request,
+    next: Next,
+) -> Response {
+    match request.extensions().get::<Client>() {
+        Some(Client(client)) if grant.0.contains(client) => next.run(request).await,
+        _ => (
+            StatusCode::FORBIDDEN,
+            axum::Json(serde_json::json!({
+                "error": "this client is not granted watchlist writes"
+            })),
+        )
+            .into_response(),
+    }
+}
+
 /// The clients an account route answers: [`ACCOUNT_CLIENTS`] on the service,
 /// a narrower list in a test that needs a client without the grant.
 #[derive(Debug, Clone, Copy)]

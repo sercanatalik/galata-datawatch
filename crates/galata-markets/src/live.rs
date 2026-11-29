@@ -54,8 +54,11 @@ pub const KINDS: [Kind; 7] = [
     Kind::Instruments,
 ];
 
-/// The most tickers one connection follows: the instrument set's cap.
-pub const MAX_TICKERS: usize = 50;
+/// The most tickers one connection follows. **A bound on one request, not on
+/// what is captured** (`dynamic-watchlist-on-bus`): the instrument set has no
+/// cap of galata's own any more, and a request past this is refused, never cut
+/// short, so a client asks in parts.
+pub const MAX_TICKERS: usize = 500;
 
 /// How many events wait for a client before it is called behind (design
 /// D7, proposed until measured).
@@ -930,12 +933,12 @@ mod tests {
                 .to_string()
                 .contains("\"book\"")
         );
-        let many: Vec<String> = (0..51).map(|n| format!("T{n}")).collect();
+        let many: Vec<String> = (0..=MAX_TICKERS).map(|n| format!("T{n}")).collect();
         assert!(
             Subscription::of(&query(&many.join(",")), None)
                 .unwrap_err()
                 .to_string()
-                .contains("at most 50")
+                .contains("at most 500")
         );
         let mut both = query("BTC");
         both.after = Some(1);

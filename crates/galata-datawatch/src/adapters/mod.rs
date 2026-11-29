@@ -155,15 +155,17 @@ pub fn supplies(venue: &str, series: galata_wire::Series) -> bool {
     }
 }
 
-/// The most instruments one capture of a venue may be declared, where the
-/// venue states a cap. See [`Declaration::max_instruments`].
-///
-/// [`Declaration::max_instruments`]: crate::venue::Declaration::max_instruments
-#[cfg_attr(not(feature = "derive-xyz"), allow(unused_variables))]
-pub fn max_instruments(venue: &str) -> Option<u32> {
+/// **The venue's own limit on subscriptions**, where it states one
+/// (`dynamic-watchlist-on-bus`): a declared set past it is refused when the
+/// configuration is loaded. No cap of galata's own is applied — Derive's fifty
+/// was one, and is gone.
+#[cfg_attr(not(feature = "hyperliquid"), allow(unused_variables))]
+pub fn subscription_limit(venue: &str) -> Option<u32> {
     match venue {
-        #[cfg(feature = "derive-xyz")]
-        derive_xyz::VENUE => Some(derive_xyz::MAX_INSTRUMENTS),
+        // Halved, as the adapter halves it: a handover holds two connections'
+        // subscriptions from one address for a moment.
+        #[cfg(feature = "hyperliquid")]
+        hyperliquid::VENUE => u32::try_from(hyperliquid::SUBSCRIPTION_LIMIT / 2).ok(),
         _ => None,
     }
 }
@@ -865,7 +867,7 @@ impl ReferenceSource {
     }
 
     /// Ask about each symbol, in turn, and hand back each answer or the reason
-    /// there was none.
+    /// there was none. See [`ListingSource`] for the venue's whole listing.
     ///
     /// `now` is read as each answer arrives, because a payload's receipt time
     /// is a fact about when its bytes did. It is the caller's clock: nothing
@@ -1290,8 +1292,9 @@ mod candle_tests {
     }
 
     #[test]
-    fn this_venue_states_no_cap_and_serves_no_series_called_marks() {
-        assert_eq!(max_instruments(hyperliquid::VENUE), None);
+    fn this_venue_states_its_own_subscription_limit_and_no_name_form() {
+        // 1000 per IP, halved for a handover's second connection.
+        assert_eq!(subscription_limit(hyperliquid::VENUE), Some(500));
         assert_eq!(instrument_problem(hyperliquid::VENUE, "anything"), None);
     }
 }
@@ -1352,8 +1355,8 @@ mod derive_xyz_tests {
     }
 
     #[test]
-    fn the_cap_and_the_form_of_a_name_are_the_venues_own() {
-        assert_eq!(max_instruments(derive_xyz::VENUE), Some(50));
+    fn no_cap_of_galatas_own_and_the_form_of_a_name_is_the_venues() {
+        assert_eq!(subscription_limit(derive_xyz::VENUE), None);
         assert_eq!(
             instrument_problem(derive_xyz::VENUE, "BTC-20261225-60000-P"),
             None
@@ -1395,4 +1398,135 @@ mod derive_xyz_tests {
             .to_string();
         assert!(refusal.contains("staging"), "{refusal}");
     }
+}
+
+/// Whether a venue's capture follows the shared watchlist
+/// (`venue-instrument-set`): the venues whose instruments can be added while
+/// capture runs. A chain or a poll venue's set stays its declaration.
+pub fn follows_watchlist(config: &AdapterConfig) -> bool {
+    match config {
+        #[cfg(feature = "hyperliquid")]
+        AdapterConfig::Hyperliquid(_) => true,
+        #[cfg(feature = "derive-xyz")]
+        AdapterConfig::DeriveXyz(_) => true,
+        #[allow(unreachable_patterns)]
+        _ => false,
+    }
+}
+
+/// **How a venue's whole listing is read** (`venue-listings`), where it is not
+/// already in its reference answers: Derive's options, by underlying.
+///
+/// `None` from [`ListingSource::for_config`] for a venue whose reference
+/// answers are its listing (Hyperliquid's `meta`), and for one with none.
+#[cfg(feature = "capture")]
+#[derive(Clone)]
+pub struct ListingSource {
+    every_micros: i64,
+    ask: std::sync::Arc<ListingAsk>,
+}
+
+#[cfg(feature = "capture")]
+type ListingAsk = dyn Fn(
+        ReferenceClock,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Vec<Vec<crate::capture::FetchResult>>> + Send>,
+    > + Send
+    + Sync;
+
+#[cfg(feature = "capture")]
+impl std::fmt::Debug for ListingSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ListingSource")
+    }
+}
+
+#[cfg(feature = "capture")]
+impl ListingSource {
+    /// The source for a configuration, or `None` where the venue needs none.
+    #[allow(unreachable_patterns)]
+    pub fn for_config(config: &AdapterConfig) -> Result<Option<ListingSource>, ResolveError> {
+        match config {
+            // The currencies, then every page of each one's live options, one
+            // request at a time at the venue's stated pace: about nineteen
+            // requests each half hour (2026-11-29).
+            #[cfg(feature = "derive-xyz")]
+            AdapterConfig::DeriveXyz(c) => {
+                use crate::venue::{Adapter, Construct};
+                let adapter = derive_xyz::DeriveXyz::new(c.clone(), None)?;
+                let client = adapter.client();
+                let pace = std::time::Duration::from_millis(
+                    adapter.declaration().budget.interval_ms(1, 1.0),
+                );
+                Ok(Some(ListingSource {
+                    every_micros: derive_xyz::LISTING_INTERVAL_MICROS,
+                    ask: std::sync::Arc::new(move |now| {
+                        let client = client.clone();
+                        Box::pin(async move { derive_listing(&client, pace, now).await })
+                    }),
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// How often the listing is read again.
+    pub fn every_micros(&self) -> i64 {
+        self.every_micros
+    }
+
+    /// Read the whole listing: each part's pages, grouped by part.
+    pub async fn fetch(&self, now: ReferenceClock) -> Vec<Vec<crate::capture::FetchResult>> {
+        (self.ask)(now).await
+    }
+}
+
+/// Derive's whole listing: the currencies as a group of their own, then each
+/// currency with options as a group of its pages. A currency whose first page
+/// fails is a group of that failure alone; one whose later page fails ends
+/// with it, so the part publishes nothing.
+#[cfg(all(feature = "capture", feature = "derive-xyz"))]
+async fn derive_listing(
+    client: &derive_xyz::client::Client,
+    pace: std::time::Duration,
+    now: ReferenceClock,
+) -> Vec<Vec<crate::capture::FetchResult>> {
+    let failure =
+        |e: derive_xyz::client::FetchError| crate::capture::FetchFailure::from(e.to_string());
+    let currencies = match client.currencies(now()).await {
+        Ok(page) => page,
+        Err(e) => return vec![vec![Err(failure(e))]],
+    };
+    let with_options =
+        serde_json::from_slice::<derive_xyz::wire::CurrenciesAnswer>(&currencies.payload)
+            .map(|answer| answer.with_options())
+            .unwrap_or_default();
+    let mut groups = vec![vec![Ok(currencies)]];
+    for currency in with_options {
+        let mut pages = Vec::new();
+        let mut page = 1;
+        loop {
+            tokio::time::sleep(pace).await;
+            match client.option_page(&currency, page, now()).await {
+                Ok(answer) => {
+                    let of =
+                        serde_json::from_slice::<derive_xyz::wire::ListingAnswer>(&answer.payload)
+                            .ok()
+                            .and_then(|a| a.result)
+                            .map_or(1, |r| r.pagination.num_pages);
+                    pages.push(Ok(answer));
+                    if page >= of {
+                        break;
+                    }
+                    page += 1;
+                }
+                Err(e) => {
+                    pages.push(Err(failure(e)));
+                    break;
+                }
+            }
+        }
+        groups.push(pages);
+    }
+    groups
 }

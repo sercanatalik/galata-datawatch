@@ -19,8 +19,8 @@ impl Adapters for Resolver {
     fn known_names(&self) -> Vec<&'static str> {
         adapters::known()
     }
-    fn max_instruments(&self, venue: &str) -> Option<u32> {
-        adapters::max_instruments(venue)
+    fn subscription_limit(&self, venue: &str) -> Option<u32> {
+        adapters::subscription_limit(venue)
     }
     fn instrument_problem(&self, venue: &str, ticker: &str) -> Option<String> {
         adapters::instrument_problem(venue, ticker)
@@ -93,8 +93,8 @@ impl Adapters for LedgerResolver {
             .filter(|v| Some(*v) != self.without)
             .collect()
     }
-    fn max_instruments(&self, venue: &str) -> Option<u32> {
-        adapters::max_instruments(venue)
+    fn subscription_limit(&self, venue: &str) -> Option<u32> {
+        adapters::subscription_limit(venue)
     }
     fn instrument_problem(&self, venue: &str, ticker: &str) -> Option<String> {
         adapters::instrument_problem(venue, ticker)

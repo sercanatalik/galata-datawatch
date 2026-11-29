@@ -51,15 +51,17 @@ pub mod publisher;
 pub mod streams;
 pub mod subject;
 pub mod subscriber;
+pub mod watchlist;
 
 pub use account::{AccountPublisher, Acknowledged, JetStreamPublisher};
 pub use encode::{DecodeError, EncodeError, decode, encode};
 pub use grants::{
     BUS_ADMIN, BUS_ADMIN_INBOX, GALATA_MARKETS, GALATA_MARKETS_INBOX, GALATA_RISK,
-    GALATA_RISK_INBOX, Grant, Grants, ROOTS, ledger_identity, ledger_inbox, password_var,
-    to_nats_config,
+    GALATA_RISK_INBOX, Grant, Grants, ROOTS, capture_inbox, ledger_identity, ledger_inbox,
+    password_var, to_nats_config,
 };
 pub use identity::BrokerIdentity;
 pub use publisher::{ConnectRefusal, NatsPublisher, NullPublisher, PublishError, Publisher};
 pub use subject::Subject;
 pub use subscriber::NatsSubscriber;
+pub use watchlist::{WatchOpenError, WatchlistWatch};

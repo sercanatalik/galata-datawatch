@@ -28,6 +28,17 @@ pub const INDEX: &str = "spot_feed";
 pub const ANSWER: &str = "answer";
 /// Something that is not one of the shapes above.
 pub const UNKNOWN: &str = "unknown";
+/// The venue's currencies, and which have options (`venue-listings`): the
+/// answer to `public/get_all_currencies`, recorded under this channel.
+pub const CURRENCIES: &str = "get_all_currencies";
+/// One page of an underlying's listed options: the answer to
+/// `public/get_all_instruments`, recorded under this channel and the
+/// currency it was asked about.
+pub const LISTING: &str = "get_all_instruments";
+/// The most instruments one page of [`LISTING`] carries: the venue refuses a
+/// larger `page_size` (measured 2026-11-29: *"'page_size' must be an integer
+/// between 1 and 1000"*). ETH listed 776 options that day.
+pub const LISTING_PAGE_SIZE: u32 = 1_000;
 
 /// The interval, in milliseconds, the ticker is subscribed at.
 ///
@@ -219,6 +230,76 @@ pub struct IndexData {
 pub struct IndexFeed {
     /// The index price.
     pub price: Token,
+}
+
+/// An answer to `public/get_all_currencies`.
+#[derive(Debug, Deserialize)]
+pub struct CurrenciesAnswer {
+    /// Every currency, where the venue answered.
+    #[serde(default)]
+    pub result: Option<Vec<CurrencySpec>>,
+}
+
+/// One currency, as `get_all_currencies` states it.
+#[derive(Debug, Deserialize)]
+pub struct CurrencySpec {
+    /// Its name: `BTC`.
+    pub currency: String,
+    /// Its option market, `null` where it has none.
+    #[serde(default)]
+    pub option: Option<serde_json::Value>,
+}
+
+impl CurrenciesAnswer {
+    /// The currencies the venue lists options on, in its own order.
+    pub fn with_options(&self) -> Vec<String> {
+        self.result
+            .iter()
+            .flatten()
+            .filter(|c| c.option.as_ref().is_some_and(|o| !o.is_null()))
+            .map(|c| c.currency.clone())
+            .collect()
+    }
+}
+
+/// An answer to `public/get_all_instruments`: one page.
+#[derive(Debug, Deserialize)]
+pub struct ListingAnswer {
+    /// The page, where the venue answered.
+    #[serde(default)]
+    pub result: Option<ListingPage>,
+}
+
+/// One page of listed instruments.
+#[derive(Debug, Deserialize)]
+pub struct ListingPage {
+    /// The instruments on it.
+    pub instruments: Vec<ListedSpec>,
+    /// Where it sits among the pages.
+    pub pagination: Pagination,
+}
+
+/// Which page, of how many.
+#[derive(Debug, Deserialize)]
+pub struct Pagination {
+    /// How many pages the listing has.
+    pub num_pages: u32,
+    /// How many instruments, over every page.
+    pub count: u32,
+}
+
+/// One listed instrument: only what a listing states.
+#[derive(Debug, Deserialize)]
+pub struct ListedSpec {
+    /// The venue's name for it.
+    pub instrument_name: String,
+    /// `option`, `perp` or `erc20`.
+    pub instrument_type: String,
+    /// Whether the venue lists it now.
+    pub is_active: bool,
+    /// The option's terms.
+    #[serde(default)]
+    pub option_details: Option<OptionDetails>,
 }
 
 /// An answer to `public/get_instrument`.
