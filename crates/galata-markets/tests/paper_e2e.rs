@@ -492,7 +492,14 @@ async fn paper_trading_end_to_end_on_recorded_market_data() {
     // ---- the account, as galata-markets serves it --------------------------
     let now_answer = ask
         .until("/v1/accounts/paper/e2e/now", |n| {
+            // The limit's fill updates BTC after the count is already two:
+            // wait for the position the fills made.
             rows(n, "positions").len() == 2
+                && rows(n, "positions").iter().any(|p| {
+                    p["ticker"] == "BTC"
+                        && p["size"].as_str().and_then(|s| Num::from_str(s).ok())
+                            == Some(Num::from_str("0.02").unwrap())
+                })
         })
         .await;
     let positions = rows(&now_answer, "positions");
@@ -572,9 +579,14 @@ async fn paper_trading_end_to_end_on_recorded_market_data() {
             .any(|a| a["alias"] == "e2e" && a["epoch"] == 2)
     })
     .await;
+    // The reset's positions and margin are separate messages: wait for both,
+    // or a read between them sees the old margin.
     let after_reset = ask
         .until("/v1/accounts/paper/e2e/now", |n| {
             rows(n, "positions").is_empty()
+                && rows(n, "margin")
+                    .first()
+                    .is_some_and(|m| m["account_value"] == "50000")
         })
         .await;
     assert_eq!(rows(&after_reset, "margin")[0]["account_value"], "50000");
