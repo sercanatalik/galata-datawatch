@@ -443,6 +443,8 @@ pub(crate) fn order_of(o: VenueOrder, status: Option<String>) -> Result<Order, N
         time_in_force: o.tif,
         status,
         placed_micros: o.timestamp.map(millis_to_micros),
+        strategy: None,
+        reason: None,
     })
 }
 
@@ -1040,6 +1042,8 @@ pub fn snapshot_rows(
         margin_used: state.margin_summary.total_margin_used,
         maintenance_margin_used: state.cross_maintenance_margin_used,
         withdrawable: state.withdrawable,
+        below_maintenance: None,
+        margin_model: None,
     })));
     for held in state.asset_positions.into_iter().map(|a| a.position) {
         let (leverage_type, leverage) = match held.leverage {

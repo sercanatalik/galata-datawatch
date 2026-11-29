@@ -320,6 +320,8 @@ mod tests {
             time_in_force: Some("gtc".into()),
             status: status.map(str::to_string),
             placed_micros: Some(1),
+            strategy: None,
+            reason: None,
         }
     }
 

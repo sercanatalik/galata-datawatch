@@ -19,6 +19,7 @@ pub mod health;
 pub mod history;
 pub mod live;
 pub mod metadata;
+pub mod paper;
 pub mod periods;
 pub mod prices;
 pub mod risk;
@@ -69,6 +70,12 @@ pub struct Markets {
     /// The declared set of the venues that follow the watchlist: shown first,
     /// never removed through it.
     pub pinned: Vec<watchlist::Pinned>,
+    /// galata-paper's projection, read-only: paper accounts' history up to
+    /// its bound (`add-paper-trading`). `None` where none is mounted.
+    pub paper_tape: Option<PathBuf>,
+    /// The clients that see paper accounts and place paper orders
+    /// ([`access::PAPER_CLIENTS`]; narrower in a test).
+    pub paper_clients: &'static [&'static str],
 }
 
 impl Markets {
@@ -90,6 +97,8 @@ impl Markets {
             account_limits: accounts::Limits::default(),
             listings: watchlist::Listings::default(),
             pinned: Vec::new(),
+            paper_tape: None,
+            paper_clients: &access::PAPER_CLIENTS,
         }
     }
 }
@@ -116,6 +125,7 @@ pub fn routes_granting(markets: Shared, grant: access::AccountGrant) -> Router {
     let accounts = accounts::routes(markets.clone(), grant);
     let risk = risk::routes(markets.clone(), access::RiskGrant::default());
     let watchlist = watchlist::routes(markets.clone(), access::WatchlistGrant::default());
+    let paper = paper::routes(markets.clone());
     Router::new()
         .route("/v1/tape/{kind}", get(history::tape))
         .route("/v1/candles", get(periods::candles))
@@ -131,6 +141,7 @@ pub fn routes_granting(markets: Shared, grant: access::AccountGrant) -> Router {
         .merge(accounts)
         .merge(risk)
         .merge(watchlist)
+        .merge(paper)
 }
 
 /// **The service as it is served**: `/health` and `/v1/health` open, every

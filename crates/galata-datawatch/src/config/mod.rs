@@ -746,6 +746,13 @@ pub struct Config {
     /// committed file. Absent means the built-in stablecoins and no alias.
     #[serde(default)]
     pub risk_assets: Option<toml::Table>,
+    /// Where galata-paper keeps its record and its projection, and its
+    /// staleness and checkpoint settings, **held as written and read by
+    /// galata-paper alone** (`add-paper-trading`). Accepted here so that a
+    /// document declaring it still loads for every other tool. Absent means
+    /// galata-paper's defaults.
+    #[serde(default)]
+    pub paper: Option<toml::Table>,
 }
 
 /// What a caller must answer about an adapter, so this module can refuse a
@@ -2385,5 +2392,15 @@ market = "mainnet"
         );
         let err = load(&text).unwrap_err().to_string();
         assert!(err.contains("broker.queue"), "{err}");
+    }
+
+    #[test]
+    fn every_tool_loads_a_document_with_a_paper_table() {
+        // A capture or a ledger reading the deployment's document must not be
+        // stopped by galata-paper's table (`add-paper-trading`).
+        let text = format!("{GOOD}\n[paper]\nroot = \"var/paper\"\ntape = \"var/paper-tape\"\n");
+        let c = Config::load_from_str(&text, origin(), &NoLedger)
+            .expect("a [paper] table must not stop capture");
+        assert!(c.paper.is_some());
     }
 }

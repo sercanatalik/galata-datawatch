@@ -469,6 +469,12 @@ case "$service" in
             root_mounts_readonly ledger.tape
             mounts+=("${ROOT_MOUNTS[@]}")
         fi
+        # galata-paper's projection, read-only, where it exists: paper
+        # accounts' history up to its bound (add-paper-trading). Never its
+        # record, var/paper, which holds every paper command.
+        if [[ -d "$ROOT/var/paper-tape" ]]; then
+            mounts+=(--mount "type=bind,source=$ROOT/var/paper-tape,target=/app/var/paper-tape,readonly")
+        fi
         config_mount "$(container_name markets)"
         secrets=(); only=()
         while read -r name; do secrets+=("$name"); only+=(--only "$name"); done < <(markets_secrets)
@@ -497,7 +503,32 @@ case "$service" in
             "${CONTAINER_RUN[@]}" with-secrets "${secrets[@]}" -- galata-risk \
             --markets "http://$tailnet:$MARKETS_PORT"
         ;;
+    paper)
+        # galata-paper (add-paper-trading): its record and its projection,
+        # var/paper and var/paper-tape, each owner-only and written by it
+        # alone; the configuration; and its broker password on standard input.
+        # It publishes no port and reaches no venue: it reads the market window
+        # and the paper order stream, and publishes paper accounts. From the
+        # markets image, which builds it.
+        #
+        # **Fixed roots, not [paper] keys**, while the deployment's capture
+        # and ledger images predate the loader that accepts a [paper] table: a
+        # table they do not know would stop them at their next start. The
+        # paths are galata-paper's defaults, under /app as the repository is.
+        use_config
+        mounts=()
+        for root in paper paper-tape; do
+            [[ -d "$ROOT/var/$root" ]] || refuse "no folder at $ROOT/var/$root — mkdir -m 700 it: galata-paper's record and projection are folders that exist"
+            mounts+=(-v "$ROOT/var/$root:/app/var/$root")
+        done
+        config_mount "$(container_name paper)"
+        secret="$(password_var paper)"
+        in_container paper "$MARKETS_IMAGE" -i "${mounts[@]}" "${CONFIG_MOUNT[@]}"
+        from_vault paper --only "$secret" -- \
+            /bin/bash "$ROOT/scripts/lib/hand-secrets.sh" "$secret" -- \
+            "${CONTAINER_RUN[@]}" with-secrets "$secret" -- galata-paper
+        ;;
     *)
-        refuse "usage: run-service.sh [--check] nats | capture <venue> | ledger <venue> | flows | markets | risk"
+        refuse "usage: run-service.sh [--check] nats | capture <venue> | ledger <venue> | flows | markets | risk | paper"
         ;;
 esac

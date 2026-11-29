@@ -177,6 +177,7 @@ fn it_applies_the_streams_and_then_is_the_server() {
             "KV_WATCHLIST",
             "LISTINGS",
             "MARKETS",
+            "PAPER_ORDERS",
             "RISK",
             "STATUS"
         ]

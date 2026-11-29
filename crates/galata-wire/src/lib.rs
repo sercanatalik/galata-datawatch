@@ -30,6 +30,7 @@
 pub mod dataset;
 pub mod event;
 pub mod identity;
+pub mod paper;
 pub mod token;
 pub mod watchlist;
 

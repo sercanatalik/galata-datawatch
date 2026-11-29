@@ -15,7 +15,14 @@
 //!   STATUS        status.>           the last message per subject    each venue's latest
 //!   LISTINGS      listings.>         the last message per subject    what each venue lists
 //!   KV_WATCHLIST  $KV.WATCHLIST.>    a key-value bucket              what is watched
+//!   PAPER_ORDERS  paper.orders.>     seven days, duplicates refused  paper orders; acknowledged
 //! ```
+//!
+//! **Paper orders are a log of commands** (`add-paper-trading`, design D2):
+//! galata-markets alone publishes them, each with a message id, so a retried
+//! request within the duplicate window is stored once; galata-paper reads them
+//! in order. The stream is transport, not the durable log: galata-paper
+//! journals each command it applies.
 //!
 //! **The watchlist is a bucket** (`dynamic-watchlist-on-bus`, design D1): one
 //! key per entry, `<venue>.<dex>.<name>`, its latest value and a short history
@@ -55,6 +62,10 @@ pub const MARKET_WINDOW_BYTES: i64 = 2 * 1024 * 1024 * 1024;
 /// How long account data is kept.
 pub const ACCOUNTS_KEPT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
+/// How long the paper order stream refuses a message id it already stored:
+/// longer than any client's retry of one request.
+pub const PAPER_ORDERS_DEDUP: Duration = Duration::from_secs(10 * 60);
+
 /// How many changes the watchlist keeps per key: enough to say when an entry
 /// was added and when it was removed.
 pub const WATCHLIST_HISTORY: i64 = 5;
@@ -87,6 +98,9 @@ pub struct Stream {
     pub max_bytes: i64,
     /// How many messages each subject keeps; `-1` is "no limit".
     pub max_messages_per_subject: i64,
+    /// How long a message id already stored is refused; zero is the broker's
+    /// default.
+    pub duplicate_window: Duration,
 }
 
 impl Stream {
@@ -111,6 +125,7 @@ impl Stream {
             deny_delete: key_value,
             allow_direct: key_value,
             num_replicas: 1,
+            duplicate_window: self.duplicate_window,
             ..Default::default()
         }
     }
@@ -225,6 +240,9 @@ pub const WATCHLIST_BUCKET: &str = "WATCHLIST";
 /// The stream behind [`WATCHLIST_BUCKET`]: a bucket `B` is the stream `KV_B`.
 pub const WATCHLIST_STREAM: &str = "KV_WATCHLIST";
 
+/// The paper order stream's name (`add-paper-trading`).
+pub const PAPER_ORDER_STREAM: &str = "PAPER_ORDERS";
+
 /// The streams, in the order the broker's start applies them.
 pub fn table() -> Vec<Stream> {
     vec![
@@ -235,6 +253,7 @@ pub fn table() -> Vec<Stream> {
             max_age: MARKET_WINDOW,
             max_bytes: MARKET_WINDOW_BYTES,
             max_messages_per_subject: -1,
+            duplicate_window: Duration::ZERO,
         },
         Stream {
             kind: Kind::Log,
@@ -243,6 +262,7 @@ pub fn table() -> Vec<Stream> {
             max_age: ACCOUNTS_KEPT,
             max_bytes: -1,
             max_messages_per_subject: -1,
+            duplicate_window: Duration::ZERO,
         },
         Stream {
             kind: Kind::Log,
@@ -251,6 +271,7 @@ pub fn table() -> Vec<Stream> {
             max_age: ACCOUNTS_KEPT,
             max_bytes: -1,
             max_messages_per_subject: -1,
+            duplicate_window: Duration::ZERO,
         },
         Stream {
             kind: Kind::Log,
@@ -259,6 +280,7 @@ pub fn table() -> Vec<Stream> {
             max_age: Duration::ZERO,
             max_bytes: -1,
             max_messages_per_subject: 1,
+            duplicate_window: Duration::ZERO,
         },
         Stream {
             kind: Kind::Log,
@@ -267,6 +289,7 @@ pub fn table() -> Vec<Stream> {
             max_age: Duration::ZERO,
             max_bytes: -1,
             max_messages_per_subject: 1,
+            duplicate_window: Duration::ZERO,
         },
         Stream {
             kind: Kind::KeyValue,
@@ -275,6 +298,16 @@ pub fn table() -> Vec<Stream> {
             max_age: Duration::ZERO,
             max_bytes: -1,
             max_messages_per_subject: WATCHLIST_HISTORY,
+            duplicate_window: Duration::ZERO,
+        },
+        Stream {
+            kind: Kind::Log,
+            name: PAPER_ORDER_STREAM,
+            subjects: vec!["paper.orders.>".into()],
+            max_age: ACCOUNTS_KEPT,
+            max_bytes: -1,
+            max_messages_per_subject: -1,
+            duplicate_window: PAPER_ORDERS_DEDUP,
         },
     ]
 }
@@ -374,5 +407,15 @@ mod tests {
         assert_eq!(config.storage, StorageType::File, "a restart keeps it");
         assert_eq!(config.discard, DiscardPolicy::New);
         assert!(config.allow_rollup && config.deny_delete && config.allow_direct);
+    }
+
+    #[test]
+    fn paper_orders_are_kept_as_accounts_are_and_refuse_a_repeated_id() {
+        let paper = named("PAPER_ORDERS");
+        assert_eq!(paper.kind, Kind::Log);
+        assert_eq!(paper.subjects, vec!["paper.orders.>"]);
+        assert_eq!(paper.max_age, ACCOUNTS_KEPT);
+        assert_eq!(paper.max_messages_per_subject, -1);
+        assert_eq!(paper.config().duplicate_window, PAPER_ORDERS_DEDUP);
     }
 }

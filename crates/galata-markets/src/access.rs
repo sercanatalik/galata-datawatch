@@ -69,6 +69,12 @@ pub async fn require_risk_grant(
 /// operator; the watcher and galata-risk only read it.
 pub const WATCHLIST_CLIENTS: [&str; 2] = ["controlboard", "operator"];
 
+/// **The clients granted paper data** (`add-paper-trading`, design D10): they
+/// see paper accounts, and place, amend and cancel paper orders. To every
+/// other client a paper account does not exist, so neither galata-risk's
+/// book nor the watcher's alerts can ever hold one.
+pub const PAPER_CLIENTS: [&str; 2] = ["controlboard", "operator"];
+
 /// The clients a watchlist write answers: [`WATCHLIST_CLIENTS`] on the
 /// service, a narrower list in a test.
 #[derive(Debug, Clone, Copy)]

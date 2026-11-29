@@ -1504,6 +1504,7 @@ dependencies = [
  "futures-util",
  "galata-broker",
  "galata-datawatch",
+ "galata-paper",
  "galata-wire",
  "http-body-util",
  "serde",
@@ -1513,6 +1514,27 @@ dependencies = [
  "time",
  "tokio",
  "tower",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "galata-paper"
+version = "0.1.0"
+dependencies = [
+ "arrow",
+ "async-nats",
+ "futures-util",
+ "galata-broker",
+ "galata-datawatch",
+ "galata-wire",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "toml 1.1.6+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
 ]

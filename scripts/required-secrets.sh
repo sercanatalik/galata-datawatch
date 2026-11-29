@@ -69,6 +69,7 @@ required() {
         case "$id" in
             markets) printf 'markets\t%s\n' "$name" ;;
             risk) printf 'risk\t%s\n' "$name" ;;
+            paper) printf 'paper\t%s\n' "$name" ;;
             datawatch-*)
                 venue="${id#datawatch-}"
                 if grep -qx -- "$venue" <<< "$venues"; then printf 'capture:%s\t%s\n' "$venue" "$name"; fi ;;

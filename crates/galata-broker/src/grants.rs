@@ -39,7 +39,17 @@ use std::fmt::Write as _;
 /// `listings.` arrived with the shared watchlist (`dynamic-watchlist-on-bus`):
 /// each capture publishes what its venue lists there, and galata-markets reads
 /// it to decide whether an instrument can be watched.
-pub const ROOTS: [&str; 5] = ["markets.", "status.", "accounts.", "risk.", "listings."];
+///
+/// `paper.` arrived with paper trading (`add-paper-trading`): galata-markets
+/// publishes each accepted paper order there, and galata-paper reads them.
+pub const ROOTS: [&str; 6] = [
+    "markets.",
+    "status.",
+    "accounts.",
+    "risk.",
+    "listings.",
+    "paper.",
+];
 
 /// One identity's authority.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +113,12 @@ impl Grants {
 /// broker's acknowledgements of what it published arrive. It subscribes to no
 /// subject, as capture does not.
 pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
+    // `accounts.paper.>` is the paper engine's alone (`add-paper-trading`):
+    // a ledger by that name would publish simulated accounts as real ones.
+    assert!(
+        !ledgers.contains(&PAPER_VENUE),
+        "`{PAPER_VENUE}` is the paper engine's venue, never a ledger's"
+    );
     let mut grants = Vec::new();
     for venue in venues {
         let mut publish = vec![
@@ -133,6 +149,28 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
         identity: GALATA_RISK.into(),
         publish: vec!["risk.>".into()],
         subscribe: vec![format!("{GALATA_RISK_INBOX}.>")],
+    });
+    // **galata-paper** (`add-paper-trading`, design D1): it publishes paper
+    // accounts under `accounts.paper.>` and nothing else, and reads two
+    // streams through consumers of its own — the paper orders it executes,
+    // acknowledging each, and the market window it executes them against.
+    // It hears only its own inbox. It cannot publish a paper order.
+    let mut paper = vec![format!("accounts.{PAPER_VENUE}.>")];
+    for stream in [
+        crate::streams::PAPER_ORDER_STREAM,
+        crate::streams::MARKET_STREAM,
+    ] {
+        paper.push(format!("$JS.API.STREAM.INFO.{stream}"));
+        paper.push(format!("$JS.API.CONSUMER.CREATE.{stream}"));
+        for verb in ["CREATE", "DELETE", "INFO", "MSG.NEXT"] {
+            paper.push(format!("$JS.API.CONSUMER.{verb}.{stream}.>"));
+        }
+    }
+    paper.push(format!("$JS.ACK.{}.>", crate::streams::PAPER_ORDER_STREAM));
+    grants.push(Grant {
+        identity: GALATA_PAPER.into(),
+        publish: paper,
+        subscribe: vec![format!("{GALATA_PAPER_INBOX}.>")],
     });
     // **The one identity that administers streams**, used only by the broker's
     // own start (`galata-bus`) to apply `streams::table`. It may create, update
@@ -170,6 +208,7 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
         crate::streams::RISK_STREAM,
         crate::streams::LISTINGS_STREAM,
         crate::streams::WATCHLIST_STREAM,
+        crate::streams::PAPER_ORDER_STREAM,
     ] {
         markets.push(format!("$JS.API.STREAM.INFO.{stream}"));
         // An unnamed consumer — an ordered replay — is created on the stream's
@@ -201,6 +240,10 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
     ));
     markets.push(format!("$JS.FC.{}.>", crate::streams::WATCHLIST_STREAM));
     markets.push(watchlist_keys());
+    // **Paper orders, its second write** (`add-paper-trading`, design D2):
+    // each accepted order, amendment and cancellation, one account's under
+    // `paper.orders.<alias>`. Nobody else publishes one.
+    markets.push("paper.orders.>".into());
     grants.push(Grant {
         identity: GALATA_MARKETS.into(),
         publish: markets,
@@ -264,6 +307,17 @@ pub const GALATA_RISK_INBOX: &str = "_INBOX_RISK";
 /// The inbox prefix [`GALATA_MARKETS`] connects with, and the only one it may
 /// hear replies — and the messages its consumers deliver — on.
 pub const GALATA_MARKETS_INBOX: &str = "_INBOX_MARKETS";
+
+/// The venue paper accounts are published under (`add-paper-trading`):
+/// `accounts.paper.<alias>.<kind>`.
+pub const PAPER_VENUE: &str = "paper";
+
+/// galata-paper's identity (`add-paper-trading`): the one publisher of
+/// `accounts.paper.>`.
+pub const GALATA_PAPER: &str = "paper";
+
+/// The inbox prefix galata-paper connects with, and the only one it may hear on.
+pub const GALATA_PAPER_INBOX: &str = "_INBOX_PAPER";
 
 /// The identity the broker's start administers its streams as.
 pub const BUS_ADMIN: &str = "bus-admin";
@@ -550,6 +604,9 @@ mod tests {
             assert!(markets.publish.contains(get), "missing {get}");
         }
         assert!(markets.publish.contains(&"$KV.WATCHLIST.>".to_string()));
+        // Its one data subject: the paper orders it has checked
+        // (`add-paper-trading`, design D2).
+        assert!(markets.publish.contains(&"paper.orders.>".to_string()));
         assert!(
             markets
                 .publish
@@ -563,6 +620,7 @@ mod tests {
                     || subject == "$JS.API.DIRECT.GET.KV_WATCHLIST.>"
                     || subject == "$JS.FC.KV_WATCHLIST.>"
                     || subject == "$KV.WATCHLIST.>"
+                    || subject == "paper.orders.>"
                     || gets.contains(subject),
                 "it administers no stream and publishes no data: {subject}"
             );
@@ -613,9 +671,11 @@ mod tests {
         );
         for grant in grants.iter() {
             let publishes_accounts = grant.publish.iter().any(|s| s.starts_with("accounts."));
+            // A ledger publishes its venue's accounts, and galata-paper the
+            // paper accounts (`add-paper-trading`); nobody else.
             assert_eq!(
                 publishes_accounts,
-                grant.identity.starts_with("ledger-"),
+                grant.identity.starts_with("ledger-") || grant.identity == GALATA_PAPER,
                 "{}: {:?}",
                 grant.identity,
                 grant.publish
@@ -671,6 +731,7 @@ mod tests {
             // The ones that do, each pinned by a test of its own above.
             if grant.identity == BUS_ADMIN
                 || grant.identity == GALATA_MARKETS
+                || grant.identity == GALATA_PAPER
                 || grant.identity.starts_with("datawatch-")
             {
                 continue;
@@ -682,6 +743,45 @@ mod tests {
                     .chain(&grant.subscribe)
                     .any(|s| s.starts_with("$JS")),
                 "{} is granted the stream API",
+                grant.identity
+            );
+        }
+    }
+
+    #[test]
+    fn galata_paper_publishes_paper_accounts_and_reads_its_two_streams() {
+        let grants = table(&["hyperliquid"], &["hyperliquid"]);
+        let paper = grants.iter().find(|g| g.identity == GALATA_PAPER).unwrap();
+        let data: Vec<&String> = paper
+            .publish
+            .iter()
+            .filter(|s| !s.starts_with('$'))
+            .collect();
+        assert_eq!(data, vec!["accounts.paper.>"], "its one data subject");
+        for subject in &paper.publish {
+            if subject.starts_with('$') {
+                assert!(
+                    subject.contains(".PAPER_ORDERS") || subject.contains(".MARKETS"),
+                    "only its two streams: {subject}"
+                );
+                assert!(
+                    !subject.contains("STREAM.CREATE")
+                        && !subject.contains("STREAM.UPDATE")
+                        && !subject.contains("PURGE")
+                        && !subject.contains("STREAM.DELETE"),
+                    "it administers no stream: {subject}"
+                );
+            }
+        }
+        assert!(!paper.publish.iter().any(|s| s.starts_with("paper.")));
+        assert_eq!(paper.subscribe, vec![format!("{GALATA_PAPER_INBOX}.>")]);
+        // Nobody but galata-markets places a paper order.
+        for grant in grants.iter() {
+            let places = grant.publish.iter().any(|s| s.starts_with("paper."));
+            assert_eq!(
+                places,
+                grant.identity == GALATA_MARKETS,
+                "{}",
                 grant.identity
             );
         }

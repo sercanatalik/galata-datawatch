@@ -967,6 +967,16 @@ pub struct Margin {
     pub maintenance_margin_used: Option<Num>,
     /// What could be withdrawn now.
     pub withdrawable: Option<Num>,
+    /// Whether the account's equity is below its maintenance margin, where the
+    /// publisher judges it: a paper account does (`add-paper-trading`, design
+    /// D8). A venue's margin row leaves it absent; read the venue's own figures.
+    #[serde(default)]
+    pub below_maintenance: Option<bool>,
+    /// The margin model the figures come from, where they are **not the
+    /// venue's**: `paper-simple-v1` for a paper account. Absent means the
+    /// venue stated them.
+    #[serde(default)]
+    pub margin_model: Option<String>,
 }
 
 /// One open position, as the venue stated it.
@@ -1057,6 +1067,13 @@ pub struct Fill {
     /// Absent from an envelope published before it existed.
     #[serde(default)]
     pub liquidated: Option<bool>,
+    /// How a simulated fill was decided (`add-paper-trading`, design D5):
+    /// `touch` where it filled against the quoted opposite side, and
+    /// `trade_through` where a public trade printed through its price. A venue
+    /// fill has none: **absent means the venue filled it**. Absent from an
+    /// envelope published before it existed.
+    #[serde(default)]
+    pub fill_model: Option<String>,
 }
 
 /// Funding one position paid or received in one settlement.
@@ -1417,6 +1434,18 @@ pub struct Order {
     pub status: Option<String>,
     /// When it was placed, where the venue says.
     pub placed_micros: Option<i64>,
+    /// The strategy the order was placed with, where it was placed with one:
+    /// every paper order is (`add-paper-trading`). A venue's order has none,
+    /// and its strategy is decided apart from the order. Absent from an
+    /// envelope published before it existed.
+    #[serde(default)]
+    pub strategy: Option<String>,
+    /// Why the order reached its status, where the publisher states one: a
+    /// paper order's rejection, cancellation or expiry (`insufficient_margin`,
+    /// `no_market_data`). A venue's order has none. Absent from an envelope
+    /// published before it existed.
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 /// One read's whole set of an account's state of one kind
@@ -1509,6 +1538,8 @@ mod tests {
             time_in_force: None,
             status: status.map(str::to_string),
             placed_micros: Some(1_700_000_000_000_000),
+            strategy: None,
+            reason: None,
         }
     }
 
@@ -1625,6 +1656,8 @@ mod tests {
                 margin_used: num("6884.48"),
                 maintenance_margin_used: num("0.1"),
                 withdrawable: num("8437.54"),
+                below_maintenance: None,
+                margin_model: None,
             }),
         );
         let position = Envelope::for_account(
@@ -1927,6 +1960,7 @@ mod tests {
                 trade_id: "2".into(),
                 twap_id: None,
                 liquidated: None,
+                fill_model: None,
             }),
             Event::FundingPayment(FundingPayment {
                 dex: None,
@@ -2338,5 +2372,64 @@ mod tests {
         // path as live ones. The record refuses it, which is the store's rule
         // rather than the vocabulary's.
         assert_eq!(Origin::Generated.as_str(), "generated");
+    }
+
+    #[test]
+    fn the_paper_fields_are_absent_from_what_was_published_before_them() {
+        // `add-paper-trading` adds a fill's model, an order's strategy and a
+        // margin's judgement and model. A message on the account stream from
+        // before them must still decode, with each absent: absent is what a
+        // venue's own row says.
+        let fill = r#"{"dex":null,"market":"BTC","side":"bid","price":"1","size":"1",
+            "start_position":null,"direction":null,"closed_pnl":null,"fee":null,
+            "fee_token":null,"builder_fee":null,"crossed":null,"order_id":"1",
+            "trade_id":"2","twap_id":null}"#;
+        let fill: Fill = serde_json::from_str(fill).unwrap();
+        assert_eq!(fill.fill_model, None);
+        assert_eq!(fill.liquidated, None);
+
+        let order = r#"{"dex":null,"market":"BTC","side":"ask","order_id":"1",
+            "client_id":null,"order_type":"Limit","trigger_type":null,"is_trigger":null,
+            "position_tpsl":null,"size":"1","remaining":"1","limit_price":"2",
+            "trigger_price":null,"trigger_condition":null,"reduce_only":null,
+            "time_in_force":null,"status":null,"placed_micros":null}"#;
+        let order: Order = serde_json::from_str(order).unwrap();
+        assert_eq!(order.strategy, None);
+        assert_eq!(order.reason, None);
+
+        let margin = r#"{"dex":null,"mode":"default","equity_not_held":null,
+            "account_value":"1","total_notional":null,"total_raw_usd":null,
+            "margin_used":null,"maintenance_margin_used":null,"withdrawable":null}"#;
+        let margin: Margin = serde_json::from_str(margin).unwrap();
+        assert_eq!(margin.below_maintenance, None);
+        assert_eq!(margin.margin_model, None);
+    }
+
+    #[test]
+    fn a_paper_fill_round_trips_with_its_model() {
+        let fill = Fill {
+            dex: None,
+            market: "BTC".into(),
+            side: Side::Bid,
+            price: Decimal::from_str("100").unwrap(),
+            size: Decimal::from_str("1").unwrap(),
+            start_position: num("0"),
+            direction: None,
+            closed_pnl: num("0"),
+            fee: num("0.045"),
+            fee_token: Some("USDC".into()),
+            builder_fee: None,
+            crossed: Some(false),
+            order_id: "01JPAPER".into(),
+            trade_id: "01JPAPER-1".into(),
+            twap_id: None,
+            liquidated: None,
+            fill_model: Some("trade_through".into()),
+        };
+        let json = serde_json::to_string(&Event::Fill(fill.clone())).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Event>(&json).unwrap(),
+            Event::Fill(fill)
+        );
     }
 }

@@ -400,6 +400,8 @@ pub(crate) fn order_of(o: &Value) -> Option<Order> {
             .get("creation_timestamp")
             .and_then(Value::as_i64)
             .map(millis_to_micros),
+        strategy: None,
+        reason: None,
     })
 }
 
@@ -539,6 +541,7 @@ fn trade_of(t: &Value) -> Option<Fill> {
         trade_id: text(t.get("trade_id"))?,
         twap_id: None,
         liquidated: None,
+        fill_model: None,
     })
 }
 

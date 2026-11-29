@@ -186,6 +186,8 @@ mod tests {
             margin_used: None,
             maintenance_margin_used: None,
             withdrawable: None,
+            below_maintenance: None,
+            margin_model: None,
         })
     }
 
@@ -232,6 +234,20 @@ mod tests {
         assert_eq!(
             Subject::of(&sub).unwrap().as_str(),
             "accounts.hyperliquid.main_s1.margin"
+        );
+    }
+
+    #[test]
+    fn a_paper_account_is_addressed_under_its_own_venue() {
+        // `add-paper-trading`: a paper account is one more venue on the
+        // account root, so every reader of `accounts.>` already addresses it.
+        let paper = Venue::new("paper").unwrap();
+        let alpha = Account::new("alpha").unwrap();
+        assert_eq!(
+            Subject::account(&paper, &alpha, Kind::Fills)
+                .unwrap()
+                .as_str(),
+            "accounts.paper.alpha.fills"
         );
     }
 }

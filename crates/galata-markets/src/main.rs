@@ -111,6 +111,15 @@ async fn serve(listen: &str) -> Result<(), String> {
         .ledger
         .as_ref()
         .and_then(|ledger| ledger.tape.clone());
+    // galata-paper's projection, read-only (add-paper-trading): `[paper]
+    // tape`, or its default where that folder is mounted.
+    let paper_tape = config
+        .paper
+        .as_ref()
+        .and_then(|paper| paper.get("tape"))
+        .and_then(|tape| tape.as_str())
+        .unwrap_or("var/paper-tape");
+    markets.paper_tape = Some(std::path::PathBuf::from(paper_tape)).filter(|p| p.is_dir());
 
     // The bus, asked for in the background: a broker that is away delays the
     // live stream, never the rest.

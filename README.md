@@ -36,6 +36,7 @@ framework.
 - [Storage layout](#storage-layout)
 - [Querying the tape](#querying-the-tape)
 - [The account ledger](#the-account-ledger)
+- [Paper trading](#paper-trading)
 - [Operations](#operations)
   - [Configuration and secrets](#configuration-and-secrets)
   - [Scheduled maintenance](#scheduled-maintenance)
@@ -249,6 +250,7 @@ published crates link none of it.
 | `galata-quant-signals` | compute `varcov`'s EWMA horizons (30m, 1d, 1w) and what is derived from their Σ with [galata-quant](https://github.com/sercanatalik/galata-quant), and write them to the tape; refuses a run already there |
 | `galata-bus` | the broker's process: applies the stream table once the server answers, and is `nats-server` meanwhile |
 | `galata-margin` | advise where to place an option on Derive and its perpetual hedge, and what each placement costs against the owner's book ([Margin advice](#margin-advice)); acts on nothing |
+| `galata-paper` | execute paper orders against the bus's market data and publish each paper account as `accounts.paper.<alias>.<kind>` ([Paper trading](#paper-trading)); reaches no venue |
 
 ---
 
@@ -691,6 +693,95 @@ hyperliquid = ["main"]
 
 ---
 
+## Paper trading
+
+`galata-paper` executes **hypothetical** orders against the market data
+already on the bus, and publishes each paper account in the account
+vocabulary, so galata-markets, and every screen that reads it, shows a paper
+account the way it shows a real one (`add-paper-trading`). It holds no venue
+key and sends nothing to any venue.
+
+```text
+  client --POST /v1/paper/...--> galata-markets --checks--> paper.orders.<alias>  (PAPER_ORDERS)
+                                                                    |
+     markets.<venue>.<ticker>.{quotes,trades,marks,funding,         v
+       option_pricing,instruments,gaps}  (MARKETS)  ------> galata-paper
+                                                                    |
+                         accounts.paper.<alias>.<kind>  (ACCOUNTS) <+--> var/paper-tape (projection)
+```
+
+- **A paper account is one cross-venue account**, `paper/<alias>`, with cash
+  in USDC, a spot balance per asset, and one net position per instrument. Its
+  epochs are `paper_epoch` ledger updates: creating it starts epoch 1, and
+  each reset starts the next, cancelling its orders and dropping its holdings.
+- **What it trades**: Hyperliquid perpetuals (every captured dex), Derive
+  options and perpetuals, and Robinhood Crypto spot. Hyperliquid spot pairs and
+  Robinhood Chain have no quotes on the bus and are refused as unsupported.
+- **How it fills**, stated on every fill as `fill_model`:
+
+  | | market order | resting limit |
+  |---|---|---|
+  | Hyperliquid | the opposite touch, up to its size, within 5% of mid; the rest cancelled | a public trade strictly through the limit, at the limit, up to the trade's size (`trade_through`) |
+  | Derive, Robinhood Crypto | the same | the opposite touch reaching the limit, at the limit, up to the touch's size (`touch`) |
+
+  Liquidity is shared between paper orders in the order they were accepted.
+  Nothing fills from data across a gap or an undelivered span, and a market
+  order with no quote in the staleness bound (10 s on Hyperliquid, 30 s
+  elsewhere) is cancelled as `no_market_data`.
+- **Fees** are each venue's base tier, with their sources in
+  [`crates/galata-paper/src/fees.rs`](crates/galata-paper/src/fees.rs).
+  Robinhood Crypto's depend on an account tier nothing on the bus states, and
+  are charged as zero.
+- **Funding** is settled on each net perpetual position every hour, at the
+  captured rate and mark. **An option expires** at its stated hour, settled at
+  intrinsic against its underlying's index; with no index yet, it waits as
+  `awaiting_settlement`.
+- **Margin is simulated, and says so** (`margin_model: paper-simple-v1`): a
+  perpetual takes its notional over its maximum leverage, a short option the
+  greater of 10% of its index and its mark per contract, a long option and
+  spot are paid in cash. Maintenance is half of initial. Below it the margin
+  set says `below_maintenance`, and **nothing is ever closed for it**.
+- **Every order carries a strategy**: the one it was placed with, or its
+  venue's name.
+
+**What it does not model**: queue position, book depth, latency, each venue's
+own margin and liquidation, Derive's averaged settlement index (the point
+index is used), and Derive's continuous funding (applied hourly).
+
+**Its record** is `var/paper/` (owner-only): each command journaled and
+synced before it is applied, with the market sequence it followed, and the
+whole engine checkpointed every ten minutes of market time. A restart loads
+the checkpoint, replays the market window from its sequence, and puts each
+journaled command back where it was, so the same fills are made again; its
+outputs are numbered, and the publication cursor keeps one already
+acknowledged from going twice. A restart after the window has moved on says
+which sequences it could not replay. **No paper order is read before the
+replay has caught up.**
+
+**Its identity is `paper`**, password `GALATA_BROKER_PASSWORD_PAPER`. It may
+publish only `accounts.paper.>`, and read the market window and the paper
+order stream; it cannot place a paper order. Only galata-markets publishes
+`paper.orders.>`, and no ledger may be named `paper`. A paper account is
+served only to the clients granted paper data, so galata-risk and the watcher
+never see one.
+
+**As a service**, `scripts/run-service.sh paper` (and `install-services.sh
+paper`), from the markets image, with `var/paper` and `var/paper-tape` mounted
+and its password from the vault (`mint-service-tokens.sh paper`). The two
+folders are fixed while the deployment's capture and ledger images predate the
+loader that accepts a `[paper]` table; the table below is read by galata-paper
+and, from this change, accepted by every tool.
+
+```toml
+[paper]                           # every key optional
+root = "var/paper"
+tape = "var/paper-tape"
+checkpoint_secs = 600
+projection_secs = 60
+stale_secs = { hyperliquid = 10 }
+default_stale_secs = 30
+```
+
 ## galata-markets: market data over HTTP
 
 `galata-markets` (`crates/galata-markets`, `add-galata-markets`) is the one
@@ -964,6 +1055,54 @@ curl -NsH "$T" "$M/v1/accounts/live?accounts=derive-xyz/owner_s3&kinds=fills&aft
   stream's last message per subject, and publish nothing.
 
 ---
+
+### Paper orders
+
+The one write galata-markets makes to account data, and it reaches no venue
+(`add-paper-trading`): an accepted command is published to
+`paper.orders.<alias>` and answered once the broker has stored it; galata-paper
+executes it ([Paper trading](#paper-trading)), and its outcome is read on the
+account routes as `paper/<alias>`. **Only `controlboard` and `operator` are
+granted paper data**: to every other client a paper account does not exist,
+in the listing, `now`, history and the live stream alike.
+
+```text
+POST   /v1/paper/accounts                            {alias, cash}                201
+POST   /v1/paper/accounts/{alias}/reset              {cash}                       202, the new epoch
+POST   /v1/paper/accounts/{alias}/orders             an order, below              202
+GET    /v1/paper/accounts/{alias}/orders/{order_id}  status, filled, average, updates, fills
+PATCH  /v1/paper/accounts/{alias}/orders/{order_id}  {price?, size?}              202
+DELETE /v1/paper/accounts/{alias}/orders/{order_id}                               202
+DELETE /v1/paper/accounts/{alias}/orders             every open order             202
+```
+
+```json
+{"client_order_id": "o-1", "venue": "hyperliquid", "ticker": "BTC", "side": "buy",
+ "size": "0.05", "type": "limit", "limit_price": "1000", "time_in_force": "gtc",
+ "reduce_only": false, "strategy": "basis-carry"}
+```
+
+- **The order's id is its `client_order_id`**, a token: a retry names the same
+  order and is placed once, and the answer says `"duplicate": true`.
+- **`strategy` defaults to the venue's name** (`hyperliquid`, `derive-xyz`,
+  `rh-crypto`), and is a token.
+- **Amounts are decimal strings**; a JSON number is refused.
+- **Checked before anything is published**, each refusal naming its rule
+  (422): the venue (`hyperliquid`, `derive-xyz`, `rh-crypto`; any other, or a
+  spot pair, is `unsupported`), and the venue's terms from the instrument's
+  newest `instruments` message: the price grid and significant figures, the
+  size step, the minimum size and the minimum value.
+- **An instrument nobody watches is added to the watchlist** (as `paper`) and
+  its first quote waited for, 15 s at most; none is `no_market_data`. A Derive
+  perpetual is followed through one of its options.
+- **Margin and cash are the engine's to judge**: an order they refuse is
+  accepted here and answered `rejected`, with the reason, on its order.
+- An amend or a cancel of an order that is no longer open is refused (409),
+  naming its status; one never seen is 404. Not stored by the broker in 5 s:
+  503, *not placed*, and a retry with the same id is safe.
+- **A paper account's history answers one epoch**: the newest, or `?epoch=n`.
+  The listing marks each account `paper: true|false`, and a paper account's
+  `epoch`.
 
 ## Operations
 
