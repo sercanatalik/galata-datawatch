@@ -1081,6 +1081,7 @@ mod tests {
                 trade_id: tid.to_string(),
                 twap_id: None,
                 liquidated: None,
+                fill_model: None,
             }),
         )
     }

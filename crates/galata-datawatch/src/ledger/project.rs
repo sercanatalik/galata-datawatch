@@ -97,7 +97,7 @@ pub fn newest(
         kind,
         detail: "not a projected kind".into(),
     })?;
-    let batches = galata_segments::read_segment(&path)?;
+    let batches = to_schema(&schema, kind, galata_segments::read_segment(&path)?)?;
     let all =
         arrow::compute::concat_batches(&schema, &batches).map_err(|e| ProjectError::Arrow {
             kind,
@@ -127,6 +127,51 @@ pub fn newest(
     Ok(Some((latest, rows)))
 }
 
+/// **A file written before a column was added reads with that column null.**
+///
+/// A kind gains a nullable column at its end now and then (`liquidated`;
+/// `fill_model`, `strategy`, `reason`, `below_maintenance`, `margin_model`
+/// with `add-paper-trading`), and the files already written lack it until
+/// their writer rewrites them. A reader built after the change must still
+/// read them. A column the file lacks that is NOT nullable, or one whose type
+/// differs, is refused: that is not an older file, it is a different one.
+fn to_schema(
+    schema: &SchemaRef,
+    kind: Kind,
+    batches: Vec<RecordBatch>,
+) -> Result<Vec<RecordBatch>, ProjectError> {
+    batches
+        .into_iter()
+        .map(|batch| {
+            if batch.schema().fields() == schema.fields() {
+                return Ok(batch);
+            }
+            let columns = schema
+                .fields()
+                .iter()
+                .map(|field| match batch.column_by_name(field.name()) {
+                    Some(column) if column.data_type() == field.data_type() => Ok(column.clone()),
+                    None if field.is_nullable() => Ok(arrow::array::new_null_array(
+                        field.data_type(),
+                        batch.num_rows(),
+                    )),
+                    _ => Err(ProjectError::Arrow {
+                        kind,
+                        detail: format!(
+                            "the file's column {} is missing or of another type",
+                            field.name()
+                        ),
+                    }),
+                })
+                .collect::<Result<Vec<ArrayRef>, _>>()?;
+            RecordBatch::try_new(schema.clone(), columns).map_err(|e| ProjectError::Arrow {
+                kind,
+                detail: e.to_string(),
+            })
+        })
+        .collect()
+}
+
 /// **Every row one account's kind holds**, as one batch in the kind's
 /// columns: what galata-markets answers an account's history from, up to the
 /// projection's bound (`add-markets-accounts`, design D4). `None` where no
@@ -146,7 +191,7 @@ pub fn read(
     if !path.is_file() {
         return Ok(None);
     }
-    let batches = galata_segments::read_segment(&path)?;
+    let batches = to_schema(&schema, kind, galata_segments::read_segment(&path)?)?;
     arrow::compute::concat_batches(&schema, &batches)
         .map(Some)
         .map_err(|e| ProjectError::Arrow {
@@ -409,6 +454,9 @@ pub fn schema_for(kind: Kind) -> Option<SchemaRef> {
             // Whether the fill liquidated the account; null where the venue
             // does not say.
             Field::new("liquidated", DataType::Boolean, true),
+            // How a paper fill was decided (`add-paper-trading`): `touch`,
+            // `trade_through`, `settlement`. Null for a venue's own fill.
+            Field::new("fill_model", DataType::Utf8, true),
         ]),
         Kind::FundingPayments => fields.extend([
             // As the venue signs it: negative when the position paid.
@@ -430,6 +478,10 @@ pub fn schema_for(kind: Kind) -> Option<SchemaRef> {
             Field::new("margin_used", MONEY, true),
             Field::new("maintenance_margin_used", MONEY, true),
             Field::new("withdrawable", MONEY, true),
+            // A paper account's judgement and model (`add-paper-trading`,
+            // design D8). Null for a venue's own margin.
+            Field::new("below_maintenance", DataType::Boolean, true),
+            Field::new("margin_model", DataType::Utf8, true),
         ]),
         Kind::Positions => fields.extend([
             // Signed.
@@ -575,7 +627,7 @@ pub fn schema_for(kind: Kind) -> Option<SchemaRef> {
 }
 
 /// An order's columns, the same in `orders` and `order_updates`.
-fn order_fields() -> [Field; 16] {
+fn order_fields() -> [Field; 18] {
     [
         // `bid` buys, `ask` sells.
         Field::new("side", DataType::Utf8, false),
@@ -595,6 +647,10 @@ fn order_fields() -> [Field; 16] {
         Field::new("time_in_force", DataType::Utf8, true),
         Field::new("status", DataType::Utf8, true),
         Field::new("placed_micros", DataType::Int64, true),
+        // The strategy a paper order was placed with, and why it reached its
+        // status (`add-paper-trading`). Null for a venue's own order.
+        Field::new("strategy", DataType::Utf8, true),
+        Field::new("reason", DataType::Utf8, true),
     ]
 }
 
@@ -783,6 +839,9 @@ fn batch_for(
             columns.push(text(rows, |e| fill_of(e).map(|x| x.trade_id.as_str())));
             columns.push(u64s(rows, |e| fill_of(e).and_then(|x| x.twap_id)));
             columns.push(bools(rows, |e| fill_of(e).and_then(|x| x.liquidated)));
+            columns.push(text(rows, |e| {
+                fill_of(e).and_then(|x| x.fill_model.as_deref())
+            }));
         }
         Kind::FundingPayments => {
             let each = |g: fn(&FundingPayment) -> Option<Num>| {
@@ -827,6 +886,12 @@ fn batch_for(
             columns.push(dec(rows, each(|x| x.margin_used))?);
             columns.push(dec(rows, each(|x| x.maintenance_margin_used))?);
             columns.push(dec(rows, each(|x| x.withdrawable))?);
+            columns.push(bools(rows, |e| {
+                margin_of(e).and_then(|x| x.below_maintenance)
+            }));
+            columns.push(text(rows, |e| {
+                margin_of(e).and_then(|x| x.margin_model.as_deref())
+            }));
         }
         Kind::Positions => {
             let each =
@@ -1035,6 +1100,12 @@ fn batch_for(
                 order_of(e).and_then(|x| x.status.as_deref())
             }));
             columns.push(int(rows, |e| order_of(e).and_then(|x| x.placed_micros)));
+            columns.push(text(rows, |e| {
+                order_of(e).and_then(|x| x.strategy.as_deref())
+            }));
+            columns.push(text(rows, |e| {
+                order_of(e).and_then(|x| x.reason.as_deref())
+            }));
         }
         Kind::PnlHistory => {
             let each =
@@ -1170,6 +1241,7 @@ mod tests {
                 trade_id,
                 twap_id: None,
                 liquidated: None,
+                fill_model: None,
             }),
         )
     }
@@ -1274,6 +1346,8 @@ mod tests {
                 time_in_force: None,
                 status: None,
                 placed_micros: Some(3),
+                strategy: None,
+                reason: None,
             }),
         )
     }
@@ -1447,6 +1521,8 @@ mod tests {
                 margin_used: None,
                 maintenance_margin_used: None,
                 withdrawable: None,
+                below_maintenance: None,
+                margin_model: None,
             }),
             5,
         )
@@ -1669,5 +1745,59 @@ mod tests {
             .map(|b| b.num_rows())
             .sum();
         assert_eq!(rows, 2, "every fill once, the new one included");
+    }
+
+    #[test]
+    fn a_paper_fills_model_is_a_column_null_for_a_venues_own() {
+        // `add-paper-trading`: the projection carries what the stream does,
+        // so galata-markets answers a paper fill's model from either source.
+        let mut paper = fill(1, 1, 10);
+        if let Event::Fill(f) = &mut paper.event {
+            f.fill_model = Some("trade_through".into());
+        }
+        let venue = fill(2, 2, 20);
+        let b = batch(Kind::Fills, "paper", "alpha", &[paper, venue]).unwrap();
+        let model = b
+            .column_by_name("fill_model")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<arrow::array::StringArray>()
+            .unwrap();
+        assert_eq!(model.value(0), "trade_through");
+        assert!(model.is_null(1));
+    }
+
+    #[test]
+    fn a_file_written_before_a_column_was_added_reads_with_it_null() {
+        // A fills file as an older ledger wrote it: no `fill_model` column.
+        let dir = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let full = batch(Kind::Fills, "hyperliquid", "main", &[fill(1, 1, 10)]).unwrap();
+        let older_schema = Arc::new(Schema::new(
+            full.schema()
+                .fields()
+                .iter()
+                .filter(|f| f.name() != "fill_model")
+                .cloned()
+                .collect::<Vec<_>>(),
+        ));
+        let older = full
+            .project(&(0..full.num_columns() - 1).collect::<Vec<_>>())
+            .unwrap();
+        assert_eq!(older.schema(), older_schema);
+        let path = path_of(dir.path(), "hyperliquid", "main", Kind::Fills);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        galata_segments::write_file(&path, &older, galata_segments::Codec::Zstd).unwrap();
+        let read = read(dir.path(), "hyperliquid", "main", Kind::Fills)
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.num_rows(), 1);
+        assert!(read.column_by_name("fill_model").unwrap().is_null(0));
+        assert!(
+            newest(dir.path(), "hyperliquid", "main", Kind::Fills)
+                .unwrap()
+                .is_some()
+        );
     }
 }

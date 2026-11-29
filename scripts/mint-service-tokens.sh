@@ -48,7 +48,7 @@ CONFIG="$(python3 "$ROOT/scripts/lib/compose_config.py" "$ROOT" 2>&1)" \
 ledger_venues="$(python3 "$ROOT/scripts/lib/ledger_vars.py" "$CONFIG" --venues 2>/dev/null)" \
     || { ledger_venues=""; echo "no ledger declared in $CONFIG — no ledger token"; }
 
-known=(nats capture-hyperliquid markets risk)
+known=(nats capture-hyperliquid markets risk paper)
 for venue in $ledger_venues; do known+=("ledger-$venue"); done
 for asked in ${ONLY_SERVICES[@]+"${ONLY_SERVICES[@]}"}; do
     [[ " ${known[*]} " == *" $asked "* ]] \
@@ -141,6 +141,8 @@ mint markets "${markets_names[@]}"
 # galata-risk: its broker password and its galata-markets token
 # (add-risk-controls).
 mint risk GALATA_BROKER_PASSWORD_RISK GALATA_MARKETS_TOKEN_RISK
+# galata-paper: its broker password (add-paper-trading).
+mint paper GALATA_BROKER_PASSWORD_PAPER
 
 # The ledger, per venue: that venue's account addresses and the fingerprint
 # key, named by the deployment's own [ledger] tables (scripts/lib/ledger_vars.py)

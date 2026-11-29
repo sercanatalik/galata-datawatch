@@ -20,9 +20,34 @@ exists so the four above take no vault dependency.
 **The next release is 0.2.0, not 0.1.1.** `galata_wire::Instrument` and
 `galata_datawatch::venue::Declaration` each gain public fields, which breaks a
 struct literal written against 0.1.0, `VenueConfig::candle` changes type, and
-both `ConnectionPolicy` variants gain `reply_secs`.
+both `ConnectionPolicy` variants gain `reply_secs`. `galata_wire::Fill`,
+`Order` and `Margin` gain public fields for paper trading, the same kind of
+break.
 
 ### Added
+
+**Paper trading** (`add-paper-trading`)
+
+- **`galata-wire`**: `Fill::fill_model` (`touch`, `trade_through`,
+  `settlement`), `Order::strategy`, `Order::reason`, and
+  `Margin::below_maintenance` and `Margin::margin_model`. Each is optional,
+  defaulted when absent, and left `None` by a venue's own rows: absent means
+  the venue stated it. An envelope published before them still decodes.
+- **`galata-broker`**: the `PAPER_ORDERS` stream (`paper.orders.>`, seven days,
+  a ten-minute duplicate window), its root `paper.` in `ROOTS`, the identity
+  `paper` (`GALATA_PAPER`, inbox `GALATA_PAPER_INBOX`), which may publish only
+  `accounts.paper.>` and read the market window and the paper order stream,
+  and `galata-markets`' right to publish `paper.orders.>`. `PAPER_VENUE` names
+  the venue, and `grants::table` refuses a ledger by that name. `Stream`
+  gains `duplicate_window`.
+- **`galata-datawatch`**: the ledger projection's `fills` gain `fill_model`,
+  `margin` gains `below_maintenance` and `margin_model`, and `orders` and
+  `order_updates` gain `strategy` and `reason`, each nullable and appended
+  last.
+- **`galata-paper`** (unpublished): the engine that executes paper orders
+  against the market window and publishes paper accounts; see the README's
+  "Paper trading".
+
 
 **The shared watchlist** (`dynamic-watchlist-on-bus`)
 

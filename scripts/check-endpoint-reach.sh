@@ -130,6 +130,9 @@ EXPOSE_ALLOWED = {
     # token, to the requests it makes (`main.rs`). Added 2026-11-28 with
     # `add-risk-controls`.
     "crates/galata-risk/src/main.rs",
+    # galata-paper: its bus password, to the connection (`main.rs`). Added
+    # 2026-11-29 with `add-paper-trading`.
+    "crates/galata-paper/src/main.rs",
     # Where a vault's bytes become a `Secret`, which is the same job
     # `config/source.rs` does for the environment. Added 2026-09-23 with
     # `VaultSecrets`.

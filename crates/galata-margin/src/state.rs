@@ -453,6 +453,8 @@ mod tests {
             margin_used: Some(d("0")),
             maintenance_margin_used: Some(d(mm)),
             withdrawable: None,
+            below_maintenance: None,
+            margin_model: None,
         })
     }
 

@@ -78,6 +78,7 @@ fn fill(tid: u64, recv: i64) -> Envelope {
             trade_id: tid.to_string(),
             twap_id: None,
             liquidated: None,
+            fill_model: None,
         }),
     );
     // The venue's time: fills in trade-id order.
@@ -96,6 +97,8 @@ fn margin(value: &str) -> Event {
         margin_used: Some(n("0")),
         maintenance_margin_used: Some(n("0")),
         withdrawable: None,
+        below_maintenance: None,
+        margin_model: None,
     })
 }
 

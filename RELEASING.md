@@ -77,6 +77,39 @@ can compile here while using a sibling change its published manifest does not
 require. A crates.io version is permanent; that guard is the last chance to
 find it.
 
+### A changed broker table, proved on Linux
+
+CI runs Linux and this machine is a Mac, so a change to the streams table or the
+grants (`crates/galata-broker/src/{streams,grants}.rs`, and with them
+`config/nats-authorization.conf`) is proved on Linux before it is pushed: on a
+fresh clone, in a throwaway container nobody else uses, never in a running
+service's. `add-paper-trading` did it on 2026-11-29, with the broker image's
+`nats-server` (2.15.3) copied out of `nats:2.15.3-alpine` into `$BIN`:
+
+```sh
+git clone -q . "$CLONE"            # then apply the change under test to $CLONE
+container run --rm --name proof-linux -c 4 -m 8G \
+  --mount type=bind,source="$CLONE",target=/w,readonly \
+  --mount type=bind,source="$BIN",target=/nb,readonly \
+  --mount type=bind,source="$HOME/.cargo/registry",target=/hostreg,readonly \
+  --mount type=bind,source="$HOME/.cargo/git",target=/hostgit,readonly \
+  --mount type=bind,source="$PROOF",target=/p,readonly \
+  --entrypoint /bin/bash rust:1.98.1-bookworm /p/proof.sh
+```
+
+where `proof.sh` copies `/w` and the cargo caches to `/tmp`, then, with
+`PATH=/nb:$PATH` and `CARGO_HOME` on the copy:
+
+1. `nats-server -t` on a config that includes `config/nats-authorization.conf`,
+   with every `GALATA_BROKER_PASSWORD_*` it names set to a placeholder;
+2. `scripts/check-grant-coverage.sh`;
+3. `cargo test -p galata-broker --offline`, whose live tests start that
+   `nats-server` with the generated table.
+
+The 2026-11-29 run: the configuration was valid, coverage ok, and every broker
+test passed (`paper_grants_live` 7, `streams_spec` 10, `streams_live` 2, the
+other grant suites, and 44 unit tests).
+
 ## The first publish needs a token
 
 Trusted publishing cannot create a crate that does not exist yet. All four

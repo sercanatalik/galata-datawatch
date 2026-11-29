@@ -20,6 +20,9 @@ members = [
     # Not published: the book's risk across every venue (`add-risk-controls`),
     # a service in a container of its own.
     "crates/galata-risk",
+    # Not published: paper trading, hypothetical orders executed against the
+    # bus's market data and published as accounts (`add-paper-trading`).
+    "crates/galata-paper",
 ]
 
 # Declared once, and taken once — every member says `license.workspace = true`.

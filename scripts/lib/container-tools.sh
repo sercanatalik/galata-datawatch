@@ -68,7 +68,8 @@ service_image() {
         flows) printf '%s' "${GALATA_FLOWS_IMAGE:-galata-flows:latest}" ;;
         # galata-risk runs from the markets image, which builds it beside
         # galata-markets (add-risk-controls), as capture and the ledger share one.
-        markets|risk) printf '%s' "${GALATA_MARKETS_IMAGE:-galata-markets:latest}" ;;
+        # galata-paper too (add-paper-trading).
+        markets|risk|paper) printf '%s' "${GALATA_MARKETS_IMAGE:-galata-markets:latest}" ;;
         *) printf '%s' "${GALATA_DATAWATCH_IMAGE:-galata-datawatch:latest}" ;;
     esac
 }

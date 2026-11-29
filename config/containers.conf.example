@@ -41,6 +41,9 @@
 #           every instrument 115; 2G holds three of the largest at once.
 #   risk    galata-risk (add-risk-controls): a handful of positions, a year of
 #           daily bars per held factor, one small matrix; 256M is generous.
+#   paper   galata-paper (add-paper-trading): the newest quote, mark and terms
+#           of each instrument on the bus, and a handful of paper accounts;
+#           512M proposed until measured.
 #
 # With galata-vault's container (1G) and galata-watcher's two (1G each), the
 # deployment's containers may hold 20.75G together, and 32.5G while
@@ -52,5 +55,6 @@ nats                   1     1G
 capture:hyperliquid    2     2G
 markets                2     2G
 risk                   1     256M
+paper                  1     512M
 ledger:hyperliquid     1     512M
 ledger:derive-xyz      1     512M

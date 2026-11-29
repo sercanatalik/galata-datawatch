@@ -174,6 +174,7 @@ pub fn fill_rows(
                         ),
                         (Some(_), None) => None,
                     },
+                    fill_model: None,
                 }),
             ))
         })

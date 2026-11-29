@@ -41,11 +41,12 @@ if [[ "$VERB" == plant ]]; then
 import sys, pathlib
 path = pathlib.Path(sys.argv[1])
 text = path.read_text()
-path.write_text(text.replace(
-    'pub const ROOTS: [&str; 5] = ["markets.", "status.", "accounts.", "risk.", "listings."];',
-    'pub const ROOTS: [&str; 6] = ["markets.", "status.", "accounts.", "risk.", "listings.", "views."];',
-    1,
-))
+import re
+match = re.search(r"pub const ROOTS: \[&str; (\d+)\] = \[(.*?)\];", text, re.S)
+planted = 'pub const ROOTS: [&str; {}] = [{}, "views."];'.format(
+    int(match.group(1)) + 1, match.group(2).strip().rstrip(",")
+)
+path.write_text(text[: match.start()] + planted + text[match.end() :])
 PLANTPY
     echo "planted in $DECLARED" >&2
     exit 0

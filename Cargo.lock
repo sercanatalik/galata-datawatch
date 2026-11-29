@@ -1518,6 +1518,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "galata-paper"
+version = "0.1.0"
+dependencies = [
+ "arrow",
+ "async-nats",
+ "futures-util",
+ "galata-broker",
+ "galata-datawatch",
+ "galata-wire",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "toml 1.1.6+spec-1.1.0",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "galata-quant"
 version = "0.1.0"
 source = "git+https://github.com/sercanatalik/galata-quant?tag=v0.1.0#f1c95f8cfdd1c0e2fc392b72d03f542ef52acba7"

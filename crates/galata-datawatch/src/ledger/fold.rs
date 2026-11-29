@@ -567,6 +567,7 @@ mod tests {
                 trade_id: id.to_string(),
                 twap_id: None,
                 liquidated: None,
+                fill_model: None,
             }),
         )
     }
@@ -796,6 +797,8 @@ mod tests {
                 margin_used: None,
                 maintenance_margin_used: None,
                 withdrawable: None,
+                below_maintenance: None,
+                margin_model: None,
             }),
         )];
         for (ticker, size, entry) in positions {
