@@ -162,6 +162,12 @@ pub struct Status {
     pub subs_declared: usize,
     /// How many the venue refused.
     pub subs_refused: usize,
+    /// **The venue's own limit on what capture may follow** (`watchlist-api`),
+    /// in subscriptions, where the venue states one; `subs_declared` is what
+    /// is in use against it. galata-markets refuses an add that would pass it.
+    pub subscription_limit: Option<usize>,
+    /// What one more instrument costs against that limit, in subscriptions.
+    pub subscriptions_per_instrument: usize,
     /// **How long the counting window has been open**, which is every pair's
     /// `count` denominator.
     ///
@@ -198,6 +204,35 @@ pub struct Status {
     /// expire is byte for byte what it was before this field existed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub left: Vec<LeftStatus>,
+    /// The shared watchlist, where this capture follows one — **absent
+    /// otherwise** (`venue-instrument-set`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watchlist: Option<WatchlistStatus>,
+}
+
+/// What this capture makes of the shared watchlist.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct WatchlistStatus {
+    /// Whether its first snapshot has been had. Until it has, only the
+    /// declared set is captured.
+    pub read: bool,
+    /// Why the watch is down, while it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lost: Option<String>,
+    /// How many entries are followed beside the declared set.
+    pub followed: usize,
+    /// Each entry not followed, and why.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_followed: Vec<NotFollowed>,
+}
+
+/// One watchlist entry not followed.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct NotFollowed {
+    /// Its key: `<venue>.<dex>.<name>`.
+    pub key: String,
+    /// In plain words.
+    pub reason: String,
 }
 
 impl Status {
@@ -270,6 +305,8 @@ mod tests {
             subs_held: 6,
             subs_declared: 6,
             subs_refused: 0,
+            subscription_limit: None,
+            subscriptions_per_instrument: 3,
             count_window_secs: 60,
             last_flush_micros: Some(900),
             buffered: 3,
@@ -285,6 +322,7 @@ mod tests {
                 reason: None,
             }],
             left: Vec::new(),
+            watchlist: None,
         }
     }
 

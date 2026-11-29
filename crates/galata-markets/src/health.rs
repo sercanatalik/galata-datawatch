@@ -172,6 +172,8 @@ mod tests {
             started_at_micros: None,
             session_age_secs: None,
             pair_reports: Vec::new(),
+            subscription_limit: None,
+            subscriptions_per_instrument: None,
         });
         markets.health = Sources {
             status,

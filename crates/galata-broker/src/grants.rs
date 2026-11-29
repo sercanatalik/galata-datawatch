@@ -35,7 +35,11 @@ use std::fmt::Write as _;
 ///
 /// `risk.` arrived with the book's risk (`add-risk-controls`): galata-risk
 /// publishes each measurement of the book there, and nobody else does.
-pub const ROOTS: [&str; 4] = ["markets.", "status.", "accounts.", "risk."];
+///
+/// `listings.` arrived with the shared watchlist (`dynamic-watchlist-on-bus`):
+/// each capture publishes what its venue lists there, and galata-markets reads
+/// it to decide whether an instrument can be watched.
+pub const ROOTS: [&str; 5] = ["markets.", "status.", "accounts.", "risk.", "listings."];
 
 /// One identity's authority.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,9 +81,12 @@ impl Grants {
 /// The table for a set of capturing venues and a set of venues whose ledger
 /// publishes.
 ///
-/// **A capture process** publishes its own venue and its own status, and
-/// subscribes to **nothing** — it never consumes, and a component that only
-/// writes should not hold a handle that can read.
+/// **A capture process** publishes its own venue, its own status and its own
+/// venue's listings, and subscribes to **no subject**. Its one read is the
+/// watchlist bucket (`dynamic-watchlist-on-bus`, design D7), which it watches
+/// to know what to capture: the bucket's info, a consumer of its own on it,
+/// and the deliveries on its own inbox ([`capture_inbox`]) — never a write
+/// to the bucket.
 ///
 /// There is no plain reader. One, `reader`, subscribed to `status.>` for
 /// galata-tower's screen; it was removed with the tower on 2026-11-28
@@ -98,11 +105,17 @@ impl Grants {
 pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
     let mut grants = Vec::new();
     for venue in venues {
+        let mut publish = vec![
+            format!("markets.{venue}.>"),
+            format!("status.{venue}"),
+            format!("listings.{venue}.>"),
+        ];
+        publish.extend(watchlist_watch());
         grants.push(Grant {
             identity: format!("datawatch-{venue}"),
-            publish: vec![format!("markets.{venue}.>"), format!("status.{venue}")],
-            // **Nothing.** Capture publishes and never consumes.
-            subscribe: Vec::new(),
+            publish,
+            // Its own inbox alone, where the watchlist's deliveries arrive.
+            subscribe: vec![format!("{}.>", capture_inbox(venue))],
         });
     }
     for venue in ledgers {
@@ -155,6 +168,8 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
         crate::streams::STATUS_STREAM,
         crate::streams::ACCOUNT_STREAM,
         crate::streams::RISK_STREAM,
+        crate::streams::LISTINGS_STREAM,
+        crate::streams::WATCHLIST_STREAM,
     ] {
         markets.push(format!("$JS.API.STREAM.INFO.{stream}"));
         // An unnamed consumer — an ordered replay — is created on the stream's
@@ -173,12 +188,55 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
         "$JS.API.STREAM.MSG.GET.{}",
         crate::streams::RISK_STREAM
     ));
+    // **The watchlist, its one write** (`dynamic-watchlist-on-bus`, design
+    // D7): a put or a delete of one key, and a key's latest read directly.
+    // Never the stream's purge or delete, which would empty the bucket.
+    markets.push(format!(
+        "$JS.API.STREAM.MSG.GET.{}",
+        crate::streams::LISTINGS_STREAM
+    ));
+    markets.push(format!(
+        "$JS.API.DIRECT.GET.{}.>",
+        crate::streams::WATCHLIST_STREAM
+    ));
+    markets.push(format!("$JS.FC.{}.>", crate::streams::WATCHLIST_STREAM));
+    markets.push(watchlist_keys());
     grants.push(Grant {
         identity: GALATA_MARKETS.into(),
         publish: markets,
         subscribe: vec![format!("{GALATA_MARKETS_INBOX}.>")],
     });
     Grants(grants)
+}
+
+/// Every key of the watchlist bucket: the subjects a put or delete is
+/// published to.
+pub fn watchlist_keys() -> String {
+    format!("$KV.{}.>", crate::streams::WATCHLIST_BUCKET)
+}
+
+/// What watching the watchlist takes, and nothing more: the bucket's info, an
+/// ordered consumer of one's own on it, and the flow control its deliveries
+/// ask to be answered.
+fn watchlist_watch() -> Vec<String> {
+    let stream = crate::streams::WATCHLIST_STREAM;
+    vec![
+        format!("$JS.API.STREAM.INFO.{stream}"),
+        format!("$JS.API.CONSUMER.CREATE.{stream}"),
+        format!("$JS.API.CONSUMER.CREATE.{stream}.>"),
+        format!("$JS.API.CONSUMER.DELETE.{stream}.>"),
+        format!("$JS.API.CONSUMER.INFO.{stream}.>"),
+        format!("$JS.FC.{stream}.>"),
+    ]
+}
+
+/// The inbox prefix a venue's capture connects with to watch the watchlist,
+/// and the only one it may hear on: `_INBOX_DATAWATCH_HYPERLIQUID`.
+pub fn capture_inbox(venue: &str) -> String {
+    format!(
+        "_INBOX_DATAWATCH_{}",
+        venue.replace('-', "_").to_uppercase()
+    )
 }
 
 /// The identity one venue's ledger publishes its accounts as:
@@ -303,10 +361,12 @@ mod tests {
         assert_eq!(rule(&[]), "{ deny: [\">\"] }");
         let cfg = rendered();
         assert!(!cfg.contains("allow: []"), "the inverted rule was rendered");
-        assert!(
-            cfg.contains("deny: [\">\"]"),
-            "capture was granted a subscription"
-        );
+        // Every identity now subscribes to its own inbox at least, so the
+        // denial is rendered only for one granted nothing — and none is.
+        for grant in table(&["hyperliquid", "rh-chain"], &["hyperliquid", "derive-xyz"]).iter() {
+            assert!(!grant.subscribe.is_empty(), "{}", grant.identity);
+            assert!(!grant.publish.is_empty(), "{}", grant.identity);
+        }
     }
 
     #[test]
@@ -341,18 +401,40 @@ mod tests {
     }
 
     #[test]
-    fn capture_publishes_and_never_consumes() {
-        // A component that only writes should not hold a handle that can read.
+    fn capture_publishes_its_venue_and_only_watches_the_watchlist() {
         let grants = table(&["hyperliquid"], &["hyperliquid"]);
         let capture = grants
             .iter()
             .find(|g| g.identity == "datawatch-hyperliquid")
             .unwrap();
-        assert!(capture.subscribe.is_empty());
         assert_eq!(
-            capture.publish,
-            vec!["markets.hyperliquid.>", "status.hyperliquid"]
+            capture.subscribe,
+            vec!["_INBOX_DATAWATCH_HYPERLIQUID.>"],
+            "its own inbox, and no subject"
         );
+        let data: Vec<&String> = capture
+            .publish
+            .iter()
+            .filter(|s| !s.starts_with('$'))
+            .collect();
+        assert_eq!(
+            data,
+            vec![
+                "markets.hyperliquid.>",
+                "status.hyperliquid",
+                "listings.hyperliquid.>"
+            ]
+        );
+        for subject in capture.publish.iter().filter(|s| s.starts_with('$')) {
+            assert!(
+                subject.contains("KV_WATCHLIST"),
+                "only the watchlist's stream API: {subject}"
+            );
+            assert!(
+                !subject.starts_with("$KV.") && !subject.contains("PURGE"),
+                "it never writes the watchlist: {subject}"
+            );
+        }
     }
 
     /// `reader` went with galata-tower (`retire-galata-tower`): its password
@@ -467,17 +549,32 @@ mod tests {
         for get in &gets {
             assert!(markets.publish.contains(get), "missing {get}");
         }
+        assert!(markets.publish.contains(&"$KV.WATCHLIST.>".to_string()));
+        assert!(
+            markets
+                .publish
+                .contains(&"$JS.API.STREAM.MSG.GET.LISTINGS".to_string())
+        );
         for subject in &markets.publish {
             assert!(
                 subject.starts_with("$JS.API.CONSUMER.")
                     || subject.starts_with("$JS.API.STREAM.INFO.")
+                    || subject.starts_with("$JS.API.STREAM.MSG.GET.")
+                    || subject == "$JS.API.DIRECT.GET.KV_WATCHLIST.>"
+                    || subject == "$JS.FC.KV_WATCHLIST.>"
+                    || subject == "$KV.WATCHLIST.>"
                     || gets.contains(subject),
                 "it administers no stream and publishes no data: {subject}"
             );
             assert!(
+                !subject.contains("PURGE") && !subject.contains("STREAM.DELETE"),
+                "it never empties a stream: {subject}"
+            );
+            assert!(
                 !subject.starts_with("accounts.")
                     && !subject.starts_with("markets.")
-                    && !subject.starts_with("risk."),
+                    && !subject.starts_with("risk.")
+                    && !subject.starts_with("listings."),
                 "it publishes no data: {subject}"
             );
         }
@@ -540,10 +637,42 @@ mod tests {
     }
 
     #[test]
+    fn only_galata_markets_writes_the_watchlist() {
+        for grant in table(&["hyperliquid", "derive-xyz"], &["hyperliquid"]).iter() {
+            let writes = grant.publish.iter().any(|s| s.starts_with("$KV."));
+            assert_eq!(
+                writes,
+                grant.identity == GALATA_MARKETS,
+                "{}",
+                grant.identity
+            );
+        }
+    }
+
+    #[test]
+    fn each_capture_publishes_only_its_own_venues_listings() {
+        let grants = table(&["hyperliquid", "derive-xyz"], &[]);
+        for grant in grants.iter() {
+            let listings: Vec<&String> = grant
+                .publish
+                .iter()
+                .filter(|s| s.starts_with("listings."))
+                .collect();
+            match grant.identity.strip_prefix("datawatch-") {
+                Some(venue) => assert_eq!(listings, vec![&format!("listings.{venue}.>")]),
+                None => assert!(listings.is_empty(), "{}", grant.identity),
+            }
+        }
+    }
+
+    #[test]
     fn no_other_identity_touches_the_stream_api() {
         for grant in table(&["hyperliquid", "rh-chain"], &["hyperliquid", "derive-xyz"]).iter() {
-            // The two that do, each pinned by a test of its own above.
-            if grant.identity == BUS_ADMIN || grant.identity == GALATA_MARKETS {
+            // The ones that do, each pinned by a test of its own above.
+            if grant.identity == BUS_ADMIN
+                || grant.identity == GALATA_MARKETS
+                || grant.identity.starts_with("datawatch-")
+            {
                 continue;
             }
             assert!(

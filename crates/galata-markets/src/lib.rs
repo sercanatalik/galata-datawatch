@@ -4,7 +4,8 @@
 //! as server-sent events with every declared hole filled from the record, and
 //! the facts about what exists — over HTTP, to clients that never connect to
 //! the bus. It reads the tape and the archive and never writes either, reads
-//! the bus as `markets` and publishes nothing, and links no venue transport.
+//! the bus as `markets` and publishes nothing but the shared watchlist's
+//! entries (`watchlist-api`), and links no venue transport.
 //!
 //! **And account data** (`add-markets-accounts`), to the clients granted it:
 //! the accounts held, each one's state now, its history and its live stream,
@@ -23,6 +24,7 @@ pub mod prices;
 pub mod risk;
 pub mod rows;
 pub mod status;
+pub mod watchlist;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -61,6 +63,12 @@ pub struct Markets {
     pub ledger_tape: Option<PathBuf>,
     /// How much one account answer may hold.
     pub account_limits: accounts::Limits,
+    /// Every venue's latest listing, followed from the bus
+    /// (`venue-listings`): what a watchlist add is checked against.
+    pub listings: watchlist::Listings,
+    /// The declared set of the venues that follow the watchlist: shown first,
+    /// never removed through it.
+    pub pinned: Vec<watchlist::Pinned>,
 }
 
 impl Markets {
@@ -80,6 +88,8 @@ impl Markets {
             health: health::Sources::default(),
             ledger_tape: None,
             account_limits: accounts::Limits::default(),
+            listings: watchlist::Listings::default(),
+            pinned: Vec::new(),
         }
     }
 }
@@ -105,6 +115,7 @@ pub fn routes(markets: Shared) -> Router {
 pub fn routes_granting(markets: Shared, grant: access::AccountGrant) -> Router {
     let accounts = accounts::routes(markets.clone(), grant);
     let risk = risk::routes(markets.clone(), access::RiskGrant::default());
+    let watchlist = watchlist::routes(markets.clone(), access::WatchlistGrant::default());
     Router::new()
         .route("/v1/tape/{kind}", get(history::tape))
         .route("/v1/candles", get(periods::candles))
@@ -119,6 +130,7 @@ pub fn routes_granting(markets: Shared, grant: access::AccountGrant) -> Router {
         .with_state(markets)
         .merge(accounts)
         .merge(risk)
+        .merge(watchlist)
 }
 
 /// **The service as it is served**: `/health` and `/v1/health` open, every

@@ -15,8 +15,8 @@ use galata_wire::{
 };
 
 use super::wire::{
-    ANSWER, INDEX, INSTRUMENT_NOT_FOUND, IndexData, InstrumentAnswer, Pushed, TICKER, TickerData,
-    UNKNOWN,
+    ANSWER, CURRENCIES, INDEX, INSTRUMENT_NOT_FOUND, IndexData, InstrumentAnswer, LISTING, Pushed,
+    TICKER, TickerData, UNKNOWN,
 };
 use crate::normalise::NormaliseError;
 use crate::record::Payload;
@@ -35,6 +35,10 @@ pub fn normalise(
         // An acknowledgement, or a text `pong`: it arrived and is recorded, and
         // it says nothing about a market.
         ANSWER | UNKNOWN => Ok(Vec::new()),
+        // What the venue lists, recorded so a listing can be rebuilt; it is
+        // published as a listing (`venue-listings`), not as reference data
+        // for what capture follows.
+        CURRENCIES | LISTING => Ok(Vec::new()),
         other => Err(NormaliseError::UnknownChannel(other.to_string())),
     }
 }

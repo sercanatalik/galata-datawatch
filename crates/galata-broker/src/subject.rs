@@ -51,6 +51,18 @@ impl Subject {
         Subject(format!("status.{}", venue.as_str()).into())
     }
 
+    /// What a venue lists in one part — a dex or an underlying:
+    /// `listings.<venue>.<part>` (`dynamic-watchlist-on-bus`). `None` for a
+    /// part that is not one subject token: empty, or holding anything but
+    /// letters, digits, `-` and `_`.
+    pub fn listing(venue: &Venue, part: &str) -> Option<Subject> {
+        let token = !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        token.then(|| Subject(format!("listings.{}.{part}", venue.as_str()).into()))
+    }
+
     /// What a venue said about one account: `accounts.<venue>.<alias>.<kind>`.
     ///
     /// **Its own root**, kept apart from market data by the broker's streams:

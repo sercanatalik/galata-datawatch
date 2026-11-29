@@ -24,6 +24,36 @@ both `ConnectionPolicy` variants gain `reply_secs`.
 
 ### Added
 
+**The shared watchlist** (`dynamic-watchlist-on-bus`)
+
+- **`galata-broker`**: the `WATCHLIST` key-value bucket (stream `KV_WATCHLIST`)
+  and the `LISTINGS` stream (`listings.<venue>.<part>`, the latest per part)
+  join the stream table. Grants: galata-markets alone puts and deletes
+  watchlist keys; each capture watches the bucket on its own inbox
+  (`capture_inbox`) and publishes its own venue's listings. `listings.` is a
+  subject root. `WatchlistWatch` gives one venue's entries as a snapshot, then
+  each change.
+- **`galata-wire`**: `watchlist` — `Entry`, `Listing`, `Listed`, `Change`, the
+  key form `<venue>.<dex>.<name>`, and Derive's option names composed from
+  their terms with the strike kept a decimal string.
+- **`galata-datawatch`**: Hyperliquid's and Derive's captures follow the
+  declared (pinned) set plus the watchlist's entries, live: a change rebuilds
+  the adapter and hands over to a connection subscribed with the whole set,
+  so the instruments that stay see no gap. An entry is subscribed only when
+  the venue's own latest listing shows it active. A removed instrument leaves
+  with the reason `removed`, its silence no gap; an added one's history is
+  walked from the cold start. Each capture publishes its venue's listing:
+  Hyperliquid's from `meta` every five minutes, Derive's options from
+  `public/get_all_instruments` every thirty. Status gains `watchlist`,
+  `subscription_limit` and `subscriptions_per_instrument`.
+  `Session::rotate_now` hands over at once on any venue.
+- **`galata-markets`**: `/v1/watchlist` (read, add, remove), its live stream,
+  and the candidates to add — a venue's perpetuals by dex, an underlying's
+  expiries and strikes. Adds are decided from the bus alone and need the
+  watchlist grant (`controlboard`, `operator`). `/v1/prices` also states an
+  instrument's top of book with sizes, its mark's index and open interest,
+  and an option's implied volatilities and greeks.
+
 **`galata-risk`** (new, not published)
 
 - **The book's risk across every venue** (`add-risk-controls`): reads every
@@ -240,6 +270,19 @@ both `ConnectionPolicy` variants gain `reply_secs`.
 - `Status::left`, absent from the snapshot while it is empty.
 
 ### Changed
+
+- **Breaking: no instrument cap of galata's own** (`dynamic-watchlist-on-bus`).
+  `Adapters::max_instruments` is now `Adapters::subscription_limit`, the
+  venue's own limit in subscriptions (Hyperliquid's 1000 per address, half
+  kept for a handover), checked against instruments times series; Derive's
+  50-option cap and `derive_xyz::MAX_INSTRUMENTS` are gone. A Derive start
+  where every declared option has expired now runs with nothing subscribed
+  rather than refusing. `Adapter` gains `listing`, `listing_of_pages`,
+  `subscription_limit` and `subscriptions_per_instrument`, all defaulted;
+  `Sink` gains `emit_listing`, defaulted; `Outbound` gains `Listing`.
+- galata-markets' bus identity may now write the watchlist bucket, and
+  nothing else. One `/v1/prices` or `/v1/live` question names up to 500
+  tickers, a bound on the request rather than on what is captured.
 
 - **The deployment's configuration document is composed, not kept by hand**
   (`compose-deployment-config`). `var/datawatch.local.toml` is now generated at

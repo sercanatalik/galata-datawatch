@@ -12,6 +12,11 @@
 //! and lowest price since that moment, each with when it was seen, from every
 //! quote and mark since then.
 //!
+//! **And an option's book and pricing** (`dynamic-watchlist-on-bus`): where
+//! the window holds a ticker's quote with sizes, its newest top of book, and
+//! where it holds the venue's own option pricing, its implied volatilities and
+//! greeks, each as the venue printed it. Absent for an instrument with none.
+//!
 //! **Read from the market window alone**, seconds old, by consumers
 //! galata-markets already runs: one delivering the last message on each
 //! subject, and one replaying from a moment. So its bus grant is unchanged. A
@@ -27,14 +32,14 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
 use galata_broker::streams::MARKET_STREAM;
-use galata_wire::{Envelope, Event, Num};
+use galata_wire::{Envelope, Event, Num, OptionPricing};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::Shared;
 
-/// The most tickers one question names: the instrument set's cap, as the live
-/// stream's.
+/// The most tickers one question names, as the live stream's: a bound on one
+/// request, not on what is captured.
 pub const MAX_TICKERS: usize = crate::live::MAX_TICKERS;
 
 /// The most messages one range reads before it is refused, never cut short:
@@ -143,6 +148,7 @@ fn subjects(venue: &str, tickers: &BTreeSet<String>) -> Vec<String> {
             [
                 format!("markets.{venue}.{t}.quotes"),
                 format!("markets.{venue}.{t}.marks"),
+                format!("markets.{venue}.{t}.option_pricing"),
             ]
         })
         .collect()
@@ -158,7 +164,7 @@ pub struct Seen {
 }
 
 /// What one ticker's messages say.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Held {
     /// The newest mid, from a quote or a mark.
     pub mid: Option<Seen>,
@@ -168,6 +174,25 @@ pub struct Held {
     pub high: Option<Seen>,
     /// The lowest price seen.
     pub low: Option<Seen>,
+    /// The newest top of book, with sizes, and when.
+    pub book: Option<(Book, i64)>,
+    /// The newest option pricing the venue stated, and when.
+    pub pricing: Option<(OptionPricing, i64)>,
+    /// The newest index and open interest a mark stated, and when.
+    pub marked: Option<(Option<Num>, Option<Num>, i64)>,
+}
+
+/// A top of book, as the venue printed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Book {
+    /// The best bid.
+    pub bid: Option<Num>,
+    /// Size at the best bid.
+    pub bid_size: Option<Num>,
+    /// The best ask.
+    pub ask: Option<Num>,
+    /// Size at the best ask.
+    pub ask_size: Option<Num>,
 }
 
 impl Held {
@@ -180,6 +205,31 @@ impl Held {
     pub fn take(&mut self, envelope: &Envelope) {
         let at = envelope.at_micros.unwrap_or(envelope.recv_micros);
         let newer = |held: Option<Seen>| held.is_none_or(|h| h.at_micros <= at);
+        match &envelope.event {
+            Event::Quote(q) if self.book.as_ref().is_none_or(|(_, seen)| *seen <= at) => {
+                self.book = Some((
+                    Book {
+                        bid: q.bid_px,
+                        bid_size: q.bid_sz,
+                        ask: q.ask_px,
+                        ask_size: q.ask_sz,
+                    },
+                    at,
+                ));
+            }
+            Event::Mark(m)
+                if (m.index.is_some() || m.open_interest.is_some())
+                    && self.marked.as_ref().is_none_or(|(_, _, seen)| *seen <= at) =>
+            {
+                self.marked = Some((m.index, m.open_interest, at));
+            }
+            Event::OptionPricing(p)
+                if self.pricing.as_ref().is_none_or(|(_, seen)| *seen <= at) =>
+            {
+                self.pricing = Some((p.clone(), at));
+            }
+            _ => {}
+        }
         let (mid, mark) = match &envelope.event {
             Event::Quote(q) => (
                 q.bid_px
@@ -361,6 +411,27 @@ pub fn answer(query: &PricesQuery, held: &BTreeMap<String, Held>, absent: &[Stri
                 one["high"] = seen(h.high);
                 one["low"] = seen(h.low);
             }
+            let text = |n: Option<Num>| n.map_or(Value::Null, |n| Value::String(n.to_string()));
+            if let Some((b, at)) = &h.book {
+                one["book"] = json!({
+                    "bid": text(b.bid), "bid_size": text(b.bid_size),
+                    "ask": text(b.ask), "ask_size": text(b.ask_size),
+                    "at_micros": at,
+                });
+            }
+            if let Some((index, open_interest, at)) = &h.marked {
+                one["index"] = text(*index);
+                one["open_interest"] = text(*open_interest);
+                one["marked_at_micros"] = json!(at);
+            }
+            if let Some((p, at)) = &h.pricing {
+                one["pricing"] = json!({
+                    "iv": text(p.iv), "bid_iv": text(p.bid_iv), "ask_iv": text(p.ask_iv),
+                    "delta": text(p.delta), "gamma": text(p.gamma), "vega": text(p.vega),
+                    "theta": text(p.theta), "rho": text(p.rho), "forward": text(p.forward),
+                    "at_micros": at,
+                });
+            }
             (ticker.clone(), one)
         })
         .collect();
@@ -428,6 +499,88 @@ mod tests {
     }
 
     #[test]
+    fn an_options_book_and_pricing_are_the_newest_as_printed() {
+        let venue = Venue::new("derive-xyz").unwrap();
+        let ticker = Ticker::new("BTC-20261225-60000-P").unwrap();
+        let pricing = |iv: &str, at: i64| {
+            Envelope::new(
+                venue.clone(),
+                ticker.clone(),
+                Some(at),
+                at,
+                Event::OptionPricing(OptionPricing {
+                    iv: Some(n(iv)),
+                    bid_iv: None,
+                    ask_iv: None,
+                    delta: Some(n("-0.31")),
+                    gamma: None,
+                    vega: None,
+                    theta: None,
+                    rho: None,
+                    forward: None,
+                    discount_factor: None,
+                }),
+            )
+        };
+        let book = Envelope::new(
+            venue.clone(),
+            ticker.clone(),
+            Some(5),
+            5,
+            Event::Quote(Quote {
+                bid_px: Some(n("1500")),
+                bid_sz: Some(n("2.5")),
+                ask_px: Some(n("1530")),
+                ask_sz: Some(n("1")),
+                ..Quote::default()
+            }),
+        );
+        let mut held = Held::default();
+        held.take(&book);
+        held.take(&pricing("0.52", 10));
+        held.take(&pricing("0.40", 8));
+        assert_eq!(
+            held.pricing.as_ref().unwrap().0.iv,
+            Some(n("0.52")),
+            "an older one never replaces it"
+        );
+        let query = PricesQuery {
+            venue: "derive-xyz".into(),
+            tickers: ticker.as_str().into(),
+            since: None,
+        };
+        let sent = answer(
+            &query,
+            &BTreeMap::from([(ticker.as_str().to_string(), held)]),
+            &[],
+        );
+        let one = &sent["prices"]["BTC-20261225-60000-P"];
+        assert_eq!(one["pricing"]["iv"], "0.52");
+        assert_eq!(one["pricing"]["delta"], "-0.31");
+        assert_eq!(one["pricing"]["gamma"], Value::Null);
+        assert_eq!(one["book"]["bid_size"], "2.5");
+        assert!(one.get("index").is_none(), "no mark taken, so none stated");
+        assert_eq!(one["price"]["value"], "1515", "the quote's mid");
+    }
+
+    #[test]
+    fn a_perpetual_has_no_pricing_in_its_answer() {
+        let mut held = Held::default();
+        held.take(&mark("61000", None, 10));
+        let query = PricesQuery {
+            venue: "hyperliquid".into(),
+            tickers: "BTC".into(),
+            since: None,
+        };
+        let sent = answer(&query, &BTreeMap::from([("BTC".to_string(), held)]), &[]);
+        assert!(sent["prices"]["BTC"].get("pricing").is_none());
+        assert!(
+            sent["prices"]["BTC"].get("book").is_none(),
+            "a mark alone has no book"
+        );
+    }
+
+    #[test]
     fn the_price_is_the_newest_mid_else_the_mark() {
         let mut held = Held::default();
         held.take(&mark("61000", None, 10));
@@ -475,12 +628,12 @@ mod tests {
         for bad in ["", "BTC.quotes", "*", ">", "B TC"] {
             assert!(ask(bad).is_err(), "{bad:?}");
         }
-        let many: Vec<String> = (0..51).map(|i| format!("T{i}")).collect();
+        let many: Vec<String> = (0..=MAX_TICKERS).map(|i| format!("T{i}")).collect();
         assert!(
             ask(&many.join(","))
                 .unwrap_err()
                 .to_string()
-                .contains("at most 50")
+                .contains("at most 500")
         );
     }
 }

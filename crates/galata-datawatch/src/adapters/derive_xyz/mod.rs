@@ -78,19 +78,20 @@ use crate::venue::{
 /// The venue's token: a partition directory name and a subject level.
 pub const VENUE: &str = "derive-xyz";
 
-/// The most options one capture follows.
-///
-/// The owner's number (2026-11-24), counted apart from every other venue's
-/// instruments. The underlying indexes this adapter adds are not counted: they
-/// follow from the set and nobody declares them.
-pub const MAX_INSTRUMENTS: u32 = 50;
-
 /// How often the venue's reference data is asked again while capture runs.
 ///
 /// Five minutes. It bounds how long an instrument the venue marks inactive
 /// *before* its stated expiry stays expected; an expiry itself is acted on by
 /// the loop's own clock, at the moment, and does not wait for this.
 pub const REFERENCE_INTERVAL_MICROS: i64 = 5 * 60 * 1_000_000;
+
+/// How often the venue's whole listing of options is read (`venue-listings`).
+///
+/// **Thirty minutes**, slower than reference data: it asks every underlying
+/// for every live option — about nineteen requests on 2026-11-29, eighteen
+/// underlyings and one list of currencies — to say what *could* be watched,
+/// and an option listed in the meantime can wait for the next read.
+pub const LISTING_INTERVAL_MICROS: i64 = 30 * 60 * 1_000_000;
 
 /// How often this side says something to the venue.
 ///
@@ -284,17 +285,8 @@ impl Construct for DeriveXyz {
                     .into(),
             });
         }
-        if config.instruments.len() > MAX_INSTRUMENTS as usize {
-            return Err(ConstructError::Rejected {
-                venue: VENUE.into(),
-                detail: format!(
-                    "{} options are declared and this venue's capture follows at most \
-                     {MAX_INSTRUMENTS}",
-                    config.instruments.len()
-                ),
-            });
-        }
-
+        // **No cap of galata's own** (`dynamic-watchlist-on-bus`): fifty was
+        // the owner's number, and the venue states none.
         let mut symbols = Symbols::new();
         let mut seen = BTreeSet::new();
         let mut currencies = BTreeSet::new();
@@ -352,7 +344,7 @@ impl Construct for DeriveXyz {
             },
             ws_url: config.market.ws_url(),
             rest_url: config.market.rest_url(),
-            max_instruments: Some(MAX_INSTRUMENTS),
+            max_instruments: None,
         };
         declaration.validate()?;
 
@@ -461,6 +453,17 @@ impl Adapter for DeriveXyz {
             origin: Origin::Streamed,
             payload: bytes.to_vec(),
         }
+    }
+
+    /// One page that is the whole of an underlying's listing. A listing
+    /// spanning pages is read from all of them, by
+    /// [`Adapter::listing_of_pages`].
+    fn listing(&self, payload: &Payload) -> Option<galata_wire::watchlist::Listing> {
+        listing_of_pages(std::slice::from_ref(payload))
+    }
+
+    fn listing_of_pages(&self, pages: &[Payload]) -> Option<galata_wire::watchlist::Listing> {
+        listing_of_pages(pages)
     }
 
     fn reference(&self) -> Option<Reference> {
@@ -650,15 +653,23 @@ pub fn perpetual_standing(name: &str, bytes: &[u8]) -> Result<PerpetualStanding,
 
 /// Judge the whole declared set at boot.
 ///
-/// A set with at least one live option starts: the ones that left are retired
-/// by the capture loop when it takes their reference answers, with the reason
-/// on the status surface. **A set with none refuses**, naming each, because a
-/// capture of nothing is a configuration that will never fix itself — the
-/// tree's standing rule for one.
+/// **Every set starts** (`venue-instrument-set`): the options that left are
+/// retired by the capture loop when it takes their reference answers, with
+/// the reason and the time on the status surface. A set with none live used
+/// to refuse, as a capture of nothing that would never fix itself — and with
+/// the shared watchlist it can fix itself, by an option added to it. It is
+/// said, naming each, and capture runs with nothing subscribed until then.
 pub fn judge_set(standings: &[(String, Standing)]) -> Result<(), String> {
     if standings.is_empty() || standings.iter().any(|(_, s)| *s == Standing::Live) {
         return Ok(());
     }
+    tracing::warn!("{}", nothing_live(standings));
+    Ok(())
+}
+
+/// Every declared option has left the venue's listing, each named with its
+/// expiry.
+fn nothing_live(standings: &[(String, Standing)]) -> String {
     let named: Vec<String> = standings
         .iter()
         .map(|(name, standing)| match standing {
@@ -671,11 +682,85 @@ pub fn judge_set(standings: &[(String, Standing)]) -> Result<(), String> {
             Standing::Live => name.clone(),
         })
         .collect();
-    Err(format!(
-        "{VENUE}: every declared option has left the venue's listing, so there is nothing to \
-         capture: {}. Declare options that are live",
+    format!(
+        "{VENUE}: every declared option has left the venue's listing, so nothing is captured \
+         until one is added to the watchlist or declared: {}",
         named.join(", ")
-    ))
+    )
+}
+
+/// A listing answer (`venue-listings`), as the payload the one path takes:
+/// the currencies, or one page of an underlying's options under its currency.
+pub fn listing_page(
+    channel: &str,
+    currency: Option<&str>,
+    bytes: Vec<u8>,
+    recv_micros: i64,
+) -> Payload {
+    Payload {
+        seq: 0,
+        recv_micros,
+        address: PayloadAddress::Venue(VENUE.into()),
+        channel: channel.to_string(),
+        kind: galata_wire::Kind::Instruments.as_str().to_string(),
+        symbol: currency.map(str::to_string),
+        origin: Origin::Fetched,
+        payload: bytes,
+    }
+}
+
+/// **An underlying's options, from every page of one read**, as a listing.
+///
+/// `None` unless the pages are all of them: a page that says the listing has
+/// more than it was given would publish part of it as the whole, and a
+/// listing is replaced, not merged, on the bus. Every option's strike stays
+/// the venue's own digits, and its expiry the venue's own time.
+pub fn listing_of_pages(pages: &[Payload]) -> Option<galata_wire::watchlist::Listing> {
+    use galata_wire::watchlist::{Contract, Listed, Listing, OptionTerms, Right as WireRight};
+    let first = pages.first()?;
+    let currency = first.symbol.clone()?;
+    let mut instruments = Vec::new();
+    let mut expected = None;
+    for page in pages {
+        if page.channel != wire::LISTING || page.symbol.as_deref() != Some(&currency) {
+            return None;
+        }
+        let answer: wire::ListingAnswer = serde_json::from_slice(&page.payload).ok()?;
+        let result = answer.result?;
+        expected = Some(result.pagination.num_pages);
+        for spec in result.instruments {
+            let Some(details) = spec.option_details else {
+                continue;
+            };
+            let right = match details.option_type.as_str() {
+                "C" => WireRight::Call,
+                "P" => WireRight::Put,
+                _ => continue,
+            };
+            instruments.push(Listed {
+                ticker: spec.instrument_name.clone(),
+                name: spec.instrument_name,
+                contract: Contract::Option(OptionTerms {
+                    underlying: currency.clone(),
+                    strike: details.strike.as_str().to_string(),
+                    expiry_micros: galata_wire::secs_to_micros(details.expiry),
+                    right,
+                }),
+                active: spec.is_active,
+            });
+        }
+    }
+    if expected? as usize != pages.len() {
+        return None;
+    }
+    Some(Listing {
+        venue: VENUE.to_string(),
+        part: currency,
+        dex: None,
+        read_at_micros: pages.iter().map(|p| p.recv_micros).max()?,
+        refresh_secs: u64::try_from(LISTING_INTERVAL_MICROS / 1_000_000).unwrap_or(1_800),
+        instruments,
+    })
 }
 
 /// A reference answer, as the payload the one path takes.

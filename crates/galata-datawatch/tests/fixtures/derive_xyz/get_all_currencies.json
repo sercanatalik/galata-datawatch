@@ -1,0 +1,219 @@
+{
+ "id": "9f23ef05-1d40-4f65-ab49-05ca439afea7",
+ "result": [
+  {
+   "currency": "ADA",
+   "market_type": "ALL",
+   "spot_price": "0.1419291602158054",
+   "spot_price_24h": "0.14623009605098466",
+   "managers": [
+    {
+     "risk_universe_id": 3,
+     "risk_universe_name": "ALT",
+     "sm": 3,
+     "pm": 7
+    }
+   ],
+   "option": {
+    "name": "ADA-OPTION",
+    "address": "0xA9D3E0C84074D496DeD2F9155E86ef5CcC0e2e30",
+    "universes": [
+     {
+      "risk_universe_id": 3,
+      "risk_universe_name": "ALT",
+      "oi": {
+       "current_open_interest": "331200",
+       "interest_cap": "200000000"
+      }
+     }
+    ]
+   },
+   "perp": {
+    "name": "ADA-PERP",
+    "address": "0xf0A41f3397354A06dC87f5177c99109307c0Fd96",
+    "universes": [
+     {
+      "risk_universe_id": 3,
+      "risk_universe_name": "ALT",
+      "oi": {
+       "current_open_interest": "245529.099999999998",
+       "interest_cap": "60000000"
+      },
+      "srm_perp_margin_requirements": {
+       "im_perp_req": "0.2",
+       "mm_perp_req": "0.15",
+       "max_leverage": "5"
+      }
+     }
+    ]
+   },
+   "spot": []
+  },
+  {
+   "currency": "BTC",
+   "market_type": "ALL",
+   "spot_price": "58697.17148850831",
+   "spot_price_24h": "59189.320570698444",
+   "managers": [
+    {
+     "risk_universe_id": 1,
+     "risk_universe_name": "PRIME",
+     "sm": 1,
+     "pm": 5
+    }
+   ],
+   "option": {
+    "name": "BTC-OPTION",
+    "address": "0xd0711b9eBE84b778483709CDe62BacFDBAE13623",
+    "universes": [
+     {
+      "risk_universe_id": 1,
+      "risk_universe_name": "PRIME",
+      "oi": {
+       "current_open_interest": "9702.539170002052",
+       "interest_cap": "300000"
+      }
+     }
+    ]
+   },
+   "perp": {
+    "name": "BTC-PERP",
+    "address": "0xDBa83C0C654DB1cd914FA2710bA743e925B53086",
+    "universes": [
+     {
+      "risk_universe_id": 1,
+      "risk_universe_name": "PRIME",
+      "oi": {
+       "current_open_interest": "494.539903260605",
+       "interest_cap": "36000"
+      },
+      "srm_perp_margin_requirements": {
+       "im_perp_req": "0.066",
+       "mm_perp_req": "0.05",
+       "max_leverage": "15.15"
+      }
+     }
+    ]
+   },
+   "spot": []
+  },
+  {
+   "currency": "USDC",
+   "market_type": "SRM_BASE_ONLY",
+   "spot_price": "0.9999015579392421",
+   "spot_price_24h": "0.9998740444583277",
+   "managers": [
+    {
+     "risk_universe_id": 0,
+     "risk_universe_name": "FALLBACK",
+     "sm": 0
+    },
+    {
+     "risk_universe_id": 1,
+     "risk_universe_name": "PRIME",
+     "sm": 1,
+     "pm": 5
+    },
+    {
+     "risk_universe_id": 2,
+     "risk_universe_name": "MIDCAP",
+     "sm": 2,
+     "pm": 6
+    },
+    {
+     "risk_universe_id": 3,
+     "risk_universe_name": "ALT",
+     "sm": 3,
+     "pm": 7
+    },
+    {
+     "risk_universe_id": 4,
+     "risk_universe_name": "RWA",
+     "sm": 4,
+     "pm": 8
+    }
+   ],
+   "spot": [
+    {
+     "name": "USDC",
+     "address": "0x57B03E14d409ADC7fAb6CFc44b5886CAD2D5f02b",
+     "erc20": {
+      "decimals": 6,
+      "underlying_erc20": "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
+     },
+     "min_deposit_usd": "5",
+     "universes": [
+      {
+       "risk_universe_id": 1,
+       "srm_im_discount": "1",
+       "srm_mm_discount": "1",
+       "pm2_im_discount": "0",
+       "pm2_mm_discount": "0",
+       "lending": {
+        "borrow_apy": "0.04115212356",
+        "supply_apy": "0.023285588493",
+        "total_borrow": "53753704.760850176236",
+        "total_borrow_cap": "340282366920938463463374607.431768211455"
+       },
+       "oi": {
+        "current_open_interest": "75998220.125551140192",
+        "interest_cap": "340282366920938463463374607.431768211455"
+       }
+      },
+      {
+       "risk_universe_id": 2,
+       "srm_im_discount": "1",
+       "srm_mm_discount": "1",
+       "pm2_im_discount": "0",
+       "pm2_mm_discount": "0",
+       "lending": {
+        "borrow_apy": "0.0405158322",
+        "supply_apy": "0.022571076528",
+        "total_borrow": "11642398.730639775207",
+        "total_borrow_cap": "340282366920938463463374607.431768211455"
+       },
+       "oi": {
+        "current_open_interest": "16718793.99380366416",
+        "interest_cap": "340282366920938463463374607.431768211455"
+       }
+      },
+      {
+       "risk_universe_id": 3,
+       "srm_im_discount": "1",
+       "srm_mm_discount": "1",
+       "pm2_im_discount": "0",
+       "pm2_mm_discount": "0",
+       "lending": {
+        "borrow_apy": "0.01051395348",
+        "supply_apy": "0.00151997025",
+        "total_borrow": "2149883.063686453566",
+        "total_borrow_cap": "340282366920938463463374607.431768211455"
+       },
+       "oi": {
+        "current_open_interest": "11896954.172291522283",
+        "interest_cap": "340282366920938463463374607.431768211455"
+       }
+      },
+      {
+       "risk_universe_id": 4,
+       "srm_im_discount": "1",
+       "srm_mm_discount": "1",
+       "pm2_im_discount": "0",
+       "pm2_mm_discount": "0",
+       "lending": {
+        "borrow_apy": "0.00797597124",
+        "supply_apy": "0.000874722002",
+        "total_borrow": "463219.449363703602",
+        "total_borrow_cap": "340282366920938463463374607.431768211455"
+       },
+       "oi": {
+        "current_open_interest": "3379016.413652529002",
+        "interest_cap": "340282366920938463463374607.431768211455"
+       }
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

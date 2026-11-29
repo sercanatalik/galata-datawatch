@@ -59,6 +59,19 @@ pub trait Sink: Send + Sync {
         Ok(())
     }
 
+    /// What the venue lists in one part, on its own root
+    /// (`dynamic-watchlist-on-bus`): `listings.<venue>.<part>`.
+    ///
+    /// **Defaulted to doing nothing**, as [`Sink::emit_status`] is.
+    fn emit_listing(
+        &self,
+        _venue: &galata_wire::Venue,
+        _part: &str,
+        _json: &[u8],
+    ) -> Result<(), SinkError> {
+        Ok(())
+    }
+
     /// Hand off one event. Returns immediately.
     fn emit(&self, envelope: &Envelope) -> Result<(), SinkError>;
 }
@@ -136,6 +149,15 @@ pub enum Outbound {
         /// Which venue's process.
         venue: galata_wire::Venue,
         /// The snapshot, as JSON.
+        json: Vec<u8>,
+    },
+    /// What a venue lists in one part.
+    Listing {
+        /// Which venue.
+        venue: galata_wire::Venue,
+        /// The dex or underlying.
+        part: String,
+        /// The listing, as JSON.
         json: Vec<u8>,
     },
 }
@@ -305,6 +327,21 @@ impl Sink for NatsSink {
             json: json.to_vec(),
         })
     }
+
+    /// The same queue: a listing is read again on an interval, so one dropped
+    /// is replaced at the next.
+    fn emit_listing(
+        &self,
+        venue: &galata_wire::Venue,
+        part: &str,
+        json: &[u8],
+    ) -> Result<(), SinkError> {
+        self.offer(Outbound::Listing {
+            venue: venue.clone(),
+            part: part.to_string(),
+            json: json.to_vec(),
+        })
+    }
 }
 
 /// A sink that takes everything and does nothing.
@@ -345,6 +382,7 @@ pub mod testing {
     #[derive(Debug, Default)]
     pub struct RecordingSink {
         emitted: Mutex<Vec<Envelope>>,
+        listings: Mutex<Vec<(String, Vec<u8>)>>,
     }
 
     impl RecordingSink {
@@ -355,9 +393,27 @@ pub mod testing {
         pub fn emitted(&self) -> Vec<Envelope> {
             self.emitted.lock().expect("not poisoned").clone()
         }
+
+        /// Every listing emitted so far, as its part and its JSON, in order.
+        pub fn listings(&self) -> Vec<(String, Vec<u8>)> {
+            self.listings.lock().expect("not poisoned").clone()
+        }
     }
 
     impl Sink for RecordingSink {
+        fn emit_listing(
+            &self,
+            _venue: &galata_wire::Venue,
+            part: &str,
+            json: &[u8],
+        ) -> Result<(), SinkError> {
+            self.listings
+                .lock()
+                .expect("not poisoned")
+                .push((part.to_string(), json.to_vec()));
+            Ok(())
+        }
+
         fn emit(&self, envelope: &Envelope) -> Result<(), SinkError> {
             self.emitted
                 .lock()
@@ -482,6 +538,22 @@ mod sink_tests {
         let full = full_sink();
         assert!(full.emit_status(&venue, b"{}").is_err());
         assert_eq!(full.dropped(), 1);
+    }
+
+    #[test]
+    fn a_listing_goes_down_the_same_queue_on_its_own_variant() {
+        let venue = galata_wire::Venue::new("hyperliquid").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let sink = NatsSink::new(tx);
+        sink.emit_listing(&venue, "xyz", b"{}").unwrap();
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Outbound::Listing {
+                venue,
+                part: "xyz".into(),
+                json: b"{}".to_vec()
+            }
+        );
     }
 
     #[test]

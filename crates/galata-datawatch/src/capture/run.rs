@@ -152,6 +152,37 @@ pub struct Capture {
     /// Whether the last reference refresh failed, so a run of failures is said
     /// once and its end once, as the sink's refusals are.
     reference_failing: bool,
+    /// The listing refresh (`venue-listings`), where the venue's whole listing
+    /// is read apart from its reference data.
+    lister: Option<Lister>,
+    /// The venue's latest listing of each part, as this process last
+    /// published it: what a watchlist entry is checked against.
+    listed: BTreeMap<String, galata_wire::watchlist::Listing>,
+    /// The shared watchlist, where this capture follows one.
+    watching: Option<Watching>,
+}
+
+/// Build the adapter and its subscriptions for a set of instruments: the
+/// binary's construction, handed to the loop so it can follow the watchlist
+/// without knowing a venue (`venue-instrument-set`, design D3).
+pub type Rebuild = Box<
+    dyn Fn(
+            &[crate::config::InstrumentDecl],
+        ) -> Result<(Box<dyn Adapter>, Vec<Subscription>), String>
+        + Send,
+>;
+
+/// This capture's following of the shared watchlist.
+struct Watching {
+    follow: crate::capture::watchlist::Follow,
+    changes: tokio::sync::mpsc::UnboundedReceiver<galata_wire::watchlist::Change>,
+    rebuild: Rebuild,
+    /// The declared set, which the watchlist cannot remove.
+    pinned: Vec<crate::config::InstrumentDecl>,
+    /// The entries followed beside it now.
+    followed: Vec<crate::config::InstrumentDecl>,
+    /// Each entry not followed, by key, and why.
+    not_followed: BTreeMap<String, String>,
 }
 
 /// A historical fetch the live loop can start without waiting for it.
@@ -288,6 +319,25 @@ pub type ReferenceFetch = Arc<
         + Sync,
 >;
 
+/// The fetch behind a listing refresh: every part's pages, grouped by part, or
+/// the reason a page was not had.
+pub type ListingFetch = Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<Vec<FetchResult>>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// A listing refresh in progress or waiting for its next turn: the shape of
+/// [`Referencer`], with answers grouped by part.
+struct Lister {
+    every_micros: i64,
+    next_micros: i64,
+    fetch: ListingFetch,
+    in_flight: bool,
+    sender: tokio::sync::mpsc::UnboundedSender<Vec<Vec<FetchResult>>>,
+    results: tokio::sync::mpsc::UnboundedReceiver<Vec<Vec<FetchResult>>>,
+}
+
 /// A reference refresh in progress or waiting for its next turn.
 ///
 /// The same shape as [`Filler`]: the request is its own task, its answers come
@@ -372,6 +422,9 @@ impl Capture {
             expiries: BTreeMap::new(),
             referencer: None,
             reference_failing: false,
+            lister: None,
+            listed: BTreeMap::new(),
+            watching: None,
         }
     }
 
@@ -446,6 +499,9 @@ impl Capture {
             Some(series) => self.covered_by(&payload, series),
             None => Vec::new(),
         };
+        // Read before the one path takes the bytes; published after it, so
+        // the record holds the answer a listing was made from.
+        let listing = self.wiring.adapter.listing(&payload);
 
         let result = ingest(
             &mut self.archive,
@@ -453,6 +509,10 @@ impl Capture {
             self.wiring.sink.as_ref(),
             payload,
         )?;
+
+        if let Some(listing) = listing {
+            self.publish_listing(listing, recv_micros);
+        }
 
         // A sink that is down is ONE log line on the edge, not one per
         // payload. A warning per frame is what buries a log, and the answer to
@@ -593,6 +653,276 @@ impl Capture {
             sender,
             results,
         });
+    }
+
+    /// Read the venue's whole listing every `every_micros`, **the first at
+    /// once** (`venue-listings`): a listing is what an add to the watchlist is
+    /// checked against, so a start should not leave it unknown for an
+    /// interval.
+    pub fn refresh_listings_with<F, Fut>(&mut self, every_micros: i64, fetch: F)
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Vec<Vec<FetchResult>>> + Send + 'static,
+    {
+        let (sender, results) = tokio::sync::mpsc::unbounded_channel();
+        self.lister = Some(Lister {
+            every_micros,
+            next_micros: self.wiring.clock.now_micros(),
+            fetch: Arc::new(move || Box::pin(fetch())),
+            in_flight: false,
+            sender,
+            results,
+        });
+    }
+
+    /// Take a finished listing refresh, and start one that is due.
+    ///
+    /// **Never awaits**, as [`Capture::reference_step`] does not. Every page
+    /// crosses the one path, archived before it is believed; a part read in
+    /// one page is published by that path, and one spanning pages is published
+    /// here once every page of it has been taken. A part with a failed page
+    /// publishes nothing, so the broker keeps its last listing.
+    pub fn listing_step(&mut self, now_micros: i64) -> Result<(), CaptureError> {
+        let mut groups = Vec::new();
+        if let Some(lister) = &mut self.lister {
+            while let Ok(batch) = lister.results.try_recv() {
+                lister.in_flight = false;
+                groups.extend(batch);
+            }
+        }
+        for group in groups {
+            let whole = group.iter().all(Result::is_ok) && group.len() > 1;
+            let pages: Vec<Payload> = group.into_iter().filter_map(Result::ok).collect();
+            let listing = if whole {
+                self.wiring.adapter.listing_of_pages(&pages)
+            } else {
+                None
+            };
+            for page in pages {
+                self.take(page)?;
+            }
+            if let Some(listing) = listing {
+                self.publish_listing(listing, now_micros);
+            }
+        }
+        if let Some(lister) = &mut self.lister
+            && !lister.in_flight
+            && now_micros >= lister.next_micros
+        {
+            lister.next_micros = now_micros.saturating_add(lister.every_micros);
+            lister.in_flight = true;
+            let pending = (lister.fetch)();
+            let sender = lister.sender.clone();
+            tokio::spawn(async move {
+                let _ = sender.send(pending.await);
+            });
+        }
+        Ok(())
+    }
+
+    /// Publish a listing, and keep it as what watchlist entries are checked
+    /// against. One that changes what is listed, or whether it is active,
+    /// makes the watchlist's decision due: an entry not listed may be now.
+    fn publish_listing(&mut self, listing: galata_wire::watchlist::Listing, now_micros: i64) {
+        if let Ok(json) = serde_json::to_vec(&listing) {
+            let venue = self.wiring.adapter.venue().clone();
+            // A refusal is counted by the sink as any is; the next refresh
+            // publishes the listing again.
+            let _ = self.wiring.sink.emit_listing(&venue, &listing.part, &json);
+        }
+        let terms = |l: &galata_wire::watchlist::Listing| -> Vec<(String, bool)> {
+            l.instruments
+                .iter()
+                .map(|i| (i.ticker.clone(), i.active))
+                .collect()
+        };
+        let changed = self
+            .listed
+            .get(&listing.part)
+            .is_none_or(|before| terms(before) != terms(&listing));
+        self.listed.insert(listing.part.clone(), listing);
+        if changed && let Some(watching) = &mut self.watching {
+            watching.follow.listing_changed(now_micros);
+        }
+    }
+
+    /// **Follow the shared watchlist** (`venue-instrument-set`, design D3):
+    /// `changes` from the bucket's watch, `rebuild` to build an adapter for a
+    /// set, and `pinned` the declared set, which the watchlist cannot remove.
+    /// Until the watch's first snapshot only the declared set is captured, and
+    /// status says the watchlist is unread.
+    pub fn follow_watchlist(
+        &mut self,
+        changes: tokio::sync::mpsc::UnboundedReceiver<galata_wire::watchlist::Change>,
+        rebuild: Rebuild,
+        pinned: Vec<crate::config::InstrumentDecl>,
+    ) {
+        self.watching = Some(Watching {
+            follow: crate::capture::watchlist::Follow::default(),
+            changes,
+            rebuild,
+            pinned,
+            followed: Vec::new(),
+            not_followed: BTreeMap::new(),
+        });
+    }
+
+    /// Take the change a start waited for — the watch's first snapshot — and
+    /// decide at once, so the first subscription is already the whole set and
+    /// no handover follows the start.
+    pub fn watchlist_at_start(&mut self, change: galata_wire::watchlist::Change) {
+        let now = self.wiring.clock.now_micros();
+        if let Some(watching) = &mut self.watching {
+            watching.follow.apply_now(change, now);
+        }
+        self.watchlist_step(now);
+    }
+
+    /// Take the watchlist's changes, and once they have settled, follow what
+    /// it now says. **Never awaits.**
+    ///
+    /// A change of what is followed rebuilds the adapter for the new set,
+    /// retires what left it with the reason `removed` — no gap, as an expiry
+    /// is not one — and hands over to a fresh connection subscribed with the
+    /// whole new set, so the instruments that stay see no gap either.
+    pub fn watchlist_step(&mut self, now_micros: i64) {
+        let Some(watching) = &mut self.watching else {
+            return;
+        };
+        while let Ok(change) = watching.changes.try_recv() {
+            if let galata_wire::watchlist::Change::Lost(why) = &change
+                && watching.follow.lost().is_none()
+            {
+                tracing::warn!(
+                    reason = why.as_str(),
+                    "the watchlist's watch was lost; what is followed stays, and it is watched \
+                     again"
+                );
+            }
+            watching.follow.apply(change, now_micros);
+        }
+        if !watching.follow.take_due(now_micros) {
+            return;
+        }
+        let limit = self
+            .wiring
+            .adapter
+            .subscription_limit()
+            .map(|subscriptions| crate::capture::watchlist::Limit {
+                subscriptions,
+                per_instrument: self.wiring.adapter.subscriptions_per_instrument(),
+            });
+        let decision = crate::capture::watchlist::decide(
+            &watching.pinned,
+            &watching.follow,
+            &self.listed,
+            limit,
+        );
+        watching.not_followed = decision.not_followed;
+        if decision.followed == watching.followed {
+            return;
+        }
+        let mut set = watching.pinned.clone();
+        set.extend(decision.followed.iter().cloned());
+        let (adapter, declared) = match (watching.rebuild)(&set) {
+            Ok(built) => built,
+            Err(why) => {
+                // **The current adapter stays.** Every entry that would have
+                // joined is named with why, and nothing is subscribed.
+                tracing::warn!(
+                    reason = why.as_str(),
+                    "the watchlist's set could not be built; capture goes on with the current one"
+                );
+                for decl in &decision.followed {
+                    if !watching.followed.contains(decl) {
+                        let key = galata_wire::watchlist::key(
+                            self.wiring.adapter.venue().as_str(),
+                            decl.dex.as_deref(),
+                            &decl.ticker,
+                        );
+                        watching
+                            .not_followed
+                            .insert(key, format!("could not be built: {why}"));
+                    }
+                }
+                return;
+            }
+        };
+        watching.followed = decision.followed;
+        self.apply_set(adapter, declared, now_micros);
+    }
+
+    /// Swap in an adapter built for a new set, and hand over to it.
+    fn apply_set(
+        &mut self,
+        adapter: Box<dyn Adapter>,
+        declared: Vec<Subscription>,
+        now_micros: i64,
+    ) {
+        let before: std::collections::BTreeSet<Ticker> = self
+            .wiring
+            .declared
+            .iter()
+            .map(|s| s.ticker.clone())
+            .collect();
+        let after: std::collections::BTreeSet<Ticker> =
+            declared.iter().map(|s| s.ticker.clone()).collect();
+        for gone in before.difference(&after) {
+            self.retire(gone, "removed", now_micros);
+        }
+        let added: Vec<Ticker> = after.difference(&before).cloned().collect();
+        self.wiring.adapter = adapter;
+        self.wiring.declared = declared.clone();
+        self.held.redeclare(declared);
+        tracing::info!(
+            added = added.len(),
+            removed = before.difference(&after).count(),
+            following = after.len(),
+            "the watchlist changed what is captured; handing over to a connection subscribed \
+             with the new set"
+        );
+        if let Some(session) = &mut self.session {
+            session.rotate_now();
+        }
+        // Their reference data at once, rather than an interval from now.
+        if let Some(referencer) = &mut self.referencer {
+            referencer.next_micros = now_micros;
+        }
+        self.walk_added(&added, now_micros);
+    }
+
+    /// **Walk an added instrument's history as a start would**
+    /// (`venue-instrument-set`): a history fill per walked width, from the
+    /// cold start's depth, in the one fill queue — so a burst of adds is
+    /// walked one request at a time at the walk's share of the venue's budget,
+    /// and the live stream never waits for it.
+    fn walk_added(&mut self, added: &[Ticker], now_micros: i64) {
+        let Some(filler) = self.filler.as_ref() else {
+            return;
+        };
+        let request = filler.request.clone();
+        let declaration = self.wiring.adapter.declaration().clone();
+        let from_micros = now_micros - i64::from(request.cold_start_days) * 86_400 * 1_000_000;
+        for ticker in added {
+            for (series, interval) in &request.items {
+                if !declaration.serves_historically(*series) {
+                    continue;
+                }
+                self.enqueue(Fill {
+                    ticker: ticker.clone(),
+                    series: *series,
+                    interval_micros: interval.interval_micros,
+                    from_micros,
+                    due_micros: now_micros,
+                    attempts: 0,
+                    history: Some(HistoryFill {
+                        asked_from_micros: from_micros,
+                        pages: 0,
+                        last_step: false,
+                    }),
+                });
+            }
+        }
     }
 
     /// The venue symbols a reference refresh asks about: what the venue says
@@ -866,6 +1196,8 @@ impl Capture {
             subs_held: self.held.count_held(),
             subs_declared: self.wiring.declared.len(),
             subs_refused: self.held.count_refused(),
+            subscription_limit: self.wiring.adapter.subscription_limit(),
+            subscriptions_per_instrument: self.wiring.adapter.subscriptions_per_instrument(),
             count_window_secs: (self.coverage.window_age_micros(now_micros) / 1_000_000) as u64,
             last_flush_micros: self.last_flush_micros,
             buffered: self.archive.buffered(),
@@ -881,6 +1213,22 @@ impl Capture {
                     at_micros: why.at_micros,
                 })
                 .collect(),
+            watchlist: self
+                .watching
+                .as_ref()
+                .map(|w| crate::capture::status::WatchlistStatus {
+                    read: w.follow.is_read(),
+                    lost: w.follow.lost().map(str::to_string),
+                    followed: w.followed.len(),
+                    not_followed: w
+                        .not_followed
+                        .iter()
+                        .map(|(key, reason)| crate::capture::status::NotFollowed {
+                            key: key.clone(),
+                            reason: reason.clone(),
+                        })
+                        .collect(),
+                }),
         }
     }
 
@@ -1298,6 +1646,8 @@ impl Capture {
                 // finished reference refresh is taken. Neither awaits.
                 self.retire_step(now);
                 self.reference_step(now)?;
+                self.listing_step(now)?;
+                self.watchlist_step(now);
 
                 match source.next_frame().await {
                     Ok(Frame::Bytes(bytes)) => {
@@ -2509,6 +2859,10 @@ mod tests {
             "the surface must not claim the quiet one"
         );
         assert_eq!(f.capture.status(2_000).subs_declared, 2);
+        // `watchlist-api`: what is in use against the venue's own limit.
+        let status = serde_json::to_value(f.capture.status(2_000)).unwrap();
+        assert_eq!(status["subscription_limit"], 500);
+        assert!(status["subscriptions_per_instrument"].as_u64().unwrap() >= 1);
 
         f.capture.take_frame(&bbo("ETH", 2)).unwrap();
         assert_eq!(f.capture.held_mut().count_held(), 2);
@@ -4315,6 +4669,56 @@ mod tests {
         assert_eq!(meta[0].kind, "instruments");
     }
 
+    #[tokio::test]
+    async fn a_listing_refresh_publishes_each_whole_part_once_and_a_failed_one_not_at_all() {
+        let mut f = fixture(1_000 * SEC);
+        let clock = f.clock.clone();
+        f.capture.refresh_listings_with(30 * 60 * SEC, move || {
+            let now = clock.now_micros();
+            async move {
+                vec![
+                    vec![Ok(crate::adapters::hyperliquid::meta_page(
+                        meta_main(),
+                        now,
+                    ))],
+                    vec![Err(FetchFailure::from(
+                        "the venue did not answer".to_string(),
+                    ))],
+                ]
+            }
+        });
+        // The first read is due at once, and its answers are taken next turn.
+        f.capture.listing_step(f.clock.now_micros()).unwrap();
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        f.capture.listing_step(f.clock.now_micros()).unwrap();
+        let listings = f.sink.listings();
+        assert_eq!(
+            listings.len(),
+            1,
+            "the whole part once, the failed one never"
+        );
+        assert_eq!(listings[0].0, "main");
+        f.capture.shutdown().unwrap();
+    }
+
+    #[test]
+    fn a_universe_answer_publishes_the_dexs_whole_listing() {
+        // `venue-listings`: every coin on the dex, not only the two captured.
+        let mut f = fixture(1_000 * SEC);
+        let page = crate::adapters::hyperliquid::meta_page(meta_main(), f.clock.now_micros());
+        f.capture.take(page).unwrap();
+        let listings = f.sink.listings();
+        assert_eq!(listings.len(), 1);
+        assert_eq!(listings[0].0, "main");
+        let listing: galata_wire::watchlist::Listing =
+            serde_json::from_slice(&listings[0].1).unwrap();
+        assert_eq!(listing.read_at_micros, 1_000 * SEC);
+        assert!(listing.instruments.len() > 2);
+        f.capture.shutdown().unwrap();
+    }
+
     /// Whatever a test makes the loop log, as text.
     #[derive(Clone, Default)]
     struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
@@ -4399,6 +4803,9 @@ mod tests {
         );
         assert_eq!(lines.count("reference data read again"), 1);
         assert_eq!(instruments_emitted(&f), ["BTC", "ETH"], "recorded again");
+        // `venue-listings`: the three failed reads published no listing, so
+        // the broker kept the last one; the answer that came published one.
+        assert_eq!(f.sink.listings().len(), 1);
         let emitted_quotes = f
             .sink
             .emitted()
@@ -4406,5 +4813,271 @@ mod tests {
             .filter(|e| matches!(e.event, Event::Quote(_)))
             .count();
         assert_eq!(emitted_quotes, quotes);
+    }
+
+    // ---- following the shared watchlist (`venue-instrument-set`) ----------
+
+    fn hl_rebuild() -> Rebuild {
+        Box::new(|set: &[crate::config::InstrumentDecl]| {
+            if set.iter().any(|d| d.ticker == "BREAKS") {
+                return Err("the venue's construction refused BREAKS".into());
+            }
+            let adapter = Hyperliquid::new(
+                HlConfig {
+                    market: Market::Mainnet,
+                    instruments: set
+                        .iter()
+                        .map(|d| Instrument {
+                            ticker: d.ticker.clone(),
+                            dex: d.dex.clone(),
+                        })
+                        .collect(),
+                    candle_interval: "1m".into(),
+                },
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+            let declared = set
+                .iter()
+                .map(|d| Subscription {
+                    ticker: Ticker::new(d.ticker.clone()).unwrap(),
+                    series: Series::Quotes,
+                })
+                .collect();
+            Ok((Box::new(adapter) as Box<dyn Adapter>, declared))
+        })
+    }
+
+    fn pinned() -> Vec<crate::config::InstrumentDecl> {
+        ["BTC", "ETH"]
+            .into_iter()
+            .map(|t| crate::config::InstrumentDecl {
+                ticker: t.into(),
+                dex: None,
+                contract: None,
+                decimals: None,
+            })
+            .collect()
+    }
+
+    fn entry(ticker: &str) -> galata_wire::watchlist::Entry {
+        galata_wire::watchlist::Entry {
+            venue: "hyperliquid".into(),
+            dex: None,
+            ticker: ticker.into(),
+            venue_name: ticker.into(),
+            contract: galata_wire::watchlist::Contract::Perpetual,
+            added_at_micros: 1,
+            added_by: "operator".into(),
+        }
+    }
+
+    /// A fixture following the watchlist, its main dex's listing read, and a
+    /// connection open.
+    fn following() -> (
+        Fixture,
+        tokio::sync::mpsc::UnboundedSender<galata_wire::watchlist::Change>,
+    ) {
+        let mut f = fixture(1_000 * SEC);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        f.capture.follow_watchlist(rx, hl_rebuild(), pinned());
+        let page = crate::adapters::hyperliquid::meta_page(meta_main(), f.clock.now_micros());
+        f.capture.take(page).unwrap();
+        f.capture.open_session(f.clock.now_micros());
+        (f, tx)
+    }
+
+    fn settle_watchlist(f: &mut Fixture) {
+        f.capture.watchlist_step(f.clock.now_micros());
+        f.clock.advance(crate::capture::watchlist::SETTLE_MICROS);
+        f.capture.watchlist_step(f.clock.now_micros());
+    }
+
+    fn tickers_declared(f: &Fixture) -> Vec<String> {
+        f.capture
+            .wiring
+            .declared
+            .iter()
+            .map(|s| s.ticker.as_str().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn until_the_watchlist_is_read_only_the_declared_set_is_captured() {
+        let (mut f, _tx) = following();
+        settle_watchlist(&mut f);
+        assert_eq!(tickers_declared(&f), ["BTC", "ETH"]);
+        let status = f.capture.status(f.clock.now_micros());
+        let watchlist = status.watchlist.unwrap();
+        assert!(!watchlist.read, "status says the watchlist is unread");
+    }
+
+    #[test]
+    fn an_added_market_is_followed_after_a_handover_and_the_others_are_untouched() {
+        use galata_wire::watchlist::Change;
+        let (mut f, tx) = following();
+        tx.send(Change::Snapshot(vec![entry("SOL")])).unwrap();
+        settle_watchlist(&mut f);
+        assert_eq!(tickers_declared(&f), ["BTC", "ETH", "SOL"]);
+        // The handover is due at once, and subscribes the whole new set.
+        let now = f.clock.now_micros();
+        assert_eq!(
+            f.capture.session.as_ref().unwrap().act(now),
+            Act::OpenReplacement
+        );
+        let frames = f
+            .capture
+            .subscribe_frames_for(&f.capture.wiring.declared.clone());
+        assert!(
+            frames.iter().any(|frame| frame.contains("\"SOL\"")),
+            "{frames:?}"
+        );
+        let watchlist = f.capture.status(now).watchlist.unwrap();
+        assert!(watchlist.read);
+        assert_eq!(watchlist.followed, 1);
+        assert!(gaps_emitted(&f).is_empty(), "no gap for anything");
+    }
+
+    #[test]
+    fn a_removed_market_leaves_with_its_reason_and_no_gap_and_is_not_asked_for_again() {
+        use galata_wire::watchlist::Change;
+        let (mut f, tx) = following();
+        tx.send(Change::Snapshot(vec![entry("SOL")])).unwrap();
+        settle_watchlist(&mut f);
+        f.capture.take_frame(&bbo("SOL", 1_000_000)).unwrap();
+        tx.send(Change::Delete("hyperliquid.main.SOL".into()))
+            .unwrap();
+        settle_watchlist(&mut f);
+        assert_eq!(tickers_declared(&f), ["BTC", "ETH"]);
+        let status = f.capture.status(f.clock.now_micros());
+        let left: Vec<_> = status
+            .left
+            .iter()
+            .map(|l| (l.ticker.as_str(), l.reason.as_str()))
+            .collect();
+        assert_eq!(left, [("SOL", "removed")]);
+        // A lost connection after it records no gap for SOL.
+        f.clock.advance(60 * SEC);
+        f.capture.session_lost(f.clock.now_micros());
+        assert!(
+            gaps_emitted(&f)
+                .iter()
+                .all(|g| !format!("{g:?}").contains("SOL")),
+            "the time it was not followed is not a gap"
+        );
+        // And a reconnect does not ask for it.
+        let convergence = f.capture.held.converge();
+        assert!(
+            convergence
+                .to_subscribe
+                .iter()
+                .all(|s| s.ticker.as_str() != "SOL")
+        );
+
+        // Added back, it is followed again and no longer reported as left.
+        tx.send(Change::Put(entry("SOL"))).unwrap();
+        settle_watchlist(&mut f);
+        assert_eq!(tickers_declared(&f), ["BTC", "ETH", "SOL"]);
+        assert!(f.capture.status(f.clock.now_micros()).left.is_empty());
+    }
+
+    #[test]
+    fn an_unlisted_entry_is_named_and_never_subscribed() {
+        use galata_wire::watchlist::Change;
+        let (mut f, tx) = following();
+        tx.send(Change::Snapshot(vec![entry("NOSUCHCOIN")]))
+            .unwrap();
+        settle_watchlist(&mut f);
+        assert_eq!(tickers_declared(&f), ["BTC", "ETH"]);
+        let watchlist = f.capture.status(f.clock.now_micros()).watchlist.unwrap();
+        assert_eq!(watchlist.not_followed.len(), 1);
+        assert_eq!(watchlist.not_followed[0].key, "hyperliquid.main.NOSUCHCOIN");
+        assert_eq!(
+            watchlist.not_followed[0].reason,
+            crate::capture::watchlist::reason::NOT_LISTED
+        );
+    }
+
+    #[test]
+    fn a_set_that_will_not_build_keeps_the_current_adapter() {
+        use galata_wire::watchlist::Change;
+        let (mut f, tx) = following();
+        // Listed, so it passes the check, and refused by construction.
+        let mut listing = f.capture.listed["main"].clone();
+        listing.instruments.push(galata_wire::watchlist::Listed {
+            name: "BREAKS".into(),
+            ticker: "BREAKS".into(),
+            contract: galata_wire::watchlist::Contract::Perpetual,
+            active: true,
+        });
+        f.capture.listed.insert("main".into(), listing);
+        tx.send(Change::Snapshot(vec![entry("BREAKS")])).unwrap();
+        settle_watchlist(&mut f);
+        assert_eq!(tickers_declared(&f), ["BTC", "ETH"]);
+        let now = f.clock.now_micros();
+        assert_eq!(f.capture.session.as_ref().unwrap().act(now), Act::Wait);
+        let watchlist = f.capture.status(now).watchlist.unwrap();
+        assert!(
+            watchlist.not_followed[0]
+                .reason
+                .contains("could not be built")
+        );
+    }
+
+    #[test]
+    fn a_lost_watch_removes_nothing() {
+        use galata_wire::watchlist::Change;
+        let (mut f, tx) = following();
+        tx.send(Change::Snapshot(vec![entry("SOL")])).unwrap();
+        settle_watchlist(&mut f);
+        tx.send(Change::Lost("the broker went away".into()))
+            .unwrap();
+        settle_watchlist(&mut f);
+        assert_eq!(tickers_declared(&f), ["BTC", "ETH", "SOL"]);
+        let watchlist = f.capture.status(f.clock.now_micros()).watchlist.unwrap();
+        assert_eq!(watchlist.lost.as_deref(), Some("the broker went away"));
+    }
+
+    #[test]
+    fn an_added_market_is_walked_alone_from_the_cold_start_and_a_burst_in_turn() {
+        use galata_wire::watchlist::Change;
+        let (mut f, tx) = following();
+        f.capture
+            .fill_with(candles_only(500), |_fetch: Fetch| async {
+                Err(FetchFailure::from("not asked in this test".to_string()))
+            });
+        tx.send(Change::Snapshot(vec![entry("SOL")])).unwrap();
+        settle_watchlist(&mut f);
+        let now = f.clock.now_micros();
+        let queue = &f.capture.filler.as_ref().unwrap().queue;
+        let walked: Vec<_> = queue.iter().map(|fill| fill.ticker.as_str()).collect();
+        assert_eq!(
+            walked,
+            ["SOL"],
+            "SOL alone; BTC and ETH were walked at the start"
+        );
+        assert_eq!(
+            queue[0].from_micros,
+            now - 7 * 86_400 * SEC,
+            "the cold start's depth"
+        );
+        assert!(queue[0].history.is_some());
+
+        // Ten more at once: queued, and asked one request at a time.
+        let burst: Vec<_> = [
+            "DOGE", "AVAX", "LINK", "ARB", "OP", "SUI", "APT", "INJ", "TIA", "LTC",
+        ]
+        .into_iter()
+        .map(entry)
+        .collect();
+        let mut all = vec![entry("SOL")];
+        all.extend(burst);
+        tx.send(Change::Snapshot(all)).unwrap();
+        settle_watchlist(&mut f);
+        let filler = f.capture.filler.as_ref().unwrap();
+        assert_eq!(
+            filler.queue.len() + usize::from(filler.in_flight.is_some()),
+            11
+        );
     }
 }

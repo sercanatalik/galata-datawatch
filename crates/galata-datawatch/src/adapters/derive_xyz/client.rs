@@ -14,6 +14,10 @@ use super::{VENUE, reference_page};
 
 /// The method asked, for an error that says which.
 const GET_INSTRUMENT: &str = "public/get_instrument";
+/// The venue's currencies (`venue-listings`).
+const GET_ALL_CURRENCIES: &str = "public/get_all_currencies";
+/// One page of an underlying's listed options (`venue-listings`).
+const GET_ALL_INSTRUMENTS: &str = "public/get_all_instruments";
 
 /// Why reference data could not be fetched.
 #[derive(Debug, thiserror::Error)]
@@ -47,6 +51,7 @@ pub enum FetchError {
 pub struct Client {
     http: reqwest::Client,
     url: String,
+    root: String,
 }
 
 impl Client {
@@ -55,7 +60,76 @@ impl Client {
         Client {
             http: crate::source::http_client(),
             url: format!("{rest_url}/{GET_INSTRUMENT}"),
+            root: rest_url.to_string(),
         }
+    }
+
+    /// POST a JSON body to one method; the bytes, unread, or why not.
+    async fn post(
+        &self,
+        method: &'static str,
+        body: serde_json::Value,
+    ) -> Result<Vec<u8>, FetchError> {
+        let http = |source: reqwest::Error| FetchError::Http {
+            venue: VENUE,
+            method,
+            source: source.without_url(),
+        };
+        let response = self
+            .http
+            .post(format!("{}/{method}", self.root))
+            .json(&body)
+            .send()
+            .await
+            .map_err(http)?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(FetchError::Status {
+                venue: VENUE,
+                method,
+                status: status.as_u16(),
+            });
+        }
+        Ok(response.bytes().await.map_err(http)?.to_vec())
+    }
+
+    /// The venue's currencies, as it sent them (`venue-listings`).
+    pub async fn currencies(&self, now_micros: i64) -> Result<Payload, FetchError> {
+        let bytes = self.post(GET_ALL_CURRENCIES, serde_json::json!({})).await?;
+        Ok(super::listing_page(
+            super::wire::CURRENCIES,
+            None,
+            bytes,
+            now_micros,
+        ))
+    }
+
+    /// One page of an underlying's live options, as the venue sent it.
+    /// `page` counts from 1, as the venue's does.
+    pub async fn option_page(
+        &self,
+        currency: &str,
+        page: u32,
+        now_micros: i64,
+    ) -> Result<Payload, FetchError> {
+        let bytes = self
+            .post(
+                GET_ALL_INSTRUMENTS,
+                serde_json::json!({
+                    "currency": currency,
+                    "instrument_type": "option",
+                    "expired": false,
+                    "page": page,
+                    "page_size": super::wire::LISTING_PAGE_SIZE,
+                }),
+            )
+            .await?;
+        Ok(super::listing_page(
+            super::wire::LISTING,
+            Some(currency),
+            bytes,
+            now_micros,
+        ))
     }
 
     /// One instrument's reference data, as the venue sent it.

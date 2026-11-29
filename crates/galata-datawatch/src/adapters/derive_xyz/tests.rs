@@ -1,7 +1,11 @@
 //! The adapter, against payloads the venue sent on 2026-11-24.
 //!
 //! Every fixture under `tests/fixtures/derive_xyz` is verbatim: one frame off
-//! the socket or one answer to a request, with nothing edited.
+//! the socket or one answer to a request, with nothing edited — **except the
+//! two listing answers** (`get_all_currencies.json`,
+//! `get_all_instruments_ada.json`, recorded 2026-11-29), which are cut to a
+//! few entries each, every entry kept whole and the pagination counted to
+//! match: the whole answers are 45 KB and 590 KB.
 
 use std::path::Path;
 use std::str::FromStr;
@@ -119,7 +123,7 @@ fn a_credential_is_refused_rather_than_ignored() {
 }
 
 #[test]
-fn fifty_options_are_taken_and_fifty_one_are_refused() {
+fn fifty_one_options_are_taken_with_no_cap_of_galatas_own() {
     let names = |n: usize| -> Vec<String> {
         (0..n)
             .map(|i| format!("BTC-20261225-{}-C", 50_000 + i * 500))
@@ -129,13 +133,12 @@ fn fifty_options_are_taken_and_fifty_one_are_refused() {
         market: Market::Mainnet,
         instruments: names(n),
     };
-    let fifty = DeriveXyz::new(config(50), None).unwrap();
-    assert_eq!(fifty.options().len(), 50);
-    assert_eq!(fifty.declaration().max_instruments, Some(50));
-
-    let refusal = DeriveXyz::new(config(51), None).unwrap_err().to_string();
-    assert!(refusal.contains("51"), "{refusal}");
-    assert!(refusal.contains("50"), "{refusal}");
+    // `dynamic-watchlist-on-bus`: fifty was the owner's cap, not the
+    // venue's, and the venue states none.
+    let many = DeriveXyz::new(config(51), None).unwrap();
+    assert_eq!(many.options().len(), 51);
+    assert_eq!(many.declaration().max_instruments, None);
+    assert_eq!(many.subscription_limit(), None);
 }
 
 #[test]
@@ -587,11 +590,12 @@ fn the_reference_asks_about_every_option_then_each_perpetual_and_no_index() {
 
 #[test]
 fn a_reference_refresh_of_a_full_set_fits_far_inside_its_interval() {
-    // Fifty requests, paced at the declared budget, against a five-minute
+    // A hundred and twenty requests — a large watchlist, with no cap of
+    // galata's own — paced at the declared budget, against a five-minute
     // refresh: the refresh can never overlap its own next turn.
     let adapter = shipped();
     let pace_ms = adapter.declaration().budget.interval_ms(1, 1.0);
-    let whole_refresh_micros = i64::from(MAX_INSTRUMENTS) * pace_ms as i64 * 1_000;
+    let whole_refresh_micros = 120 * pace_ms as i64 * 1_000;
     assert!(
         pace_ms >= 200,
         "{pace_ms} ms outruns five requests a second"
@@ -702,18 +706,21 @@ fn one_live_option_among_expired_ones_starts() {
 }
 
 #[test]
-fn a_set_where_every_option_has_expired_refuses_naming_each() {
+fn a_set_where_every_option_has_expired_starts_and_names_each() {
+    // `venue-instrument-set`: capture keeps running with nothing subscribed,
+    // and follows what the watchlist adds.
     let left = Standing::Left {
         expiry_micros: 1_795_507_200_000_000,
     };
-    let refusal = judge_set(&[
+    let standings = [
         (EXPIRED.to_string(), left),
         ("BTC-20261124-70000-P".to_string(), left),
-    ])
-    .unwrap_err();
-    assert!(refusal.contains(EXPIRED), "{refusal}");
-    assert!(refusal.contains("BTC-20261124-70000-P"), "{refusal}");
-    assert!(refusal.contains("2026-11-24"), "{refusal}");
+    ];
+    assert_eq!(judge_set(&standings), Ok(()));
+    let said = nothing_live(&standings);
+    assert!(said.contains(EXPIRED), "{said}");
+    assert!(said.contains("BTC-20261124-70000-P"), "{said}");
+    assert!(said.contains("2026-11-24"), "{said}");
 }
 
 // ---- leaving the set, in the capture loop ---------------------------------
@@ -778,6 +785,110 @@ mod leaving {
             sink,
             _root: root,
         }
+    }
+
+    // ---- the watchlist adds and removes options (`venue-instrument-set`) --
+
+    const ADA_CALL: &str = "ADA-20261225-0_15-C";
+
+    fn derive_rebuild() -> crate::capture::Rebuild {
+        Box::new(|set: &[crate::config::InstrumentDecl]| {
+            let adapter = DeriveXyz::new(
+                Config {
+                    market: Market::Mainnet,
+                    instruments: set.iter().map(|d| d.ticker.clone()).collect(),
+                },
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+            let mut declared: Vec<Subscription> =
+                set.iter().map(|d| subscription(&d.ticker)).collect();
+            declared.extend(adapter.implied_subscriptions());
+            Ok((
+                Box::new(adapter) as Box<dyn crate::venue::Adapter>,
+                declared,
+            ))
+        })
+    }
+
+    fn ada_entry() -> galata_wire::watchlist::Entry {
+        galata_wire::watchlist::Entry {
+            venue: VENUE.into(),
+            dex: None,
+            ticker: ADA_CALL.into(),
+            venue_name: ADA_CALL.into(),
+            contract: galata_wire::watchlist::Contract::Option(
+                galata_wire::watchlist::OptionTerms {
+                    underlying: "ADA".into(),
+                    strike: "0.15".into(),
+                    expiry_micros: 1_798_185_600 * SEC,
+                    right: galata_wire::watchlist::Right::Call,
+                },
+            ),
+            added_at_micros: 1,
+            added_by: "controlboard".into(),
+        }
+    }
+
+    fn pair_tickers(f: &Fixture) -> Vec<String> {
+        f.capture
+            .status(f.clock.now_micros())
+            .pairs
+            .iter()
+            .map(|p| p.ticker.as_str().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_first_option_on_an_underlying_brings_its_index_and_perpetual_and_the_last_takes_them()
+     {
+        use galata_wire::watchlist::Change;
+        let mut f = fixture();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let pinned = [LIVE, EXPIRED, ETH_CALL]
+            .map(|t| crate::config::InstrumentDecl {
+                ticker: t.into(),
+                dex: None,
+                contract: None,
+                decimals: None,
+            })
+            .to_vec();
+        f.capture.follow_watchlist(rx, derive_rebuild(), pinned);
+        let now = f.clock.now_micros();
+        f.capture
+            .take(listing_page(
+                wire::LISTING,
+                Some("ADA"),
+                super::fixture("get_all_instruments_ada.json"),
+                now,
+            ))
+            .unwrap();
+
+        f.capture
+            .watchlist_at_start(Change::Snapshot(vec![ada_entry()]));
+        let pairs = pair_tickers(&f);
+        for ticker in [ADA_CALL, "ADA-USD", "ADA-PERP"] {
+            assert!(pairs.iter().any(|p| p == ticker), "{ticker} in {pairs:?}");
+        }
+
+        tx.send(Change::Delete(ada_entry().key())).unwrap();
+        f.capture.watchlist_step(f.clock.now_micros());
+        f.clock.advance(crate::capture::watchlist::SETTLE_MICROS);
+        f.capture.watchlist_step(f.clock.now_micros());
+        let status = f.capture.status(f.clock.now_micros());
+        let mut left: Vec<_> = status
+            .left
+            .iter()
+            .filter(|l| l.reason == "removed")
+            .map(|l| l.ticker.as_str().to_string())
+            .collect();
+        left.sort();
+        assert_eq!(left, [ADA_CALL, "ADA-PERP", "ADA-USD"]);
+        assert_eq!(
+            status.subs_declared,
+            3 + 4,
+            "the declared three, and BTC's and ETH's two each"
+        );
     }
 
     fn take_reference(f: &mut Fixture, name: &str, file: &str) {
@@ -1447,4 +1558,112 @@ mod one_path {
             "{problems:?}"
         );
     }
+}
+
+// ---- the venue's listing (`venue-listings`) ------------------------------
+
+fn listing_page_of(currency: &str, name: &str, at: i64) -> Payload {
+    listing_page(wire::LISTING, Some(currency), fixture(name), at)
+}
+
+#[test]
+fn the_currencies_with_options_are_those_whose_option_market_is_not_null() {
+    let answer: wire::CurrenciesAnswer =
+        serde_json::from_slice(&fixture("get_all_currencies.json")).unwrap();
+    assert_eq!(answer.with_options(), ["ADA", "BTC"], "USDC has no options");
+}
+
+#[test]
+fn one_page_is_an_underlyings_whole_listing_with_its_strikes_as_printed() {
+    use galata_wire::watchlist::{Contract, Right as WireRight};
+    let page = listing_page_of("ADA", "get_all_instruments_ada.json", 9);
+    let listing = shipped().listing(&page).expect("one page, the whole of it");
+    assert_eq!(
+        (listing.venue.as_str(), listing.part.as_str()),
+        ("derive-xyz", "ADA")
+    );
+    assert_eq!(listing.read_at_micros, 9);
+    assert_eq!(listing.refresh_secs, 1_800, "thirty minutes");
+    assert_eq!(listing.instruments.len(), 4);
+    let fractional = listing
+        .instruments
+        .iter()
+        .find(|i| i.name == "ADA-20261225-0_15-C")
+        .unwrap();
+    assert!(fractional.active);
+    match &fractional.contract {
+        Contract::Option(terms) => {
+            assert_eq!(terms.strike, "0.15", "the venue's digits, not a float's");
+            assert_eq!(terms.right, WireRight::Call);
+            assert_eq!(terms.underlying, "ADA");
+            assert_eq!(
+                terms.expiry_micros, 1_798_185_600_000_000,
+                "the venue's own time"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_listing_spanning_pages_is_published_only_from_all_of_them() {
+    // The fixture's answer, said to be the first of two pages.
+    let mut first: serde_json::Value =
+        serde_json::from_slice(&fixture("get_all_instruments_ada.json")).unwrap();
+    first["result"]["pagination"]["num_pages"] = 2.into();
+    let first = listing_page(
+        wire::LISTING,
+        Some("ADA"),
+        serde_json::to_vec(&first).unwrap(),
+        1,
+    );
+    let adapter = shipped();
+    assert!(
+        adapter.listing(&first).is_none(),
+        "part of it is not the whole"
+    );
+    let second = Payload {
+        recv_micros: 2,
+        ..first.clone()
+    };
+    let both = adapter.listing_of_pages(&[first.clone(), second]).unwrap();
+    assert_eq!(both.instruments.len(), 8);
+    assert_eq!(both.read_at_micros, 2);
+    let other = listing_page(wire::LISTING, Some("BTC"), first.payload.clone(), 2);
+    assert!(
+        adapter.listing_of_pages(&[first, other]).is_none(),
+        "two parts"
+    );
+}
+
+#[test]
+fn a_listing_answer_is_recorded_and_makes_no_reference_rows() {
+    let adapter = shipped();
+    for page in [
+        listing_page_of("ADA", "get_all_instruments_ada.json", 1),
+        listing_page(
+            wire::CURRENCIES,
+            None,
+            fixture("get_all_currencies.json"),
+            1,
+        ),
+    ] {
+        let events = adapter.normalise(&page).expect("a known channel");
+        assert!(events.is_empty(), "{}", page.channel);
+    }
+}
+
+#[test]
+fn a_listing_refresh_fits_far_inside_its_interval() {
+    // The currencies, then a page per underlying with options: eighteen on
+    // 2026-11-29. Paced at the declared budget against thirty minutes, with
+    // room for every underlying to need two pages.
+    let adapter = shipped();
+    let pace_ms = adapter.declaration().budget.interval_ms(1, 1.0);
+    let requests: i64 = 1 + 18 * 2;
+    let whole_refresh_micros = requests * pace_ms as i64 * 1_000;
+    assert!(
+        whole_refresh_micros * 10 <= LISTING_INTERVAL_MICROS,
+        "{whole_refresh_micros} µs of requests in a {LISTING_INTERVAL_MICROS} µs interval"
+    );
 }

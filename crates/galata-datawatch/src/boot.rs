@@ -415,6 +415,77 @@ pub fn boot(
             );
         }
 
+        // **The venue's whole listing, where it is read apart from its
+        // reference data** (`venue-listings`): the first read at once, so an
+        // add to the watchlist can be checked soon after a start.
+        if let Some(source) = adapters::ListingSource::for_config(&walk_config)? {
+            let now: Arc<dyn Fn() -> i64 + Send + Sync> = Arc::new(|| SystemClock.now_micros());
+            let every = source.every_micros();
+            capture.refresh_listings_with(every, move || {
+                let source = source.clone();
+                let now = now.clone();
+                async move { source.fetch(now).await }
+            });
+            tracing::info!(
+                every_secs = every / 1_000_000,
+                "reading the venue's whole listing while running"
+            );
+        }
+
+        // **The shared watchlist** (`venue-instrument-set`, design D3): what
+        // is captured is the declared set and the bucket's entries for this
+        // venue. Watched on the capture's own identity, which may read the
+        // bucket and never write it; a lost watch is opened again, and the
+        // start waits a moment for the first snapshot so the first subscription
+        // is already the whole set.
+        if let Some(broker) = &config.broker
+            && adapters::follows_watchlist(&walk_config)
+        {
+            let password = secrets.secret(&broker.password_var)?;
+            let identity = BrokerIdentity::new(
+                broker.user.clone(),
+                password.expose(),
+                broker.password_var.clone(),
+            );
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(watch_watchlist(
+                broker.url.clone(),
+                identity,
+                venue_name.clone(),
+                tx,
+            ));
+            let rebuild_venue = venue.clone();
+            let rebuild_name = venue_name.clone();
+            let rebuild: crate::capture::Rebuild = Box::new(move |set| {
+                let mut declared_venue = rebuild_venue.clone();
+                declared_venue.instruments = set.to_vec();
+                let built = AdapterConfig::for_replay(&rebuild_name, &declared_venue)
+                    .and_then(adapters::build)
+                    .map_err(|e| e.to_string())?;
+                let mut subscriptions = Vec::new();
+                for decl in set {
+                    let ticker = Ticker::new(decl.ticker.clone()).map_err(|e| e.to_string())?;
+                    for series in &declared_venue.series {
+                        subscriptions.push(Subscription {
+                            ticker: ticker.clone(),
+                            series: *series,
+                        });
+                    }
+                }
+                subscriptions.extend(built.implied_subscriptions());
+                Ok((built, subscriptions))
+            });
+            let first = tokio::time::timeout(WATCHLIST_START_WAIT, rx.recv()).await;
+            capture.follow_watchlist(rx, rebuild, venue.instruments.clone());
+            match first {
+                Ok(Some(change)) => capture.watchlist_at_start(change),
+                _ => tracing::warn!(
+                    "the watchlist was not read at the start; the declared set is captured, and \
+                     the watchlist's entries are followed once it is read"
+                ),
+            }
+        }
+
         // **A venue with no history streams and nothing else.** No walk, no
         // fill and no settle: there is nothing the venue would hand back.
         if !serves_history {
@@ -803,6 +874,59 @@ async fn shutdown_signal() {
 /// processes across a venue's per-IP connection budget, and the broker is this
 /// deployment's own, asked by one capture per venue. A jittered wait could also
 /// pass the minute a broker that comes back may be left unasked.
+/// How long a start waits for the watchlist's first snapshot before it
+/// captures the declared set alone.
+const WATCHLIST_START_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// **Watch the shared watchlist for one venue, for as long as the process
+/// runs** (`venue-instrument-set`): every change into `tx`, and a lost watch
+/// said and opened again with the broker's backoff. A refused identity is said
+/// once and the watch given up: the declared set is still captured.
+async fn watch_watchlist(
+    url: String,
+    identity: BrokerIdentity,
+    venue: String,
+    tx: tokio::sync::mpsc::UnboundedSender<galata_wire::watchlist::Change>,
+) {
+    use galata_wire::watchlist::Change;
+    let inbox = galata_broker::capture_inbox(&venue);
+    let mut backoff = broker_backoff();
+    loop {
+        match galata_broker::WatchlistWatch::open(&url, &identity, &inbox, &venue).await {
+            Ok(mut watch) => {
+                backoff.reset();
+                while let Some(change) = watch.next().await {
+                    let lost = matches!(change, Change::Lost(_));
+                    if tx.send(change).is_err() {
+                        return;
+                    }
+                    if lost {
+                        break;
+                    }
+                }
+                if tx.send(Change::Lost("the watch ended".into())).is_err() {
+                    return;
+                }
+            }
+            Err(error) if error.is_fatal() => {
+                tracing::error!(
+                    %error,
+                    "the broker refused this identity the watchlist; the declared set is captured \
+                     and the watchlist is not followed"
+                );
+                let _ = tx.send(Change::Lost(error.to_string()));
+                return;
+            }
+            Err(error) => {
+                if tx.send(Change::Lost(error.to_string())).is_err() {
+                    return;
+                }
+            }
+        }
+        tokio::time::sleep(backoff.next_wait()).await;
+    }
+}
+
 fn broker_backoff() -> crate::source::Backoff {
     crate::source::Backoff::new(
         std::time::Duration::from_secs(1),
@@ -996,6 +1120,14 @@ async fn drain<P: Publisher + ?Sized>(
                 publisher
                     .publish_status(&Subject::status(venue), json)
                     .await
+            }
+            // **Its own root too** (`venue-listings`): the latest per part is
+            // what the broker keeps, so the raw body goes as status does.
+            Outbound::Listing { venue, part, json } => {
+                let Some(subject) = Subject::listing(venue, part) else {
+                    continue;
+                };
+                publisher.publish_status(&subject, json).await
             }
         };
         // No catch-all above. `Outbound` is `#[non_exhaustive]`, so a binary in

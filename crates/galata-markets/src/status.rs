@@ -37,6 +37,13 @@ pub struct VenueStatus {
     pub last_event_micros: Option<i64>,
     /// Each pair capture follows: ticker and dataset.
     pub pairs: Vec<(String, String)>,
+    /// The venue's own subscription limit, where capture states one
+    /// (`watchlist-api`): an add past it is refused. Not shown.
+    #[serde(skip)]
+    pub subscription_limit: Option<u64>,
+    /// What one more instrument costs against it. Not shown.
+    #[serde(skip)]
+    pub subscriptions_per_instrument: Option<u64>,
     /// When capture started, for the deployment's health only: not shown.
     #[serde(skip)]
     pub started_at_micros: Option<i64>,
@@ -109,6 +116,8 @@ impl VenueStatus {
                 })
                 .collect(),
             started_at_micros: v["started_at_micros"].as_i64(),
+            subscription_limit: v["subscription_limit"].as_u64(),
+            subscriptions_per_instrument: v["subscriptions_per_instrument"].as_u64(),
             session_age_secs: v.get("session_age_secs").map(serde_json::Value::as_u64),
         })
     }

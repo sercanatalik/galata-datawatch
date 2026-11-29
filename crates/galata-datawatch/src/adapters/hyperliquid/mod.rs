@@ -96,6 +96,10 @@ const _: () = assert!(
     "a handover waiting for the old connection's answer would outlive the venue's lifetime"
 );
 
+/// The venue's own limit on websocket subscriptions per IP address, as its
+/// documentation states it (read 2026-11-29).
+pub const SUBSCRIPTION_LIMIT: usize = 1_000;
+
 /// **How often the venue's universe is read again for reference data**: at
 /// capture's start, then this often, as Derive's is
 /// (`normalise-instrument-reference`, design D4). One request per captured dex.
@@ -481,6 +485,52 @@ impl Adapter for Hyperliquid {
 
     fn venue_ticker(&self, channel: &str, venue_symbol: &str) -> Option<galata_wire::Ticker> {
         self.symbols.resolve(channel, venue_symbol).cloned()
+    }
+
+    /// **The venue's stated limit**: *"Maximum of 1000 websocket
+    /// subscriptions"* per IP address
+    /// (<https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/rate-limits-and-user-limits>,
+    /// read 2026-11-29). Per IP, so a handover's second connection counts
+    /// too: capture keeps half of it for the replacement.
+    fn subscription_limit(&self) -> Option<usize> {
+        Some(SUBSCRIPTION_LIMIT / 2)
+    }
+
+    /// **One dex's whole universe as a listing** (`venue-listings`): every
+    /// perpetual on it, captured or not, each active unless the venue says it
+    /// is delisted. The dex is read from the coins' own `<dex>:` prefix, since
+    /// a `meta` answer does not repeat the dex it was asked about; an empty
+    /// universe names no dex and lists nothing.
+    fn listing(&self, payload: &Payload) -> Option<galata_wire::watchlist::Listing> {
+        use galata_wire::watchlist::{Contract, Listed, Listing, MAIN_DEX};
+        if payload.channel != wire::META {
+            return None;
+        }
+        let meta: wire::Meta = serde_json::from_slice(&payload.payload).ok()?;
+        let first = meta.universe.first()?;
+        let dex = first.name.split_once(':').map(|(dex, _)| dex.to_string());
+        let instruments = meta
+            .universe
+            .iter()
+            .map(|asset| Listed {
+                name: asset.name.clone(),
+                ticker: asset
+                    .name
+                    .split_once(':')
+                    .map_or(asset.name.as_str(), |(_, coin)| coin)
+                    .to_string(),
+                contract: Contract::Perpetual,
+                active: !asset.is_delisted.unwrap_or(false),
+            })
+            .collect();
+        Some(Listing {
+            venue: VENUE.to_string(),
+            part: dex.clone().unwrap_or_else(|| MAIN_DEX.to_string()),
+            dex,
+            read_at_micros: payload.recv_micros,
+            refresh_secs: u64::try_from(REFERENCE_INTERVAL_MICROS / 1_000_000).unwrap_or(300),
+            instruments,
+        })
     }
 
     /// **Each captured dex's universe, every five minutes**, for reference
@@ -892,6 +942,75 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn a_dexs_meta_is_its_whole_listing() {
+        use galata_wire::watchlist::Contract;
+        let adapter = shipped();
+        let main = meta_page(
+            include_bytes!("../../../tests/fixtures/hyperliquid/meta_main.json").to_vec(),
+            7,
+        );
+        let listing = adapter.listing(&main).expect("a listing");
+        assert_eq!(
+            (listing.venue.as_str(), listing.part.as_str()),
+            ("hyperliquid", "main")
+        );
+        assert_eq!(listing.dex, None);
+        assert_eq!(listing.read_at_micros, 7);
+        assert_eq!(listing.refresh_secs, 300);
+        assert!(
+            listing.instruments.len() > 100,
+            "every coin, not the captured one"
+        );
+        let eth = listing
+            .instruments
+            .iter()
+            .find(|i| i.ticker == "ETH")
+            .unwrap();
+        assert!(eth.active && eth.contract == Contract::Perpetual);
+
+        let xyz = meta_page(
+            include_bytes!("../../../tests/fixtures/hyperliquid/meta_xyz.json").to_vec(),
+            7,
+        );
+        let listing = adapter.listing(&xyz).expect("a listing");
+        assert_eq!(listing.part, "xyz");
+        assert_eq!(listing.dex.as_deref(), Some("xyz"));
+        let nvda = listing
+            .instruments
+            .iter()
+            .find(|i| i.ticker == "NVDA")
+            .unwrap();
+        assert_eq!(nvda.name, "xyz:NVDA");
+    }
+
+    #[test]
+    fn the_limit_is_the_venues_own_halved_for_a_handover() {
+        // One per series streamed: bbo, the asset context and the bar.
+        let adapter = shipped();
+        assert_eq!(adapter.subscription_limit(), Some(500));
+        assert_eq!(
+            adapter.subscriptions_per_instrument(),
+            adapter.declaration().streams.len()
+        );
+    }
+
+    #[test]
+    fn a_delisted_coin_is_listed_inactive_and_another_channel_lists_nothing() {
+        let adapter = shipped();
+        let page = meta_page(
+            br#"{"universe":[{"name":"FOO","szDecimals":1,"isDelisted":true}]}"#.to_vec(),
+            1,
+        );
+        let listing = adapter.listing(&page).unwrap();
+        assert!(!listing.instruments[0].active);
+        let mut other = page.clone();
+        other.channel = "bbo".into();
+        assert!(adapter.listing(&other).is_none());
+        let empty = meta_page(br#"{"universe":[]}"#.to_vec(), 1);
+        assert!(adapter.listing(&empty).is_none());
     }
 
     fn num(s: &str) -> galata_wire::Num {

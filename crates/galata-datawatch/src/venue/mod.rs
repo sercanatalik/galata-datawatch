@@ -335,6 +335,42 @@ pub trait Adapter: Normalise {
         Vec::new()
     }
 
+    /// **The venue's own limit on subscriptions**, where it states one
+    /// (`watchlist-api`): what the shared watchlist may not take capture past.
+    /// `None` by default — no limit of galata's own is ever invented here.
+    fn subscription_limit(&self) -> Option<usize> {
+        None
+    }
+
+    /// What following one more instrument costs, in subscriptions: one per
+    /// series the venue streams for an instrument. A venue whose instruments
+    /// bring in feeds nobody declares says more.
+    fn subscriptions_per_instrument(&self) -> usize {
+        self.declaration().streams.len().max(1)
+    }
+
+    /// **What the venue lists**, read from a reference answer
+    /// (`venue-listings`): every instrument in one part — a dex, or an
+    /// underlying — not only the captured ones, so the watchlist can say what
+    /// could be added.
+    ///
+    /// `None` by default, and for a payload that is not such an answer. Pure:
+    /// it reads bytes and asks nothing.
+    fn listing(&self, _payload: &Payload) -> Option<galata_wire::watchlist::Listing> {
+        None
+    }
+
+    /// **What the venue lists, from every page of one read**, where a part's
+    /// listing spans pages. `None` for pages that are not all of one part.
+    ///
+    /// By default one page is one listing, as [`Adapter::listing`] reads it.
+    fn listing_of_pages(&self, pages: &[Payload]) -> Option<galata_wire::watchlist::Listing> {
+        match pages {
+            [one] => self.listing(one),
+            _ => None,
+        }
+    }
+
     /// The venue's own string for a ticker — the inverse of
     /// [`Adapter::venue_ticker`], and what a historical request carries.
     ///

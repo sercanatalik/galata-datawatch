@@ -263,12 +263,40 @@ cargo add galata-datawatch --features rh-chain
 | `hyperliquid` | Hyperliquid perps, including the HIP-3 `xyz` dex | WebSocket stream | none | BTC, ETH, HYPE, `xyz:WTIOIL`, `xyz:XYZ100`, `xyz:GOLD` |
 | `rh-chain` | Robinhood Chain (Arbitrum Orbit L2, chain 4663) | block cursor over `eth_getLogs`, bounded at finalized | provider RPC key | tokenized equities |
 | `rh-crypto` | Robinhood Crypto Trading API | signed REST poll (Ed25519) | API key + private key | top of book |
-| `derive-xyz` | Derive (derive.xyz) options | WebSocket stream, with reference data by REST | none | up to 50 named options, and each underlying's index and perpetual |
+| `derive-xyz` | Derive (derive.xyz) options | WebSocket stream, with reference data by REST | none | named options, and each underlying's index and perpetual |
+
+**What a venue captures is its pinned set and the shared watchlist**
+(`dynamic-watchlist-on-bus`). The instruments in `datawatch.toml` are pinned:
+always captured, never removed but by an edit and a restart. Beside them,
+Hyperliquid's and Derive's captures follow the watchlist, a key-value bucket
+on the bus (`WATCHLIST`) that galata-markets alone writes: add or remove an
+instrument there, through galata-markets' `/v1/watchlist`, and capture follows
+it within seconds, with no restart. A change rebuilds the venue's adapter for
+the new set and hands over to a connection subscribed with all of it, as a
+Hyperliquid session rotation does, so the instruments that stay see no gap.
+An added instrument's record starts at the add, and on Hyperliquid its
+history is walked from the cold start's depth at the walk's share of the
+budget. A removed one is listed under `left` with the reason `removed`, and
+its silence is not a gap. An entry the venue's own latest listing does not
+show active is never subscribed, and the status file's `watchlist` names it
+with why — an unlisted coin makes Hyperliquid hang up on every subscription.
+
+**No cap of galata's own.** A set is refused only past the venue's own
+stated limit: Hyperliquid's 1000 websocket subscriptions per address, half
+of it kept for a handover's second connection. Derive states none.
+
+**Each capture publishes what its venue lists** on `listings.<venue>.<part>`
+(`venue-listings`): every perpetual on each captured Hyperliquid dex, from the
+`meta` it reads every five minutes, and every live Derive option per
+underlying, read every thirty minutes from `public/get_all_instruments`. An
+add to the watchlist is checked against it.
 
 **Derive's instruments expire.** An option is named in full
-(`BTC-20261225-60000-P`), the set is capped at 50, and each option leaves the
-set at the hour the venue states: the status file lists it under `left`, the
-others keep capturing, and nothing rolls the slot to another option. One
+(`BTC-20261225-60000-P`), and each option leaves the set at the hour the
+venue states: the status file lists it under `left`, the others keep
+capturing, and nothing rolls the slot to another option. A start where every
+pinned option has expired keeps running with nothing subscribed, and follows
+what the watchlist adds. One
 ticker payload a second becomes three rows: the top of book in `quotes`, the
 mark, index and open interest in `marks`, and the venue's own implied
 volatility and greeks in `option_pricing`. Public trades are not captured.
@@ -276,8 +304,8 @@ volatility and greeks in `option_pricing`. Public trades are not captured.
 Beside the options, and declared by nobody, the venue's capture follows each
 underlying in the set: its index (`BTC-USD`, in `marks`) and its perpetual
 (`BTC-PERP`: its top of book in `quotes`, its mark in `marks` and its funding
-rate in `funding`). Neither counts toward the 50. A perpetual the venue does
-not list is left out and said so on the status file; the options start
+rate in `funding`). Each follows its underlying's options in and out of the
+set, the watchlist's as well as the pinned. A perpetual the venue does not list is left out and said so on the status file; the options start
 without it. Book depth is not captured.
 
 Hyperliquid captures `bbo`, trades, candles and `activeAssetCtx`. Its `bbo`
@@ -663,8 +691,9 @@ hyperliquid = ["main"]
 door for market data: history from the tape, candles at a period, what
 exists, and the live window. A client needs its token and nothing else; it
 never connects to the bus. The service reads the tape and the archive
-read-only, reads the bus as `markets` and publishes nothing, and links no
-venue transport (`scripts/check-markets-no-transport.sh`).
+read-only, reads the bus as `markets` and publishes nothing but the shared
+watchlist's entries, and links no venue transport
+(`scripts/check-markets-no-transport.sh`).
 
 **Every request but `/health` and `/v1/health` carries a client's token**, as
 `Authorization: Bearer <token>`. The clients are a table in the code
@@ -682,6 +711,12 @@ alike, and the refusal names no client.
 | `/v1/instruments/{venue}/{ticker}` | the same, and what the tape holds for it | JSON |
 | `/v1/risk` | the book's newest risk measurement across every venue, from galata-risk (`add-risk-controls`): VaR, gross, factors, the basis breakdown, the options' gamma and vega losses and the stablecoins held (schema 2, `extend-book-risk`); to the clients granted risk data | JSON |
 | `/v1/risk/live` | every measurement and limit change, resumable by `Last-Event-ID` | server-sent events |
+| `/v1/watchlist` | the shared watchlist: the pinned set, then every entry by when it was added (`watchlist-api`) | JSON |
+| `/v1/watchlist/live` | the same as `event: snapshot`, then each `add` and `remove` | server-sent events |
+| `POST /v1/watchlist` | add a perpetual (`venue`, `dex`, `ticker`) or an option (`venue`, `underlying`, `expiry`, `strike` as a string, `right`); to the clients granted watchlist writes | JSON |
+| `DELETE /v1/watchlist/{venue}/{dex}/{name}` | remove an added entry; `main` is the main dex; to the clients granted watchlist writes | JSON |
+| `/v1/watchlist/candidates/{venue}[?q]` | what can be added: a perpetual venue's perpetuals by dex, an options venue's underlyings | JSON |
+| `/v1/watchlist/candidates/{venue}/{underlying}[/{expiry}]` | an underlying's expiries, then one expiry's strikes with the call and put listed at each | JSON |
 | `/v1/health` | every service's state and findings, judged when asked; no token | JSON |
 | `/health` | that it answers; no token | text |
 
@@ -705,7 +740,38 @@ curl -sH "$T" "$M/v1/instruments?base=BTC"
 curl -sH "$T" "$M/v1/instruments/hyperliquid/BTC"
 # Every service's health, with no token.
 curl -s "$M/v1/health"
+
+# The shared watchlist; add a builder-dex perpetual and a Derive option; remove one.
+curl -sH "$T" "$M/v1/watchlist"
+curl -sH "$T" -H 'content-type: application/json' -X POST "$M/v1/watchlist" \
+  -d '{"venue":"hyperliquid","dex":"xyz","ticker":"TSLA"}'
+curl -sH "$T" -H 'content-type: application/json' -X POST "$M/v1/watchlist" \
+  -d '{"venue":"derive-xyz","underlying":"BTC","expiry":"2026-12-25","strike":"60000","right":"put"}'
+curl -sH "$T" -X DELETE "$M/v1/watchlist/hyperliquid/xyz/TSLA"
+# What BTC's options can be added, by expiry and then strike.
+curl -sH "$T" "$M/v1/watchlist/candidates/derive-xyz/BTC"
+curl -sH "$T" "$M/v1/watchlist/candidates/derive-xyz/BTC/2026-12-25"
 ```
+
+- **The shared watchlist** (`watchlist-api`) is the one list capture, the desk
+  and the watcher follow. Its entries live in the bus's `WATCHLIST` bucket,
+  and galata-markets is the bucket's only writer: its bus identity may put and
+  delete a key there, and still publishes nothing else and administers no
+  stream. The deployment's declared instruments are pinned: listed first,
+  never written to the bucket, and a remove of one is refused (`409`).
+  - **An add is decided from the bus alone**: the venue's latest listing, as
+    its capture publishes it (`listings.<venue>.<part>`). Not listed,
+    delisted, expired, a strike sent as a number, or a venue that takes no
+    watchlist is `422`; a listing older than two of its refreshes, or none
+    read, is `503`; past the venue's own subscription limit, as its capture
+    reports it, is `409`. An option with no such terms is refused with the
+    strikes listed on that expiry.
+  - **Writing needs the grant**: `controlboard` (galata-desk) and `operator`.
+    The watcher and galata-risk read it; their writes are `403`.
+  - Adding an entry already watched, pinned or not, changes nothing and says
+    `already_watched`; removing one that is absent changes nothing.
+  - An option's row carries its underlying, strike, the venue's expiry and its
+    right, and `expired` once that has passed: it stays until removed.
 
 - **History is the tape's own columns**, prices `Decimal128(38, 18)`, oldest
   first. Each answer's Arrow schema metadata says where the tape ends,
@@ -729,6 +795,13 @@ curl -s "$M/v1/health"
     from every quote and mark, each with its time. A `since` older than the
     window is refused (`410`), naming the oldest moment it holds.
   - A ticker the window holds nothing of is listed under `absent`.
+  - Where the window holds them, a ticker also gets its newest `book` (bid
+    and ask with their sizes), the `index` and `open_interest` its newest
+    mark stated, and, for an option, the venue's own `pricing`:
+    `iv`, `bid_iv`, `ask_iv`, `delta`, `gamma`, `vega`, `theta`, `rho` and
+    `forward`, each as printed and `null` where the venue printed none.
+  - One question names at most 500 tickers: a bound on the request, not on
+    what is captured.
 
   ```sh
   curl -sH "$T" "$M/v1/prices?venue=hyperliquid&tickers=BTC,ETH"

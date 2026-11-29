@@ -5,14 +5,22 @@
 //!   streams::table()    what the broker stores, and for how long
 //! ```
 //!
-//! Three streams, cut by subject root, because the roots want different
-//! things kept:
+//! Streams cut by subject root, because the roots want different things
+//! kept:
 //!
 //! ```text
-//!   MARKETS   markets.>    two hours, within a byte cap    lossy; holes declared
-//!   ACCOUNTS  accounts.>   seven days                      complete; acknowledged
-//!   STATUS    status.>     the last message per subject    each venue's latest
+//!   MARKETS       markets.>          two hours, within a byte cap    lossy; holes declared
+//!   ACCOUNTS      accounts.>         seven days                      complete; acknowledged
+//!   RISK          risk.>             seven days                      complete; acknowledged
+//!   STATUS        status.>           the last message per subject    each venue's latest
+//!   LISTINGS      listings.>         the last message per subject    what each venue lists
+//!   KV_WATCHLIST  $KV.WATCHLIST.>    a key-value bucket              what is watched
 //! ```
+//!
+//! **The watchlist is a bucket** (`dynamic-watchlist-on-bus`, design D1): one
+//! key per entry, `<venue>.<dex>.<name>`, its latest value and a short history
+//! of its changes, kept until removed. galata-markets alone writes it; each
+//! capture watches its own venue's keys.
 //!
 //! **The market window only has to reach back to where the tape ends.** The
 //! tape is projected hourly at :40, so it trails "now" by up to about 65
@@ -47,9 +55,28 @@ pub const MARKET_WINDOW_BYTES: i64 = 2 * 1024 * 1024 * 1024;
 /// How long account data is kept.
 pub const ACCOUNTS_KEPT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
+/// How many changes the watchlist keeps per key: enough to say when an entry
+/// was added and when it was removed.
+pub const WATCHLIST_HISTORY: i64 = 5;
+
+/// What a stream is for, which decides the settings a key-value bucket needs
+/// beyond its limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// A window or a log: the oldest is discarded at a limit.
+    Log,
+    /// A key-value bucket, as `async-nats` and the `nats` tooling open one by
+    /// its bucket name: new writes refused rather than old keys dropped at a
+    /// limit, a key's history rolled up, the stream itself never deleted
+    /// through a message, and a key read directly.
+    KeyValue,
+}
+
 /// One stream the broker keeps.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stream {
+    /// A log or a key-value bucket.
+    pub kind: Kind,
     /// Its name, which is also how its management subjects are spelled.
     pub name: &'static str,
     /// The subjects it stores.
@@ -66,6 +93,7 @@ impl Stream {
     /// The configuration the broker applies, on file storage, discarding the
     /// oldest when a limit is reached.
     pub fn config(&self) -> Config {
+        let key_value = self.kind == Kind::KeyValue;
         Config {
             name: self.name.to_string(),
             subjects: self.subjects.clone(),
@@ -74,7 +102,14 @@ impl Stream {
             max_messages_per_subject: self.max_messages_per_subject,
             storage: StorageType::File,
             retention: RetentionPolicy::Limits,
-            discard: DiscardPolicy::Old,
+            discard: if key_value {
+                DiscardPolicy::New
+            } else {
+                DiscardPolicy::Old
+            },
+            allow_rollup: key_value,
+            deny_delete: key_value,
+            allow_direct: key_value,
             num_replicas: 1,
             ..Default::default()
         }
@@ -180,10 +215,21 @@ pub const ACCOUNT_STREAM: &str = "ACCOUNTS";
 /// galata-risk publishes, kept as account data is.
 pub const RISK_STREAM: &str = "RISK";
 
+/// What each venue's capture says the venue lists (`venue-listings`): the
+/// latest per `listings.<venue>.<part>`.
+pub const LISTINGS_STREAM: &str = "LISTINGS";
+
+/// The watchlist's bucket name, as a key-value client opens it.
+pub const WATCHLIST_BUCKET: &str = "WATCHLIST";
+
+/// The stream behind [`WATCHLIST_BUCKET`]: a bucket `B` is the stream `KV_B`.
+pub const WATCHLIST_STREAM: &str = "KV_WATCHLIST";
+
 /// The streams, in the order the broker's start applies them.
 pub fn table() -> Vec<Stream> {
     vec![
         Stream {
+            kind: Kind::Log,
             name: MARKET_STREAM,
             subjects: vec!["markets.>".into()],
             max_age: MARKET_WINDOW,
@@ -191,6 +237,7 @@ pub fn table() -> Vec<Stream> {
             max_messages_per_subject: -1,
         },
         Stream {
+            kind: Kind::Log,
             name: ACCOUNT_STREAM,
             subjects: vec!["accounts.>".into()],
             max_age: ACCOUNTS_KEPT,
@@ -198,6 +245,7 @@ pub fn table() -> Vec<Stream> {
             max_messages_per_subject: -1,
         },
         Stream {
+            kind: Kind::Log,
             name: RISK_STREAM,
             subjects: vec!["risk.>".into()],
             max_age: ACCOUNTS_KEPT,
@@ -205,11 +253,28 @@ pub fn table() -> Vec<Stream> {
             max_messages_per_subject: -1,
         },
         Stream {
+            kind: Kind::Log,
             name: STATUS_STREAM,
             subjects: vec!["status.>".into()],
             max_age: Duration::ZERO,
             max_bytes: -1,
             max_messages_per_subject: 1,
+        },
+        Stream {
+            kind: Kind::Log,
+            name: LISTINGS_STREAM,
+            subjects: vec!["listings.>".into()],
+            max_age: Duration::ZERO,
+            max_bytes: -1,
+            max_messages_per_subject: 1,
+        },
+        Stream {
+            kind: Kind::KeyValue,
+            name: WATCHLIST_STREAM,
+            subjects: vec![format!("$KV.{WATCHLIST_BUCKET}.>")],
+            max_age: Duration::ZERO,
+            max_bytes: -1,
+            max_messages_per_subject: WATCHLIST_HISTORY,
         },
     ]
 }
@@ -274,14 +339,40 @@ mod tests {
     }
 
     #[test]
-    fn every_stream_is_stored_on_file_and_discards_the_oldest() {
-        for stream in table() {
+    fn every_log_is_stored_on_file_and_discards_the_oldest() {
+        for stream in table().into_iter().filter(|s| s.kind == Kind::Log) {
             let config = stream.config();
             assert_eq!(config.name, stream.name);
             assert_eq!(config.storage, StorageType::File, "{}", stream.name);
             assert_eq!(config.retention, RetentionPolicy::Limits, "{}", stream.name);
             assert_eq!(config.discard, DiscardPolicy::Old, "{}", stream.name);
+            assert!(!config.allow_rollup && !config.deny_delete);
             assert_eq!(config.num_replicas, 1);
         }
+    }
+
+    #[test]
+    fn listings_keep_each_venue_parts_latest() {
+        let listings = named("LISTINGS");
+        assert_eq!(listings.subjects, vec!["listings.>"]);
+        assert_eq!(listings.max_messages_per_subject, 1);
+        assert_eq!(listings.max_age, Duration::ZERO);
+    }
+
+    #[test]
+    fn the_watchlist_is_a_bucket_kept_until_removed() {
+        let watchlist = named("KV_WATCHLIST");
+        assert_eq!(watchlist.kind, Kind::KeyValue);
+        assert_eq!(watchlist.subjects, vec!["$KV.WATCHLIST.>"]);
+        assert_eq!(
+            watchlist.max_age,
+            Duration::ZERO,
+            "an entry stays until removed"
+        );
+        assert_eq!(watchlist.max_messages_per_subject, WATCHLIST_HISTORY);
+        let config = watchlist.config();
+        assert_eq!(config.storage, StorageType::File, "a restart keeps it");
+        assert_eq!(config.discard, DiscardPolicy::New);
+        assert!(config.allow_rollup && config.deny_delete && config.allow_direct);
     }
 }

@@ -77,6 +77,10 @@ pub struct Session {
     /// The oldest keepalive no frame has followed yet.
     unanswered_since_micros: Option<i64>,
     replacement: Replacement,
+    /// A handover was asked for by a change of set (`dynamic-watchlist-on-bus`,
+    /// design D3), not by the venue's lifetime: due at the next act, on any
+    /// venue, until a replacement is subscribed.
+    handover_asked: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,7 +106,16 @@ impl Session {
             last_frame_micros: at_micros,
             unanswered_since_micros: None,
             replacement: Replacement::None,
+            handover_asked: false,
         }
+    }
+
+    /// Hand over to a fresh connection at the next act, **whatever the
+    /// venue's lifetime**: the set changed, and the replacement is what
+    /// subscribes the new one with no gap for the rest. A venue that states no
+    /// lifetime gets this one handover and no timer.
+    pub fn rotate_now(&mut self) {
+        self.handover_asked = true;
     }
 
     /// The venue's reply time, in microseconds, where it declares one.
@@ -140,6 +153,9 @@ impl Session {
             && now_micros - since >= reply
         {
             return Act::Dead;
+        }
+        if self.replacement == Replacement::None && self.handover_asked {
+            return Act::OpenReplacement;
         }
         if self.replacement == Replacement::None
             && let Some(after) = self.policy.rotate_after_secs()
@@ -195,6 +211,9 @@ impl Session {
     /// connection has shown it was alive after this moment.
     pub fn replacement_subscribed(&mut self, at_micros: i64) {
         self.replacement = Replacement::Subscribed { at_micros };
+        // The replacement was subscribed from the set as it is now: the loop
+        // does not take a change while it opens one.
+        self.handover_asked = false;
     }
 
     /// When the replacement was subscribed, while a handover waits on it. A
@@ -403,6 +422,41 @@ mod tests {
             s.replacement_subscribed_at(),
             Some(481 * SEC),
             "the dead connection's gaps end where the replacement's coverage begins"
+        );
+    }
+
+    #[test]
+    fn a_change_of_set_hands_over_at_once_even_with_no_lifetime() {
+        let mut s = Session::opened(
+            ConnectionPolicy::KeepAliveOnly {
+                keepalive_secs: 30,
+                reply_secs: None,
+            },
+            0,
+        );
+        assert_eq!(s.act(1_000_000), Act::Wait);
+        s.rotate_now();
+        assert_eq!(s.act(1_000_000), Act::OpenReplacement);
+        s.replacement_subscribed(2_000_000);
+        assert_eq!(
+            s.act(2_000_001),
+            Act::CloseReplaced,
+            "no reply time: closed at once"
+        );
+        s.replacement_abandoned();
+        assert_eq!(s.act(3_000_000), Act::Wait, "asked once, handed over once");
+    }
+
+    #[test]
+    fn an_abandoned_asked_handover_is_asked_again() {
+        let mut s = Session::opened(rotating(), 0);
+        s.rotate_now();
+        assert_eq!(s.act(1), Act::OpenReplacement);
+        s.replacement_abandoned();
+        assert_eq!(
+            s.act(2),
+            Act::OpenReplacement,
+            "the new set still wants subscribing"
         );
     }
 
