@@ -721,7 +721,7 @@ key and sends nothing to any venue.
 
   | | market order | resting limit |
   |---|---|---|
-  | Hyperliquid | the opposite touch, up to its size, within 5% of mid; the rest cancelled | a public trade strictly through the limit, at the limit, up to the trade's size (`trade_through`) |
+  | Hyperliquid | the opposite touch, up to its size, within 5% of mid; the rest cancelled | a public trade strictly through the limit, at the limit, up to the trade's size (`trade_through`); with no trade received for a minute, as this deployment captures none since 2026-11-24, at the touch (`touch`) |
   | Derive, Robinhood Crypto | the same | the opposite touch reaching the limit, at the limit, up to the touch's size (`touch`) |
 
   Liquidity is shared between paper orders in the order they were accepted.

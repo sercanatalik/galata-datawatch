@@ -82,6 +82,11 @@ pub struct Market {
     /// While set, a gap or an undelivered span ended at this time and no quote
     /// has arrived since: nothing fills (design D6).
     pub unfillable_until: Option<i64>,
+    /// When the newest public trade was received: whether the venue's trades
+    /// reach the engine at all (design D5). Absent from a checkpoint written
+    /// before it.
+    #[serde(default)]
+    pub last_trade: Option<i64>,
 }
 
 impl Market {
@@ -128,6 +133,10 @@ impl Market {
                 if pricing.delta.is_some() {
                     self.delta = pricing.delta;
                 }
+                false
+            }
+            Event::Trade(_) => {
+                self.last_trade = Some(recv);
                 false
             }
             Event::Gap(gap) => {

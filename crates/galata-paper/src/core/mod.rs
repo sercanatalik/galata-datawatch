@@ -75,6 +75,10 @@ pub struct Config {
     pub revalue_micros: i64,
     /// How often a PnL point is published for every account.
     pub pnl_micros: i64,
+    /// How long without a public trade before a Hyperliquid limit fills at
+    /// the touch instead (design D5): the venue's trades are not captured,
+    /// or have stopped reaching the engine.
+    pub trades_quiet_micros: i64,
 }
 
 /// One venue's base fee rule (design D7).
@@ -155,6 +159,7 @@ impl Default for Config {
             band: Num::new(5, 2),
             revalue_micros: 1_000_000,
             pnl_micros: 300_000_000,
+            trades_quiet_micros: 60_000_000,
         }
     }
 }
@@ -493,9 +498,24 @@ impl Engine {
             Event::Trade(trade) if venue.as_str() == HYPERLIQUID => {
                 self.trade_through(&key, trade.price.normalize(), trade.size.normalize(), out);
             }
-            Event::Quote(_) if venue.as_str() != HYPERLIQUID => self.touch(&key, out),
+            // Hyperliquid's limits fill through a public trade while trades
+            // arrive, and at the touch when none has for a while: a capture
+            // that does not take the venue's trades would leave them resting
+            // for ever (design D5).
+            Event::Quote(_) if venue.as_str() != HYPERLIQUID || self.trades_quiet(&key) => {
+                self.touch(&key, out)
+            }
             _ => {}
         }
+    }
+
+    /// Whether no public trade on this instrument has reached the engine
+    /// within [`Config::trades_quiet_micros`].
+    fn trades_quiet(&self, key: &Key) -> bool {
+        self.markets
+            .get(key)
+            .and_then(|m| m.last_trade)
+            .is_none_or(|at| self.now - at > self.config.trades_quiet_micros)
     }
 
     /// The resting orders on one instrument, in the order they were accepted.

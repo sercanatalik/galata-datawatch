@@ -997,3 +997,42 @@ fn every_published_figure_fits_the_records_eighteen_places() {
         assert!(places <= 18, "{number} has {places} places");
     }
 }
+
+#[test]
+fn with_no_trades_on_the_bus_a_hyperliquid_limit_fills_at_the_touch() {
+    // This deployment captures no Hyperliquid trades: a resting limit must
+    // not wait for one for ever.
+    let mut rig = Rig::new();
+    rig.btc();
+    let placed = rig.place("a", "hyperliquid", "BTC", Side::Bid, "1", Some("90005"));
+    assert!(fills(&placed).is_empty(), "not marketable when placed");
+    let step = rig.quote("hyperliquid", "BTC", "89990", "90004", "3");
+    let f = fills(&step);
+    assert_eq!((f[0].price, f[0].size), (n("90005"), n("1")));
+    assert_eq!(f[0].fill_model.as_deref(), Some("touch"));
+    assert_eq!(f[0].crossed, Some(false), "it rested: maker");
+}
+
+#[test]
+fn while_trades_flow_a_hyperliquid_limit_waits_for_one_through_its_price() {
+    let mut rig = Rig::new();
+    rig.btc();
+    hl_trade(&mut rig, "90100", "1");
+    rig.place("a", "hyperliquid", "BTC", Side::Bid, "1", Some("90005"));
+    // The touch reaches it within the minute: trades flow, so nothing fills.
+    let touched = rig.quote("hyperliquid", "BTC", "89990", "90004", "3");
+    assert!(fills(&touched).is_empty());
+    let through = hl_trade(&mut rig, "90000", "1");
+    assert_eq!(
+        fills(&through)[0].fill_model.as_deref(),
+        Some("trade_through")
+    );
+    // Trades stop for over a minute: the touch fills what is left.
+    let mut quiet = Rig::new();
+    quiet.btc();
+    hl_trade(&mut quiet, "90100", "1");
+    quiet.place("a", "hyperliquid", "BTC", Side::Bid, "1", Some("90005"));
+    quiet.clock += 61 * SEC;
+    let late = quiet.quote("hyperliquid", "BTC", "89990", "90004", "3");
+    assert_eq!(fills(&late)[0].fill_model.as_deref(), Some("touch"));
+}
