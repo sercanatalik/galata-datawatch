@@ -1104,6 +1104,69 @@ DELETE /v1/paper/accounts/{alias}/orders             every open order           
   The listing marks each account `paper: true|false`, and a paper account's
   `epoch`.
 
+### Strategies
+
+Every order belongs to a strategy, and galata-markets folds an account's
+executions by it (`add-strategy-attribution`): positions, PnL and exposure per
+strategy, down to each fill. **A strategy is a label, never part of
+execution**: moving an order changes no fill, position or cash, only how the
+account's executions are grouped here.
+
+```text
+GET    /v1/strategies/{venue}/{alias}[?epoch=n]                          every strategy, totals
+GET    /v1/strategies/{venue}/{alias}/{strategy}[?epoch=n]               its instruments
+GET    /v1/strategies/{venue}/{alias}/{strategy}/fills[?ticker&from&to&epoch]   newest first
+GET    /v1/strategies/{venue}/{alias}/orders/{order_id}/history          each move: strategy, from, by, at
+PUT    /v1/strategies/{venue}/{alias}/orders/{order_id}  {strategy}      move one order
+DELETE /v1/strategies/{venue}/{alias}/orders/{order_id}                  clear its override
+POST   /v1/strategies/{venue}/{alias}/move    {order_ids, strategy}      move several, all or none checked
+POST   /v1/strategies/{venue}/{alias}/rename  {from, to}                 move every order under `from`
+```
+
+- **An order's strategy** is its override, else the strategy it was placed
+  with, else its venue's name. Overrides live in the broker's `STRATEGIES`
+  bucket, one key per order (`<venue>.<alias>.<order_id>`), keeping 64
+  changes each; only galata-markets writes it. Clearing returns the order to
+  the strategy it was placed with.
+- **Reads** need the account grant, and for a paper account the paper grant
+  (`controlboard`, `operator`). **Writes** need the strategy grant
+  (`controlboard`, `operator`); any other client is refused (403) and nothing
+  is stored. A strategy's name is a token, and never `orders`, `move`,
+  `rename` or `unattributed` (422).
+- **Each strategy keeps its own book per instrument**: its signed position,
+  average entry, realised PnL by its own average cost, unrealised PnL at the
+  mark, fees and funding. Positions, totals, fees and funding sum to the
+  account's; realised and unrealised are each strategy's own split, and only
+  their sum reconciles (two strategies trading against each other each open
+  a position where the account books a gain).
+- **Funding** on a net position is split by each strategy's signed share of
+  it, the remainder of rounding to the largest, so the parts sum exactly to
+  the payment; with no net position it is `unattributed`. An option's
+  settlement closes each strategy's own position at the settlement price.
+- **Exposure** per strategy is stated in USD by risk factor, in spot,
+  perpetual and options' delta legs and their net, valued as galata-risk
+  values the book (`book-risk`). A holding that cannot be valued is named
+  under `unvalued`; a mark older than a minute is `stale`, with no unrealised
+  PnL or total stated.
+- **Every answer** states `computed_at`, the `epoch`, and the account stream
+  `position` it reflects. A paper account answers one epoch: the newest, or
+  `?epoch=n`.
+- **Paper accounts only, for now.** A real account is refused (422)
+  `not_yet_attributed` until it has an opening position for history older
+  than the fill window.
+
+```json
+{"venue": "paper", "alias": "alpha", "epoch": 1, "computed_at": 1795981706120555,
+ "position": 14, "strategies": [
+  {"strategy": "trend", "realised": "0", "unrealised": "-0.025", "fees": "0",
+   "funding": "0", "total": "-0.025", "stale": false, "unvalued": [],
+   "exposure": {"BTC": {"spot": "0", "perp": "50.025", "options": "0", "net": "50.025"}}}]}
+```
+
+That is 0.05 BTC bought at 1,001 under `trend`, marked at the 1,000/1,001
+mid, from galata-markets' own test (`tests/strategies_live.rs`); the figures
+are synthetic.
+
 ## Operations
 
 ### Configuration and secrets

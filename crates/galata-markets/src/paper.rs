@@ -296,7 +296,7 @@ pub async fn reset_route(
 // ---- the market ------------------------------------------------------------
 
 /// The newest message on one market subject the window holds, if any.
-async fn newest(markets: &Shared, subject: String) -> Option<Envelope> {
+pub(crate) async fn newest(markets: &Shared, subject: String) -> Option<Envelope> {
     let bus = markets.bus.clone()?;
     let read = async {
         let consumer = jetstream::new(bus)

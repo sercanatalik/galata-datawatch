@@ -689,7 +689,7 @@ fn projected_newest(
     }
 }
 
-async fn now(markets: &Shared, venue: &str, alias: &str) -> Result<Value, Refused> {
+pub(crate) async fn now(markets: &Shared, venue: &str, alias: &str) -> Result<Value, Refused> {
     name("venue", venue)?;
     name("alias", alias)?;
     let states: Vec<Kind> = kinds_of(venue)

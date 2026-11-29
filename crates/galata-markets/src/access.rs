@@ -71,6 +71,11 @@ pub async fn require_risk_grant(
 /// only reads it.
 pub const WATCHLIST_CLIENTS: [&str; 3] = ["controlboard", "operator", "risk"];
 
+/// **The clients granted strategy writes** (`add-strategy-attribution`):
+/// moving an order to another strategy, renaming one, clearing an override.
+/// Reading the drill-down needs only the account (and paper) grant.
+pub const STRATEGY_CLIENTS: [&str; 2] = ["controlboard", "operator"];
+
 /// **The clients granted paper data** (`add-paper-trading`, design D10): they
 /// see paper accounts, and place, amend and cancel paper orders. To every
 /// other client a paper account does not exist, so neither galata-risk's

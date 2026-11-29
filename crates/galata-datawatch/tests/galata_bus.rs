@@ -174,6 +174,7 @@ fn it_applies_the_streams_and_then_is_the_server() {
         streams_seen,
         vec![
             "ACCOUNTS",
+            "KV_STRATEGIES",
             "KV_WATCHLIST",
             "LISTINGS",
             "MARKETS",

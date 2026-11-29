@@ -209,6 +209,7 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
         crate::streams::LISTINGS_STREAM,
         crate::streams::WATCHLIST_STREAM,
         crate::streams::PAPER_ORDER_STREAM,
+        crate::streams::STRATEGIES_STREAM,
     ] {
         markets.push(format!("$JS.API.STREAM.INFO.{stream}"));
         // An unnamed consumer — an ordered replay — is created on the stream's
@@ -244,6 +245,15 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
     // each accepted order, amendment and cancellation, one account's under
     // `paper.orders.<alias>`. Nobody else publishes one.
     markets.push("paper.orders.>".into());
+    // **Strategy overrides, its third write** (`add-strategy-attribution`,
+    // design D1): a put or delete of one order's key, a key read directly,
+    // never the bucket's purge. Nobody else writes one.
+    markets.push(format!(
+        "$JS.API.DIRECT.GET.{}.>",
+        crate::streams::STRATEGIES_STREAM
+    ));
+    markets.push(format!("$JS.FC.{}.>", crate::streams::STRATEGIES_STREAM));
+    markets.push(format!("$KV.{}.>", crate::streams::STRATEGIES_BUCKET));
     grants.push(Grant {
         identity: GALATA_MARKETS.into(),
         publish: markets,
@@ -621,6 +631,9 @@ mod tests {
                     || subject == "$JS.FC.KV_WATCHLIST.>"
                     || subject == "$KV.WATCHLIST.>"
                     || subject == "paper.orders.>"
+                    || subject == "$JS.API.DIRECT.GET.KV_STRATEGIES.>"
+                    || subject == "$JS.FC.KV_STRATEGIES.>"
+                    || subject == "$KV.STRATEGIES.>"
                     || gets.contains(subject),
                 "it administers no stream and publishes no data: {subject}"
             );
@@ -780,6 +793,22 @@ mod tests {
             let places = grant.publish.iter().any(|s| s.starts_with("paper."));
             assert_eq!(
                 places,
+                grant.identity == GALATA_MARKETS,
+                "{}",
+                grant.identity
+            );
+        }
+    }
+
+    #[test]
+    fn only_galata_markets_writes_strategy_overrides() {
+        for grant in table(&["hyperliquid", "derive-xyz"], &["hyperliquid"]).iter() {
+            let writes = grant
+                .publish
+                .iter()
+                .any(|s| s.starts_with("$KV.STRATEGIES") || s == "$KV.>");
+            assert_eq!(
+                writes,
                 grant.identity == GALATA_MARKETS,
                 "{}",
                 grant.identity

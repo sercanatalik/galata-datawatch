@@ -25,6 +25,8 @@ pub mod prices;
 pub mod risk;
 pub mod rows;
 pub mod status;
+pub mod strategies;
+pub mod valuation;
 pub mod watchlist;
 
 use std::path::PathBuf;
@@ -76,6 +78,9 @@ pub struct Markets {
     /// The clients that see paper accounts and place paper orders
     /// ([`access::PAPER_CLIENTS`]; narrower in a test).
     pub paper_clients: &'static [&'static str],
+    /// Each account's strategy drill-down, as last folded, by account and
+    /// epoch (`add-strategy-attribution`, design D3).
+    pub strategies: strategies::Cache,
 }
 
 impl Markets {
@@ -99,6 +104,7 @@ impl Markets {
             pinned: Vec::new(),
             paper_tape: None,
             paper_clients: &access::PAPER_CLIENTS,
+            strategies: strategies::Cache::default(),
         }
     }
 }
@@ -126,6 +132,7 @@ pub fn routes_granting(markets: Shared, grant: access::AccountGrant) -> Router {
     let risk = risk::routes(markets.clone(), access::RiskGrant::default());
     let watchlist = watchlist::routes(markets.clone(), access::WatchlistGrant::default());
     let paper = paper::routes(markets.clone());
+    let strategies = strategies::routes(markets.clone(), grant);
     Router::new()
         .route("/v1/tape/{kind}", get(history::tape))
         .route("/v1/candles", get(periods::candles))
@@ -142,6 +149,7 @@ pub fn routes_granting(markets: Shared, grant: access::AccountGrant) -> Router {
         .merge(risk)
         .merge(watchlist)
         .merge(paper)
+        .merge(strategies)
 }
 
 /// **The service as it is served**: `/health` and `/v1/health` open, every

@@ -15,6 +15,7 @@
 //!   STATUS        status.>           the last message per subject    each venue's latest
 //!   LISTINGS      listings.>         the last message per subject    what each venue lists
 //!   KV_WATCHLIST  $KV.WATCHLIST.>    a key-value bucket              what is watched
+//!   KV_STRATEGIES $KV.STRATEGIES.>   a key-value bucket, history 64  each order's strategy override
 //!   PAPER_ORDERS  paper.orders.>     seven days, duplicates refused  paper orders; acknowledged
 //! ```
 //!
@@ -240,6 +241,17 @@ pub const WATCHLIST_BUCKET: &str = "WATCHLIST";
 /// The stream behind [`WATCHLIST_BUCKET`]: a bucket `B` is the stream `KV_B`.
 pub const WATCHLIST_STREAM: &str = "KV_WATCHLIST";
 
+/// The strategy overrides' bucket name (`add-strategy-attribution`, design
+/// D1): one key per overridden order, `<venue>.<alias>.<order_id>`.
+pub const STRATEGIES_BUCKET: &str = "STRATEGIES";
+
+/// The stream behind [`STRATEGIES_BUCKET`].
+pub const STRATEGIES_STREAM: &str = "KV_STRATEGIES";
+
+/// How many changes each order's override keeps: who moved it, from what and
+/// when, as far back as anyone will ask.
+pub const STRATEGIES_HISTORY: i64 = 64;
+
 /// The paper order stream's name (`add-paper-trading`).
 pub const PAPER_ORDER_STREAM: &str = "PAPER_ORDERS";
 
@@ -298,6 +310,15 @@ pub fn table() -> Vec<Stream> {
             max_age: Duration::ZERO,
             max_bytes: -1,
             max_messages_per_subject: WATCHLIST_HISTORY,
+            duplicate_window: Duration::ZERO,
+        },
+        Stream {
+            kind: Kind::KeyValue,
+            name: STRATEGIES_STREAM,
+            subjects: vec![format!("$KV.{STRATEGIES_BUCKET}.>")],
+            max_age: Duration::ZERO,
+            max_bytes: -1,
+            max_messages_per_subject: STRATEGIES_HISTORY,
             duplicate_window: Duration::ZERO,
         },
         Stream {
@@ -417,5 +438,17 @@ mod tests {
         assert_eq!(paper.max_age, ACCOUNTS_KEPT);
         assert_eq!(paper.max_messages_per_subject, -1);
         assert_eq!(paper.config().duplicate_window, PAPER_ORDERS_DEDUP);
+    }
+
+    #[test]
+    fn strategy_overrides_are_a_bucket_that_keeps_each_orders_history() {
+        let strategies = named("KV_STRATEGIES");
+        assert_eq!(strategies.kind, Kind::KeyValue);
+        assert_eq!(strategies.subjects, vec!["$KV.STRATEGIES.>"]);
+        assert_eq!(strategies.max_age, Duration::ZERO, "kept until cleared");
+        assert!(strategies.max_messages_per_subject >= 64);
+        let config = strategies.config();
+        assert_eq!(config.storage, StorageType::File, "a restart keeps it");
+        assert!(config.allow_rollup && config.deny_delete && config.allow_direct);
     }
 }
