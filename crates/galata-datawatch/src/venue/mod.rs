@@ -321,6 +321,18 @@ pub trait Adapter: Normalise {
         None
     }
 
+    /// **The reference symbol whose answer lists `part`** (a dex, or an
+    /// underlying), for a venue whose listings come from its reference reads
+    /// (`venue-listings`). Capture asks it for every part a watchlist entry
+    /// names, so an entry on a part nothing pinned covers can still be checked
+    /// against that part's listing and followed.
+    ///
+    /// `None` by default: a venue that lists through its own reader, or whose
+    /// reference symbols already cover every part.
+    fn reference_symbol_of_part(&self, _part: &str) -> Option<String> {
+        None
+    }
+
     /// Subscriptions that follow from the declared set, which nobody declares.
     ///
     /// An option is priced against its underlying's index, so a venue of

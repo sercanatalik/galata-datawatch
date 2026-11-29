@@ -926,12 +926,16 @@ impl Capture {
     }
 
     /// The venue symbols a reference refresh asks about: what the venue says
-    /// it must be asked for, less whatever has left the set.
+    /// it must be asked for, less whatever has left the set, and **the part of
+    /// every watchlist entry**, so an entry on a part nothing pinned covers is
+    /// listed and can be followed. Without it, a dex with no pinned market was
+    /// never read, and no entry on it was ever followed (measured 2026-11-29:
+    /// ten `xyz` markets on the bus, none followed, once `xyz` had no pin).
     fn reference_symbols(&self) -> Vec<String> {
         let Some(reference) = self.wiring.adapter.reference() else {
             return Vec::new();
         };
-        reference
+        let mut symbols: Vec<String> = reference
             .symbols
             .into_iter()
             .filter(|symbol| {
@@ -940,7 +944,18 @@ impl Capture {
                     .venue_ticker(crate::venue::REFERENCE_CHANNEL, symbol)
                     .is_none_or(|ticker| !self.held.is_retired(&ticker))
             })
-            .collect()
+            .collect();
+        if let Some(watching) = &self.watching {
+            for entry in watching.follow.entries() {
+                let part = crate::capture::watchlist::part_of(entry);
+                if let Some(symbol) = self.wiring.adapter.reference_symbol_of_part(&part)
+                    && !symbols.contains(&symbol)
+                {
+                    symbols.push(symbol);
+                }
+            }
+        }
+        symbols
     }
 
     /// Take a finished reference refresh, and start one that is due.
@@ -4996,6 +5011,51 @@ mod tests {
             watchlist.not_followed[0].reason,
             crate::capture::watchlist::reason::NOT_LISTED
         );
+    }
+
+    /// Measured 2026-11-29: with `xyz` unpinned, ten `xyz` markets on the bus
+    /// were never followed, because only pinned dexes were ever read.
+    #[test]
+    fn an_entry_on_a_dex_nothing_pinned_has_its_dex_read_and_is_followed() {
+        use galata_wire::watchlist::Change;
+        let (mut f, tx) = following();
+        let gold = galata_wire::watchlist::Entry {
+            dex: Some("xyz".into()),
+            venue_name: "xyz:GOLD".into(),
+            ..entry("GOLD")
+        };
+        tx.send(Change::Snapshot(vec![gold])).unwrap();
+        settle_watchlist(&mut f);
+        // Not yet: the `xyz` listing has not been read.
+        assert_eq!(tickers_declared(&f), ["BTC", "ETH"]);
+        let watchlist = f.capture.status(f.clock.now_micros()).watchlist.unwrap();
+        assert_eq!(
+            watchlist.not_followed[0].reason,
+            crate::capture::watchlist::reason::LISTING_UNREAD
+        );
+        // The next reference refresh asks about `xyz`, beside the pinned main
+        // dex, though no pinned market is on it.
+        assert_eq!(f.capture.reference_symbols(), ["", "xyz"]);
+        // Its answer lists GOLD, and GOLD is followed.
+        let xyz = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/hyperliquid/meta_xyz.json"),
+        )
+        .unwrap();
+        let page = crate::adapters::hyperliquid::meta_page(xyz, f.clock.now_micros());
+        f.capture.take(page).unwrap();
+        settle_watchlist(&mut f);
+        assert!(
+            tickers_declared(&f).iter().any(|t| t.contains("GOLD")),
+            "{:?}",
+            tickers_declared(&f)
+        );
+        let watchlist = f.capture.status(f.clock.now_micros()).watchlist.unwrap();
+        assert_eq!(watchlist.followed, 1);
+        assert!(watchlist.not_followed.is_empty());
+        // Nothing pinned on `xyz`, so its universe still records no
+        // instrument row but GOLD's once GOLD is captured.
+        assert!(instruments_emitted(&f).iter().all(|t| !t.contains("TSLA")));
     }
 
     #[test]

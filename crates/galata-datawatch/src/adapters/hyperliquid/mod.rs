@@ -543,6 +543,16 @@ impl Adapter for Hyperliquid {
         })
     }
 
+    /// A dex's universe is asked by its name, the main dex's as `""`. A part
+    /// that cannot be a dex's name is not asked about.
+    fn reference_symbol_of_part(&self, part: &str) -> Option<String> {
+        if part == galata_wire::watchlist::MAIN_DEX {
+            return Some(String::new());
+        }
+        (!part.is_empty() && part.chars().all(|c| c.is_ascii_alphanumeric()))
+            .then(|| part.to_string())
+    }
+
     fn classify(&self, bytes: &[u8], recv_micros: i64) -> Payload {
         let (channel, symbol) = wire::envelope_of(bytes);
         Payload {
