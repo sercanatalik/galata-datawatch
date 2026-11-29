@@ -149,6 +149,10 @@ pub struct Capture {
     /// The reference refresh, where the venue has reference data it will only
     /// answer when asked and the binary supplied a way to ask.
     referencer: Option<Referencer>,
+    /// The symbols the last reference read asked about, the boot's at first:
+    /// a symbol not among them (a dex a watchlist entry has just named) makes
+    /// a refresh due at once rather than at the next interval.
+    reference_asked: Vec<String>,
     /// Whether the last reference refresh failed, so a run of failures is said
     /// once and its end once, as the sink's refusals are.
     reference_failing: bool,
@@ -421,6 +425,7 @@ impl Capture {
             filler: None,
             expiries: BTreeMap::new(),
             referencer: None,
+            reference_asked: Vec::new(),
             reference_failing: false,
             lister: None,
             listed: BTreeMap::new(),
@@ -645,6 +650,8 @@ impl Capture {
     {
         let (sender, results) = tokio::sync::mpsc::unbounded_channel();
         let now = self.wiring.clock.now_micros();
+        // The boot read what the venue asked for then.
+        self.reference_asked = self.reference_symbols();
         self.referencer = Some(Referencer {
             every_micros,
             next_micros: now.saturating_add(every_micros),
@@ -992,13 +999,20 @@ impl Capture {
             self.reference_failing = false;
         }
         let symbols = self.reference_symbols();
+        // **A part not yet asked about is asked about now**: a watchlist entry
+        // on a dex nothing pinned waits for no interval, or a capture restart
+        // would leave it uncaptured for up to one (measured 2026-11-29: five
+        // minutes). Each symbol is asked once this way; one still unlisted
+        // after that waits for the interval, so nothing is asked in a loop.
+        let unasked = symbols.iter().any(|s| !self.reference_asked.contains(s));
         if let Some(referencer) = &mut self.referencer
             && !referencer.in_flight
-            && now_micros >= referencer.next_micros
+            && (now_micros >= referencer.next_micros || unasked)
         {
             referencer.next_micros = now_micros.saturating_add(referencer.every_micros);
             if !symbols.is_empty() {
                 referencer.in_flight = true;
+                self.reference_asked = symbols.clone();
                 let pending = (referencer.fetch)(symbols);
                 let sender = referencer.sender.clone();
                 tokio::spawn(async move {
@@ -5056,6 +5070,54 @@ mod tests {
         // Nothing pinned on `xyz`, so its universe still records no
         // instrument row but GOLD's once GOLD is captured.
         assert!(instruments_emitted(&f).iter().all(|t| !t.contains("TSLA")));
+    }
+
+    /// Measured 2026-11-29: after a restart the first refresh came five
+    /// minutes on, so a dex only the watchlist names stayed uncaptured that
+    /// long. It is asked about at once, and only once.
+    #[tokio::test]
+    async fn a_dex_the_watchlist_names_is_asked_about_at_once_and_once() {
+        use galata_wire::watchlist::Change;
+        let (mut f, tx) = following();
+        let asked: Arc<std::sync::Mutex<Vec<Vec<String>>>> = Arc::default();
+        let log = asked.clone();
+        let every = crate::adapters::hyperliquid::REFERENCE_INTERVAL_MICROS;
+        f.capture
+            .refresh_reference_with(every, move |dexes: Vec<String>| {
+                log.lock().unwrap().push(dexes);
+                async { Vec::new() }
+            });
+        // Before the watchlist names anything, nothing is due: the boot asked.
+        f.capture.reference_step(f.clock.now_micros()).unwrap();
+        tokio::task::yield_now().await;
+        assert!(asked.lock().unwrap().is_empty());
+
+        let gold = galata_wire::watchlist::Entry {
+            dex: Some("xyz".into()),
+            venue_name: "xyz:GOLD".into(),
+            ..entry("GOLD")
+        };
+        tx.send(Change::Snapshot(vec![gold])).unwrap();
+        settle_watchlist(&mut f);
+        // At once, with no interval passed.
+        f.capture.reference_step(f.clock.now_micros()).unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec![vec!["".to_string(), "xyz".to_string()]]
+        );
+
+        // Answered (here with nothing), and not asked again until the interval.
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+            f.clock.advance(SEC);
+            f.capture.reference_step(f.clock.now_micros()).unwrap();
+        }
+        assert_eq!(asked.lock().unwrap().len(), 1, "asked once, not in a loop");
+        f.clock.advance(every);
+        f.capture.reference_step(f.clock.now_micros()).unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(asked.lock().unwrap().len(), 2, "and again at the interval");
     }
 
     #[test]
