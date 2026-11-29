@@ -45,7 +45,7 @@ use arrow::record_batch::RecordBatch;
 use async_nats::jetstream::{self, consumer::DeliverPolicy, consumer::pull::OrderedConfig};
 use axum::Json;
 use axum::Router;
-use axum::extract::{Path as UrlPath, Query, State};
+use axum::extract::{Extension, Path as UrlPath, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -58,7 +58,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::Shared;
-use crate::access::{AccountGrant, require_account_grant};
+use crate::access::{AccountGrant, Client, require_account_grant};
 use crate::live::Sent;
 
 pub use crate::rows::{Row, decimal, rows_json};
@@ -195,6 +195,37 @@ fn name(what: &str, value: &str) -> Result<(), Refused> {
             "{what} {value:?} is not a name: letters, digits, '-' and '_'"
         )))
     }
+}
+
+/// The venue paper accounts are served under (`add-paper-trading`).
+pub const PAPER: &str = galata_broker::PAPER_VENUE;
+
+/// **Where an account's projection is**: galata-paper's for a paper account,
+/// the ledger's for every other.
+pub fn projection_root(markets: &crate::Markets, venue: &str) -> Option<std::path::PathBuf> {
+    if venue == PAPER {
+        markets.paper_tape.clone()
+    } else {
+        markets.ledger_tape.clone()
+    }
+}
+
+/// Whether a client sees paper accounts (`account-data-access`): to one that
+/// does not, a paper account does not exist.
+pub fn sees_paper(markets: &crate::Markets, client: &str) -> bool {
+    markets.paper_clients.contains(&client)
+}
+
+/// The refusal a client not granted paper data meets for a paper account:
+/// the one an account nobody holds meets.
+fn hidden(markets: &crate::Markets, client: &str, venue: &str, alias: &str) -> Result<(), Refused> {
+    if venue == PAPER && !sees_paper(markets, client) {
+        return Err(Refused::NotHeld {
+            venue: venue.into(),
+            alias: alias.into(),
+        });
+    }
+    Ok(())
 }
 
 /// **The kinds an account of a venue is projected and published as**: a
@@ -441,6 +472,10 @@ pub struct Window {
     pub from: i64,
     /// End, exclusive.
     pub to: i64,
+    /// A paper account's epoch: the newest where none is asked for, and
+    /// ignored for any other account.
+    #[serde(default)]
+    pub epoch: Option<u32>,
 }
 
 async fn history(
@@ -465,11 +500,41 @@ async fn history(
             limit_days: limits.window_micros / DAY,
         });
     }
+    let window = if venue == PAPER {
+        epoch_window(markets, alias, window).await?
+    } else {
+        window
+    };
+    let answer = rows_between(markets, venue, alias, kind, (window.from, window.to)).await?;
+    Ok(json!({
+        "venue": venue,
+        "alias": alias,
+        "kind": kind.as_str(),
+        "from": window.from,
+        "to": window.to,
+        "epoch": window.epoch,
+        "bound_micros": answer.bound,
+        "position": answer.position,
+        "rows": answer.rows,
+    }))
+}
+
+/// **One kind's rows of an account inside `[from, to)`**: the projection's,
+/// then the stream's past its bound, each once. No window limit: the caller
+/// states the window it is allowed.
+pub async fn rows_between(
+    markets: &Shared,
+    venue: &str,
+    alias: &str,
+    kind: Kind,
+    window: (i64, i64),
+) -> Result<History, Refused> {
+    let limits = markets.account_limits;
     let client = markets
         .bus
         .clone()
         .ok_or_else(|| Refused::Bus("galata-markets is not connected to the bus".into()))?;
-    let projection = match markets.ledger_tape.clone() {
+    let projection = match projection_root(markets, venue) {
         Some(root) => {
             let (v, a) = (venue.to_string(), alias.to_string());
             tokio::task::spawn_blocking(move || project::read(&root, &v, &a, kind))
@@ -492,34 +557,84 @@ async fn history(
         limits.read,
     )
     .await?;
-    let answer = join(
+    join(
         kind,
         venue,
         alias,
         projection.as_ref(),
         &stream,
         position,
-        (window.from, window.to),
+        window,
         limits.rows,
-    )?;
-    Ok(json!({
-        "venue": venue,
-        "alias": alias,
-        "kind": kind.as_str(),
-        "from": window.from,
-        "to": window.to,
-        "bound_micros": answer.bound,
-        "position": answer.position,
-        "rows": answer.rows,
-    }))
+    )
+}
+
+/// **A paper account's epochs**, each by when it began: the account's
+/// `paper_epoch` ledger updates, in order (`add-paper-trading`, design D9).
+/// Empty where the account does not exist.
+pub async fn epochs(markets: &Shared, alias: &str) -> Result<Vec<i64>, Refused> {
+    let updates = rows_between(
+        markets,
+        PAPER,
+        alias,
+        Kind::LedgerUpdates,
+        (i64::MIN, i64::MAX),
+    )
+    .await?;
+    let mut starts: Vec<i64> = updates
+        .rows
+        .iter()
+        .filter(|row| row.get("update_kind").and_then(Value::as_str) == Some("paper_epoch"))
+        .map(time_of)
+        .collect();
+    starts.sort_unstable();
+    starts.dedup();
+    Ok(starts)
+}
+
+/// A paper account's window, narrowed to one epoch: the one asked for, or the
+/// newest. Rows of two epochs never share an answer.
+async fn epoch_window(markets: &Shared, alias: &str, window: Window) -> Result<Window, Refused> {
+    let starts = epochs(markets, alias).await?;
+    if starts.is_empty() {
+        return Err(Refused::NotHeld {
+            venue: PAPER.into(),
+            alias: alias.into(),
+        });
+    }
+    let n = window.epoch.unwrap_or(starts.len() as u32);
+    let Some(start) = usize::try_from(n)
+        .ok()
+        .filter(|n| (1..=starts.len()).contains(n))
+        .map(|n| starts[n - 1])
+    else {
+        return Err(Refused::Asked(format!(
+            "{alias} has epochs 1 to {}; there is no epoch {n}",
+            starts.len()
+        )));
+    };
+    let end = usize::try_from(n)
+        .ok()
+        .and_then(|n| starts.get(n))
+        .copied()
+        .unwrap_or(i64::MAX);
+    Ok(Window {
+        from: window.from.max(start),
+        to: window.to.min(end),
+        epoch: Some(n),
+    })
 }
 
 /// `GET /v1/accounts/{venue}/{alias}/{kind}?from&to`.
 pub async fn history_route(
     State(markets): State<Shared>,
+    Extension(Client(client)): Extension<Client>,
     UrlPath((venue, alias, kind)): UrlPath<(String, String, String)>,
     Query(window): Query<Window>,
 ) -> Response {
+    if let Err(refused) = hidden(&markets, client, &venue, &alias) {
+        return refused.into_response();
+    }
     match history(&markets, &venue, &alias, &kind, window).await {
         Ok(answer) => Json(answer).into_response(),
         Err(refused) => refused.into_response(),
@@ -608,7 +723,7 @@ async fn now(markets: &Shared, venue: &str, alias: &str) -> Result<Value, Refuse
             }
         }
         if found.is_none()
-            && let Some(root) = markets.ledger_tape.clone()
+            && let Some(root) = projection_root(markets, venue)
         {
             let (v, a) = (venue.to_string(), alias.to_string());
             let held = tokio::task::spawn_blocking(move || projected_newest(&root, &v, &a, kind))
@@ -647,8 +762,12 @@ async fn now(markets: &Shared, venue: &str, alias: &str) -> Result<Value, Refuse
 /// `GET /v1/accounts/{venue}/{alias}/now`.
 pub async fn now_route(
     State(markets): State<Shared>,
+    Extension(Client(client)): Extension<Client>,
     UrlPath((venue, alias)): UrlPath<(String, String)>,
 ) -> Response {
+    if let Err(refused) = hidden(&markets, client, &venue, &alias) {
+        return refused.into_response();
+    }
     match now(&markets, &venue, &alias).await {
         Ok(answer) => Json(answer).into_response(),
         Err(refused) => refused.into_response(),
@@ -793,17 +912,31 @@ pub fn listing(projected: Held, streamed: Held, stream_reached: bool, names: &Na
     })
 }
 
-/// `GET /v1/accounts`.
-pub async fn list_route(State(markets): State<Shared>) -> Response {
-    let projected = match markets.ledger_tape.clone() {
-        Some(root) => match tokio::task::spawn_blocking(move || projected(&root)).await {
-            Ok(Ok(held)) => held,
+/// `GET /v1/accounts`. **A paper account is listed only to a client granted
+/// paper data**, marked as paper and with its epoch; every other account is
+/// marked as not paper.
+pub async fn list_route(
+    State(markets): State<Shared>,
+    Extension(Client(client)): Extension<Client>,
+) -> Response {
+    let paper = sees_paper(&markets, client);
+    let mut projected = Held::new();
+    let roots = [
+        markets.ledger_tape.clone(),
+        if paper {
+            markets.paper_tape.clone()
+        } else {
+            None
+        },
+    ];
+    for root in roots.into_iter().flatten() {
+        match tokio::task::spawn_blocking(move || self::projected(&root)).await {
+            Ok(Ok(held)) => projected.extend(held),
             Ok(Err(refused)) => return refused.into_response(),
             Err(join) => return unreadable(join).into_response(),
-        },
-        None => Held::new(),
-    };
-    let (streamed, reached) = match markets.bus.clone() {
+        }
+    }
+    let (mut streamed, reached) = match markets.bus.clone() {
         Some(client) => match streamed(&jetstream::new(client)).await {
             Ok(held) => (held, true),
             Err(error) => {
@@ -813,15 +946,34 @@ pub async fn list_route(State(markets): State<Shared>) -> Response {
         },
         None => (Held::new(), false),
     };
-    let accounts: Vec<(String, String)> =
-        projected.keys().chain(streamed.keys()).cloned().collect();
+    if !paper {
+        projected.retain(|(venue, _), _| venue != PAPER);
+        streamed.retain(|(venue, _), _| venue != PAPER);
+    }
+    let accounts: Vec<(String, String)> = projected
+        .keys()
+        .chain(streamed.keys())
+        .filter(|(venue, _)| venue != PAPER)
+        .cloned()
+        .collect();
     let names = match markets.ledger_tape.clone() {
         Some(root) => tokio::task::spawn_blocking(move || names(&root, accounts.iter()))
             .await
             .unwrap_or_default(),
         None => Names::new(),
     };
-    Json(listing(projected, streamed, reached, &names)).into_response()
+    let mut answer = listing(projected, streamed, reached, &names);
+    if let Some(listed) = answer["accounts"].as_array_mut() {
+        for account in listed.iter_mut() {
+            let is_paper = account["venue"] == PAPER;
+            account["paper"] = Value::Bool(is_paper);
+            if is_paper && let Some(alias) = account["alias"].as_str().map(str::to_string) {
+                let epoch = epochs(&markets, &alias).await.map(|e| e.len()).unwrap_or(0);
+                account["epoch"] = json!(epoch);
+            }
+        }
+    }
+    Json(answer).into_response()
 }
 
 // ---- live ------------------------------------------------------------------
@@ -1009,10 +1161,18 @@ async fn pump(
 /// `GET /v1/accounts/live`.
 pub async fn live_route(
     State(markets): State<Shared>,
+    Extension(Client(client)): Extension<Client>,
     headers: HeaderMap,
     Query(query): Query<LiveQuery>,
 ) -> Response {
     let last = headers.get("last-event-id").and_then(|v| v.to_str().ok());
+    for asked in query.accounts.split(',').map(str::trim) {
+        if let Some((venue, alias)) = asked.split_once('/')
+            && let Err(refused) = hidden(&markets, client, venue, alias)
+        {
+            return refused.into_response();
+        }
+    }
     let sub = match Subscription::of(&query, last, markets.account_limits) {
         Ok(sub) => sub,
         Err(refused) => return refused.into_response(),

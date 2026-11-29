@@ -1504,6 +1504,7 @@ dependencies = [
  "futures-util",
  "galata-broker",
  "galata-datawatch",
+ "galata-paper",
  "galata-wire",
  "http-body-util",
  "serde",

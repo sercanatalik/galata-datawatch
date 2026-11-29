@@ -660,48 +660,63 @@ pub async fn add_route(
         Ok(ask) => ask,
         Err(refusal) => return refusal.into_response(),
     };
-    let entry = match decide(&ask, &markets.listings.of(ask.venue()), client, now) {
-        Ok(entry) => entry,
-        Err(refusal) => return refusal.into_response(),
-    };
+    match add(&markets, &ask, client, now).await {
+        Ok(Added::Already(entry)) => already(&markets, &entry, now),
+        Ok(Added::New(entry)) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({
+                "already_watched": false,
+                "entry": Row::of_entry(&entry, now),
+            })),
+        )
+            .into_response(),
+        Err(refusal) => refusal.into_response(),
+    }
+}
+
+/// What an add came to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Added {
+    /// It was watched already: pinned, or in the bucket.
+    Already(Entry),
+    /// It is watched now.
+    New(Entry),
+}
+
+/// **Add an entry to the watchlist**, as `POST /v1/watchlist` does: decided
+/// from the venue's listing, refused past the venue's limit, written to the
+/// bucket. A paper order on an instrument nobody watches comes here too
+/// (`add-paper-trading`), as the client `paper`.
+pub async fn add(markets: &Shared, ask: &Ask, client: &str, now: i64) -> Result<Added, Refusal> {
+    let entry = decide(ask, &markets.listings.of(ask.venue()), client, now)?;
     let key = entry.key();
     if markets.pinned.iter().any(|p| p.key() == key) {
-        return already(&markets, &entry, now);
+        return Ok(Added::Already(entry));
     }
-    let store = match bucket(&markets).await {
-        Ok(store) => store,
-        Err(refusal) => return refusal.into_response(),
-    };
+    let store = bucket(markets).await?;
     match store.get(&key).await {
         Ok(Some(value)) => {
             let held = serde_json::from_slice::<Entry>(&value).unwrap_or(entry);
-            return already(&markets, &held, now);
+            return Ok(Added::Already(held));
         }
         Ok(None) => {}
         Err(e) => {
-            return Refusal::Unavailable(format!("the watchlist could not be read: {e}"))
-                .into_response();
+            return Err(Refusal::Unavailable(format!(
+                "the watchlist could not be read: {e}"
+            )));
         }
     }
-    if let Some(refusal) = over_limit(&markets, &entry) {
-        return refusal.into_response();
+    if let Some(refusal) = over_limit(markets, &entry) {
+        return Err(refusal);
     }
-    let Ok(value) = serde_json::to_vec(&entry) else {
-        return Refusal::Invalid("the entry could not be written".into()).into_response();
-    };
-    if let Err(e) = store.put(&key, value.into()).await {
-        return Refusal::Unavailable(format!("the watchlist could not be written: {e}"))
-            .into_response();
-    }
+    let value = serde_json::to_vec(&entry)
+        .map_err(|_| Refusal::Invalid("the entry could not be written".into()))?;
+    store
+        .put(&key, value.into())
+        .await
+        .map_err(|e| Refusal::Unavailable(format!("the watchlist could not be written: {e}")))?;
     tracing::info!(key, client, "added to the watchlist");
-    (
-        StatusCode::CREATED,
-        Json(serde_json::json!({
-            "already_watched": false,
-            "entry": Row::of_entry(&entry, now),
-        })),
-    )
-        .into_response()
+    Ok(Added::New(entry))
 }
 
 fn already(markets: &Shared, entry: &Entry, now: i64) -> Response {

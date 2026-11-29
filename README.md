@@ -1056,6 +1056,54 @@ curl -NsH "$T" "$M/v1/accounts/live?accounts=derive-xyz/owner_s3&kinds=fills&aft
 
 ---
 
+### Paper orders
+
+The one write galata-markets makes to account data, and it reaches no venue
+(`add-paper-trading`): an accepted command is published to
+`paper.orders.<alias>` and answered once the broker has stored it; galata-paper
+executes it ([Paper trading](#paper-trading)), and its outcome is read on the
+account routes as `paper/<alias>`. **Only `controlboard` and `operator` are
+granted paper data**: to every other client a paper account does not exist,
+in the listing, `now`, history and the live stream alike.
+
+```text
+POST   /v1/paper/accounts                            {alias, cash}                201
+POST   /v1/paper/accounts/{alias}/reset              {cash}                       202, the new epoch
+POST   /v1/paper/accounts/{alias}/orders             an order, below              202
+GET    /v1/paper/accounts/{alias}/orders/{order_id}  status, filled, average, updates, fills
+PATCH  /v1/paper/accounts/{alias}/orders/{order_id}  {price?, size?}              202
+DELETE /v1/paper/accounts/{alias}/orders/{order_id}                               202
+DELETE /v1/paper/accounts/{alias}/orders             every open order             202
+```
+
+```json
+{"client_order_id": "o-1", "venue": "hyperliquid", "ticker": "BTC", "side": "buy",
+ "size": "0.05", "type": "limit", "limit_price": "1000", "time_in_force": "gtc",
+ "reduce_only": false, "strategy": "basis-carry"}
+```
+
+- **The order's id is its `client_order_id`**, a token: a retry names the same
+  order and is placed once, and the answer says `"duplicate": true`.
+- **`strategy` defaults to the venue's name** (`hyperliquid`, `derive-xyz`,
+  `rh-crypto`), and is a token.
+- **Amounts are decimal strings**; a JSON number is refused.
+- **Checked before anything is published**, each refusal naming its rule
+  (422): the venue (`hyperliquid`, `derive-xyz`, `rh-crypto`; any other, or a
+  spot pair, is `unsupported`), and the venue's terms from the instrument's
+  newest `instruments` message: the price grid and significant figures, the
+  size step, the minimum size and the minimum value.
+- **An instrument nobody watches is added to the watchlist** (as `paper`) and
+  its first quote waited for, 15 s at most; none is `no_market_data`. A Derive
+  perpetual is followed through one of its options.
+- **Margin and cash are the engine's to judge**: an order they refuse is
+  accepted here and answered `rejected`, with the reason, on its order.
+- An amend or a cancel of an order that is no longer open is refused (409),
+  naming its status; one never seen is 404. Not stored by the broker in 5 s:
+  503, *not placed*, and a retry with the same id is safe.
+- **A paper account's history answers one epoch**: the newest, or `?epoch=n`.
+  The listing marks each account `paper: true|false`, and a paper account's
+  `epoch`.
+
 ## Operations
 
 ### Configuration and secrets

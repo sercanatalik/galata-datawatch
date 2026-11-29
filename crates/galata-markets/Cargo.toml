@@ -40,6 +40,9 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+# The engine, run in paper_live.rs behind galata-markets' paper routes
+# (add-paper-trading). By path only: it is never published.
+galata-paper = { path = "../galata-paper" }
 # Asking the router in-process, with no socket.
 http-body-util = "0.1"
 tempfile = "3"

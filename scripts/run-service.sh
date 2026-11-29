@@ -469,6 +469,12 @@ case "$service" in
             root_mounts_readonly ledger.tape
             mounts+=("${ROOT_MOUNTS[@]}")
         fi
+        # galata-paper's projection, read-only, where it exists: paper
+        # accounts' history up to its bound (add-paper-trading). Never its
+        # record, var/paper, which holds every paper command.
+        if [[ -d "$ROOT/var/paper-tape" ]]; then
+            mounts+=(--mount "type=bind,source=$ROOT/var/paper-tape,target=/app/var/paper-tape,readonly")
+        fi
         config_mount "$(container_name markets)"
         secrets=(); only=()
         while read -r name; do secrets+=("$name"); only+=(--only "$name"); done < <(markets_secrets)

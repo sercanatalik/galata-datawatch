@@ -33,6 +33,9 @@ break.
   `Margin::below_maintenance` and `Margin::margin_model`. Each is optional,
   defaulted when absent, and left `None` by a venue's own rows: absent means
   the venue stated it. An envelope published before them still decodes.
+- **`galata-wire`**: `paper`, the paper order stream's commands (`Message`,
+  `Command`, `Place`, `OrderType`, `TimeInForce`, `SCHEMA`), shared by
+  galata-markets, which publishes them, and galata-paper, which executes them.
 - **`galata-broker`**: the `PAPER_ORDERS` stream (`paper.orders.>`, seven days,
   a ten-minute duplicate window), its root `paper.` in `ROOTS`, the identity
   `paper` (`GALATA_PAPER`, inbox `GALATA_PAPER_INBOX`), which may publish only
