@@ -135,6 +135,16 @@ impl AccountVenue for DeriveAccounts {
         true
     }
 
+    /// Its `private/get_subaccounts` listing holds identifiers only; each
+    /// subaccount's label comes with the wallet snapshot instead.
+    fn lists_names(&self) -> bool {
+        false
+    }
+
+    fn wallet_names(&self, answer: &[u8]) -> Vec<(String, Option<String>)> {
+        ledger::wallet_names(&self.key, answer)
+    }
+
     fn has_roles(&self) -> bool {
         false
     }
@@ -1126,6 +1136,181 @@ mod tests {
             assert_eq!(count(&second, "owner_s2"), (2, 2, 2));
             assert_eq!(count(&second, "owner_s3"), (1, 0, 0));
             assert!(run.status().accounts["owner_s3"].polled);
+        }
+
+        /// The harness's portfolios, with invented labels by identifier.
+        fn labelled(labels: &[(u64, &str)]) -> String {
+            let mut answer: serde_json::Value = serde_json::from_str(&portfolios()).unwrap();
+            for p in answer["result"].as_array_mut().unwrap() {
+                let id = p["subaccount_id"].as_u64().unwrap();
+                if let Some((_, label)) = labels.iter().find(|(i, _)| *i == id) {
+                    p["label"] = serde_json::Value::String(label.to_string());
+                }
+            }
+            answer.to_string()
+        }
+
+        /// Every binding recorded, in order: (ordinal, name).
+        fn seen(root: &Path) -> Vec<(u32, Option<String>)> {
+            crate::replay::read_all(root)
+                .unwrap()
+                .into_iter()
+                .filter(|r| {
+                    r.payload().kind == galata_wire::Kind::Accounts.as_str()
+                        && r.payload().origin == galata_wire::Origin::Generated
+                })
+                .filter_map(|r| crate::ingest::generated_envelope(&r.payload().payload).ok())
+                .filter_map(|e| match e.event {
+                    Event::AccountSeen(s) => Some((s.ordinal, s.name)),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// `show-venue-account-labels`: a subaccount's label comes with the
+        /// wallet snapshot, is recorded as a rename of its binding, and is
+        /// kept across discoveries, whose listing states no labels.
+        #[tokio::test]
+        async fn a_label_from_the_snapshot_renames_its_binding_and_discovery_keeps_it() {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut run, _, routes) = ledger_over(dir.path(), &IDS).await;
+            run.boot().await.unwrap();
+            assert_eq!(
+                seen(dir.path()),
+                vec![(1, None), (2, None), (3, None)],
+                "bound unnamed"
+            );
+
+            set(
+                &routes,
+                GET_ALL_PORTFOLIOS,
+                labelled(&[(IDS[0], "hedge book")]),
+            );
+            run.snapshot_all().await.unwrap();
+            assert_eq!(
+                seen(dir.path()).last(),
+                Some(&(1, Some("hedge book".to_string()))),
+                "renamed, ordinal kept"
+            );
+            let after_rename = seen(dir.path()).len();
+
+            // Discovery lists no labels, and keeps the name; a snapshot with
+            // the same label records nothing.
+            run.discover().await.unwrap();
+            run.snapshot_all().await.unwrap();
+            assert_eq!(
+                seen(dir.path()).len(),
+                after_rename,
+                "no rename to none and back"
+            );
+
+            // Cleared: a rename to none.
+            set(&routes, GET_ALL_PORTFOLIOS, portfolios());
+            run.snapshot_all().await.unwrap();
+            assert_eq!(seen(dir.path()).last(), Some(&(1, None)));
+            assert_eq!(seen(dir.path()).len(), after_rename + 1);
+        }
+
+        /// The projected name of `alias`: `Some(None)` for a null one, `None`
+        /// where none is projected.
+        fn projected_name(tape: &Path, alias: &str) -> Option<Option<String>> {
+            let (_, batch) = crate::ledger::project::newest(
+                tape,
+                "derive-xyz",
+                alias,
+                galata_wire::Kind::Accounts,
+            )
+            .unwrap()?;
+            let names = batch
+                .column_by_name("name")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<arrow::array::StringArray>()
+                .unwrap()
+                .clone();
+            Some(arrow::array::Array::is_valid(&names, 0).then(|| names.value(0).to_string()))
+        }
+
+        #[tokio::test]
+        async fn each_subaccounts_name_is_projected_for_galata_markets() {
+            let dir = tempfile::tempdir().unwrap();
+            let tape = dir.path().join("ledger-tape");
+            let (run, _, routes) = ledger_over(dir.path(), &IDS).await;
+            let mut run = run.with_projection(Some(tape.clone()));
+            run.boot().await.unwrap();
+            set(
+                &routes,
+                GET_ALL_PORTFOLIOS,
+                labelled(&[(IDS[0], "hedge book")]),
+            );
+            run.snapshot_all().await.unwrap();
+            run.fold_all().unwrap();
+            assert_eq!(
+                projected_name(&tape, "owner_s1"),
+                Some(Some("hedge book".to_string()))
+            );
+            assert_eq!(
+                projected_name(&tape, "owner_s2"),
+                Some(None),
+                "unlabelled: null"
+            );
+
+            // The dataset carries a name and nothing that identifies.
+            let (_, batch) = crate::ledger::project::newest(
+                &tape,
+                "derive-xyz",
+                "owner_s1",
+                galata_wire::Kind::Accounts,
+            )
+            .unwrap()
+            .unwrap();
+            let columns: Vec<String> = batch
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| f.name().clone())
+                .collect();
+            assert!(
+                !columns.iter().any(|c| c.contains("fingerprint")
+                    || c.contains("ordinal")
+                    || c.contains("master")),
+                "{columns:?}"
+            );
+            let bytes = std::fs::read(crate::ledger::project::path_of(
+                &tape,
+                "derive-xyz",
+                "owner_s1",
+                galata_wire::Kind::Accounts,
+            ))
+            .unwrap();
+            assert!(
+                !bytes.windows(9).any(|w| w == IDS[0].to_string().as_bytes()),
+                "no identifier"
+            );
+
+            // Cleared: projected as null at the next pass.
+            set(&routes, GET_ALL_PORTFOLIOS, portfolios());
+            run.snapshot_all().await.unwrap();
+            run.fold_all().unwrap();
+            assert_eq!(projected_name(&tape, "owner_s1"), Some(None));
+        }
+
+        #[tokio::test]
+        async fn a_snapshot_binds_no_subaccount_discovery_has_not() {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut run, _, routes) = ledger_over(dir.path(), &IDS[..2]).await;
+            run.boot().await.unwrap();
+            set(
+                &routes,
+                GET_ALL_PORTFOLIOS,
+                labelled(&[(IDS[2], "not yet bound")]),
+            );
+            run.snapshot_all().await.unwrap();
+            assert_eq!(
+                seen(dir.path()),
+                vec![(1, None), (2, None)],
+                "the third is discovery's to bind"
+            );
         }
 
         #[tokio::test]

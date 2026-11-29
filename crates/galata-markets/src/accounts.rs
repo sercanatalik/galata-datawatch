@@ -1,11 +1,16 @@
 //! **Account data, served** (`add-markets-accounts`).
 //!
 //! ```text
-//!   GET /v1/accounts                                   the accounts held, by venue and alias
+//!   GET /v1/accounts                                   the accounts held, by venue and alias, with their names
 //!   GET /v1/accounts/{venue}/{alias}/now               each state kind's newest set, with its read time
 //!   GET /v1/accounts/{venue}/{alias}/{kind}?from&to    one kind over a window: the projection, then the stream
 //!   GET /v1/accounts/live?accounts&kinds[&after|&from] server-sent events, resumable by Last-Event-ID
 //! ```
+//!
+//! **An account's name** is what the venue calls it, such as a Derive
+//! subaccount's label: the ledger projects it as a one-row `accounts` dataset
+//! (`show-venue-account-labels`), read here for the listing only. It is the
+//! owner's own text, never an identifier, and `null` where there is none.
 //!
 //! **Every route is a read**, behind a client's token and then the grant of
 //! account data ([`crate::access::ACCOUNT_CLIENTS`]). An account is named by
@@ -732,8 +737,33 @@ async fn streamed(js: &jetstream::Context) -> Result<Held, Refused> {
     Ok(held)
 }
 
-/// Both sources' accounts as one answer, each kind's newest time the later.
-pub fn listing(projected: Held, streamed: Held, stream_reached: bool) -> Value {
+/// Each account's name as the ledger last projected it
+/// (`show-venue-account-labels`, design D2): `None` where it has none or
+/// none is projected. Read whole for each account: the dataset is one row.
+pub type Names = BTreeMap<(String, String), Option<String>>;
+
+/// The projected name of each of `accounts`.
+pub fn names<'a>(root: &Path, accounts: impl Iterator<Item = &'a (String, String)>) -> Names {
+    accounts
+        .map(|(venue, alias)| {
+            let name = project::newest(root, venue, alias, Kind::Accounts)
+                .ok()
+                .flatten()
+                .and_then(|(_, batch)| {
+                    let column = batch.column_by_name("name")?;
+                    let names = column
+                        .as_any()
+                        .downcast_ref::<arrow::array::StringArray>()?;
+                    (names.len() > 0 && names.is_valid(0)).then(|| names.value(0).to_string())
+                });
+            ((venue.clone(), alias.clone()), name)
+        })
+        .collect()
+}
+
+/// Both sources' accounts as one answer, each kind's newest time the later,
+/// each with its name (`null` where it has none).
+pub fn listing(projected: Held, streamed: Held, stream_reached: bool, names: &Names) -> Value {
     let mut all = projected;
     for (account, kinds) in streamed {
         let held = all.entry(account).or_default();
@@ -745,9 +775,14 @@ pub fn listing(projected: Held, streamed: Held, stream_reached: bool) -> Value {
     let accounts: Vec<Value> = all
         .into_iter()
         .map(|((venue, alias), kinds)| {
+            let name = names
+                .get(&(venue.clone(), alias.clone()))
+                .cloned()
+                .flatten();
             json!({
                 "venue": venue,
                 "alias": alias,
+                "name": name,
                 "kinds": kinds,
             })
         })
@@ -778,7 +813,15 @@ pub async fn list_route(State(markets): State<Shared>) -> Response {
         },
         None => (Held::new(), false),
     };
-    Json(listing(projected, streamed, reached)).into_response()
+    let accounts: Vec<(String, String)> =
+        projected.keys().chain(streamed.keys()).cloned().collect();
+    let names = match markets.ledger_tape.clone() {
+        Some(root) => tokio::task::spawn_blocking(move || names(&root, accounts.iter()))
+            .await
+            .unwrap_or_default(),
+        None => Names::new(),
+    };
+    Json(listing(projected, streamed, reached, &names)).into_response()
 }
 
 // ---- live ------------------------------------------------------------------
@@ -1434,6 +1477,71 @@ mod tests {
                 assert!(!answer.to_lowercase().contains(&address[2..]), "{address}");
             }
         }
+    }
+
+    /// `show-venue-account-labels`: each account is listed with the name the
+    /// ledger last projected for it, `null` where it has none, and the
+    /// `accounts` kind is offered nowhere else.
+    #[tokio::test]
+    async fn the_accounts_are_listed_with_their_names() {
+        let (dir, _) = recorded_projection();
+        project::write_kinds(
+            dir.path(),
+            "derive-xyz",
+            "owner_s3",
+            &[],
+            &project::WALLET_PROJECTED,
+            None,
+        )
+        .unwrap();
+        project::write_name(dir.path(), "derive-xyz", "owner_s3", Some("hedge book"), 90).unwrap();
+        // Renamed since: the newest name is served.
+        project::write_name(
+            dir.path(),
+            "derive-xyz",
+            "owner_s3",
+            Some("vol <book>"),
+            100,
+        )
+        .unwrap();
+        let markets = markets_over(dir.path());
+
+        let (status, body) = ask(markets.clone(), "/v1/accounts", Some("watcher")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let listed: Value = serde_json::from_str(&body).unwrap();
+        let of = |alias: &str| {
+            listed["accounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["alias"] == alias)
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!(of("owner_s3")["name"], "vol <book>");
+        assert_eq!(of("main")["name"], Value::Null, "no name projected: null");
+        assert!(
+            !body.contains("fingerprint") && !body.contains("ordinal") && !body.contains("master"),
+            "{body}"
+        );
+
+        // Not an account kind a client reads.
+        project::write_name(dir.path(), "hyperliquid", "main", Some("named"), 100).unwrap();
+        let (status, body) = ask(
+            markets.clone(),
+            "/v1/accounts/hyperliquid/main/now",
+            Some("watcher"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let now: Value = serde_json::from_str(&body).unwrap();
+        assert!(now["kinds"].get("accounts").is_none(), "{body}");
+        assert!(
+            !of("owner_s3")["kinds"]
+                .as_object()
+                .unwrap()
+                .contains_key("accounts")
+        );
     }
 
     #[tokio::test]

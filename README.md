@@ -610,6 +610,12 @@ session_key_warn_days = 14
   archived answers, and the subaccount is `owner_s1` in every path and status.
   The wallet's answer is recorded under the wallet, and projected under each
   subaccount.
+- **A subaccount's label is its name**: each snapshot gives each bound
+  subaccount's label as the owner set it on derive.xyz, recorded as a rename
+  of its binding when it changes and projected as its `accounts` dataset,
+  which galata-markets serves as the account's `name`. The alias `owner_s1`
+  never changes with it. Discovery's listing carries no labels, and keeps the
+  name a snapshot gave.
 - **Its history is read a whole window at a time**: every page of the window,
   recorded under the wallet only when every page answered. A window with a
   missing page is a gap for each subaccount.
@@ -897,7 +903,7 @@ other client's valid token is refused with `403`, which names no account.
 
 | Route | Answers |
 |---|---|
-| `/v1/accounts` | each account held, by venue and alias, with each kind's newest time |
+| `/v1/accounts` | each account held, by venue and alias, with its `name` (the venue's own name for it, such as a Derive subaccount's label, or `null`) and each kind's newest time |
 | `/v1/accounts/{venue}/{alias}/now` | each state kind's newest set, with the time it was read |
 | `/v1/accounts/{venue}/{alias}/{kind}?from&to` | one kind's rows over a venue-time window |
 | `/v1/accounts/live?accounts&kinds[&after\|&from]` | server-sent events from the account stream |

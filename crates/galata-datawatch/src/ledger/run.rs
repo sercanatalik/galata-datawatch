@@ -175,6 +175,19 @@ impl From<Refusal> for Refused {
 pub trait AccountVenue: Send + Sync {
     /// Which venue.
     fn venue(&self) -> &Venue;
+    /// The name each subaccount a wallet snapshot holds goes by at the venue,
+    /// by the fingerprint of its identifier, `None` where it has none
+    /// (`show-venue-account-labels`, design D1). A venue whose snapshot names
+    /// none gives nothing.
+    fn wallet_names(&self, _answer: &[u8]) -> Vec<(String, Option<String>)> {
+        Vec::new()
+    }
+    /// Whether this venue's sub-account listing states each one's name. A
+    /// venue whose listing does not keeps the name a snapshot gave, rather
+    /// than renaming to none at every discovery.
+    fn lists_names(&self) -> bool {
+        true
+    }
     /// Its ledger normaliser: recorded answers to rows.
     fn normaliser(&self) -> &dyn Normalise;
     /// The channel an answer to `ask` is recorded under.
@@ -561,6 +574,9 @@ pub struct LedgerRun<V: AccountVenue, C: Clock> {
     fold: Option<(StatusFile, crate::ledger::fold::Tolerances)>,
     /// Where each fold pass projects the rows it read, if anywhere.
     projection: Option<std::path::PathBuf>,
+    /// The name last projected for each sub-account, so an unchanged one is
+    /// not written again (`show-venue-account-labels`, design D2).
+    names_projected: BTreeMap<Account, Option<String>>,
     /// The venue's account stream, where it has one.
     stream: Option<StreamSource>,
     /// The waits between reconnections.
@@ -654,6 +670,7 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
             reached: BTreeSet::new(),
             fold: None,
             projection: None,
+            names_projected: BTreeMap::new(),
             stream: None,
             reconnect: Backoff::new(Duration::from_secs(1), Duration::from_secs(60), 0.2),
             due: None,
@@ -731,6 +748,8 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
     /// Best effort in the way the status file is: a report that cannot be
     /// written must not stop the ledger recording, which is what it reports on.
     pub fn fold_all(&mut self) -> Result<Option<crate::ledger::fold::FoldReport>, LedgerError> {
+        // Names first: they need the projection only, not the fold.
+        self.project_names();
         let Some((file, tolerances)) = self.fold.clone() else {
             return Ok(None);
         };
@@ -827,6 +846,38 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
             let _ = file.write(&json);
         }
         Ok(Some(report))
+    }
+
+    /// **Each bound sub-account's name, projected** (`show-venue-account-
+    /// labels`, design D2): galata-markets reads the projection only, and a
+    /// sub-account's own records hold its bindings, which are not projected.
+    /// Written when it changed since last written. Best effort, as every
+    /// projection write is.
+    fn project_names(&mut self) {
+        let Some(root) = self.projection.clone() else {
+            return;
+        };
+        let now = self.clock.now_micros();
+        for (alias, (master, sub)) in &self.subs {
+            let name = self.bindings.name_of(master, &sub.fingerprint);
+            if self.names_projected.get(alias) == Some(&name) {
+                continue;
+            }
+            match crate::ledger::project::write_name(
+                &root,
+                sub.venue.as_str(),
+                alias.as_str(),
+                name.as_deref(),
+                now,
+            ) {
+                Ok(_) => {
+                    self.names_projected.insert(alias.clone(), name);
+                }
+                Err(error) => {
+                    tracing::warn!(account = alias.as_str(), %error, "the account's name was not projected")
+                }
+            }
+        }
     }
 
     /// Write the status surface here on every pass.
@@ -1038,10 +1089,17 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
                             entry.address,
                         );
                         present.insert(sub.fingerprint.clone());
+                        // A listing that states no names (Derive's) keeps the
+                        // name a snapshot gave (`show-venue-account-labels`).
+                        let name = if self.venue.lists_names() {
+                            entry.name.clone()
+                        } else {
+                            self.bindings.name_of(&master.alias, &sub.fingerprint)
+                        };
                         let seen = self.bindings.observe(
                             &master.alias,
                             &sub.fingerprint,
-                            entry.name.as_deref(),
+                            name.as_deref(),
                         )?;
                         let alias = match seen {
                             Seen::New { alias, seen } => {
@@ -1248,6 +1306,21 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
                 let bytes = self.venue.compose_wallet(&aliases, &answer);
                 self.record(master, Ask::Snapshot, bytes)
                     .map_err(record_error)?;
+                // Each bound subaccount's name as the snapshot states it
+                // (`show-venue-account-labels`, design D1): a changed one is
+                // recorded as a rename, as discovery records one. A
+                // subaccount not bound yet is discovery's to bind.
+                for (fingerprint, name) in self.venue.wallet_names(&answer) {
+                    let Some(sub) = subs.iter().find(|s| s.fingerprint == fingerprint) else {
+                        continue;
+                    };
+                    if let Seen::Renamed { alias, seen } =
+                        self.bindings
+                            .observe(&master.alias, &fingerprint, name.as_deref())?
+                    {
+                        self.record_binding(&alias, sub, seen)?;
+                    }
+                }
                 self.wallet_polls
                     .entry(master.alias.clone())
                     .or_insert_with(|| Cadence::new(interval))

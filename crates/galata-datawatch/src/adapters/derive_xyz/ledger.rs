@@ -303,6 +303,32 @@ pub fn wallet_bytes(
     out
 }
 
+/// **Each subaccount's label in a `private/get_all_portfolios` answer**, by
+/// the fingerprint of its identifier, as [`wallet_bytes`] keys it
+/// (`show-venue-account-labels`, design D1). An empty label is none. The
+/// identifier itself goes nowhere.
+pub fn wallet_names(key: &FingerprintKey, answer: &[u8]) -> Vec<(String, Option<String>)> {
+    let Ok(parsed) = serde_json::from_slice::<Value>(answer) else {
+        return Vec::new();
+    };
+    parsed
+        .get("result")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|portfolio| {
+            let id = identifier(portfolio.get("subaccount_id")?)?;
+            let label = portfolio
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string);
+            Some((fingerprint(key, &id), label))
+        })
+        .collect()
+}
+
 /// Every `subaccount_id` an answer holds, at any depth.
 fn subaccount_ids(v: &Value, out: &mut std::collections::BTreeSet<String>) {
     match v {
@@ -956,6 +982,45 @@ mod tests {
 
         fn read(answer: &[u8]) -> Vec<Envelope> {
             wallet_rows(&Venue::new(VENUE).unwrap(), 42, &bound(answer)).unwrap()
+        }
+
+        /// The fixture with invented labels, by subaccount id.
+        fn labelled(labels: &[(u64, &str)]) -> Vec<u8> {
+            let mut answer: Value = serde_json::from_slice(PORTFOLIOS).unwrap();
+            for p in answer["result"].as_array_mut().unwrap() {
+                let id = p["subaccount_id"].as_u64().unwrap();
+                if let Some((_, label)) = labels.iter().find(|(i, _)| *i == id) {
+                    p["label"] = Value::String(label.to_string());
+                }
+            }
+            serde_json::to_vec(&answer).unwrap()
+        }
+
+        #[test]
+        fn a_portfolios_labels_are_named_by_fingerprint_and_an_empty_one_is_none() {
+            // The recorded fixture's labels are all empty.
+            let names = wallet_names(&key(), PORTFOLIOS);
+            assert_eq!(names.len(), 3);
+            assert!(names.iter().all(|(_, n)| n.is_none()), "{names:?}");
+            // Invented labels are read, a blank one is none, and each is keyed
+            // as wallet_bytes keys its subaccount.
+            let names = wallet_names(&key(), &labelled(&[(1001, "hedge book"), (1003, "  ")]));
+            let of = |id: u64| {
+                names
+                    .iter()
+                    .find(|(f, _)| *f == fingerprint(&key(), &id.to_string()))
+                    .map(|(_, n)| n.clone())
+            };
+            assert_eq!(of(1001), Some(Some("hedge book".to_string())));
+            assert_eq!(of(1002), Some(None));
+            assert_eq!(of(1003), Some(None), "blank is none");
+            // No identifier travels: only fingerprints and labels.
+            let text = format!("{names:?}");
+            assert!(
+                !text.contains("1001") && !text.contains("1002") && !text.contains("1003"),
+                "{text}"
+            );
+            assert!(wallet_names(&key(), b"not json").is_empty());
         }
 
         fn of(rows: &[Envelope], alias: &str) -> Vec<Event> {

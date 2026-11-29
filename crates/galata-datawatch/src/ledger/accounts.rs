@@ -549,6 +549,12 @@ impl Bindings {
         Ok(Bindings::from_seen(rows))
     }
 
+    /// The name a fingerprint bound under a master was last recorded with:
+    /// `None` when it has none or is not bound.
+    pub fn name_of(&self, master: &Account, fingerprint: &str) -> Option<String> {
+        self.masters.get(master)?.get(fingerprint)?.name.clone()
+    }
+
     /// The alias a fingerprint is bound to under a master, if it is.
     pub fn alias_of(&self, master: &Account, fingerprint: &str) -> Option<Account> {
         let bound = self.masters.get(master)?.get(fingerprint)?;

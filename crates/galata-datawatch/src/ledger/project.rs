@@ -277,6 +277,60 @@ pub fn write_kinds(
     Ok(written)
 }
 
+/// **Write one account's name**, the `accounts` dataset's single row: what
+/// it goes by at the venue as the ledger's bindings hold it now, `None`
+/// where it has none (`show-venue-account-labels`, design D2). The file is
+/// written whole, as every projected kind's is.
+pub fn write_name(
+    root: &Path,
+    venue: &str,
+    account: &str,
+    name: Option<&str>,
+    recv_micros: i64,
+) -> Result<PathBuf, ProjectError> {
+    crate::ledger::accounts::check_root(root)?;
+    let kind = Kind::Accounts;
+    let schema = schema_for(kind).expect("accounts is projected");
+    let nothing = || -> ArrayRef {
+        let mut b = StringBuilder::new();
+        b.append_null();
+        Arc::new(b.finish())
+    };
+    let columns: Vec<ArrayRef> = vec![
+        constant(1, venue),
+        constant(1, account),
+        nothing(),
+        nothing(),
+        {
+            let mut b = Int64Builder::with_capacity(1);
+            b.append_null();
+            Arc::new(b.finish())
+        },
+        {
+            let mut b = Int64Builder::with_capacity(1);
+            b.append_value(recv_micros);
+            Arc::new(b.finish())
+        },
+        {
+            let mut b = UInt16Builder::with_capacity(1);
+            b.append_value(galata_wire::SCHEMA_VERSION);
+            Arc::new(b.finish())
+        },
+        {
+            let mut b = StringBuilder::new();
+            b.append_option(name);
+            Arc::new(b.finish())
+        },
+    ];
+    let batch = RecordBatch::try_new(schema, columns).map_err(|e| ProjectError::Arrow {
+        kind,
+        detail: e.to_string(),
+    })?;
+    let path = path_of(root, venue, account, kind);
+    galata_segments::write_file(&path, &batch, galata_segments::Codec::Zstd)?;
+    Ok(path)
+}
+
 /// Write the given kinds for **each account the rows name**, each under its
 /// own alias: a wallet's rows, read in one answer, are its subaccounts' rows
 /// (design D1 of `add-derive-account-ledger`). An account the rows do not
@@ -510,6 +564,11 @@ pub fn schema_for(kind: Kind) -> Option<SchemaRef> {
             Field::new("initial_margin", MONEY, true),
             Field::new("maintenance_margin", MONEY, true),
         ]),
+        // One row: the name the account goes by at the venue, null where it
+        // has none (`show-venue-account-labels`, design D2). Written by
+        // [`write_names`] from the ledger's bindings, never from rows: no
+        // fingerprint, ordinal or master is projected.
+        Kind::Accounts => fields.push(Field::new("name", DataType::Utf8, true)),
         _ => return None,
     }
     Some(Arc::new(Schema::new(fields)))
