@@ -90,7 +90,15 @@ fn settings() -> Result<Settings, String> {
         .secret(&password_var(GALATA_PAPER))
         .map(|s| s.expose().to_string())
         .map_err(|e| e.to_string())?;
+    // The status folder, where its report goes: the deployment's `[paths]
+    // status`, as every service's.
+    let status = doc
+        .get("paths")
+        .and_then(|p| p.get("status"))
+        .and_then(|v| v.as_str())
+        .map(PathBuf::from);
     Ok(Settings {
+        status,
         broker_url,
         password,
         root: text_of("root", "var/paper")?,

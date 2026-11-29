@@ -45,7 +45,8 @@ impl Position {
         if before.is_zero() || before.is_sign_positive() == size.is_sign_positive() {
             // Opening or adding: the entry is the size-weighted average.
             let total = before + size;
-            self.entry = (self.entry * before.abs() + price * size.abs()) / total.abs();
+            self.entry =
+                super::money((self.entry * before.abs() + price * size.abs()) / total.abs());
             if before.is_zero() {
                 self.funding_since_open = Num::ZERO;
             }

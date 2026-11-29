@@ -101,6 +101,13 @@ pub fn reports(markets: &crate::Markets) -> Reports {
         ),
         snapshot_secs: sources.snapshot_secs,
         events_secs: sources.events_secs,
+        // galata-paper, where it is deployed: its launcher's start record,
+        // or its own report, is in the folder (`add-paper-trading`).
+        paper: (folder
+            .join(galata_datawatch::health::PAPER_REPORT)
+            .is_file()
+            || folder.join("service-paper.json").is_file())
+        .then(|| document(folder, galata_datawatch::health::PAPER_REPORT)),
     }
 }
 

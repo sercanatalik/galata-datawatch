@@ -139,6 +139,7 @@ async fn rig() -> Rig {
         password: support::password("paper"),
         root: dir.path().join("paper"),
         tape: dir.path().join("paper-tape"),
+        status: None,
         config: Config::default(),
         checkpoint_micros: 600_000_000,
         projection_every: Duration::from_secs(3600),

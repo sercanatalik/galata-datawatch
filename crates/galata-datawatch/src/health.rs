@@ -12,6 +12,7 @@
 //!     its fold         ledger-fold-<venue>.json         2 × events_secs
 //!   <any service>      service-<service>.json           judged, not aged
 //!   record             watch.json                       2 h
+//!   paper              paper.json                       60 s
 //! ```
 //!
 //! **A finding names nothing private.** It is made of service names, account
@@ -45,6 +46,20 @@ pub const CAPTURE_ALLOWANCE_SECS: i64 = 60;
 pub const SUBSCRIBE_GRACE_SECS: i64 = 3 * 60;
 /// How long the record's judge's report may age: it runs hourly.
 pub const RECORD_ALLOWANCE_SECS: i64 = 2 * 3_600;
+
+/// galata-paper's report (`add-paper-trading`): written every ten seconds.
+pub const PAPER_REPORT: &str = "paper.json";
+
+/// How old galata-paper's report may be.
+pub const PAPER_ALLOWANCE_SECS: i64 = 60;
+
+/// How far behind the clock the market data galata-paper executes against
+/// may be: the market window is fed every second, so two minutes behind is
+/// a feed that stopped reaching it.
+pub const PAPER_MARKET_BEHIND_SECS: i64 = 120;
+
+/// How long an output may wait for the account stream's acknowledgement.
+pub const PAPER_UNPUBLISHED_SECS: i64 = 60;
 /// How long a ledger's account stream may stay down before it is a finding:
 /// the minute capture's own disconnection is allowed
 /// (`add-realtime-account-ledger`, design D7).
@@ -69,6 +84,9 @@ pub struct Reports {
     pub starts: Vec<serde_json::Value>,
     /// The record's judge's latest report, where there is one.
     pub record: Option<serde_json::Value>,
+    /// galata-paper, where it is deployed: its latest report, where it has
+    /// written one (`add-paper-trading`).
+    pub paper: Option<Option<serde_json::Value>>,
     /// The ledger's snapshot cadence, in seconds.
     pub snapshot_secs: u64,
     /// The ledger's events cadence, in seconds, where it declares one.
@@ -631,6 +649,78 @@ fn record(document: Option<&serde_json::Value>, now: i64) -> Judged {
     judged
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct PaperView {
+    at_micros: Option<i64>,
+    caught_up: Option<bool>,
+    market_micros: Option<i64>,
+    unpublished: Option<u64>,
+    unpublished_since_micros: Option<i64>,
+}
+
+/// **galata-paper** (`add-paper-trading`): reporting, caught up, executing
+/// against market data that still arrives, and its outputs acknowledged.
+fn paper(document: Option<&serde_json::Value>, now: i64) -> Judged {
+    let view: PaperView = document.map(read).unwrap_or_default();
+    let reported = document.and(view.at_micros);
+    let mut judged = Judged::at(reported);
+    aged(
+        &mut judged,
+        "paper",
+        reported,
+        PAPER_ALLOWANCE_SECS,
+        now,
+        State::Down,
+    );
+    if reported.is_none() {
+        return judged;
+    }
+    if view.caught_up == Some(false) {
+        judged.say(
+            State::Warning,
+            "paper/catching-up".into(),
+            "catching-up",
+            "galata-paper is replaying the market window and reads no paper order yet".into(),
+            "caught up, reading paper orders".into(),
+            None,
+        );
+    }
+    if let Some(market) = view.market_micros
+        && now - market > PAPER_MARKET_BEHIND_SECS * SECOND
+    {
+        judged.say(
+            State::Warning,
+            "paper/market-behind".into(),
+            "market-behind",
+            format!(
+                "the newest market data galata-paper executed against is from {}, {} s ago",
+                time_of(market),
+                (now - market) / SECOND
+            ),
+            format!("market data within {PAPER_MARKET_BEHIND_SECS} s"),
+            Some(market),
+        );
+    }
+    if let (Some(n), Some(since)) = (view.unpublished, view.unpublished_since_micros)
+        && n > 0
+        && now - since > PAPER_UNPUBLISHED_SECS * SECOND
+    {
+        judged.say(
+            State::Warning,
+            "paper/unpublished".into(),
+            "unpublished",
+            format!(
+                "{n} paper account messages wait for the account stream since {}",
+                time_of(since)
+            ),
+            format!("each acknowledged within {PAPER_UNPUBLISHED_SECS} s"),
+            Some(since),
+        );
+    }
+    judged
+}
+
 /// Judge the deployment at `now_micros`.
 pub fn judge(reports: &Reports, now_micros: i64) -> Judgement {
     let now = now_micros;
@@ -649,6 +739,9 @@ pub fn judge(reports: &Reports, now_micros: i64) -> Judgement {
         judged.insert(service, j);
     }
     judged.insert("record".into(), record(reports.record.as_ref(), now));
+    if let Some(report) = &reports.paper {
+        judged.insert("paper".into(), paper(report.as_ref(), now));
+    }
     for document in &reports.starts {
         starts(document, now, &mut judged);
     }
@@ -729,6 +822,7 @@ mod tests {
             record: Some(json!({"judged_at_micros": T - 600 * S, "checked": 12, "findings": []})),
             snapshot_secs: 300,
             events_secs: Some(300),
+            paper: None,
         }
     }
 
@@ -1320,5 +1414,49 @@ mod tests {
         assert_eq!(service(&judged, "ledger:derive-xyz").state, State::Warning);
         let as_json = serde_json::to_value(&judged).unwrap();
         assert_eq!(as_json["state"], "down");
+    }
+
+    #[test]
+    fn galata_paper_is_judged_by_its_report_beside_its_start_record() {
+        let healthy = json!({"at_micros": T - 5 * S, "caught_up": true,
+            "market_micros": T - 2 * S, "unpublished": 0});
+        let mut reports = Reports {
+            paper: Some(Some(healthy)),
+            ..Reports::default()
+        };
+        let well = judge(&reports, T);
+        let paper = well.services.iter().find(|s| s.service == "paper").unwrap();
+        assert_eq!(paper.state, State::Well, "{:?}", paper.findings);
+
+        reports.paper = Some(Some(json!({"at_micros": T - 5 * S, "caught_up": false,
+            "market_micros": T - 300 * S, "unpublished": 4,
+            "unpublished_since_micros": T - 90 * S})));
+        let judged = judge(&reports, T);
+        for id in [
+            "paper/catching-up",
+            "paper/market-behind",
+            "paper/unpublished",
+        ] {
+            assert_eq!(finding(&judged, id).id, id);
+        }
+
+        reports.paper = Some(Some(json!({"at_micros": T - 120 * S})));
+        assert_eq!(
+            finding(&judge(&reports, T), "paper/not-reporting").kind,
+            "not-reporting"
+        );
+        reports.paper = Some(None);
+        assert_eq!(
+            finding(&judge(&reports, T), "paper/never-reported").kind,
+            "never-reported"
+        );
+        reports.paper = None;
+        assert!(
+            !judge(&reports, T)
+                .services
+                .iter()
+                .any(|s| s.service == "paper"),
+            "not deployed"
+        );
     }
 }

@@ -239,6 +239,7 @@ async fn a_paper_order_fills_and_is_published_once_through_a_broker_outage() {
         password: support::password("paper"),
         root: dir.path().join("paper"),
         tape: dir.path().join("paper-tape"),
+        status: Some(dir.path().to_path_buf()),
         config: Config::default(),
         checkpoint_micros: 600_000_000,
         projection_every: Duration::from_millis(500),
@@ -293,6 +294,13 @@ async fn a_paper_order_fills_and_is_published_once_through_a_broker_outage() {
         .path()
         .join("paper-tape/venue=paper/account=alpha/kind=fills/rows.parquet");
     assert!(fills_file.is_file(), "the projection holds the fills");
+    // Its report, for the deployment's health: caught up, everything
+    // acknowledged.
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("paper.json")).unwrap()).unwrap();
+    assert_eq!(report["caught_up"], true);
+    assert_eq!(report["unpublished"], 0);
+    assert_eq!(report["accounts"], 1);
     // The ledger's own reader finds the paper account's newest positions: two
     // fills of one BTC.
     let (_, rows) = galata_datawatch::ledger::project::newest(

@@ -19,9 +19,11 @@ use std::time::{Duration, Instant};
 
 use galata_broker::grants;
 
-/// The venues the test broker's permissions are generated for: two, so one
-/// capture can be shown another's listings refused.
-pub const VENUES: [&str; 2] = ["hyperliquid", "derive-xyz"];
+/// The venues the test broker's permissions are generated for: two that take
+/// a watchlist, so one capture can be shown another's listings refused, and
+/// Robinhood Crypto, whose spot quotes paper trading fills against
+/// (`add-paper-trading`'s end-to-end run).
+pub const VENUES: [&str; 3] = ["hyperliquid", "derive-xyz", "rh-crypto"];
 
 /// The venues whose ledger the test broker admits: two, so a ledger can be
 /// shown another's subjects refused.

@@ -309,6 +309,7 @@ pub(crate) mod tests {
             record: None,
             snapshot_secs: 300,
             events_secs: None,
+            paper: None,
         };
         serde_json::to_string(&galata_datawatch::health::judge(
             &reports,

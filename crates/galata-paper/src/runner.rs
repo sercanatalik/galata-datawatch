@@ -117,6 +117,16 @@ impl Runner {
         self.market_seq
     }
 
+    /// The newest paper order sequence applied.
+    pub fn order_seq(&self) -> u64 {
+        self.order_seq
+    }
+
+    /// How many outputs the engine has produced.
+    pub fn outputs(&self) -> u64 {
+        self.outputs
+    }
+
     /// One market message, at its sequence.
     pub fn market(&mut self, seq: u64, envelope: Envelope) -> Result<Outputs, StoreError> {
         let mut out = Outputs::default();

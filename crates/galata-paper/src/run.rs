@@ -45,6 +45,9 @@ pub struct Settings {
     pub root: PathBuf,
     /// Where paper accounts are projected, for galata-markets.
     pub tape: PathBuf,
+    /// The status folder: its report, `paper.json`, is written there, for
+    /// the deployment's health. `None` writes none.
+    pub status: Option<PathBuf>,
     /// The engine's settings.
     pub config: Config,
     /// How much engine time between checkpoints.
@@ -65,6 +68,62 @@ pub const PROJECTED: [Kind; 9] = [
     Kind::Margin,
     Kind::Orders,
 ];
+
+/// How often the report is written.
+const REPORT_EVERY: Duration = Duration::from_secs(10);
+
+/// **The service's report** (`paper.json`, for the deployment's health): when
+/// it was written, whether the replay has caught up, how far the market data
+/// it executed against has reached, and what waits for the account stream.
+/// Counts and times only: no account's figures.
+struct Reporter {
+    path: Option<PathBuf>,
+    unpublished_since: Option<i64>,
+    last: Option<tokio::time::Instant>,
+}
+
+impl Reporter {
+    fn write(&mut self, runner: &Runner, published: u64, caught_up: bool, force: bool) {
+        let Some(path) = &self.path else { return };
+        if !force && self.last.is_some_and(|t| t.elapsed() < REPORT_EVERY) {
+            return;
+        }
+        self.last = Some(tokio::time::Instant::now());
+        let now = wall_micros();
+        let unpublished = runner.outputs().saturating_sub(published);
+        if unpublished == 0 {
+            self.unpublished_since = None;
+        } else if self.unpublished_since.is_none() {
+            self.unpublished_since = Some(now);
+        }
+        let report = serde_json::json!({
+            "service": "paper",
+            "at_micros": now,
+            "caught_up": caught_up,
+            "market_seq": runner.market_seq(),
+            "order_seq": runner.order_seq(),
+            "market_micros": runner.engine().now(),
+            "accounts": runner.engine().accounts().len(),
+            "outputs": runner.outputs(),
+            "published": published,
+            "unpublished": unpublished,
+            "unpublished_since_micros": self.unpublished_since,
+        });
+        let partial = path.with_extension("partial");
+        let written = std::fs::write(&partial, report.to_string())
+            .and_then(|()| std::fs::rename(&partial, path));
+        if let Err(e) = written {
+            tracing::warn!(error = %e, "the report was not written");
+        }
+    }
+}
+
+/// The one clock this service reads: when its report was written.
+fn wall_micros() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
+}
 
 struct Publication {
     store: Store,
@@ -181,6 +240,14 @@ pub async fn run(
     .await
     .map_err(|e| format!("the bus at {}: {e}", settings.broker_url))?;
     let js = jetstream::new(client);
+    let mut reporter = Reporter {
+        path: settings
+            .status
+            .as_ref()
+            .map(|dir| dir.join(galata_datawatch::health::PAPER_REPORT)),
+        unpublished_since: None,
+        last: None,
+    };
     let mut publication = Publication {
         store: store.clone(),
         publisher,
@@ -217,6 +284,7 @@ pub async fn run(
     );
 
     // Catch up: no command is read until the window has nothing pending.
+    reporter.write(&runner, publication.published, false, true);
     let mut expected = (!runner.started_fresh()).then(|| runner.market_from());
     loop {
         let Some(message) = markets.next().await else {
@@ -245,6 +313,7 @@ pub async fn run(
             let out = runner.market(seq, envelope).map_err(|e| e.to_string())?;
             publication.send(out).await?;
         }
+        reporter.write(&runner, publication.published, false, false);
         if pending == 0 {
             break;
         }
@@ -256,6 +325,7 @@ pub async fn run(
         market_seq = runner.market_seq(),
         "caught up; reading paper orders"
     );
+    reporter.write(&runner, publication.published, true, true);
 
     let mut orders = js
         .get_stream(galata_broker::streams::PAPER_ORDER_STREAM)
@@ -275,6 +345,7 @@ pub async fn run(
         .map_err(|e| e.to_string())?;
 
     let mut projection = tokio::time::interval(settings.projection_every);
+    let mut reporting = tokio::time::interval(REPORT_EVERY);
     tokio::pin!(stop);
     loop {
         tokio::select! {
@@ -313,6 +384,9 @@ pub async fn run(
                     }
                     Err(e) => tracing::error!(seq, error = %e, "a paper order that does not read; not applied"),
                 }
+            }
+            _ = reporting.tick() => {
+                reporter.write(&runner, publication.published, true, true);
             }
             _ = projection.tick() => {
                 if let Err(e) = publication.project(&settings.tape) {

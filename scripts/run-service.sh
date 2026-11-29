@@ -506,7 +506,8 @@ case "$service" in
     paper)
         # galata-paper (add-paper-trading): its record and its projection,
         # var/paper and var/paper-tape, each owner-only and written by it
-        # alone; the configuration; and its broker password on standard input.
+        # alone; the status folder, for its report; the configuration; and its
+        # broker password on standard input.
         # It publishes no port and reaches no venue: it reads the market window
         # and the paper order stream, and publishes paper accounts. From the
         # markets image, which builds it.
@@ -521,6 +522,10 @@ case "$service" in
             [[ -d "$ROOT/var/$root" ]] || refuse "no folder at $ROOT/var/$root — mkdir -m 700 it: galata-paper's record and projection are folders that exist"
             mounts+=(-v "$ROOT/var/$root:/app/var/$root")
         done
+        # And the status folder, where it writes its report, paper.json, for
+        # the deployment's health, as a ledger writes its own.
+        root_mounts paths.status
+        mounts+=("${ROOT_MOUNTS[@]}")
         config_mount "$(container_name paper)"
         secret="$(password_var paper)"
         in_container paper "$MARKETS_IMAGE" -i "${mounts[@]}" "${CONFIG_MOUNT[@]}"

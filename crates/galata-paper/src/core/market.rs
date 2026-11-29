@@ -94,7 +94,16 @@ impl Market {
                 false
             }
             Event::Quote(quote) => {
-                self.quote = Some((quote.clone(), recv));
+                let tidy = |n: Option<Num>| n.map(|n| n.normalize());
+                let quote = Quote {
+                    bid_px: tidy(quote.bid_px),
+                    ask_px: tidy(quote.ask_px),
+                    bid_sz: tidy(quote.bid_sz),
+                    ask_sz: tidy(quote.ask_sz),
+                    bid_spread: quote.bid_spread,
+                    ask_spread: quote.ask_spread,
+                };
+                self.quote = Some((quote, recv));
                 self.bid_used = Num::ZERO;
                 self.ask_used = Num::ZERO;
                 if self.unfillable_until.is_some_and(|until| recv > until) {
@@ -104,15 +113,15 @@ impl Market {
             }
             Event::Mark(mark) => {
                 if let Some(price) = mark.mark {
-                    self.mark = Some((price, recv));
+                    self.mark = Some((price.normalize(), recv));
                 }
                 if let Some(index) = mark.index {
-                    self.index = Some((index, recv));
+                    self.index = Some((index.normalize(), recv));
                 }
                 mark.mark.is_some()
             }
             Event::Funding(funding) => {
-                self.funding_rate = Some(funding.rate);
+                self.funding_rate = Some(funding.rate.normalize());
                 false
             }
             Event::OptionPricing(pricing) => {

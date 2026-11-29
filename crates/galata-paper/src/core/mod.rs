@@ -50,6 +50,14 @@ pub const PNL_WINDOW: &str = "paper";
 
 const HOUR: i64 = 3_600_000_000;
 
+/// **A figure the engine derived, made one the record can hold**: at most
+/// twelve decimal places (a USDC amount has six), trailing zeros dropped. A
+/// division can give twenty-eight places, and the account's projection
+/// refuses more than eighteen rather than round money itself.
+pub fn money(value: Num) -> Num {
+    value.round_dp(12).normalize()
+}
+
 /// The engine's settings: data, so a test can state its own.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
@@ -106,7 +114,7 @@ impl Fees {
             _ => quantity * price,
         };
         let base = if maker { Num::ZERO } else { self.taker_base };
-        let fee = rate * basis + base;
+        let fee = money(rate * basis + base);
         match (index, self.option_cap) {
             (Some(_), Some(cap)) => fee.min(cap * quantity * price),
             _ => fee,
@@ -305,7 +313,7 @@ impl Engine {
                     continue;
                 };
                 // A long pays a positive rate: signed as the venue signs it.
-                let usdc = -(position.size * price * rate);
+                let usdc = money(-(position.size * price * rate));
                 account.cash += usdc;
                 position.funding_all_time += usdc;
                 position.funding_since_open += usdc;
@@ -483,7 +491,7 @@ impl Engine {
         }
         match &envelope.event {
             Event::Trade(trade) if venue.as_str() == HYPERLIQUID => {
-                self.trade_through(&key, trade.price, trade.size, out);
+                self.trade_through(&key, trade.price.normalize(), trade.size.normalize(), out);
             }
             Event::Quote(_) if venue.as_str() != HYPERLIQUID => self.touch(&key, out),
             _ => {}
@@ -748,6 +756,9 @@ impl Engine {
                 .push(format!("#{seq}: order {} already placed", place.order_id));
             return;
         }
+        let mut place = place;
+        place.size = place.size.normalize();
+        place.limit_price = place.limit_price.map(|p| p.normalize());
         let key: Key = (place.venue.clone(), place.ticker.clone());
         let order_id = place.order_id.clone();
         self.accepted += 1;
@@ -1073,7 +1084,7 @@ impl Engine {
                     let average = if before.is_zero() {
                         Num::ZERO
                     } else {
-                        holding.cost / before
+                        money(holding.cost / before)
                     };
                     realised = (price - average) * quantity;
                     holding.cost -= average * quantity;
@@ -1187,7 +1198,7 @@ impl Engine {
         };
         let price = market.valuation().map_or(fallback, |(p, _)| p);
         match market.product(&key.0, &key.1) {
-            Ok(Product::Perp { max_leverage }) => size.abs() * price / max_leverage,
+            Ok(Product::Perp { max_leverage }) => money(size.abs() * price / max_leverage),
             Ok(Product::Option { base, .. }) if size < Num::ZERO => {
                 let index = market
                     .index

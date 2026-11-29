@@ -934,3 +934,66 @@ fn a_snapshot_read_back_gives_the_same_outputs() {
     };
     assert_eq!(rig.engine.fold(trade()), restored.fold(trade()));
 }
+
+#[test]
+fn every_published_figure_fits_the_records_eighteen_places() {
+    // The tape states prices to eighteen places; their products and an
+    // averaged entry would not fit the account's projection unless tidied.
+    let eighteen = |s: &str| Num::from_str(&format!("{s}.000000000000000000")).unwrap();
+    let mut config = Config::default();
+    config.fees.insert(
+        "hyperliquid".into(),
+        Fees::rates(n("0.00045"), n("0.00015")),
+    );
+    let mut rig = Rig::with(config);
+    rig.market(
+        "hyperliquid",
+        "BTC",
+        Event::Instrument(instrument("perp", Some(40))),
+    );
+    rig.market(
+        "hyperliquid",
+        "BTC",
+        Event::Quote(Quote {
+            bid_px: Some(eighteen("62833")),
+            ask_px: Some(eighteen("62834")),
+            bid_sz: Some(eighteen("3")),
+            ask_sz: Some(eighteen("3")),
+            bid_spread: None,
+            ask_spread: None,
+        }),
+    );
+    rig.market(
+        "hyperliquid",
+        "BTC",
+        Event::Funding(Funding {
+            rate: n("0.0000125"),
+            next_micros: None,
+            premium: None,
+        }),
+    );
+    rig.place("a", "hyperliquid", "BTC", Side::Bid, "0.01", None);
+    rig.place("b", "hyperliquid", "BTC", Side::Bid, "0.03", None);
+    let next_hour = (rig.clock / HOUR + 1) * HOUR;
+    rig.market_at(
+        "hyperliquid",
+        "BTC",
+        Event::Mark(Mark {
+            mark: Some(eighteen("62900")),
+            index: None,
+            oracle: None,
+            open_interest: None,
+            mid: None,
+            premium: None,
+        }),
+        next_hour,
+    );
+    let json = serde_json::to_string(&rig.published).unwrap();
+    for number in json
+        .split('"')
+        .filter(|s| s.parse::<Num>().is_ok() && s.contains('.'))
+    {
+        let places = number.split('.').nth(1).unwrap().len();
+        assert!(places <= 18, "{number} has {places} places");
+    }
+}

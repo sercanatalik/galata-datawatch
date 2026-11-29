@@ -346,6 +346,7 @@ mod tests {
                 record: None,
                 snapshot_secs: 300,
                 events_secs: None,
+                paper: None,
             };
             serde_json::to_string(&crate::health::judge(&reports, now))
                 .unwrap()
