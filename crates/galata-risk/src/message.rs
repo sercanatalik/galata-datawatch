@@ -6,10 +6,11 @@ use serde_json::{Value, json};
 
 use crate::book::{Book, Unmeasured};
 use crate::limits::State;
-use crate::measure::Risk;
+use crate::measure::{OptionFigures, Risk};
 
-/// The messages' schema version.
-pub const SCHEMA: u32 = 1;
+/// The messages' schema version: 2 carries the basis breakdown, the options'
+/// figures and the stablecoins (`extend-book-risk` D6).
+pub const SCHEMA: u32 = 2;
 /// One measurement.
 pub const FIGURES: &str = "risk.book.figures";
 /// One change of a limit's state.
@@ -46,6 +47,7 @@ pub fn figures(
     code: &str,
     book: &Book,
     risk: &Result<Risk, Vec<Unmeasured>>,
+    options: &OptionFigures,
     limits: &[(String, State)],
 ) -> Value {
     let factors: Vec<Value> = match risk {
@@ -60,6 +62,38 @@ pub fn figures(
     if let Err(r) = risk {
         unmeasured.extend(r.iter().cloned());
     }
+    let breakdown: Vec<Value> = book
+        .breakdown
+        .iter()
+        .map(|(f, b)| {
+            json!({
+                "factor": f,
+                "spot_usd": b.spot_usd,
+                "perp_usd": b.perp_usd,
+                "options_usd": b.options_usd,
+                "net_usd": b.net_usd(),
+                "legs": b.legs.iter().map(|l| json!({
+                    "venue": l.venue, "account": l.account, "instrument": l.instrument,
+                    "leg": l.leg.word(), "units": l.units, "usd": l.usd,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let stablecoins: Vec<Value> = book
+        .stablecoins
+        .iter()
+        .map(|s| json!({"venue": s.venue, "account": s.account, "asset": s.asset, "amount": s.amount}))
+        .collect();
+    let options = json!({
+        "gamma_loss_99_usd": options.gamma_loss_99_usd,
+        "vega_loss_usd": options.vega_loss_usd,
+        "vega_shock_points": options.vega_shock_points,
+        "underlyings": options.underlyings.iter().map(|u| json!({
+            "factor": u.factor, "gamma": u.gamma, "vega": u.vega,
+            "gamma_loss_99_usd": u.gamma_loss_99_usd, "vega_loss_usd": u.vega_loss_usd,
+        })).collect::<Vec<_>>(),
+        "unmeasured": reasons(&options.unmeasured),
+    });
     json!({
         "schema": SCHEMA,
         "measured_at": measured_at,
@@ -70,11 +104,68 @@ pub fn figures(
         "factors": factors,
         "unmeasured": reasons(&unmeasured),
         "limits": limits.iter().map(|(n, s)| (n.clone(), state(s))).collect::<serde_json::Map<String, Value>>(),
-        "proxy": "Derive options count by their stated delta at the Hyperliquid mark of their underlying",
+        "breakdown": breakdown,
+        "options": options,
+        "stablecoins": stablecoins,
+        "proxy": "Derive options count by their stated delta, gamma and vega at the Hyperliquid mark of their underlying; gamma and vega losses are a delta-gamma approximation and a stated volatility shock, beside the VaR and not in it",
     })
 }
 
 /// One change of a limit's state.
 pub fn change(measured_at: i64, limit: &str, from: &str, to: &State) -> Value {
     json!({"schema": SCHEMA, "measured_at": measured_at, "limit": limit, "from": from, "to": to.word(), "state": state(to)})
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::assets::Assets;
+    use crate::book::{Holding, Leg, book};
+    use crate::measure::options;
+
+    #[test]
+    fn schema_2_carries_the_breakdown_the_options_and_the_stablecoins() {
+        let h = |instrument: &str, leg: Leg, amount: f64| Holding {
+            venue: "derive-xyz".into(),
+            account: "sub1".into(),
+            instrument: instrument.into(),
+            leg,
+            amount,
+            delta: Some(1.0),
+            gamma: Some(0.001),
+            vega: Some(2.0),
+        };
+        let holdings = [
+            h("ETH-PERP", Leg::Perp, 1.0),
+            h("ETH-20261225-2000-C", Leg::Option, -10.0),
+            h("USDC", Leg::Spot, 500.0),
+        ];
+        let prices: BTreeMap<String, f64> = [("ETH".to_string(), 2_000.0)].into();
+        let b = book(&holdings, &prices, &Assets::default());
+        let risk = Risk {
+            var_99_usd: 10.0,
+            shares: Vec::new(),
+            returns: 100,
+            vols: [("ETH".to_string(), 0.03)].into(),
+        };
+        let o = options(&holdings, &prices, &Assets::default(), Some(&risk), 5.0);
+        let m = figures(7, "test", &b, &Ok(risk), &o, &[]);
+        assert_eq!(m["schema"], 2);
+        let eth = &m["breakdown"][0];
+        assert_eq!(eth["factor"], "ETH");
+        assert_eq!(eth["perp_usd"], 2_000.0);
+        assert_eq!(eth["options_usd"], -20_000.0);
+        assert_eq!(eth["net_usd"], -18_000.0);
+        assert_eq!(eth["legs"].as_array().unwrap().len(), 2);
+        assert_eq!(eth["legs"][1]["leg"], "option");
+        assert_eq!(m["stablecoins"][0]["asset"], "USDC");
+        assert_eq!(m["stablecoins"][0]["amount"], 500.0);
+        assert_eq!(m["options"]["vega_shock_points"], 5.0);
+        assert_eq!(m["options"]["vega_loss_usd"], 100.0);
+        assert_eq!(m["options"]["underlyings"][0]["factor"], "ETH");
+        assert!(m["options"]["gamma_loss_99_usd"].as_f64().unwrap() > 0.0);
+        assert_eq!(m["options"]["unmeasured"], serde_json::json!([]));
+    }
 }

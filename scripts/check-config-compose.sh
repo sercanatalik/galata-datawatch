@@ -115,6 +115,13 @@ printf '\n[risk]\nmax_var_99_usd = 1.0\n' >> "$r/config/datawatch.toml"
 printf '%s\n[risk]\nmax_var_99_usd = 25000.0\n' "$OVERLAY" > "$r/var/datawatch.overlay.toml"
 out="$(compose "$r")" && say "a [risk] table in both the committed file and the overlay was accepted"
 [[ "$out" == *REFUSED*risk* ]] || say "a [risk] table in both is not refused by its name: $out"
+# The asset names are committed (extend-book-risk D3): an overlay that
+# redeclares them is refused by name, not merged over the committed table.
+r="$(fresh assetsboth)"
+printf '\n[risk_assets]\nstablecoins = ["USDC"]\n' >> "$r/config/datawatch.toml"
+printf '%s\n[risk_assets]\nstablecoins = ["USDE"]\n' "$OVERLAY" > "$r/var/datawatch.overlay.toml"
+out="$(compose "$r")" && say "a [risk_assets] table in the overlay beside the committed one was accepted"
+[[ "$out" == *REFUSED*risk_assets* ]] || say "a [risk_assets] table in both is not refused by its name: $out"
 r="$(fresh bare)"
 printf 'stray = 1\n%s' "$OVERLAY" > "$r/var/datawatch.overlay.toml"
 out="$(compose "$r")" && say "an overlay with a key outside any table was accepted"

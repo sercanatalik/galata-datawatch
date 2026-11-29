@@ -53,9 +53,11 @@ impl Limits {
                 "max_factor_share_pct" => {
                     return Err(format!("[risk] max_factor_share_pct = {v} is over 100"));
                 }
+                // A stress setting, not a limit: read by [`vega_shock_points`].
+                "vega_shock_points" => {}
                 other => {
                     return Err(format!(
-                        "[risk] has no key {other}: max_var_99_usd, max_gross_usd and max_factor_share_pct"
+                        "[risk] has no key {other}: max_var_99_usd, max_gross_usd, max_factor_share_pct and vega_shock_points"
                     ));
                 }
             }
@@ -71,6 +73,18 @@ impl Limits {
             _ => None,
         }
     }
+}
+
+/// The vega shock when `[risk]` sets none, in volatility points.
+pub const VEGA_SHOCK_DEFAULT: f64 = 5.0;
+
+/// The volatility shock the options' vega loss is stated at (`extend-book-risk`
+/// D5), from `[risk]`, which [`Limits::parse`] has already bounded.
+pub fn vega_shock_points(table: Option<&toml::Table>) -> f64 {
+    table
+        .and_then(|t| t.get("vega_shock_points"))
+        .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
+        .unwrap_or(VEGA_SHOCK_DEFAULT)
 }
 
 /// A limit's state.
@@ -201,6 +215,22 @@ mod tests {
                 .contains("over 100")
         );
         assert_eq!(Limits::parse(None).unwrap(), Limits::default());
+    }
+
+    #[test]
+    fn the_vega_shock_is_a_positive_number_defaulting_to_five() {
+        let t = table("vega_shock_points = 8");
+        assert!(Limits::parse(Some(&t)).is_ok());
+        assert_eq!(vega_shock_points(Some(&t)), 8.0);
+        assert_eq!(vega_shock_points(None), VEGA_SHOCK_DEFAULT);
+        for bad in [
+            "vega_shock_points = -1",
+            "vega_shock_points = 0",
+            "vega_shock_points = nan",
+            "vega_shock_points = \"5\"",
+        ] {
+            assert!(Limits::parse(Some(&table(bad))).is_err(), "{bad}");
+        }
     }
 
     #[test]

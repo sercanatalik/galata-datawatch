@@ -5,7 +5,8 @@
 //! ```text
 //!   galata-risk --markets <url> [--print-once]
 //!
-//!   GALATA_CONFIG                 the composed document: [broker] url, [risk]
+//!   GALATA_CONFIG                 the composed document: [broker] url, [risk],
+//!                                 [risk_assets]
 //!   GALATA_MARKETS_TOKEN_RISK     its galata-markets token (a secret)
 //!   GALATA_BROKER_PASSWORD_RISK   its broker password (a secret)
 //! ```
@@ -21,6 +22,7 @@ use std::time::Duration;
 
 use galata_broker::{GALATA_RISK, GALATA_RISK_INBOX, password_var};
 use galata_datawatch::config::{ConfigSource, EnvSecrets, FileSource, SecretSource};
+use galata_risk::assets::Assets;
 use galata_risk::book::{self, Holding, Unmeasured};
 use galata_risk::limits::{self, Limits};
 use galata_risk::markets::Markets;
@@ -59,6 +61,8 @@ fn markets_url() -> Result<String, String> {
 struct Config {
     broker_url: String,
     limits: Limits,
+    vega_shock_points: f64,
+    assets: Assets,
 }
 
 fn config() -> Result<Config, String> {
@@ -75,8 +79,16 @@ fn config() -> Result<Config, String> {
             format!("{path} declares no [broker] url: galata-risk publishes to the bus")
         })?
         .to_string();
-    let limits = Limits::parse(doc.get("risk").and_then(|r| r.as_table()))?;
-    Ok(Config { broker_url, limits })
+    let risk = doc.get("risk").and_then(|r| r.as_table());
+    let limits = Limits::parse(risk)?;
+    let vega_shock_points = limits::vega_shock_points(risk);
+    let assets = Assets::parse(doc.get("risk_assets").and_then(|r| r.as_table()))?;
+    Ok(Config {
+        broker_url,
+        limits,
+        vega_shock_points,
+        assets,
+    })
 }
 
 /// The three limits' figures: VaR, gross, and the largest factor's share. A
@@ -114,15 +126,8 @@ async fn print_once() -> Result<(), String> {
     let markets = Markets::new(&markets_url()?, secret("GALATA_MARKETS_TOKEN_RISK")?);
     let holdings = markets.holdings().await?;
     let mut history = BTreeMap::new();
-    let (figures, _) = measure_once(
-        &markets,
-        &holdings,
-        &mut history,
-        now_micros(),
-        &cfg.limits,
-        &[],
-    )
-    .await?;
+    let (figures, _) =
+        measure_once(&markets, &holdings, &mut history, now_micros(), &cfg, &[]).await?;
     println!("{}", serde_json::to_string_pretty(&figures).expect("JSON"));
     Ok(())
 }
@@ -153,8 +158,7 @@ async fn run() -> Result<(), String> {
                 let changed = last_book.as_ref() != Some(&holdings);
                 if changed || last_measured.elapsed() >= MARKS {
                     let now = now_micros();
-                    match measure_once(&markets, &holdings, &mut history, now, &cfg.limits, &before)
-                        .await
+                    match measure_once(&markets, &holdings, &mut history, now, &cfg, &before).await
                     {
                         Err(e) => {
                             tracing::warn!(error = %e, "the book could not be measured; trying again")
@@ -195,17 +199,17 @@ async fn measure_once(
     holdings: &[Holding],
     history: &mut BTreeMap<String, (i64, Vec<Daily>)>,
     now: i64,
-    limits: &Limits,
+    cfg: &Config,
     before: &[(String, String)],
 ) -> Result<(serde_json::Value, Vec<(String, limits::State)>), String> {
     let mut factors: Vec<String> = holdings
         .iter()
-        .filter_map(|h| book::factor(h).ok())
+        .filter_map(|h| book::factor(h, &cfg.assets).ok().flatten())
         .collect();
     factors.sort();
     factors.dedup();
     let prices = markets.prices(&factors).await?;
-    let book = book::book(holdings, &prices);
+    let book = book::book(holdings, &prices, &cfg.assets);
     // Each held factor's history, read once a UTC day.
     let today = now - now.rem_euclid(DAY);
     for f in book.exposures.keys() {
@@ -222,10 +226,17 @@ async fn measure_once(
         .filter_map(|f| history.get(f).map(|(_, h)| (f.clone(), h.clone())))
         .collect();
     let risk = measure::risk(&book, &held);
+    let options = measure::options(
+        holdings,
+        &prices,
+        &cfg.assets,
+        risk.as_ref().ok(),
+        cfg.vega_shock_points,
+    );
     let [var, gross, share] = figures(&book, &risk);
-    let states = limits::evaluate_all(limits, [&var, &gross, &share], before);
+    let states = limits::evaluate_all(&cfg.limits, [&var, &gross, &share], before);
     Ok((
-        message::figures(now, &code(), &book, &risk, &states),
+        message::figures(now, &code(), &book, &risk, &options, &states),
         states,
     ))
 }

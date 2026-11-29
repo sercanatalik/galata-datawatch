@@ -2,16 +2,17 @@
 //! and their positions, prices, daily candles, and galata-risk's own last
 //! published states (`book-risk`: read from galata-markets alone).
 //!
-//! Positions are read from every account's newest state: `positions` rows
-//! (a signed `size` of a ticker, Hyperliquid's shape) and `position_state`
-//! rows (an `amount` of an instrument with the venue's `delta`, Derive's), on
-//! whatever venue serves them.
+//! Holdings are read from every account's newest state, on whatever venue
+//! serves them: `positions` rows (a signed `size` of a ticker, Hyperliquid's
+//! shape), `position_state` rows (an `amount` of an instrument with the
+//! venue's greeks, Derive's), `balances` and `collateral` rows (a token held),
+//! and `borrow_lend` rows (a token borrowed, named and not counted).
 
 use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::book::Holding;
+use crate::book::{Holding, Leg};
 use crate::measure::Daily;
 
 const DAY: i64 = 86_400_000_000;
@@ -82,38 +83,64 @@ impl Markets {
             else {
                 continue;
             };
-            for row in now["kinds"]["positions"]["rows"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-            {
+            let rows = |kind: &str| {
+                now["kinds"][kind]["rows"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            let held = |instrument: &str, leg: Leg, amount: f64| Holding {
+                venue: venue.into(),
+                account: alias.into(),
+                instrument: instrument.into(),
+                leg,
+                amount,
+                ..Default::default()
+            };
+            for row in rows("positions") {
                 if let (Some(ticker), Some(size)) = (row["ticker"].as_str(), number(&row["size"]))
                     && size != 0.0
                 {
-                    out.push(Holding {
-                        venue: venue.into(),
-                        account: alias.into(),
-                        instrument: ticker.into(),
-                        amount: size,
-                        delta: None,
-                    });
+                    out.push(held(ticker, Leg::Perp, size));
                 }
             }
-            for row in now["kinds"]["position_state"]["rows"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-            {
+            for row in rows("position_state") {
                 if let (Some(name), Some(amount)) = (row["ticker"].as_str(), number(&row["amount"]))
                     && amount != 0.0
                 {
+                    let leg = match row["instrument_type"].as_str() {
+                        Some("perp") => Leg::Perp,
+                        Some("option") => Leg::Option,
+                        _ => Leg::Spot,
+                    };
                     out.push(Holding {
-                        venue: venue.into(),
-                        account: alias.into(),
-                        instrument: name.into(),
-                        amount,
                         delta: number(&row["delta"]),
+                        gamma: number(&row["gamma"]),
+                        vega: number(&row["vega"]),
+                        ..held(name, leg, amount)
                     });
+                }
+            }
+            // Spot balances (Hyperliquid) and collateral (Derive): the token
+            // held, `total` including what is supplied to lending
+            // (extend-book-risk D2, measured 2026-11-29).
+            for (kind, field) in [("balances", "total"), ("collateral", "amount")] {
+                for row in rows(kind) {
+                    if let (Some(asset), Some(amount)) =
+                        (row["asset"].as_str(), number(&row[field]))
+                        && amount != 0.0
+                    {
+                        out.push(held(asset, Leg::Spot, amount));
+                    }
+                }
+            }
+            // A borrow is named, not counted, until its statement is measured.
+            for row in rows("borrow_lend") {
+                if let (Some(token), Some(value)) =
+                    (row["token"].as_str(), number(&row["borrow_value"]))
+                    && value != 0.0
+                {
+                    out.push(held(token, Leg::Borrow, value));
                 }
             }
         }

@@ -6598,3 +6598,22 @@ service) covered both venues, and needed no position marked unmeasured:
 
 No limit is set: the owner wants risk reported, not limited. Every limit
 reads `not_set`.
+
+## Derive's gamma and vega — 2026-11-29
+
+`extend-book-risk` task 1.1. Two options of one ETH expiry, read through
+galata-markets from the owner's subaccount (`position_state`), beside
+Derive's public `get_ticker` for the same instruments (`option_pricing`:
+`g`, `v`). Amounts are the owner's and are not recorded here.
+
+**Gamma and vega are stated per contract, as delta is.** The position rows'
+`gamma` and `vega` equal the ticker's `g` and `v` for one option, to four
+or five significant figures, whatever the position's amount.
+
+**Units.** Gamma is per USD of the underlying. Vega is USD per volatility
+point (0.01 of implied volatility): Black–Scholes S·φ(d₁)·√T/100 at the
+ticker's forward, implied volatility and time to expiry reproduces the
+stated vega to within 1%.
+
+So an underlying's gamma is Σ amount × gamma and its vega Σ amount × vega,
+and galata-risk computes them so (`extend-book-risk` D4, D5).

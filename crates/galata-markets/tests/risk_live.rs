@@ -158,6 +158,26 @@ async fn the_newest_measurement_is_served_with_its_position() {
 }
 
 #[tokio::test]
+async fn a_schema_2_measurement_is_served_unchanged() {
+    // extend-book-risk D6: galata-markets serves the message as published.
+    let h = Harness::start().await;
+    let m = json!({
+        "schema": 2, "measured_at": 1, "var_99_usd": 10.0,
+        "breakdown": [{"factor": "HYPE", "spot_usd": 4000.0, "perp_usd": 2000.0, "options_usd": 0.0, "net_usd": 6000.0,
+                       "legs": [{"venue": "hyperliquid", "account": "a", "instrument": "HYPE", "leg": "spot", "units": 100.0, "usd": 4000.0}]}],
+        "options": {"gamma_loss_99_usd": 195.0, "vega_loss_usd": 300.0, "vega_shock_points": 5.0, "underlyings": [], "unmeasured": []},
+        "stablecoins": [{"venue": "derive-xyz", "account": "s", "asset": "USDC", "amount": 5000.0}],
+        "limits": {}
+    });
+    h.publish("risk.book.figures", m.clone()).await;
+    let (status, body) = h.get("controlboard", "/v1/risk", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let answer: Value =
+        serde_json::from_slice(&axum::body::to_bytes(body, 1 << 20).await.unwrap()).unwrap();
+    assert_eq!(answer["measurement"], m);
+}
+
+#[tokio::test]
 async fn a_client_without_the_grant_is_refused() {
     let h = Harness::start().await;
     h.publish("risk.book.figures", measurement(100.0)).await;

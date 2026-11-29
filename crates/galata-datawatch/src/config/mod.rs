@@ -740,6 +740,12 @@ pub struct Config {
     /// large the book is. Absent means no limit is evaluated.
     #[serde(default)]
     pub risk: Option<toml::Table>,
+    /// How galata-risk names assets: the stablecoins and the venue-wrapped
+    /// tokens' underlyings, **held as written and read by galata-risk alone**
+    /// (`extend-book-risk` D3). General, not about any book, so it is in the
+    /// committed file. Absent means the built-in stablecoins and no alias.
+    #[serde(default)]
+    pub risk_assets: Option<toml::Table>,
 }
 
 /// What a caller must answer about an adapter, so this module can refuse a
@@ -1679,6 +1685,25 @@ dexes = ["", "xyz"]
             Config::load_from_str(GOOD, origin(), &NoLedger)
                 .unwrap()
                 .risk
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn every_tool_loads_a_document_with_risk_assets_and_keeps_them_as_written() {
+        // extend-book-risk D3: galata-risk parses the table; every other
+        // binary reads the same composed document and must accept it.
+        let text = format!(
+            "{GOOD}\n[risk_assets]\nstablecoins = [\"USDC\"]\naliases = {{ UBTC = \"BTC\" }}\n"
+        );
+        let c = Config::load_from_str(&text, origin(), &NoLedger)
+            .expect("a [risk_assets] table must not stop capture");
+        let assets = c.risk_assets.expect("held as written");
+        assert_eq!(assets["aliases"]["UBTC"].as_str(), Some("BTC"));
+        assert!(
+            Config::load_from_str(GOOD, origin(), &NoLedger)
+                .unwrap()
+                .risk_assets
                 .is_none()
         );
     }

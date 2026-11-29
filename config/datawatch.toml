@@ -415,3 +415,30 @@ instruments = [
 #   # The accounts a placement may land in, by the ledger's aliases.
 #   derive-xyz = ["owner_s3"]
 #   hyperliquid = ["main"]
+
+# --- The book's risk (galata-risk) ---------------------------------------
+#
+# How galata-risk names the assets an account holds as spot balances and
+# collateral (extend-book-risk D3). General, not about any book, so it is
+# committed. A stablecoin is listed with no price risk; USDC and USDT0 are
+# stablecoins whether or not they are named here. An alias values a
+# venue-wrapped token as its underlying. An asset neither priced nor named
+# here makes the book unmeasured, naming it.
+[risk_assets]
+stablecoins = ["USDC", "USDT0"]
+aliases = { UBTC = "BTC", UETH = "ETH", USOL = "SOL" }
+
+# The limits and the stress settings are this machine's, in its overlay
+# (var/datawatch.overlay.toml), never here: the limits say how large the
+# book is. Every key is optional.
+#
+#   [risk]
+#   # 1-day VaR at 99%, gross exposure, and the largest factor's share of
+#   # VaR, in USD and percent: each a positive number, the share at most
+#   # 100. A limit not set is reported as not set.
+#   max_var_99_usd = <USD>
+#   max_gross_usd = <USD>
+#   max_factor_share_pct = <percent>
+#   # The volatility shock the options' vega loss is stated at, in points.
+#   # 5 when not set.
+#   vega_shock_points = 5

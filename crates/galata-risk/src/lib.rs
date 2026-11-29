@@ -11,6 +11,7 @@
 //! The pure core — [`book`], [`measure`], [`limits`], [`message`] — reads no
 //! clock and no network; the binary does both.
 
+pub mod assets;
 pub mod book;
 pub mod limits;
 pub mod markets;

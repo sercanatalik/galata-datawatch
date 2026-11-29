@@ -245,7 +245,7 @@ published crates link none of it.
 | `galata-watch` | judge the record's freshness and completeness, per venue |
 | `galata-retain` | report, and optionally delete, what a retention horizon would expire |
 | `galata-signals-commit` | check one run of computed signals against the dataset's schema and write it to the tape |
-| `galata-risk` | measure the whole book across every venue from galata-markets with galata-quant (1-day VaR 99%, gross, each factor's share), evaluate the owner's three limits from the overlay's `[risk]`, and publish to `risk.>`; `--print-once` measures once with no bus (`add-risk-controls`) |
+| `galata-risk` | measure the whole book across every venue from galata-markets with galata-quant (1-day VaR 99%, gross, each factor's share), counting perpetuals, options by their delta, and spot balances and collateral named through the committed `[risk_assets]`; state each factor's basis breakdown (spot, perp, options, net) and, beside the VaR, the options' gamma loss at 99% and vega loss at the overlay's `[risk] vega_shock_points` (default 5); evaluate the owner's three limits from the overlay's `[risk]`, and publish schema 2 to `risk.>`; `--print-once` measures once with no bus (`add-risk-controls`, `extend-book-risk`) |
 | `galata-quant-signals` | compute `varcov`'s EWMA horizons (30m, 1d, 1w) and what is derived from their Σ with [galata-quant](https://github.com/sercanatalik/galata-quant), and write them to the tape; refuses a run already there |
 | `galata-bus` | the broker's process: applies the stream table once the server answers, and is `nats-server` meanwhile |
 | `galata-margin` | advise where to place an option on Derive and its perpetual hedge, and what each placement costs against the owner's book ([Margin advice](#margin-advice)); acts on nothing |
@@ -680,7 +680,7 @@ alike, and the refusal names no client.
 | `/v1/venues` | each venue, its dexes, and its capture's latest health | JSON |
 | `/v1/instruments?venue&base&contract_type&active&at` | each instrument's reference data, in the one format | JSON |
 | `/v1/instruments/{venue}/{ticker}` | the same, and what the tape holds for it | JSON |
-| `/v1/risk` | the book's newest risk measurement across every venue, from galata-risk (`add-risk-controls`); to the clients granted risk data | JSON |
+| `/v1/risk` | the book's newest risk measurement across every venue, from galata-risk (`add-risk-controls`): VaR, gross, factors, the basis breakdown, the options' gamma and vega losses and the stablecoins held (schema 2, `extend-book-risk`); to the clients granted risk data | JSON |
 | `/v1/risk/live` | every measurement and limit change, resumable by `Last-Event-ID` | server-sent events |
 | `/v1/health` | every service's state and findings, judged when asked; no token | JSON |
 | `/health` | that it answers; no token | text |
