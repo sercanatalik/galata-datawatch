@@ -110,6 +110,13 @@ The 2026-11-29 run: the configuration was valid, coverage ok, and every broker
 test passed (`paper_grants_live` 7, `streams_spec` 10, `streams_live` 2, the
 other grant suites, and 44 unit tests).
 
+`dynamic-watchlist-on-bus` proved its `WATCHLIST` bucket, `LISTINGS` stream
+and their grants the same way on 2026-11-29, on a fresh clone of b0db1ad, in a
+container named `proof-watchlist`. The configuration was valid, coverage ok,
+and every broker test passed: `watchlist_grants_live` 7, `streams_spec` 10,
+`streams_live` 2, `paper_grants_live` 7, `ledger_grants_live` 3,
+`risk_grants_live` 2, and 44 unit tests.
+
 ## The first publish needs a token
 
 Trusted publishing cannot create a crate that does not exist yet. All four
