@@ -100,51 +100,19 @@ instruments = [
   { ticker = "BTC" },
   { ticker = "ETH" },
   { ticker = "HYPE" },
-  # The `xyz` HIP-3 dex. The venue spells these `xyz:XYZ100` and so on; the
-  # prefix is composed at the seam, because a ticker may not hold a `:` and a
-  # `:` in a partition level is a path that means something else.
-  #
-  # MEASURED 2026-09-20: THESE HAVE NO CALENDAR. The roadmap assumed Sun
-  # 18:00 ET to Fri 17:00 ET; the record shows all three trading every hour
-  # of the weekend, gold merely thinning to 29 traded minutes in 60 on a
-  # Saturday morning. `cargo run --example when-open` is the measurement.
-  #
-  # So they are continuous, like the three above, and nothing is clipped.
-  # Declaring the calendar that was assumed would have clipped a real
-  # Saturday outage to a zero-length gap and marked it TIGHT.
-  #
-  # WTI crude is `CL` here, not `WTIOIL`. Two published sources disagreed —
-  # one lists "WTI crude (CL)", the other "WTIOIL" — and the venue's own
-  # universe settles it: `meta` with `dex = "xyz"` lists `xyz:CL` and
-  # `xyz:BRENTOIL`, and no WTIOIL at all.
-  #
-  # That mattered more than a name. AN UNLISTED COIN MAKES THE VENUE HANG UP
-  # rather than refuse the subscription, and every other subscription on that
-  # socket dies with it. One wrong ticker here took down capture for all six
-  # instruments, seventeen times in eighteen seconds.
-  { ticker = "CL",     dex = "xyz" },
-  { ticker = "XYZ100", dex = "xyz" },
-  { ticker = "GOLD",   dex = "xyz" },
-  # Added 2026-11-16, each checked against the venue's own universe first
-  # (`meta` with `dex = "xyz"`, 145 instruments): `xyz:NVDA`, `xyz:SILVER`
-  # and `xyz:ANT` are listed and not delisted. No calendar is declared for
-  # them, as for the three above; NVDA is an equity, and whether it thins or
-  # stops outside its home session is not yet measured here.
-  { ticker = "NVDA",   dex = "xyz" },
-  { ticker = "SILVER", dex = "xyz" },
-  { ticker = "ANT",    dex = "xyz" },
-  # Added 2026-11-28, the markets on galata-desk's watchlist that capture did
-  # not follow, so the watcher's market update and move alerts had nothing to
-  # read for them. Each checked against the venue's own universe first
-  # (`metaAndAssetCtxs` with `dex = "xyz"`, 150 instruments): listed and not
-  # delisted, with a day's volume of $154M (SKHX), $64.7M (BRENTOIL), $19.1M
-  # (AMD) and $0.77M (BABA). No calendar is declared for them, as for the
-  # others; AMD, BABA and SKHX are equities, and whether they thin or stop
-  # outside their home sessions is not yet measured here.
-  { ticker = "SKHX",     dex = "xyz" },
-  { ticker = "BRENTOIL", dex = "xyz" },
-  { ticker = "AMD",      dex = "xyz" },
-  { ticker = "BABA",     dex = "xyz" },
+  # The `xyz` HIP-3 dex's markets (CL, XYZ100, GOLD, NVDA, SILVER, ANT, SKHX,
+  # BRENTOIL, AMD, BABA) moved to the shared watchlist on 2026-11-29
+  # (`dynamic-watchlist-on-bus` 7.3): added through galata-markets'
+  # /v1/watchlist as `{venue = "hyperliquid", dex = "xyz", ticker = ...}`, and
+  # followed by capture with no restart; capture reads the listing of every
+  # dex a watchlist entry names. What was measured about them still holds for
+  # anything added there:
+  # - they have NO CALENDAR (measured 2026-09-20: every hour of the weekend
+  #   trades), so none is declared and no outage is clipped;
+  # - WTI crude is `CL`, not `WTIOIL`: the venue's `meta` with `dex = "xyz"`
+  #   lists `xyz:CL` and `xyz:BRENTOIL` and no WTIOIL;
+  # - AN UNLISTED COIN MAKES THE VENUE HANG UP every subscription on its
+  #   socket. The watchlist checks an add against the venue's listing first.
 ]
 
 # A CHAIN VENUE IS NOT DECLARED HERE EITHER, AND ITS PROVIDER IS A SECRET.
