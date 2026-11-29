@@ -7,10 +7,12 @@ use serde_json::{Value, json};
 use crate::book::{Book, Unmeasured};
 use crate::limits::State;
 use crate::measure::{OptionFigures, Risk};
+use crate::nonlinear::{OptionRisk, UsdGreeks};
 
 /// The messages' schema version: 2 carries the basis breakdown, the options'
-/// figures and the stablecoins (`extend-book-risk` D6).
-pub const SCHEMA: u32 = 2;
+/// figures and the stablecoins (`extend-book-risk` D6); 3 adds the options'
+/// non-linear figures, `option_risk` (`option-risk`, design D8).
+pub const SCHEMA: u32 = 3;
 /// One measurement.
 pub const FIGURES: &str = "risk.book.figures";
 /// One change of a limit's state.
@@ -48,6 +50,7 @@ pub fn figures(
     book: &Book,
     risk: &Result<Risk, Vec<Unmeasured>>,
     options: &OptionFigures,
+    option_risk: &OptionRisk,
     limits: &[(String, State)],
 ) -> Value {
     let factors: Vec<Value> = match risk {
@@ -107,7 +110,47 @@ pub fn figures(
         "breakdown": breakdown,
         "options": options,
         "stablecoins": stablecoins,
+        "option_risk": option_risk_json(option_risk),
         "proxy": "Derive options count by their stated delta, gamma and vega at the Hyperliquid mark of their underlying; gamma and vega losses are a delta-gamma approximation and a stated volatility shock, beside the VaR and not in it",
+    })
+}
+
+fn greeks(g: &UsdGreeks) -> Value {
+    json!({"delta": g.delta, "gamma_1pct": g.gamma_1pct, "vega_point": g.vega_point, "theta_day": g.theta_day})
+}
+
+/// The options' non-linear figures (design D8): each array of a ladder is
+/// aligned to `shocks`.
+pub fn option_risk_json(o: &OptionRisk) -> Value {
+    json!({
+        "shocks": o.shocks,
+        "underlyings": o.underlyings.iter().map(|u| json!({
+            "factor": u.factor,
+            "mark": u.mark,
+            "greeks_usd": greeks(&u.greeks),
+            "ladder": u.ladder.as_ref().map(|l| json!({
+                "spot": l.spot,
+                "options_delta_usd": l.options_delta_usd,
+                "net_delta_usd": l.net_delta_usd,
+                "pnl_usd": l.pnl_usd,
+                "gamma_1pct_usd": l.gamma_1pct_usd,
+                // The venue's delta $ beside the revalued one at 0 (design D2).
+                "options_delta_usd_at_zero_venue": l.venue_delta_usd,
+            })),
+            "expiries": u.expiries.as_ref().map(|es| es.iter().map(|e| json!({
+                "expiry_micros": e.expiry_micros,
+                "left_seconds": e.left_seconds,
+                "contracts": e.contracts,
+                "delta_usd": e.greeks.delta,
+                "gamma_1pct_usd": e.greeks.gamma_1pct,
+                "vega_point_usd": e.greeks.vega_point,
+                "theta_day_usd": e.greeks.theta_day,
+            })).collect::<Vec<_>>()),
+            "unmeasured": reasons(&u.unmeasured),
+        })).collect::<Vec<_>>(),
+        "totals_usd": greeks(&o.totals),
+        "awaiting_settlement": o.awaiting_settlement.iter().map(|s| json!({"name": s.name, "amount": s.amount})).collect::<Vec<_>>(),
+        "discounts": o.discounts.iter().map(|(e, d)| (e.to_string(), json!(d))).collect::<serde_json::Map<String, Value>>(),
     })
 }
 
@@ -125,8 +168,99 @@ mod tests {
     use crate::book::{Holding, Leg, book};
     use crate::measure::options;
 
+    fn no_option_risk() -> OptionRisk {
+        OptionRisk {
+            shocks: vec![-0.1, 0.0, 0.1],
+            underlyings: Vec::new(),
+            totals: UsdGreeks::default(),
+            awaiting_settlement: Vec::new(),
+            discounts: BTreeMap::new(),
+        }
+    }
+
     #[test]
-    fn schema_2_carries_the_breakdown_the_options_and_the_stablecoins() {
+    fn a_book_with_no_options_is_schema_3_with_an_empty_option_risk() {
+        let prices: BTreeMap<String, f64> = [("ETH".to_string(), 2_000.0)].into();
+        let b = book(&[], &prices, &Assets::default());
+        let o = options(&[], &prices, &Assets::default(), None, 5.0);
+        let m = figures(7, "test", &b, &Err(Vec::new()), &o, &no_option_risk(), &[]);
+        assert_eq!(m["schema"], 3);
+        assert_eq!(m["option_risk"]["underlyings"], serde_json::json!([]));
+        assert_eq!(
+            m["option_risk"]["shocks"],
+            serde_json::json!([-0.1, 0.0, 0.1])
+        );
+    }
+
+    #[test]
+    fn schema_3_carries_each_underlyings_option_risk() {
+        use crate::nonlinear::{Expiry, Ladder, Settling, Underlying};
+        let g = UsdGreeks {
+            delta: Some(-1600.0),
+            gamma_1pct: Some(-800.0),
+            vega_point: Some(-60.0),
+            theta_day: Some(85.0),
+        };
+        let o = OptionRisk {
+            underlyings: vec![Underlying {
+                factor: "ETH".into(),
+                mark: Some(2000.0),
+                greeks: g,
+                ladder: Some(Ladder {
+                    spot: vec![1800.0, 2000.0, 2200.0],
+                    options_delta_usd: vec![1.0, 2.0, 3.0],
+                    net_delta_usd: vec![4.0, 5.0, 6.0],
+                    pnl_usd: vec![-7.0, 0.0, 8.0],
+                    gamma_1pct_usd: vec![-9.0, -10.0, -11.0],
+                    venue_delta_usd: Some(-1600.0),
+                }),
+                expiries: Some(vec![Expiry {
+                    expiry_micros: 99,
+                    left_seconds: 9,
+                    contracts: -2.0,
+                    greeks: g,
+                }]),
+                unmeasured: Vec::new(),
+            }],
+            totals: g,
+            awaiting_settlement: vec![Settling {
+                name: "derive-xyz/sub1 ETH-20261129-1800-P".into(),
+                amount: 3.0,
+            }],
+            discounts: [(99_i64, 0.9973)].into(),
+            ..no_option_risk()
+        };
+        let prices: BTreeMap<String, f64> = [("ETH".to_string(), 2_000.0)].into();
+        let b = book(&[], &prices, &Assets::default());
+        let f = options(&[], &prices, &Assets::default(), None, 5.0);
+        let m = figures(7, "test", &b, &Err(Vec::new()), &f, &o, &[]);
+        let r = &m["option_risk"];
+        let shocks = r["shocks"].as_array().unwrap().len();
+        let eth = &r["underlyings"][0];
+        assert_eq!(eth["greeks_usd"]["gamma_1pct"], -800.0);
+        for key in [
+            "spot",
+            "options_delta_usd",
+            "net_delta_usd",
+            "pnl_usd",
+            "gamma_1pct_usd",
+        ] {
+            assert_eq!(
+                eth["ladder"][key].as_array().unwrap().len(),
+                shocks,
+                "{key} aligned to shocks"
+            );
+        }
+        assert_eq!(eth["ladder"]["options_delta_usd_at_zero_venue"], -1600.0);
+        assert_eq!(eth["expiries"][0]["contracts"], -2.0);
+        assert_eq!(eth["expiries"][0]["theta_day_usd"], 85.0);
+        assert_eq!(r["totals_usd"]["vega_point"], -60.0);
+        assert_eq!(r["awaiting_settlement"][0]["amount"], 3.0);
+        assert_eq!(r["discounts"]["99"], 0.9973);
+    }
+
+    #[test]
+    fn schema_3_still_carries_the_breakdown_the_options_and_the_stablecoins() {
         let h = |instrument: &str, leg: Leg, amount: f64| Holding {
             venue: "derive-xyz".into(),
             account: "sub1".into(),
@@ -136,6 +270,7 @@ mod tests {
             delta: Some(1.0),
             gamma: Some(0.001),
             vega: Some(2.0),
+            theta: None,
         };
         let holdings = [
             h("ETH-PERP", Leg::Perp, 1.0),
@@ -151,8 +286,8 @@ mod tests {
             vols: [("ETH".to_string(), 0.03)].into(),
         };
         let o = options(&holdings, &prices, &Assets::default(), Some(&risk), 5.0);
-        let m = figures(7, "test", &b, &Ok(risk), &o, &[]);
-        assert_eq!(m["schema"], 2);
+        let m = figures(7, "test", &b, &Ok(risk), &o, &no_option_risk(), &[]);
+        assert_eq!(m["schema"], 3);
         let eth = &m["breakdown"][0];
         assert_eq!(eth["factor"], "ETH");
         assert_eq!(eth["perp_usd"], 2_000.0);

@@ -246,6 +246,21 @@ async fn a_client_without_the_grant_reads_and_cannot_write() {
 }
 
 #[tokio::test]
+async fn galata_risk_is_granted_watchlist_adds() {
+    let h = Harness::start().await;
+    let (status, added) = h
+        .send(
+            "risk",
+            "POST",
+            "/v1/watchlist",
+            Some(json!({"venue": "hyperliquid", "dex": "xyz", "ticker": "TSLA"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{added}");
+    assert_eq!(added["entry"]["added_by"], "risk");
+}
+
+#[tokio::test]
 async fn an_add_is_listed_after_the_pinned_and_a_second_add_changes_nothing() {
     let h = Harness::start().await;
     let (status, added) = h

@@ -65,9 +65,11 @@ pub async fn require_risk_grant(
 }
 
 /// **The clients granted watchlist writes** (`watchlist-api`): adding to and
-/// removing from the shared watchlist. galata-desk (`controlboard`) and the
-/// operator; the watcher and galata-risk only read it.
-pub const WATCHLIST_CLIENTS: [&str; 2] = ["controlboard", "operator"];
+/// removing from the shared watchlist. galata-desk (`controlboard`), the
+/// operator, and galata-risk (`risk`), which adds every option the book holds
+/// so capture follows it (`option-risk`) and never removes one; the watcher
+/// only reads it.
+pub const WATCHLIST_CLIENTS: [&str; 3] = ["controlboard", "operator", "risk"];
 
 /// **The clients granted paper data** (`add-paper-trading`, design D10): they
 /// see paper accounts, and place, amend and cancel paper orders. To every

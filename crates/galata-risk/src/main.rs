@@ -23,11 +23,13 @@ use std::time::Duration;
 use galata_broker::{GALATA_RISK, GALATA_RISK_INBOX, password_var};
 use galata_datawatch::config::{ConfigSource, EnvSecrets, FileSource, SecretSource};
 use galata_risk::assets::Assets;
-use galata_risk::book::{self, Holding, Unmeasured};
+use galata_risk::book::{self, Holding, Leg, Unmeasured};
+use galata_risk::follow::Follower;
 use galata_risk::limits::{self, Limits};
-use galata_risk::markets::Markets;
+use galata_risk::markets::{Markets, OPTIONS_VENUE};
 use galata_risk::measure::{self, Daily};
 use galata_risk::message;
+use galata_risk::nonlinear;
 
 const POLL: Duration = Duration::from_secs(30);
 const MARKS: Duration = Duration::from_secs(5 * 60);
@@ -62,6 +64,8 @@ struct Config {
     broker_url: String,
     limits: Limits,
     vega_shock_points: f64,
+    /// The ladders' relative spot shocks (`option-risk`).
+    spot_shocks: Vec<f64>,
     assets: Assets,
 }
 
@@ -82,11 +86,13 @@ fn config() -> Result<Config, String> {
     let risk = doc.get("risk").and_then(|r| r.as_table());
     let limits = Limits::parse(risk)?;
     let vega_shock_points = limits::vega_shock_points(risk);
+    let spot_shocks = limits::spot_shocks(risk)?;
     let assets = Assets::parse(doc.get("risk_assets").and_then(|r| r.as_table()))?;
     Ok(Config {
         broker_url,
         limits,
         vega_shock_points,
+        spot_shocks,
         assets,
     })
 }
@@ -151,12 +157,20 @@ async fn run() -> Result<(), String> {
     let mut history: BTreeMap<String, (i64, Vec<Daily>)> = BTreeMap::new();
     let mut last_book: Option<Vec<Holding>> = None;
     let mut last_measured = std::time::Instant::now() - MARKS;
+    let mut follower = Follower::default();
     loop {
         match markets.holdings().await {
             Err(e) => tracing::warn!(error = %e, "the book could not be read; trying again"),
             Ok(holdings) => {
                 let changed = last_book.as_ref() != Some(&holdings);
                 if changed || last_measured.elapsed() >= MARKS {
+                    // Held options, followed into capture before they are
+                    // measured (`option-risk`, design D7); a failed add never
+                    // stops the measurement and is tried again next time.
+                    for (option, why) in follower.follow(&holdings, |ask| markets.watch(ask)).await
+                    {
+                        tracing::warn!(%option, %why, "a held option could not be added to the watchlist");
+                    }
                     let now = now_micros();
                     match measure_once(&markets, &holdings, &mut history, now, &cfg, &before).await
                     {
@@ -233,12 +247,68 @@ async fn measure_once(
         risk.as_ref().ok(),
         cfg.vega_shock_points,
     );
+    let option_risk = option_risk(markets, holdings, &prices, now, cfg).await?;
     let [var, gross, share] = figures(&book, &risk);
     let states = limits::evaluate_all(&cfg.limits, [&var, &gross, &share], before);
     Ok((
-        message::figures(now, &code(), &book, &risk, &options, &states),
+        message::figures(now, &code(), &book, &risk, &options, &option_risk, &states),
         states,
     ))
+}
+
+/// The options' non-linear figures (`option-risk`): each held Derive option's
+/// pricing in one question, its reference data as cached, then the measure.
+/// An option galata-markets has no reference for yet is the measure's reason,
+/// not an error.
+async fn option_risk(
+    markets: &Markets,
+    holdings: &[Holding],
+    prices: &BTreeMap<String, f64>,
+    now: i64,
+    cfg: &Config,
+) -> Result<nonlinear::OptionRisk, String> {
+    let mut names: Vec<String> = holdings
+        .iter()
+        .filter(|h| h.leg == Leg::Option && h.venue == OPTIONS_VENUE)
+        .map(|h| h.instrument.clone())
+        .collect();
+    names.sort();
+    names.dedup();
+    let quotes = markets.option_quotes(&names).await?;
+    let mut references = BTreeMap::new();
+    for name in &names {
+        if let Some(r) = markets.reference(name).await? {
+            references.insert(name.clone(), r);
+        }
+    }
+    let measured = nonlinear::measure(&nonlinear::Inputs {
+        holdings,
+        prices,
+        assets: &cfg.assets,
+        quotes: &quotes,
+        references: &references,
+        shocks: &cfg.spot_shocks,
+        expiries_shown: nonlinear::EXPIRIES_SHOWN,
+        now_micros: now,
+    });
+    // The venue's delta $ and the revalued one should agree at 0 (design D2):
+    // a gap says stale pricing or a convention drifting.
+    for u in &measured.underlyings {
+        let Some((l, venue)) = u
+            .ladder
+            .as_ref()
+            .and_then(|l| Some((l, l.venue_delta_usd?)))
+        else {
+            continue;
+        };
+        if let Some(k) = measured.shocks.iter().position(|s| *s == 0.0) {
+            let revalued = l.options_delta_usd[k];
+            if (revalued - venue).abs() > 0.01 * venue.abs().max(1.0) {
+                tracing::warn!(factor = %u.factor, venue, revalued, "the revalued delta $ differs from the venue's by over 1%");
+            }
+        }
+    }
+    Ok(measured)
 }
 
 fn code() -> String {

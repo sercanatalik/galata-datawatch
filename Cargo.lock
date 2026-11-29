@@ -1550,9 +1550,10 @@ dependencies = [
 
 [[package]]
 name = "galata-quant"
-version = "0.2.0"
-source = "git+https://github.com/sercanatalik/galata-quant?tag=v0.2.0#4f6b9651c4458e2d19c0f240b45f6c11597280e2"
+version = "0.3.0"
+source = "git+https://github.com/sercanatalik/galata-quant?tag=v0.3.0#d323af7a37e8b2e0e3b79f03f2c599d18770fa67"
 dependencies = [
+ "libm",
  "nalgebra",
  "statrs",
 ]
@@ -1565,7 +1566,7 @@ dependencies = [
  "futures-util",
  "galata-broker",
  "galata-datawatch",
- "galata-quant 0.2.0",
+ "galata-quant 0.3.0",
  "jiff",
  "nalgebra",
  "reqwest",

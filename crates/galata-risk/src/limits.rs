@@ -39,6 +39,10 @@ impl Limits {
         let mut out = Limits::default();
         let Some(table) = table else { return Ok(out) };
         for (key, value) in table {
+            // The ladders' shocks, a list: read and bounded by [`spot_shocks`].
+            if key == "spot_shocks" {
+                continue;
+            }
             let v = value
                 .as_float()
                 .or_else(|| value.as_integer().map(|i| i as f64))
@@ -57,7 +61,7 @@ impl Limits {
                 "vega_shock_points" => {}
                 other => {
                     return Err(format!(
-                        "[risk] has no key {other}: max_var_99_usd, max_gross_usd, max_factor_share_pct and vega_shock_points"
+                        "[risk] has no key {other}: max_var_99_usd, max_gross_usd, max_factor_share_pct, vega_shock_points and spot_shocks"
                     ));
                 }
             }
@@ -85,6 +89,48 @@ pub fn vega_shock_points(table: Option<&toml::Table>) -> f64 {
         .and_then(|t| t.get("vega_shock_points"))
         .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
         .unwrap_or(VEGA_SHOCK_DEFAULT)
+}
+
+/// The ladders' spot shocks when `[risk]` sets none, in percent (`option-risk`).
+pub const SPOT_SHOCKS_DEFAULT_PCT: [f64; 11] = [
+    -20.0, -10.0, -5.0, -2.0, -1.0, 0.0, 1.0, 2.0, 5.0, 10.0, 20.0,
+];
+
+/// The relative spot shocks the ladders are stated at, as fractions, sorted,
+/// always including 0: `[risk] spot_shocks`, in percent, or the eleven
+/// defaults. A shock at or below −100% (a spot of zero or less) is refused.
+pub fn spot_shocks(table: Option<&toml::Table>) -> Result<Vec<f64>, String> {
+    let pct: Vec<f64> = match table.and_then(|t| t.get("spot_shocks")) {
+        None => SPOT_SHOCKS_DEFAULT_PCT.to_vec(),
+        Some(v) => v
+            .as_array()
+            .ok_or("[risk] spot_shocks must be a list of percentages")?
+            .iter()
+            .map(|x| {
+                x.as_float()
+                    .or_else(|| x.as_integer().map(|i| i as f64))
+                    .ok_or_else(|| format!("[risk] spot_shocks holds {x}, which is not a number"))
+            })
+            .collect::<Result<_, _>>()?,
+    };
+    let mut out = Vec::with_capacity(pct.len() + 1);
+    for p in pct {
+        if !p.is_finite() {
+            return Err(format!("[risk] spot_shocks holds {p}, which is not finite"));
+        }
+        if p <= -100.0 {
+            return Err(format!(
+                "[risk] spot_shocks holds {p}%: a spot shock must be above -100%"
+            ));
+        }
+        out.push(p / 100.0);
+    }
+    if !out.contains(&0.0) {
+        out.push(0.0);
+    }
+    out.sort_by(f64::total_cmp);
+    out.dedup();
+    Ok(out)
 }
 
 /// A limit's state.
@@ -215,6 +261,36 @@ mod tests {
                 .contains("over 100")
         );
         assert_eq!(Limits::parse(None).unwrap(), Limits::default());
+    }
+
+    #[test]
+    fn no_shocks_configured_is_the_eleven_defaults() {
+        let s = spot_shocks(None).unwrap();
+        assert_eq!(s.len(), 11);
+        assert_eq!((s[0], s[5], s[10]), (-0.2, 0.0, 0.2));
+        let t = table("max_gross_usd = 1000");
+        assert_eq!(spot_shocks(Some(&t)).unwrap(), s);
+    }
+
+    #[test]
+    fn configured_shocks_are_sorted_and_always_hold_zero() {
+        let t = table("spot_shocks = [10, -10, 5]");
+        assert!(Limits::parse(Some(&t)).is_ok());
+        assert_eq!(spot_shocks(Some(&t)).unwrap(), vec![-0.1, 0.0, 0.05, 0.1]);
+    }
+
+    #[test]
+    fn a_shock_through_zero_is_refused_naming_it() {
+        let why = spot_shocks(Some(&table("spot_shocks = [-100, 10]"))).unwrap_err();
+        assert!(why.contains("-100%"), "{why}");
+        for bad in [
+            "spot_shocks = [-150]",
+            "spot_shocks = 5",
+            "spot_shocks = [\"5\"]",
+            "spot_shocks = [nan]",
+        ] {
+            assert!(spot_shocks(Some(&table(bad))).is_err(), "{bad}");
+        }
     }
 
     #[test]

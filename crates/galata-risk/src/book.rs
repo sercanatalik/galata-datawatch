@@ -77,6 +77,8 @@ pub struct Holding {
     pub gamma: Option<f64>,
     /// The venue-stated vega per unit, USD per volatility point.
     pub vega: Option<f64>,
+    /// The venue-stated theta per unit, USD per day (`option-risk`).
+    pub theta: Option<f64>,
 }
 
 impl Holding {

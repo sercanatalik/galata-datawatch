@@ -15,7 +15,7 @@ name = "galata-risk"
 path = "src/main.rs"
 
 [dependencies]
-galata-quant = { git = "https://github.com/sercanatalik/galata-quant", tag = "v0.2.0" }
+galata-quant = { git = "https://github.com/sercanatalik/galata-quant", tag = "v0.3.0" }
 galata-broker = { version = "0.1.0", path = "../galata-broker" }
 galata-datawatch = { version = "0.1.0", path = "../galata-datawatch", default-features = false }
 nalgebra = { version = "0.35", default-features = false, features = ["std"] }

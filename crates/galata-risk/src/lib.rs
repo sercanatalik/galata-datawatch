@@ -13,7 +13,9 @@
 
 pub mod assets;
 pub mod book;
+pub mod follow;
 pub mod limits;
 pub mod markets;
 pub mod measure;
 pub mod message;
+pub mod nonlinear;

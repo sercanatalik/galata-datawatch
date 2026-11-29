@@ -352,6 +352,7 @@ mod tests {
             delta: Some(0.3),
             gamma,
             vega,
+            theta: None,
         }
     }
 
