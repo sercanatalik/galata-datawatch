@@ -28,7 +28,7 @@
 //! **Paper accounts only, for now**: a real account is refused as
 //! `not_yet_attributed` at one check here, which the follow-up removes
 //! (design D5). Reads need the account and paper grants; writes need
-//! [`STRATEGY_CLIENTS`](crate::access::STRATEGY_CLIENTS).
+//! [`STRATEGY_CLIENTS`].
 
 // A refusal is the answer here, as in `paper`: built once, returned once.
 #![allow(clippy::result_large_err)]
