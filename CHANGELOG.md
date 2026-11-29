@@ -26,6 +26,18 @@ break.
 
 ### Added
 
+**Strategy attribution** (`add-strategy-attribution`)
+
+- `galata-broker`: the `STRATEGIES` key-value bucket (`KV_STRATEGIES`, 64
+  changes kept per key), one key per order whose strategy was moved; only
+  galata-markets may write it.
+- galata-markets serves `/v1/strategies/{venue}/{alias}`: a paper account's
+  executions folded per strategy and instrument (positions, average entry,
+  realised and unrealised PnL, fees, funding split by signed share, exposure
+  by risk factor), down to each fill; and moves, list moves and renames of
+  orders between strategies, for `controlboard` and `operator`. A real
+  account is refused as `not_yet_attributed` for now.
+
 **Paper trading** (`add-paper-trading`)
 
 - **`galata-wire`**: `Fill::fill_model` (`touch`, `trade_through`,
