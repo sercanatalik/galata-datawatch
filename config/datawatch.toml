@@ -36,9 +36,11 @@ walk_cap = 200
 # Seconds between settles of the candle bars closed while running. The stream
 # never sends a bar final and the walk runs at boot, so WITHOUT THIS A RUNNING
 # CAPTURE HOLDS FORMING ROWS AND NO CLOSES. Optional, no default, 60..=86400.
-# Commented because every binary that reads this document refuses a key it
-# does not know: rebuild the ledger before writing it.
-# settle_secs = 300
+# It settles every width the walk fetches (1m each tick, 1h, 4h and 1d once
+# each closes). Without it the 1d bar closed only at capture's next boot, so
+# `derive-the-covariance` said "1d: nothing new" from each daily close until a
+# restart (measured 2026-11-29).
+settle_secs = 300
 
 [venue.hyperliquid]
 market = "mainnet"
