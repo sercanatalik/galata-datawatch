@@ -982,6 +982,11 @@ pub struct Margin {
 /// One open position, as the venue stated it.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Position {
+    /// **The venue the instrument trades on**, where it is not the account's
+    /// own: a paper account's rows, which span venues (`add-algo-scope`).
+    /// A real ledger leaves it out: its rows' venue is its envelope's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument_venue: Option<String>,
     /// The dex, where the venue has several. `None` is the main one.
     pub dex: Option<String>,
     /// The instrument, resolved as market data resolves it: the dex prefix
@@ -1023,6 +1028,11 @@ pub struct Position {
 /// archived bytes, under the owner-only root.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Fill {
+    /// **The venue the instrument trades on**, where it is not the account's
+    /// own: a paper account's rows, which span venues (`add-algo-scope`).
+    /// A real ledger leaves it out: its rows' venue is its envelope's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument_venue: Option<String>,
     /// The dex, where the venue has several. `None` is the main one.
     pub dex: Option<String>,
     /// The market, as the venue names it, a dex prefix composed away: `BTC`,
@@ -1387,6 +1397,11 @@ pub struct Collateral {
 /// the watcher does. Every amount is a [`Num`].
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Order {
+    /// **The venue the instrument trades on**, where it is not the account's
+    /// own: a paper account's rows, which span venues (`add-algo-scope`).
+    /// A real ledger leaves it out: its rows' venue is its envelope's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument_venue: Option<String>,
     /// The dex, where the venue has several. `None` is the main one.
     pub dex: Option<String>,
     /// The market, as the venue names it, a dex prefix composed away: `GOLD`,
@@ -1520,6 +1535,7 @@ mod tests {
     /// A resting stop-market sell on a dex, as the order vocabulary carries it.
     fn stop_order(status: Option<&str>) -> Order {
         Order {
+            instrument_venue: None,
             dex: Some("xyz".into()),
             market: "GOLD".into(),
             side: Side::Ask,
@@ -1666,6 +1682,7 @@ mod tests {
             None,
             20,
             Event::Position(Position {
+                instrument_venue: None,
                 dex: Some("xyz".into()),
                 ticker: Ticker::new("GOLD").unwrap(),
                 size: Decimal::from_str("-40.0").unwrap(),
@@ -1944,6 +1961,7 @@ mod tests {
         let account = Account::new("main").unwrap();
         let rows = [
             Event::Fill(Fill {
+                instrument_venue: None,
                 dex: Some("xyz".into()),
                 market: "GOLD".into(),
                 side: Side::Bid,
@@ -2408,6 +2426,7 @@ mod tests {
     #[test]
     fn a_paper_fill_round_trips_with_its_model() {
         let fill = Fill {
+            instrument_venue: None,
             dex: None,
             market: "BTC".into(),
             side: Side::Bid,
@@ -2427,9 +2446,24 @@ mod tests {
             fill_model: Some("trade_through".into()),
         };
         let json = serde_json::to_string(&Event::Fill(fill.clone())).unwrap();
+        assert!(
+            !json.contains("instrument_venue"),
+            "a ledger's row states no instrument venue: {json}"
+        );
         assert_eq!(
             serde_json::from_str::<Event>(&json).unwrap(),
-            Event::Fill(fill)
+            Event::Fill(fill.clone())
+        );
+        // A paper row names its instrument's venue, and keeps it.
+        let paper = Fill {
+            instrument_venue: Some("rh-crypto".into()),
+            ..fill
+        };
+        let json = serde_json::to_string(&Event::Fill(paper.clone())).unwrap();
+        assert!(json.contains(r#""instrument_venue":"rh-crypto""#), "{json}");
+        assert_eq!(
+            serde_json::from_str::<Event>(&json).unwrap(),
+            Event::Fill(paper)
         );
     }
 }

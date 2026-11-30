@@ -424,6 +424,7 @@ pub(crate) fn order_of(o: VenueOrder, status: Option<String>) -> Result<Order, N
         None => (None, o.coin),
     };
     Ok(Order {
+        instrument_venue: None,
         dex,
         market,
         side,
@@ -1058,6 +1059,7 @@ pub fn snapshot_rows(
                 (f.all_time, f.since_open, f.since_change)
             });
         out.push(envelope(Event::Position(Position {
+            instrument_venue: None,
             dex: dex.clone(),
             ticker: ticker_of(&held.coin)?,
             size: held.szi,

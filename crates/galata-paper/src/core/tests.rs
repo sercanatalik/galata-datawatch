@@ -1036,3 +1036,54 @@ fn while_trades_flow_a_hyperliquid_limit_waits_for_one_through_its_price() {
     let late = quiet.quote("hyperliquid", "BTC", "89990", "90004", "3");
     assert_eq!(fills(&late)[0].fill_model.as_deref(), Some("touch"));
 }
+
+/// Every row of every complete set a step published.
+fn set_rows(step: &Step) -> Vec<Event> {
+    step.envelopes
+        .iter()
+        .filter_map(|e| match &e.event {
+            Event::StateSet(set) => Some(set.rows.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+#[test]
+fn one_ticker_on_two_venues_is_published_under_each_venue() {
+    let mut rig = Rig::new();
+    rig.btc();
+    rig.quote("rh-crypto", "BTC", "89990", "90020", "5");
+    let perp = rig.place("a", "hyperliquid", "BTC", Side::Bid, "1", None);
+    assert_eq!(
+        fills(&perp)[0].instrument_venue.as_deref(),
+        Some("hyperliquid")
+    );
+    let positions: Vec<galata_wire::Position> = set_rows(&perp)
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::Position(p) => Some(p),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(positions.len(), 1);
+    assert_eq!(
+        positions[0].instrument_venue.as_deref(),
+        Some("hyperliquid")
+    );
+
+    // A spot limit far under the touch on Robinhood Crypto, same ticker.
+    let spot = rig.place("b", "rh-crypto", "BTC", Side::Bid, "0.1", Some("80000"));
+    let update = updates(&spot).pop().unwrap();
+    assert_eq!(update.market, "BTC");
+    assert_eq!(update.instrument_venue.as_deref(), Some("rh-crypto"));
+    let resting: Vec<galata_wire::Order> = set_rows(&spot)
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::Order(o) => Some(o),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(resting.len(), 1);
+    assert_eq!(resting[0].instrument_venue.as_deref(), Some("rh-crypto"));
+}

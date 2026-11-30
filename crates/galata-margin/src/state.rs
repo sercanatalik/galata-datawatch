@@ -460,6 +460,7 @@ mod tests {
 
     fn position(dex: Option<&str>, ticker: &str, size: &str) -> Event {
         Event::Position(Position {
+            instrument_venue: None,
             dex: dex.map(str::to_string),
             ticker: Ticker::new(ticker).unwrap(),
             size: d(size),

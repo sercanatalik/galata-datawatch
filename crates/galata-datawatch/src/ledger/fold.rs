@@ -614,6 +614,7 @@ mod tests {
         env(
             at,
             Event::Fill(Fill {
+                instrument_venue: None,
                 dex: None,
                 market: "BTC".into(),
                 side: if signed.is_sign_positive() {
@@ -872,6 +873,7 @@ mod tests {
             rows.push(env(
                 at,
                 Event::Position(Position {
+                    instrument_venue: None,
                     dex: None,
                     ticker: Ticker::new(*ticker).unwrap(),
                     size: n(size),

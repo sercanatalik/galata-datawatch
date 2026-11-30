@@ -773,6 +773,9 @@ pub fn schema_for(kind: Kind) -> Option<SchemaRef> {
             // How a paper fill was decided (`add-paper-trading`): `touch`,
             // `trade_through`, `settlement`. Null for a venue's own fill.
             Field::new("fill_model", DataType::Utf8, true),
+            // The venue a paper row's instrument trades on (`add-algo-scope`):
+            // null for a venue's own account, whose venue is the row's.
+            Field::new("instrument_venue", DataType::Utf8, true),
         ]),
         Kind::FundingPayments => fields.extend([
             // As the venue signs it: negative when the position paid.
@@ -815,6 +818,9 @@ pub fn schema_for(kind: Kind) -> Option<SchemaRef> {
             Field::new("funding_all_time", MONEY, true),
             Field::new("funding_since_open", MONEY, true),
             Field::new("funding_since_change", MONEY, true),
+            // The venue a paper row's instrument trades on (`add-algo-scope`):
+            // null for a venue's own account, whose venue is the row's.
+            Field::new("instrument_venue", DataType::Utf8, true),
         ]),
         // Long: one row per (update, dex it moved); `dex` above is that dex.
         Kind::LedgerUpdates => fields.extend([
@@ -943,7 +949,7 @@ pub fn schema_for(kind: Kind) -> Option<SchemaRef> {
 }
 
 /// An order's columns, the same in `orders` and `order_updates`.
-fn order_fields() -> [Field; 18] {
+fn order_fields() -> [Field; 19] {
     [
         // `bid` buys, `ask` sells.
         Field::new("side", DataType::Utf8, false),
@@ -967,6 +973,8 @@ fn order_fields() -> [Field; 18] {
         // status (`add-paper-trading`). Null for a venue's own order.
         Field::new("strategy", DataType::Utf8, true),
         Field::new("reason", DataType::Utf8, true),
+        // The venue a paper order's instrument trades on (`add-algo-scope`).
+        Field::new("instrument_venue", DataType::Utf8, true),
     ]
 }
 
@@ -1158,6 +1166,9 @@ fn batch_for(
             columns.push(text(rows, |e| {
                 fill_of(e).and_then(|x| x.fill_model.as_deref())
             }));
+            columns.push(text(rows, |e| {
+                fill_of(e).and_then(|x| x.instrument_venue.as_deref())
+            }));
         }
         Kind::FundingPayments => {
             let each = |g: fn(&FundingPayment) -> Option<Num>| {
@@ -1233,6 +1244,9 @@ fn batch_for(
             columns.push(dec(rows, each(|x| x.funding_all_time))?);
             columns.push(dec(rows, each(|x| x.funding_since_open))?);
             columns.push(dec(rows, each(|x| x.funding_since_change))?);
+            columns.push(text(rows, |e| {
+                position_of(e).and_then(|x| x.instrument_venue.as_deref())
+            }));
         }
         Kind::LedgerUpdates => {
             columns.push(text(rows, |e| update_of(e).map(|x| x.kind.as_str())));
@@ -1422,6 +1436,9 @@ fn batch_for(
             columns.push(text(rows, |e| {
                 order_of(e).and_then(|x| x.reason.as_deref())
             }));
+            columns.push(text(rows, |e| {
+                order_of(e).and_then(|x| x.instrument_venue.as_deref())
+            }));
         }
         Kind::PnlHistory => {
             let each =
@@ -1541,6 +1558,7 @@ mod tests {
             Some(recv - 1),
             recv,
             Event::Fill(Fill {
+                instrument_venue: None,
                 dex: None,
                 market: "BTC".into(),
                 side: Side::Bid,
@@ -1644,6 +1662,7 @@ mod tests {
             None,
             recv,
             Event::Order(Order {
+                instrument_venue: None,
                 dex: Some("xyz".into()),
                 market: "GOLD".into(),
                 side: Side::Ask,
@@ -1922,6 +1941,7 @@ mod tests {
         let root = owner_only();
         let position = account_row(
             Event::Position(galata_wire::Position {
+                instrument_venue: None,
                 dex: Some("xyz".into()),
                 ticker: Ticker::new("GOLD").unwrap(),
                 size: Num::from_str("-2").unwrap(),
@@ -2085,7 +2105,8 @@ mod tests {
 
     #[test]
     fn a_file_written_before_a_column_was_added_reads_with_it_null() {
-        // A fills file as an older ledger wrote it: no `fill_model` column.
+        // A fills file as an older ledger wrote it: no `fill_model` column,
+        // and no `instrument_venue` after it.
         let dir = tempfile::tempdir().unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -2094,13 +2115,19 @@ mod tests {
             full.schema()
                 .fields()
                 .iter()
-                .filter(|f| f.name() != "fill_model")
+                .filter(|f| !matches!(f.name().as_str(), "fill_model" | "instrument_venue"))
                 .cloned()
                 .collect::<Vec<_>>(),
         ));
-        let older = full
-            .project(&(0..full.num_columns() - 1).collect::<Vec<_>>())
-            .unwrap();
+        let kept: Vec<usize> = (0..full.num_columns())
+            .filter(|&i| {
+                !matches!(
+                    full.schema().field(i).name().as_str(),
+                    "fill_model" | "instrument_venue"
+                )
+            })
+            .collect();
+        let older = full.project(&kept).unwrap();
         assert_eq!(older.schema(), older_schema);
         let path = path_of(dir.path(), "hyperliquid", "main", Kind::Fills);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -2110,6 +2137,7 @@ mod tests {
             .unwrap();
         assert_eq!(read.num_rows(), 1);
         assert!(read.column_by_name("fill_model").unwrap().is_null(0));
+        assert!(read.column_by_name("instrument_venue").unwrap().is_null(0));
         assert!(
             newest(dir.path(), "hyperliquid", "main", Kind::Fills)
                 .unwrap()

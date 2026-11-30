@@ -961,10 +961,9 @@ pub fn in_scope(record: &Record, name: &str, venue: &str, ticker: &str) -> Resul
     ))
 }
 
-/// **An algo's amendment on an instrument of its scope**, by ticker alone
-/// (design D4): a paper order's rows keep its ticker and not its venue. An
-/// amendment cannot move an order, its placement was checked whole, and a
-/// scope changes only while the algo is disabled, which cancels what rests.
+/// **An amendment of an order whose row names no venue**, by ticker alone:
+/// one placed before paper rows named their instrument's venue (design D9).
+/// Every newer order is checked by [`in_scope`], venue and ticker.
 pub fn ticker_in_scope(record: &Record, name: &str, ticker: &str) -> Result<(), Response> {
     if record.scope.iter().any(|e| e.ticker == ticker) {
         return Ok(());

@@ -1280,9 +1280,9 @@ POST   /v1/algos/{name}/disable   -> {cancelled, unacknowledged}              co
   its strategy; an omitted `strategy` is its own, and another is refused
   (403). A placement on an instrument outside its scope is refused as
   `out_of_scope` (403, naming `<venue>:<ticker>`), before its rate is
-  counted, and an amendment of an order whose ticker is in no scope entry
-  likewise (an order's state keeps its ticker, not its venue); a cancel is
-  never refused for scope, so an empty scope can place nothing. Its "cancel every open order" cancels its own alone. It creates and
+  counted, and an amendment of an order on an instrument outside it
+  likewise, judged by the venue and ticker the order was placed on; a cancel
+  is never refused for scope, so an empty scope can place nothing. Its "cancel every open order" cancels its own alone. It creates and
   resets no account, writes no strategy override or record, and reads no
   account, risk or registry route.
 - **Disabling stops it and keeps its book**: the flag is written first, so an

@@ -534,6 +534,9 @@ fn placed(updates: &[Row]) -> BTreeMap<String, String> {
 pub struct Book {
     /// How it is held, from its fills.
     pub leg: Option<Leg>,
+    /// The venue a paper fill stated for it (`instrument_venue`), where one
+    /// did; a strategy's books are kept by ticker, so its newest.
+    pub venue: Option<String>,
     /// Size, entry, realised PnL, fees and funding.
     pub ledger: Ledger,
 }
@@ -661,6 +664,9 @@ pub fn fold_until(
             .entry(ticker)
             .or_default();
         book.leg = Some(leg);
+        if let Some(venue) = text(row, "instrument_venue") {
+            book.venue = Some(venue.to_string());
+        }
         let (signed, fee) = effect(row);
         // An opening holding's entry may be unknown: its row states none.
         let known = row.get("price").is_some_and(|p| !p.is_null());
@@ -794,13 +800,14 @@ pub fn split_funding(books: &mut Books, ticker: &str, usdc: Num) {
 // ---- valuing ---------------------------------------------------------------------
 
 /// Where an instrument trades: the account's venue, or, for a paper account,
-/// by the instrument's name: an option or a `-PERP` is Derive's, spot is
-/// Robinhood Crypto's, anything else a Hyperliquid perpetual.
-fn instrument_venue(venue: &str, ticker: &str, leg: Leg) -> String {
+/// the venue its rows stated, or for older rows by the instrument's name: an
+/// option or a `-PERP` is Derive's, spot is Robinhood Crypto's, anything else
+/// a Hyperliquid perpetual.
+fn instrument_venue(venue: &str, stated: Option<&str>, ticker: &str, leg: Leg) -> String {
     if venue != PAPER {
         return venue.to_string();
     }
-    holdings::paper_venue(ticker, book_leg(leg)).to_string()
+    holdings::stated_paper_venue(stated, ticker, book_leg(leg)).to_string()
 }
 
 fn book_leg(leg: Leg) -> holdings::Leg {
@@ -817,13 +824,14 @@ fn book_leg(leg: Leg) -> holdings::Leg {
 /// perpetual's is 1).
 fn book_holding(
     venue: &str,
+    stated: Option<&str>,
     alias: &str,
     ticker: &str,
     leg: Leg,
     size: f64,
     delta: Option<f64>,
 ) -> holdings::Holding {
-    let at = instrument_venue(venue, ticker, leg);
+    let at = instrument_venue(venue, stated, ticker, leg);
     let greeks_venue = at.starts_with("derive");
     holdings::Holding {
         account: alias.to_string(),
@@ -841,9 +849,12 @@ fn book_holding(
 
 /// An instrument's risk factor, as the book's risk names it.
 fn factor_of(venue: &str, ticker: &str, leg: Leg, assets: &Assets) -> Option<String> {
-    holdings::factor(&book_holding(venue, "", ticker, leg, 0.0, None), assets)
-        .ok()
-        .flatten()
+    holdings::factor(
+        &book_holding(venue, None, "", ticker, leg, 0.0, None),
+        assets,
+    )
+    .ok()
+    .flatten()
 }
 
 fn as_f64(n: Num) -> f64 {
@@ -1075,6 +1086,7 @@ fn instrument_json(
     let holding = (!book.size.is_zero()).then(|| {
         book_holding(
             account.venue,
+            book.venue.as_deref(),
             account.alias,
             ticker,
             leg,
@@ -2395,6 +2407,7 @@ mod tests {
     #[test]
     fn a_stale_mark_states_no_unrealised_and_no_total() {
         let book = Book {
+            venue: None,
             leg: Some(Leg::Perp),
             ledger: Ledger {
                 size: n("1"),
@@ -2696,8 +2709,16 @@ mod tests {
     #[test]
     fn a_hedged_strategy_nets_to_zero() {
         let held = [
-            book_holding("hyperliquid", "main", "ETH/USDC", Leg::Spot, 3.0, None),
-            book_holding("hyperliquid", "main", "ETH", Leg::Perp, -3.0, None),
+            book_holding(
+                "hyperliquid",
+                None,
+                "main",
+                "ETH/USDC",
+                Leg::Spot,
+                3.0,
+                None,
+            ),
+            book_holding("hyperliquid", None, "main", "ETH", Leg::Perp, -3.0, None),
         ];
         let (legs, unvalued) = exposure_json(
             &held,
@@ -2715,6 +2736,7 @@ mod tests {
     fn a_derive_perpetual_is_under_its_underlying_as_the_books_risk_names_it() {
         let held = [book_holding(
             "derive-xyz",
+            None,
             "main_s1",
             "BTC-PERP",
             Leg::Perp,
@@ -2733,6 +2755,7 @@ mod tests {
         // On a paper account too: a `-PERP` is Derive's.
         let paper = [book_holding(
             PAPER,
+            None,
             "alpha",
             "BTC-PERP",
             Leg::Perp,
@@ -2748,11 +2771,47 @@ mod tests {
     }
 
     #[test]
+    fn a_paper_holding_is_named_by_the_venue_its_rows_state() {
+        let stated = book_holding(
+            PAPER,
+            Some("derive-xyz"),
+            "alpha",
+            "BTC",
+            Leg::Perp,
+            1.0,
+            None,
+        );
+        assert_eq!(
+            stated.venue, "derive-xyz",
+            "not Hyperliquid's, as the name reads"
+        );
+        assert_eq!(stated.delta, Some(1.0), "a Derive perpetual's delta");
+        let older = book_holding(PAPER, None, "alpha", "BTC", Leg::Perp, 1.0, None);
+        assert_eq!(older.venue, "hyperliquid");
+        // The fold keeps the venue its fills state.
+        let mut fill = serde_json::Map::new();
+        for (k, v) in [
+            ("ticker", json!("BTC")),
+            ("instrument_venue", json!("derive-xyz")),
+            ("side", json!("bid")),
+            ("price", json!("90000")),
+            ("size", json!("1")),
+            ("order_id", json!("o1")),
+            ("at_micros", json!(1)),
+        ] {
+            fill.insert(k.into(), v);
+        }
+        let (books, _, _) = fold_until(&[fill], &[], |_| "s1".into(), None);
+        assert_eq!(books["s1"]["BTC"].venue.as_deref(), Some("derive-xyz"));
+    }
+
+    #[test]
     fn a_wrapped_token_is_under_the_asset_it_wraps() {
         let table: toml::Table = toml::from_str("aliases = { UBTC = \"BTC\" }").unwrap();
         let assets = Assets::parse(Some(&table)).unwrap();
         let held = [book_holding(
             "hyperliquid",
+            None,
             "main",
             "UBTC/USDC",
             Leg::Spot,
@@ -2773,6 +2832,7 @@ mod tests {
         assert_eq!(cents(-0.004), "0");
         let held = [book_holding(
             PAPER,
+            None,
             "alpha",
             "ETH-20261225-2000-C",
             Leg::Options,
@@ -2796,6 +2856,7 @@ mod tests {
     fn a_factor_with_no_price_states_its_units_and_names_the_holding_as_unpriced() {
         let held = [book_holding(
             "hyperliquid",
+            None,
             "main",
             "xyz:30Y",
             Leg::Perp,

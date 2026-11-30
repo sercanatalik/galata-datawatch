@@ -115,8 +115,9 @@ pub struct Core {
     algo: Box<dyn Algo>,
     declared: Declared,
     scope: Scope,
-    /// Each order's instrument, by client id, as placed in this run (venue
-    /// and ticker) or found resting at a start (ticker alone).
+    /// Each order's instrument, by client id, as placed in this run or found
+    /// resting at a start: venue and ticker, or the ticker alone for a row
+    /// from before paper rows stated their venue.
     placed: HashMap<String, (Option<String>, String)>,
     placed_order: VecDeque<String>,
     ids: Ids,
@@ -206,7 +207,7 @@ impl Core {
                 self.phase = Phase::Running;
                 for order in book.open_orders() {
                     if let Some(id) = &order.client_id {
-                        self.remember(id, None, &order.market);
+                        self.remember(id, order.instrument_venue.clone(), &order.market);
                     }
                 }
                 self.call("on_start", now_micros, |algo, ctx| {
@@ -320,8 +321,9 @@ impl Core {
 
     /// **Why an intent is outside the scope**, where it is (design D6): a
     /// placement by venue and ticker; an amendment by its order's, where the
-    /// core knows it, by ticker alone for one found resting at a start, and
-    /// left to galata-markets for one it never saw. A cancel never is.
+    /// core knows it (by ticker alone for a resting row that states no
+    /// venue), and left to galata-markets for one it never saw. A cancel
+    /// never is.
     fn out_of_scope(&self, intent: &Intent) -> Option<String> {
         let refusal =
             |what: String| Some(format!("out_of_scope: {what} is not in the algo's scope"));
@@ -593,7 +595,9 @@ mod tests {
         );
         core.remember("placed-btc", Some("hyperliquid".into()), "BTC");
         core.remember("placed-hype", Some("hyperliquid".into()), "HYPE");
-        core.remember("resting-hype", None, "HYPE");
+        core.remember("resting-hype", Some("hyperliquid".into()), "HYPE");
+        core.remember("resting-elsewhere", Some("derive-xyz".into()), "HYPE");
+        core.remember("older-hype", None, "HYPE");
         let amend = |id: &str| Intent::Amend {
             client_order_id: id.into(),
             price: Some(n("1")),
@@ -601,9 +605,14 @@ mod tests {
         };
         assert!(core.out_of_scope(&amend("placed-btc")).is_some());
         assert!(core.out_of_scope(&amend("placed-hype")).is_none());
+        assert!(core.out_of_scope(&amend("resting-hype")).is_none());
         assert!(
-            core.out_of_scope(&amend("resting-hype")).is_none(),
-            "by ticker alone"
+            core.out_of_scope(&amend("resting-elsewhere")).is_some(),
+            "its ticker in scope on another venue only"
+        );
+        assert!(
+            core.out_of_scope(&amend("older-hype")).is_none(),
+            "an older row, by ticker alone"
         );
         assert!(
             core.out_of_scope(&amend("never-seen")).is_none(),

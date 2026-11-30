@@ -699,7 +699,8 @@ async fn state(markets: &Shared, alias: &str, order_id: &str) -> Result<Option<V
         "venue": PAPER,
         "alias": alias,
         "order_id": order_id,
-        "ticker": last.get("market"),
+        "instrument_venue": last.get("instrument_venue"),
+        "ticker": last.get("ticker"),
         "dex": last.get("dex"),
         "status": last.get("status"),
         "reason": last.get("reason"),
@@ -810,7 +811,11 @@ pub async fn amend_route(
             algos::algo_of(&who),
         ) {
             let ticker = order["ticker"].as_str().unwrap_or_default();
-            algos::ticker_in_scope(&record, name, ticker)?;
+            match order["instrument_venue"].as_str() {
+                Some(venue) => algos::in_scope(&record, name, venue, ticker)?,
+                // An order from before rows named their venue.
+                None => algos::ticker_in_scope(&record, name, ticker)?,
+            }
         }
         algos::within_rate(&markets, &who)?;
         open(&markets, &alias, &order_id).await?;

@@ -379,6 +379,7 @@ pub(crate) fn order_of(o: &Value) -> Option<Order> {
     let amount = num(o.get("amount"));
     let filled = num(o.get("filled_amount"));
     Some(Order {
+        instrument_venue: None,
         dex: None,
         market: text(o.get("instrument_name"))?,
         side,
@@ -522,6 +523,7 @@ fn trade_of(t: &Value) -> Option<Fill> {
         _ => return None,
     };
     Some(Fill {
+        instrument_venue: None,
         dex: None,
         market: text(t.get("instrument_name"))?,
         side,

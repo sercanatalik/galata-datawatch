@@ -640,6 +640,7 @@ mod tests {
 
     fn order(id: &str, status: Option<&str>, remaining: &str) -> Order {
         Order {
+            instrument_venue: None,
             dex: None,
             market: "ETH-20261225-4000-P".into(),
             side: Side::Ask,
@@ -782,6 +783,7 @@ mod tests {
                 at,
                 recv,
                 Event::Fill(Fill {
+                    instrument_venue: None,
                     dex: None,
                     market: "BTC".into(),
                     side: Side::Bid,
@@ -826,6 +828,7 @@ mod tests {
                     at,
                     recv,
                     Event::Position(Position {
+                        instrument_venue: None,
                         dex: None,
                         ticker: Ticker::new("BTC").unwrap(),
                         size: n("1"),

@@ -62,6 +62,7 @@ fn fill(tid: u64, recv: i64) -> Envelope {
         "main",
         recv,
         Event::Fill(Fill {
+            instrument_venue: None,
             dex: None,
             market: "BTC".into(),
             side: Side::Bid,

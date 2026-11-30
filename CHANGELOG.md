@@ -33,10 +33,20 @@ break.
   across venues and possibly empty. `PUT /v1/algos/{name}` validates it and
   adds each entry nobody follows to the shared watchlist; one the watchlist
   refuses refuses the change. A record without a scope reads as empty.
-- galata-markets refuses an algo's placement outside its scope as
-  `out_of_scope` (403), before its rate is counted, and an amendment whose
-  order's ticker is in no scope entry; cancels are never refused for scope.
-  The paper order state answer gains `ticker` and `dex`.
+- galata-markets refuses an algo's placement or amendment outside its scope
+  as `out_of_scope` (403), by venue and ticker, before its rate is counted;
+  cancels are never refused for scope. The paper order state answer gains
+  `instrument_venue`, `ticker` and `dex`.
+- **A paper account's order, fill and position rows name the venue their
+  instrument trades on**, as `instrument_venue`: `galata_wire::Order`,
+  `Fill` and `Position` gain it (optional, left out of a real ledger's rows,
+  whose venue is the account's), galata-paper states it, and the account
+  projection keeps it as a nullable column at the end of `fills`,
+  `positions`, `orders` and `order_updates`, files written before reading it
+  null. The same ticker is on more than one venue (`BTC` on Hyperliquid and
+  Robinhood Crypto). galata-markets' strategy drill-down and galata-risk name
+  a paper holding by it (`galata_book::holdings::stated_paper_venue`), and by
+  its name only for older rows.
 - **`galata_algo::Algo::declare` takes the algo's `Scope`** (breaking for
   algo code): the algo declares the kinds it wants of its scope's
   instruments, and may read others besides. The runner refuses an

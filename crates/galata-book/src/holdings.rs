@@ -171,6 +171,15 @@ pub fn paper_venue(instrument: &str, leg: Leg) -> &'static str {
     }
 }
 
+/// **Where a paper row's instrument trades**: the venue the row states
+/// (`instrument_venue`, `add-algo-scope`), or, for a row written before rows
+/// stated one, [`paper_venue`]'s reading of its name. The same ticker is on
+/// more than one venue (`BTC` on Hyperliquid and Robinhood Crypto), which
+/// the name alone cannot tell apart.
+pub fn stated_paper_venue<'a>(stated: Option<&'a str>, instrument: &str, leg: Leg) -> &'a str {
+    stated.unwrap_or_else(|| paper_venue(instrument, leg))
+}
+
 /// **A holding as galata-quant values it**: its factor, leg and units, or
 /// `None` for a stablecoin, or why it cannot be named.
 pub fn to_quant(h: &Holding, assets: &Assets) -> Result<Option<valuation::Held>, Unmeasured> {
@@ -287,6 +296,20 @@ mod tests {
             "derive-xyz"
         );
         assert_eq!(paper_venue("BTC-PERP", Leg::Perp), "derive-xyz");
+        assert_eq!(
+            stated_paper_venue(Some("derive-xyz"), "BTC", Leg::Perp),
+            "derive-xyz",
+            "a stated venue over the name"
+        );
+        assert_eq!(
+            stated_paper_venue(Some("rh-crypto"), "BTC", Leg::Perp),
+            "rh-crypto"
+        );
+        assert_eq!(
+            stated_paper_venue(None, "BTC-PERP", Leg::Perp),
+            "derive-xyz",
+            "an older row, by its name"
+        );
         assert_eq!(paper_venue("ETH", Leg::Spot), "rh-crypto");
         assert_eq!(paper_venue("BTC", Leg::Perp), "hyperliquid");
         assert_eq!(paper_venue("xyz:NVDA", Leg::Perp), "hyperliquid");

@@ -1279,6 +1279,7 @@ mod tests {
             Some(at),
             recv,
             Event::Fill(Fill {
+                instrument_venue: None,
                 dex: None,
                 market: "BTC".into(),
                 side: Side::Bid,

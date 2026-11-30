@@ -1033,22 +1033,41 @@ async fn an_order_outside_the_scope_is_refused_uncounted_and_a_resting_one_still
             .contains(&"a1-r1-2".to_string())
     );
 
-    // Its scope narrowed under it, as no route allows while enabled: the
-    // resting BTC order may no longer be amended, and may still be cancelled.
+    // In scope, an amendment passes the scope check: it reaches the rate,
+    // which this rig's one-a-minute has spent.
+    let (status, body) = rig
+        .ask(
+            "PATCH",
+            "/v1/paper/accounts/p1/orders/a1-r1-2",
+            Who::Token(A1),
+            Some(json!({"price": "899"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "in scope: {body}");
+    assert!(!body.to_string().contains("out_of_scope"), "{body}");
+
+    // Its scope narrowed under it to BTC on another venue, as no route
+    // allows while enabled: the resting Hyperliquid BTC order may no longer
+    // be amended, though its ticker is in scope, and may still be cancelled.
     let kv = async_nats::jetstream::new(rig.writer.clone())
         .get_key_value("ALGOS")
         .await
         .unwrap();
     let record = json!({
         "strategy": "s1", "alias": "p1", "token_sha256": digest(A1.as_bytes()),
-        "scope": [{"venue": "hyperliquid", "ticker": "SOL"}],
+        "scope": [{"venue": "rh-crypto", "ticker": "BTC"}],
         "enabled": true, "changed_by": "operator", "changed_at": 1,
     });
     kv.put("a1", serde_json::to_vec(&record).unwrap().into())
         .await
         .unwrap();
-    rig.until("/v1/algos/a1", |_, b| b["scope"][0]["ticker"] == "SOL")
+    rig.until("/v1/algos/a1", |_, b| b["scope"][0]["venue"] == "rh-crypto")
         .await;
+    let (_, state) = rig
+        .op("GET", "/v1/paper/accounts/p1/orders/a1-r1-2", None)
+        .await;
+    assert_eq!(state["instrument_venue"], "hyperliquid", "{state}");
+    assert_eq!(state["ticker"], "BTC", "{state}");
 
     let (status, body) = rig
         .ask(
@@ -1059,9 +1078,10 @@ async fn an_order_outside_the_scope_is_refused_uncounted_and_a_resting_one_still
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let error = body["error"].as_str().unwrap();
     assert!(
-        body["error"].as_str().unwrap().contains("out_of_scope"),
-        "{body}"
+        error.contains("out_of_scope") && error.contains("hyperliquid:BTC"),
+        "judged by its venue, not its ticker alone: {body}"
     );
     let (status, body) = rig
         .ask(

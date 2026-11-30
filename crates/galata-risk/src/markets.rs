@@ -68,8 +68,9 @@ pub type StrategyUnits = BTreeMap<String, Result<BTreeMap<String, f64>, Vec<Unme
 
 /// **A paper account's holdings**: paper states every position as a
 /// `positions` row and every spot token as a `balances` row, whatever the
-/// instrument's venue, so each is named under the venue its name implies
-/// (galata-book's `paper_venue`), as the drill-down names it. An option's
+/// instrument's venue. A position is named under the venue its row states,
+/// or for an older row the venue its name implies (galata-book's
+/// `stated_paper_venue`), as the drill-down names it; a balance by its name. An option's
 /// delta is filled in from its pricing when it is measured.
 fn paper_holdings(alias: &str, now: &Value) -> Vec<Holding> {
     let rows = |kind: &str| {
@@ -88,7 +89,11 @@ fn paper_holdings(alias: &str, now: &Value) -> Vec<Holding> {
             } else {
                 Leg::Perp
             };
-            let venue = galata_book::holdings::paper_venue(ticker, leg);
+            let venue = galata_book::holdings::stated_paper_venue(
+                row["instrument_venue"].as_str(),
+                ticker,
+                leg,
+            );
             out.push(Holding {
                 venue: venue.into(),
                 account: alias.into(),
@@ -497,6 +502,30 @@ impl Markets {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_paper_position_is_named_by_the_venue_its_row_states() {
+        let now = json!({"kinds": {"positions": {"rows": [
+            {"ticker": "BTC", "size": "0.5", "instrument_venue": "derive-xyz"},
+            {"ticker": "BTC-PERP", "size": "-0.5"},
+            {"ticker": "ETH", "size": "1"},
+        ]}}});
+        let held = paper_holdings("alpha", &now);
+        let venues: Vec<(&str, &str)> = held
+            .iter()
+            .map(|h| (h.instrument.as_str(), h.venue.as_str()))
+            .collect();
+        assert_eq!(
+            venues,
+            vec![
+                ("BTC", "derive-xyz"),
+                ("BTC-PERP", "derive-xyz"),
+                ("ETH", "hyperliquid"),
+            ],
+            "stated first; an older row by its name"
+        );
+        assert_eq!(held[0].delta, Some(1.0), "a Derive perpetual's delta");
+    }
 
     #[test]
     fn a_derive_options_theta_reaches_its_holding() {

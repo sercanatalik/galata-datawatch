@@ -430,6 +430,7 @@ impl Engine {
             alias,
             self.now,
             Event::Fill(Fill {
+                instrument_venue: Some(key.0.as_str().to_string()),
                 dex,
                 market: key.1.as_str().to_string(),
                 side,
@@ -1129,6 +1130,7 @@ impl Engine {
             alias,
             self.now,
             Event::Fill(Fill {
+                instrument_venue: Some(key.0.as_str().to_string()),
                 dex: dex_of(&market),
                 market: key.1.as_str().to_string(),
                 side: open.place.side,
@@ -1347,6 +1349,7 @@ impl Engine {
                     .and_then(|m| m.instrument.as_ref())
                     .and_then(|i| i.max_leverage);
                 Event::Position(PositionRow {
+                    instrument_venue: Some(key.0.as_str().to_string()),
                     dex: market.and_then(dex_of),
                     ticker: key.1.clone(),
                     size: position.size,
@@ -1444,6 +1447,7 @@ impl Engine {
     fn order_row(&self, open: &Open, status: &str, reason: Option<String>) -> Order {
         let key: Key = (open.place.venue.clone(), open.place.ticker.clone());
         Order {
+            instrument_venue: Some(key.0.as_str().to_string()),
             dex: self.markets.get(&key).and_then(dex_of),
             market: open.place.ticker.as_str().to_string(),
             side: open.place.side,

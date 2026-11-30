@@ -150,6 +150,7 @@ pub fn fill_rows(
                 Some(millis_to_micros(f.time)),
                 recv_micros,
                 Event::Fill(Fill {
+                    instrument_venue: None,
                     dex,
                     market,
                     side,
