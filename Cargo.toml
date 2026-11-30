@@ -23,6 +23,10 @@ members = [
     # Not published: paper trading, hypothetical orders executed against the
     # bus's market data and published as accounts (`add-paper-trading`).
     "crates/galata-paper",
+    # Not published: what a holding is a holding of, and how fills become
+    # positions, shared by galata-risk, galata-markets and galata-paper
+    # (`consolidate-valuation`).
+    "crates/galata-book",
 ]
 
 # Declared once, and taken once — every member says `license.workspace = true`.

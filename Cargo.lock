@@ -1418,6 +1418,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "galata-book"
+version = "0.1.0"
+dependencies = [
+ "galata-quant 0.4.0",
+ "galata-wire",
+ "serde_json",
+ "toml 1.1.6+spec-1.1.0",
+]
+
+[[package]]
 name = "galata-broker"
 version = "0.1.0"
 dependencies = [
@@ -1502,17 +1512,21 @@ dependencies = [
  "async-nats",
  "axum",
  "futures-util",
+ "galata-book",
  "galata-broker",
  "galata-datawatch",
  "galata-paper",
+ "galata-quant 0.4.0",
  "galata-wire",
  "http-body-util",
+ "rust_decimal",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.20",
  "time",
  "tokio",
+ "toml 1.1.6+spec-1.1.0",
  "tower",
  "tracing",
  "tracing-subscriber",
@@ -1525,6 +1539,7 @@ dependencies = [
  "arrow",
  "async-nats",
  "futures-util",
+ "galata-book",
  "galata-broker",
  "galata-datawatch",
  "galata-wire",
@@ -1550,8 +1565,8 @@ dependencies = [
 
 [[package]]
 name = "galata-quant"
-version = "0.3.0"
-source = "git+https://github.com/sercanatalik/galata-quant?tag=v0.3.0#d323af7a37e8b2e0e3b79f03f2c599d18770fa67"
+version = "0.4.0"
+source = "git+https://github.com/sercanatalik/galata-quant?tag=v0.4.0#db38335ccbe57b6593300c3e1cd16734cb78d629"
 dependencies = [
  "libm",
  "nalgebra",
@@ -1564,9 +1579,10 @@ version = "0.1.0"
 dependencies = [
  "async-nats",
  "futures-util",
+ "galata-book",
  "galata-broker",
  "galata-datawatch",
- "galata-quant 0.3.0",
+ "galata-quant 0.4.0",
  "jiff",
  "nalgebra",
  "reqwest",

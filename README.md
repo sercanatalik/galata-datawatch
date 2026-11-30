@@ -233,6 +233,13 @@ galata-broker = "0.1"
 vault integration in the workspace so that a guard can prove the four
 published crates link none of it.
 
+`crates/galata-book`, also unpublished, holds the rules the services share:
+what a holding is a holding of (its risk factor, leg and units, through the
+committed `[risk_assets]` table), a Hyperliquid spot pair named by its token,
+and how fills become positions, in exact decimals. galata-risk, galata-markets
+and galata-paper use it, and galata-quant's `valuation` for the arithmetic of
+value (`consolidate-valuation`).
+
 ### Binaries
 
 | Binary | Purpose |
@@ -1178,11 +1185,18 @@ POST   /v1/strategies/{venue}/{alias}/rename  {from, to}                 move ev
   it, the remainder of rounding to the largest, so the parts sum exactly to
   the payment; with no net position it is `unattributed`. An option's
   settlement closes each strategy's own position at the settlement price.
-- **Exposure** per strategy is stated in USD by risk factor, in spot,
-  perpetual and options' delta legs and their net, valued as galata-risk
-  values the book (`book-risk`). A holding that cannot be valued is named
-  under `unvalued`; a mark older than a minute is `stale`, with no unrealised
-  PnL or total stated.
+- **Exposure** per strategy is stated in USD by risk factor, to the cent, in
+  spot, perpetual and options' delta legs and their net. Each holding is named
+  by the book's own rules (galata-book, `consolidate-valuation`): a Derive
+  instrument is its name's first field (`BTC-PERP` is `BTC`), its units its
+  amount times its delta per contract; a HIP-3 dex is stripped; a spot token
+  goes through the committed `[risk_assets]` table (an alias values `UBTC` as
+  `BTC`, a stablecoin has no exposure), which galata-markets reads at start
+  as galata-risk does, and refuses to start on when malformed. It is folded
+  by galata-quant's `valuation`, the arithmetic the book's risk uses, so a
+  holding is under the same factor here and in `/v1/risk`. A holding that
+  cannot be valued is named under `unvalued`; a mark older than a minute is
+  `stale`, with no unrealised PnL or total stated.
 - **Every answer** states `computed_at` and the account stream `position` it
   reflects. It is cached per account until that account's own fills, funding,
   orders or holdings, or the overrides, change.
@@ -1193,7 +1207,7 @@ POST   /v1/strategies/{venue}/{alias}/rename  {from, to}                 move ev
  "position": 9, "openings_unknown": [], "unresolved_pairs": [], "strategies": [
   {"strategy": "trend", "realised": "0", "unrealised": "-0.025", "fees": "0",
    "funding": "0", "total": "-0.025", "stale": false, "unvalued": [],
-   "exposure": {"BTC": {"spot": "0", "perp": "50.025", "options": "0", "net": "50.025"}}}]}
+   "exposure": {"BTC": {"spot": "0", "perp": "50.03", "options": "0", "net": "50.03"}}}]}
 ```
 
 That is 0.05 BTC bought at 1,001 under `trend`, marked at the 1,000/1,001

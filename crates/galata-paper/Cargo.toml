@@ -15,6 +15,9 @@ path = "src/main.rs"
 
 [dependencies]
 galata-wire = { version = "0.1.0", path = "../galata-wire" }
+# How fills become positions, shared with galata-markets' strategy drill-down
+# (consolidate-valuation).
+galata-book = { path = "../galata-book" }
 galata-broker = { version = "0.1.0", path = "../galata-broker" }
 async-nats.workspace = true
 futures-util.workspace = true

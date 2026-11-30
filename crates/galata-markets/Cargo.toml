@@ -25,6 +25,11 @@ workspace = true
 galata-datawatch = { version = "0.1.0", path = "../galata-datawatch", default-features = false, features = ["hyperliquid", "derive-xyz", "ledger"] }
 galata-broker = { version = "0.1.0", path = "../galata-broker" }
 galata-wire = { version = "0.1.0", path = "../galata-wire" }
+# What a holding is a holding of, and how fills become positions, shared with
+# galata-risk and galata-paper; and galata-quant's arithmetic of value
+# (consolidate-valuation). Not published, so a git tag is allowed.
+galata-book = { path = "../galata-book" }
+galata-quant = { git = "https://github.com/sercanatalik/galata-quant", tag = "v0.4.0" }
 arrow.workspace = true
 async-nats.workspace = true
 # The server: routes, query strings, JSON and server-sent events.
@@ -32,6 +37,9 @@ axum = "0.8"
 futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
+# Exposure to the cent, rounded half away from zero (consolidate-valuation).
+rust_decimal.workspace = true
 thiserror.workspace = true
 # The window's start by time, as async-nats takes it.
 time = "0.3"

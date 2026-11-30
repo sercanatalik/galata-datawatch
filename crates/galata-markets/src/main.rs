@@ -120,6 +120,8 @@ async fn serve(listen: &str) -> Result<(), String> {
         .and_then(|tape| tape.as_str())
         .unwrap_or("var/paper-tape");
     markets.paper_tape = Some(std::path::PathBuf::from(paper_tape)).filter(|p| p.is_dir());
+    // How assets are named, as galata-risk names them (consolidate-valuation).
+    markets.assets = galata_markets::assets_of(config.risk_assets.as_ref())?;
 
     // The bus, asked for in the background: a broker that is away delays the
     // live stream, never the rest.

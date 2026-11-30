@@ -151,14 +151,28 @@ version_of() {
 # links galata-quant by tag (add-galata-quant). Found from cargo's metadata, so
 # a second such member is left out the day it appears, not the day this list
 # is edited.
-git_sourced=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json, sys
-for pkg in json.load(sys.stdin)["packages"]:
-    if any((d.get("source") or "").startswith("git+") for d in pkg["dependencies"]):
-        print(pkg["name"])')
-members=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json, sys
-for pkg in json.load(sys.stdin)["packages"]:
-    if not any((d.get("source") or "").startswith("git+") for d in pkg["dependencies"]):
-        print(pkg["name"] + "-" + pkg["version"])')
+# A crate with a git dependency cannot be packaged, and neither can one that
+# depends, by path, on such a crate: galata-paper takes galata-book, which
+# links galata-quant by tag (consolidate-valuation). Both are skipped.
+unpackaged='import json, sys
+pkgs = {p["name"]: p for p in json.load(sys.stdin)["packages"]}
+skip = {n for n, p in pkgs.items()
+        if any((d.get("source") or "").startswith("git+") for d in p["dependencies"])}
+grown = True
+while grown:
+    grown = False
+    for n, p in pkgs.items():
+        if n not in skip and any(d.get("path") and d["name"] in skip for d in p["dependencies"]):
+            skip.add(n)
+            grown = True
+want = sys.argv[1]
+for n, p in pkgs.items():
+    if want == "skipped" and n in skip:
+        print(n)
+    if want == "members" and n not in skip:
+        print(n + "-" + p["version"])'
+git_sourced=$(cargo metadata --no-deps --format-version 1 | python3 -c "$unpackaged" skipped)
+members=$(cargo metadata --no-deps --format-version 1 | python3 -c "$unpackaged" members)
 excluded=()
 for name in $git_sourced; do excluded+=(--exclude "$name"); done
 if [[ -z "$members" ]]; then
@@ -264,7 +278,7 @@ purge
 
 
 if [[ -n "$git_sourced" ]]; then
-    echo "tarball builds: not packaged, a git dependency makes them unpublishable: $(echo $git_sourced)"
+    echo "tarball builds: not packaged, a git dependency (theirs, or a workspace crate's they take) makes them unpublishable: $(echo $git_sourced)"
 fi
 if ! output=$(cargo package --workspace "${excluded[@]}" --allow-dirty 2>&1); then
     echo "tarball builds: a crate does not build from what it would ship" >&2

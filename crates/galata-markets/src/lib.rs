@@ -26,7 +26,6 @@ pub mod risk;
 pub mod rows;
 pub mod status;
 pub mod strategies;
-pub mod valuation;
 pub mod watchlist;
 
 use std::path::PathBuf;
@@ -81,6 +80,9 @@ pub struct Markets {
     /// Each account's strategy drill-down, as last folded, by account and
     /// epoch (`add-strategy-attribution`, design D3).
     pub strategies: strategies::Cache,
+    /// How assets are named, from the committed `[risk_assets]`, as
+    /// galata-risk names them (`consolidate-valuation`).
+    pub assets: galata_book::assets::Assets,
 }
 
 impl Markets {
@@ -105,8 +107,18 @@ impl Markets {
             paper_tape: None,
             paper_clients: &access::PAPER_CLIENTS,
             strategies: strategies::Cache::default(),
+            assets: galata_book::assets::Assets::default(),
         }
     }
+}
+
+/// **How assets are named**, from the configuration's `[risk_assets]`, parsed
+/// by the table's one parser (galata-book), as galata-risk reads it: none
+/// means the built-in stablecoins and no alias; a malformed one is refused,
+/// naming the problem, so galata-markets does not start naming holdings
+/// differently from the book's risk.
+pub fn assets_of(table: Option<&toml::Table>) -> Result<galata_book::assets::Assets, String> {
+    galata_book::assets::Assets::parse(table).map_err(|e| format!("[risk_assets]: {e}"))
 }
 
 /// **The one clock read** of the service: now, in micros since the epoch.
@@ -256,5 +268,26 @@ mod tests {
             ask("/health", None).await,
             (StatusCode::OK, "ok\n".to_string())
         );
+    }
+
+    #[test]
+    fn the_asset_table_is_read_as_galata_risk_reads_it() {
+        let table: toml::Table = toml::from_str("aliases = { UBTC = \"BTC\" }").unwrap();
+        let assets = assets_of(Some(&table)).unwrap();
+        assert_eq!(
+            assets.kind("UBTC"),
+            galata_book::assets::Kind::Factor("BTC".into())
+        );
+        assert_eq!(
+            assets_of(None).unwrap(),
+            galata_book::assets::Assets::default()
+        );
+    }
+
+    #[test]
+    fn a_malformed_asset_table_stops_the_start_naming_it() {
+        let table: toml::Table = toml::from_str("stables = []").unwrap();
+        let why = assets_of(Some(&table)).unwrap_err();
+        assert!(why.starts_with("[risk_assets]"), "{why}");
     }
 }

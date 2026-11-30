@@ -29,131 +29,13 @@
 
 use std::collections::BTreeMap;
 
-use crate::assets::{Assets, Kind};
+use galata_quant::valuation;
 
-/// How a holding is held, for the basis breakdown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
-pub enum Leg {
-    /// A spot balance or a collateral asset.
-    Spot,
-    /// A perpetual.
-    #[default]
-    Perp,
-    /// An option, counted by its delta.
-    Option,
-    /// A token borrowed: not counted until its statement is measured
-    /// (`extend-book-risk` D2).
-    Borrow,
-}
+use crate::assets::Assets;
 
-impl Leg {
-    /// `spot`, `perp`, `option`, `borrow`, as published.
-    pub fn word(self) -> &'static str {
-        match self {
-            Leg::Spot => "spot",
-            Leg::Perp => "perp",
-            Leg::Option => "option",
-            Leg::Borrow => "borrow",
-        }
-    }
-}
-
-/// One holding, as galata-markets served it.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct Holding {
-    /// `hyperliquid`, `derive-xyz`, or any venue galata-markets serves.
-    pub venue: String,
-    /// The account's alias.
-    pub account: String,
-    /// The instrument as the venue names it, or the asset for a spot holding.
-    pub instrument: String,
-    /// How it is held.
-    pub leg: Leg,
-    /// Signed units of the instrument.
-    pub amount: f64,
-    /// The venue-stated delta per unit, where the venue states greeks.
-    pub delta: Option<f64>,
-    /// The venue-stated gamma per unit, per USD of the underlying.
-    pub gamma: Option<f64>,
-    /// The venue-stated vega per unit, USD per volatility point.
-    pub vega: Option<f64>,
-    /// The venue-stated theta per unit, USD per day (`option-risk`).
-    pub theta: Option<f64>,
-}
-
-impl Holding {
-    /// `venue/account instrument`, as a reason names it.
-    pub fn name(&self) -> String {
-        format!("{}/{} {}", self.venue, self.account, self.instrument)
-    }
-}
-
-/// Why something could not be measured, naming it.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Unmeasured {
-    /// The position or factor.
-    pub what: String,
-    /// Why.
-    pub why: String,
-}
-
-impl Unmeasured {
-    pub fn new(what: impl Into<String>, why: impl Into<String>) -> Unmeasured {
-        Unmeasured {
-            what: what.into(),
-            why: why.into(),
-        }
-    }
-}
-
-/// The venues whose positions carry their units as greeks: an amount of the
-/// instrument is not an amount of the underlying.
-fn states_greeks(venue: &str) -> bool {
-    venue.starts_with("derive")
-}
-
-/// A holding's factor, `None` for a stablecoin, or why it has none.
-pub fn factor(h: &Holding, assets: &Assets) -> Result<Option<String>, Unmeasured> {
-    let raw = match h.leg {
-        // A Derive spot instrument (`ETH-USDC`) is named as its positions are.
-        Leg::Spot if states_greeks(&h.venue) && h.instrument.contains('-') => {
-            h.instrument.split('-').next().unwrap_or("").to_string()
-        }
-        Leg::Spot | Leg::Borrow => match assets.kind(&h.instrument) {
-            Kind::Stablecoin => return Ok(None),
-            Kind::Factor(f) => f,
-        },
-        _ if states_greeks(&h.venue) => h.instrument.split('-').next().unwrap_or("").to_string(),
-        // A HIP-3 name may still carry its dex prefix: `xyz:NVDA` is NVDA.
-        _ => h.instrument.rsplit(':').next().unwrap_or("").to_string(),
-    };
-    if raw.is_empty() || !raw.chars().all(|c| c.is_ascii_alphanumeric()) {
-        return Err(Unmeasured::new(
-            h.name(),
-            "its risk factor cannot be read from its name",
-        ));
-    }
-    Ok(Some(raw))
-}
-
-/// A holding's signed units of its factor, or why it has none.
-pub fn units(h: &Holding) -> Result<f64, Unmeasured> {
-    match h.leg {
-        Leg::Borrow => Err(Unmeasured::new(
-            h.name(),
-            "a borrowed token: how the venue states a borrow is not yet measured",
-        )),
-        Leg::Spot => Ok(h.amount),
-        _ if states_greeks(&h.venue) => match h.delta {
-            Some(d) => Ok(h.amount * d),
-            None => Err(Unmeasured::new(
-                h.name(),
-                "its venue states no delta for it",
-            )),
-        },
-        _ => Ok(h.amount),
-    }
-}
+// What a holding is a holding of is galata-book's, shared with galata-markets
+// (`consolidate-valuation`); re-exported where galata-risk has always named it.
+pub use galata_book::holdings::{Holding, Leg, Unmeasured, factor, units};
 
 /// One holding's part of its factor, as the breakdown states it.
 #[derive(Debug, Clone, PartialEq)]
@@ -212,24 +94,16 @@ pub struct Book {
 }
 
 /// The book from its holdings, each factor's price in USD, and the asset
-/// names.
+/// names: each holding named by galata-book, valued by galata-quant
+/// (`consolidate-valuation`).
 pub fn book(holdings: &[Holding], prices: &BTreeMap<String, f64>, assets: &Assets) -> Book {
-    let mut exposures: BTreeMap<String, f64> = BTreeMap::new();
-    let mut breakdown: BTreeMap<String, Breakdown> = BTreeMap::new();
     let mut stablecoins = Vec::new();
-    let mut gross = 0.0;
     let mut unmeasured = Vec::new();
+    // Each holding named, in the order read.
+    let mut named: Vec<(&Holding, valuation::Held)> = Vec::new();
     for h in holdings {
-        let valued = factor(h, assets).and_then(|f| {
-            let Some(f) = f else { return Ok(None) };
-            let u = units(h)?;
-            let price = prices
-                .get(&f)
-                .copied()
-                .ok_or_else(|| Unmeasured::new(h.name(), format!("no price for its factor {f}")))?;
-            Ok(Some((f, u, u * price)))
-        });
-        match valued {
+        match galata_book::holdings::to_quant(h, assets) {
+            Ok(Some(held)) => named.push((h, held)),
             Ok(None) if h.leg == Leg::Spot => stablecoins.push(Stable {
                 venue: h.venue.clone(),
                 account: h.account.clone(),
@@ -238,29 +112,48 @@ pub fn book(holdings: &[Holding], prices: &BTreeMap<String, f64>, assets: &Asset
             }),
             // A stablecoin borrowed carries no price risk.
             Ok(None) => {}
-            Ok(Some((f, u, usd))) => {
-                *exposures.entry(f.clone()).or_insert(0.0) += usd;
-                gross += usd.abs();
-                let b = breakdown.entry(f).or_default();
-                match h.leg {
-                    Leg::Spot => b.spot_usd += usd,
-                    Leg::Option => b.options_usd += usd,
-                    Leg::Perp | Leg::Borrow => b.perp_usd += usd,
-                }
-                b.legs.push(LegValue {
-                    venue: h.venue.clone(),
-                    account: h.account.clone(),
-                    instrument: h.instrument.clone(),
-                    leg: h.leg,
-                    units: u,
-                    usd,
-                });
-            }
             Err(why) => unmeasured.push(why),
         }
     }
+    let held: Vec<valuation::Held> = named.iter().map(|(_, held)| held.clone()).collect();
+    let e = valuation::exposure(&held, prices);
+    unmeasured.extend(
+        e.unvalued
+            .iter()
+            .map(|u| Unmeasured::new(u.what.clone(), u.why.clone())),
+    );
     unmeasured.sort();
-    let gross_usd = unmeasured.is_empty().then_some(gross);
+    // The valued holdings, in the order read: those whose factor is priced.
+    let mut valued = e.valued.iter();
+    let mut breakdown: BTreeMap<String, Breakdown> = BTreeMap::new();
+    for (h, held) in &named {
+        if !prices.contains_key(&held.factor) {
+            continue;
+        }
+        let v = valued.next().expect("one value per priced holding");
+        let b = breakdown.entry(held.factor.clone()).or_default();
+        b.legs.push(LegValue {
+            venue: h.venue.clone(),
+            account: h.account.clone(),
+            instrument: h.instrument.clone(),
+            leg: h.leg,
+            units: v.held.units,
+            usd: v.usd,
+        });
+    }
+    for (factor, legs) in &e.by_factor {
+        let b = breakdown.entry(factor.clone()).or_default();
+        b.spot_usd = legs.spot;
+        b.perp_usd = legs.perp;
+        b.options_usd = legs.options;
+    }
+    let exposures = e
+        .by_factor
+        .iter()
+        .map(|(f, legs)| (f.clone(), legs.net))
+        .collect();
+    // No gross while anything is unvalued, named or priced.
+    let gross_usd = e.gross.filter(|_| unmeasured.is_empty());
     Book {
         exposures,
         gross_usd,

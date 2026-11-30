@@ -1,0 +1,675 @@
+{
+  "measured": {
+    "breakdown": [
+      {
+        "factor": "BTC",
+        "legs": [
+          {
+            "account": "synthetic",
+            "instrument": "BTC",
+            "leg": "perp",
+            "units": 2.0,
+            "usd": 180000.0,
+            "venue": "hyperliquid"
+          },
+          {
+            "account": "synthetic",
+            "instrument": "BTC-PERP",
+            "leg": "perp",
+            "units": -0.5,
+            "usd": -45000.0,
+            "venue": "derive-xyz"
+          },
+          {
+            "account": "synthetic",
+            "instrument": "BTC-20261225-60000-P",
+            "leg": "option",
+            "units": 3.0,
+            "usd": 270000.0,
+            "venue": "derive-xyz"
+          },
+          {
+            "account": "synthetic",
+            "instrument": "BTC-20261225-100000-C",
+            "leg": "option",
+            "units": 0.75,
+            "usd": 67500.0,
+            "venue": "derive-xyz"
+          },
+          {
+            "account": "synthetic",
+            "instrument": "UBTC",
+            "leg": "spot",
+            "units": 0.5,
+            "usd": 45000.0,
+            "venue": "hyperliquid"
+          }
+        ],
+        "net_usd": 517500.0,
+        "options_usd": 337500.0,
+        "perp_usd": 135000.0,
+        "spot_usd": 45000.0
+      },
+      {
+        "factor": "ETH",
+        "legs": [
+          {
+            "account": "synthetic",
+            "instrument": "ETH",
+            "leg": "perp",
+            "units": -1.5,
+            "usd": -4500.0,
+            "venue": "hyperliquid"
+          },
+          {
+            "account": "synthetic",
+            "instrument": "ETH-20270129-3500-C",
+            "leg": "option",
+            "units": 2.25,
+            "usd": 6750.0,
+            "venue": "derive-xyz"
+          }
+        ],
+        "net_usd": 2250.0,
+        "options_usd": 6750.0,
+        "perp_usd": -4500.0,
+        "spot_usd": 0.0
+      },
+      {
+        "factor": "HYPE",
+        "legs": [
+          {
+            "account": "synthetic",
+            "instrument": "HYPE",
+            "leg": "spot",
+            "units": 100.0,
+            "usd": 4000.0,
+            "venue": "hyperliquid"
+          }
+        ],
+        "net_usd": 4000.0,
+        "options_usd": 0.0,
+        "perp_usd": 0.0,
+        "spot_usd": 4000.0
+      },
+      {
+        "factor": "NVDA",
+        "legs": [
+          {
+            "account": "synthetic",
+            "instrument": "xyz:NVDA",
+            "leg": "perp",
+            "units": 4.0,
+            "usd": 720.0,
+            "venue": "hyperliquid"
+          }
+        ],
+        "net_usd": 720.0,
+        "options_usd": 0.0,
+        "perp_usd": 720.0,
+        "spot_usd": 0.0
+      }
+    ],
+    "code": "golden",
+    "factors": [
+      {
+        "component_var_usd": 12997.801219686617,
+        "exposure_usd": 517500.0,
+        "factor": "BTC",
+        "share_pct": 100.08930697918268
+      },
+      {
+        "component_var_usd": -5.290969340354663,
+        "exposure_usd": 2250.0,
+        "factor": "ETH",
+        "share_pct": -0.04074300303362923
+      },
+      {
+        "component_var_usd": -2.410052750800113,
+        "exposure_usd": 4000.0,
+        "factor": "HYPE",
+        "share_pct": -0.018558562754868172
+      },
+      {
+        "component_var_usd": -3.896564084448098,
+        "exposure_usd": 720.0,
+        "factor": "NVDA",
+        "share_pct": -0.030005413394203824
+      }
+    ],
+    "gross_usd": 623470.0,
+    "limits": {},
+    "measured_at": 1795900000000000,
+    "option_risk": {
+      "awaiting_settlement": [],
+      "discounts": {
+        "1798146400000000": 0.9970000000000001,
+        "1801170400000000": 0.991
+      },
+      "shocks": [
+        -0.2,
+        -0.1,
+        0.0,
+        0.1,
+        0.2
+      ],
+      "totals_usd": {
+        "delta": 344250.0,
+        "gamma_1pct": -12375.0,
+        "theta_day": 349.0,
+        "vega_point": -882.5
+      },
+      "underlyings": [
+        {
+          "expiries": [
+            {
+              "contracts": -7.0,
+              "delta_usd": 337500.0,
+              "expiry_micros": 1798146400000000,
+              "gamma_1pct_usd": -12555.0,
+              "left_seconds": 2246400,
+              "theta_day_usd": 360.0,
+              "vega_point_usd": -915.0
+            }
+          ],
+          "factor": "BTC",
+          "greeks_usd": {
+            "delta": 337500.0,
+            "gamma_1pct": -12555.0,
+            "theta_day": 360.0,
+            "vega_point": -915.0
+          },
+          "ladder": {
+            "gamma_1pct_usd": [
+              -7386.989963082662,
+              304.8039624028625,
+              5972.540158401177,
+              8770.935051409419,
+              7612.22974023268
+            ],
+            "net_delta_usd": [
+              209368.64565588947,
+              191775.8280419719,
+              248745.88321911948,
+              350612.15213264455,
+              460094.4381920768
+            ],
+            "options_delta_usd": [
+              65368.64565588947,
+              29775.82804197188,
+              68745.88321911947,
+              152612.1521326445,
+              244094.4381920768
+            ],
+            "options_delta_usd_at_zero_venue": 337500.0,
+            "pnl_usd": [
+              -45397.85479782233,
+              -22635.928421609242,
+              0.0,
+              28294.514344302388,
+              63614.629809770275
+            ],
+            "spot": [
+              72000.0,
+              81000.0,
+              90000.0,
+              99000.00000000001,
+              108000.0
+            ]
+          },
+          "mark": 90000.0,
+          "unmeasured": []
+        },
+        {
+          "expiries": [
+            {
+              "contracts": 5.0,
+              "delta_usd": 6750.0,
+              "expiry_micros": 1801170400000000,
+              "gamma_1pct_usd": 180.0,
+              "left_seconds": 5270400,
+              "theta_day_usd": -11.0,
+              "vega_point_usd": 32.5
+            }
+          ],
+          "factor": "ETH",
+          "greeks_usd": {
+            "delta": 6750.0,
+            "gamma_1pct": 180.0,
+            "theta_day": -11.0,
+            "vega_point": 32.5
+          },
+          "ladder": {
+            "gamma_1pct_usd": [
+              79.70769635881119,
+              142.9979774955834,
+              204.21414407726684,
+              246.1847172427185,
+              260.96438417245895
+            ],
+            "net_delta_usd": [
+              -2385.0470280772465,
+              -1310.5594171081407,
+              478.19596503133477,
+              2799.890353038052,
+              5386.463648803787
+            ],
+            "options_delta_usd": [
+              1214.9529719227537,
+              2739.4405828918593,
+              4978.195965031335,
+              7749.890353038053,
+              10786.463648803787
+            ],
+            "options_delta_usd_at_zero_venue": 6750.0,
+            "pnl_usd": [
+              281.012605158989,
+              53.489671921514,
+              0.0,
+              147.8265259442628,
+              496.82719621976617
+            ],
+            "spot": [
+              2400.0,
+              2700.0,
+              3000.0,
+              3300.0000000000005,
+              3600.0
+            ]
+          },
+          "mark": 3000.0,
+          "unmeasured": []
+        }
+      ]
+    },
+    "options": {
+      "gamma_loss_99_usd": 396.04334444248803,
+      "underlyings": [
+        {
+          "factor": "BTC",
+          "gamma": -0.000155,
+          "gamma_loss_99_usd": 396.04334444248803,
+          "vega": -915.0,
+          "vega_loss_usd": 4575.0
+        },
+        {
+          "factor": "ETH",
+          "gamma": 0.002,
+          "gamma_loss_99_usd": 0.0,
+          "vega": 32.5,
+          "vega_loss_usd": 162.5
+        }
+      ],
+      "unmeasured": [],
+      "vega_loss_usd": 4737.5,
+      "vega_shock_points": 5.0
+    },
+    "proxy": "Derive options count by their stated delta, gamma and vega at the Hyperliquid mark of their underlying; gamma and vega losses are a delta-gamma approximation and a stated volatility shock, beside the VaR and not in it",
+    "returns": 119,
+    "schema": 3,
+    "stablecoins": [
+      {
+        "account": "synthetic",
+        "amount": 1000.0,
+        "asset": "USDC",
+        "venue": "hyperliquid"
+      }
+    ],
+    "unmeasured": [],
+    "var_99_usd": 12986.203633511017
+  },
+  "unmeasured": {
+    "breakdown": [
+      {
+        "factor": "BTC",
+        "legs": [
+          {
+            "account": "synthetic",
+            "instrument": "BTC",
+            "leg": "perp",
+            "units": 2.0,
+            "usd": 180000.0,
+            "venue": "hyperliquid"
+          },
+          {
+            "account": "synthetic",
+            "instrument": "BTC-PERP",
+            "leg": "perp",
+            "units": -0.5,
+            "usd": -45000.0,
+            "venue": "derive-xyz"
+          },
+          {
+            "account": "synthetic",
+            "instrument": "BTC-20261225-60000-P",
+            "leg": "option",
+            "units": 3.0,
+            "usd": 270000.0,
+            "venue": "derive-xyz"
+          },
+          {
+            "account": "synthetic",
+            "instrument": "BTC-20261225-100000-C",
+            "leg": "option",
+            "units": 0.75,
+            "usd": 67500.0,
+            "venue": "derive-xyz"
+          },
+          {
+            "account": "synthetic",
+            "instrument": "UBTC",
+            "leg": "spot",
+            "units": 0.5,
+            "usd": 45000.0,
+            "venue": "hyperliquid"
+          }
+        ],
+        "net_usd": 517500.0,
+        "options_usd": 337500.0,
+        "perp_usd": 135000.0,
+        "spot_usd": 45000.0
+      },
+      {
+        "factor": "ETH",
+        "legs": [
+          {
+            "account": "synthetic",
+            "instrument": "ETH",
+            "leg": "perp",
+            "units": -1.5,
+            "usd": -4500.0,
+            "venue": "hyperliquid"
+          },
+          {
+            "account": "synthetic",
+            "instrument": "ETH-20270129-3500-C",
+            "leg": "option",
+            "units": 2.25,
+            "usd": 6750.0,
+            "venue": "derive-xyz"
+          }
+        ],
+        "net_usd": 2250.0,
+        "options_usd": 6750.0,
+        "perp_usd": -4500.0,
+        "spot_usd": 0.0
+      },
+      {
+        "factor": "HYPE",
+        "legs": [
+          {
+            "account": "synthetic",
+            "instrument": "HYPE",
+            "leg": "spot",
+            "units": 100.0,
+            "usd": 4000.0,
+            "venue": "hyperliquid"
+          }
+        ],
+        "net_usd": 4000.0,
+        "options_usd": 0.0,
+        "perp_usd": 0.0,
+        "spot_usd": 4000.0
+      },
+      {
+        "factor": "NVDA",
+        "legs": [
+          {
+            "account": "synthetic",
+            "instrument": "xyz:NVDA",
+            "leg": "perp",
+            "units": 4.0,
+            "usd": 720.0,
+            "venue": "hyperliquid"
+          }
+        ],
+        "net_usd": 720.0,
+        "options_usd": 0.0,
+        "perp_usd": 720.0,
+        "spot_usd": 0.0
+      }
+    ],
+    "code": "golden",
+    "factors": [
+      {
+        "component_var_usd": 12997.801219686617,
+        "exposure_usd": 517500.0,
+        "factor": "BTC",
+        "share_pct": 100.08930697918268
+      },
+      {
+        "component_var_usd": -5.290969340354663,
+        "exposure_usd": 2250.0,
+        "factor": "ETH",
+        "share_pct": -0.04074300303362923
+      },
+      {
+        "component_var_usd": -2.410052750800113,
+        "exposure_usd": 4000.0,
+        "factor": "HYPE",
+        "share_pct": -0.018558562754868172
+      },
+      {
+        "component_var_usd": -3.896564084448098,
+        "exposure_usd": 720.0,
+        "factor": "NVDA",
+        "share_pct": -0.030005413394203824
+      }
+    ],
+    "gross_usd": null,
+    "limits": {},
+    "measured_at": 1795900000000000,
+    "option_risk": {
+      "awaiting_settlement": [],
+      "discounts": {
+        "1798146400000000": 0.9970000000000001,
+        "1801170400000000": 0.9915
+      },
+      "shocks": [
+        -0.2,
+        -0.1,
+        0.0,
+        0.1,
+        0.2
+      ],
+      "totals_usd": {
+        "delta": null,
+        "gamma_1pct": null,
+        "theta_day": null,
+        "vega_point": null
+      },
+      "underlyings": [
+        {
+          "expiries": [
+            {
+              "contracts": -7.0,
+              "delta_usd": 337500.0,
+              "expiry_micros": 1798146400000000,
+              "gamma_1pct_usd": -12555.0,
+              "left_seconds": 2246400,
+              "theta_day_usd": 360.0,
+              "vega_point_usd": -915.0
+            }
+          ],
+          "factor": "BTC",
+          "greeks_usd": {
+            "delta": 337500.0,
+            "gamma_1pct": -12555.0,
+            "theta_day": 360.0,
+            "vega_point": -915.0
+          },
+          "ladder": {
+            "gamma_1pct_usd": [
+              -7386.989963082662,
+              304.8039624028625,
+              5972.540158401177,
+              8770.935051409419,
+              7612.22974023268
+            ],
+            "net_delta_usd": [
+              209368.64565588947,
+              191775.8280419719,
+              248745.88321911948,
+              350612.15213264455,
+              460094.4381920768
+            ],
+            "options_delta_usd": [
+              65368.64565588947,
+              29775.82804197188,
+              68745.88321911947,
+              152612.1521326445,
+              244094.4381920768
+            ],
+            "options_delta_usd_at_zero_venue": 337500.0,
+            "pnl_usd": [
+              -45397.85479782233,
+              -22635.928421609242,
+              0.0,
+              28294.514344302388,
+              63614.629809770275
+            ],
+            "spot": [
+              72000.0,
+              81000.0,
+              90000.0,
+              99000.00000000001,
+              108000.0
+            ]
+          },
+          "mark": 90000.0,
+          "unmeasured": []
+        },
+        {
+          "expiries": [
+            {
+              "contracts": 7.0,
+              "delta_usd": null,
+              "expiry_micros": 1801170400000000,
+              "gamma_1pct_usd": null,
+              "left_seconds": 5270400,
+              "theta_day_usd": null,
+              "vega_point_usd": null
+            }
+          ],
+          "factor": "ETH",
+          "greeks_usd": {
+            "delta": null,
+            "gamma_1pct": null,
+            "theta_day": null,
+            "vega_point": null
+          },
+          "ladder": {
+            "gamma_1pct_usd": [
+              146.39727248424128,
+              211.5891885408633,
+              265.1466095461641,
+              294.894704164382,
+              297.0045603729767
+            ],
+            "net_delta_usd": [
+              -4761.954613646054,
+              -3124.4747517267615,
+              -807.1803067115644,
+              1939.795532707648,
+              4835.59892415174
+            ],
+            "options_delta_usd": [
+              -1161.9546136460535,
+              925.5252482732385,
+              3692.8196932884357,
+              6889.795532707649,
+              10235.59892415174
+            ],
+            "options_delta_usd_at_zero_venue": null,
+            "pnl_usd": [
+              689.2924682132759,
+              215.48882073320192,
+              0.0,
+              47.02379726417166,
+              335.9678983472188
+            ],
+            "spot": [
+              2400.0,
+              2700.0,
+              3000.0,
+              3300.0000000000005,
+              3600.0
+            ]
+          },
+          "mark": 3000.0,
+          "unmeasured": [
+            {
+              "what": "derive-xyz/synthetic ETH-20270129-2500-P",
+              "why": "its venue states no delta for it"
+            },
+            {
+              "what": "derive-xyz/synthetic ETH-20270129-2500-P",
+              "why": "its venue states no gamma for it"
+            },
+            {
+              "what": "derive-xyz/synthetic ETH-20270129-2500-P",
+              "why": "its venue states no theta for it"
+            },
+            {
+              "what": "derive-xyz/synthetic ETH-20270129-2500-P",
+              "why": "its venue states no vega for it"
+            }
+          ]
+        }
+      ]
+    },
+    "options": {
+      "gamma_loss_99_usd": null,
+      "underlyings": [
+        {
+          "factor": "BTC",
+          "gamma": -0.000155,
+          "gamma_loss_99_usd": 396.04334444248803,
+          "vega": -915.0,
+          "vega_loss_usd": 4575.0
+        },
+        {
+          "factor": "ETH",
+          "gamma": null,
+          "gamma_loss_99_usd": null,
+          "vega": null,
+          "vega_loss_usd": null
+        }
+      ],
+      "unmeasured": [
+        {
+          "what": "derive-xyz/synthetic ETH-20270129-2500-P",
+          "why": "its venue states no gamma for it"
+        },
+        {
+          "what": "derive-xyz/synthetic ETH-20270129-2500-P",
+          "why": "its venue states no vega for it"
+        }
+      ],
+      "vega_loss_usd": null,
+      "vega_shock_points": 5.0
+    },
+    "proxy": "Derive options count by their stated delta, gamma and vega at the Hyperliquid mark of their underlying; gamma and vega losses are a delta-gamma approximation and a stated volatility shock, beside the VaR and not in it",
+    "returns": 119,
+    "schema": 3,
+    "stablecoins": [
+      {
+        "account": "synthetic",
+        "amount": 1000.0,
+        "asset": "USDC",
+        "venue": "hyperliquid"
+      }
+    ],
+    "unmeasured": [
+      {
+        "what": "derive-xyz/synthetic ETH-20270129-2500-P",
+        "why": "its venue states no delta for it"
+      },
+      {
+        "what": "hyperliquid/synthetic PURR",
+        "why": "no price for its factor PURR"
+      }
+    ],
+    "var_99_usd": 12986.203633511017
+  }
+}

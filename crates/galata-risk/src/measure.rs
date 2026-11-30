@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use galata_quant::{ewma, joint, var};
+use galata_quant::{ewma, joint, valuation, var};
 use nalgebra::DMatrix;
 
 use crate::assets::Assets;
@@ -226,15 +226,14 @@ pub fn options(
                     "no daily volatility or price for its options' gamma",
                 ));
             }
+            // The arithmetic is galata-quant's (`consolidate-valuation`).
             let gamma_loss_99_usd = match (gamma, sigma, price) {
-                (Some(g), Some(s), Some(p)) => {
-                    Some(0.5 * (-g).max(0.0) * (var::Z99 * s * p).powi(2))
-                }
+                (Some(g), Some(s), Some(p)) => Some(valuation::gamma_loss_99(g, s, p)),
                 _ => None,
             };
             Underlying {
                 gamma_loss_99_usd,
-                vega_loss_usd: vega.map(|v| v.abs() * vega_shock_points),
+                vega_loss_usd: vega.map(|v| valuation::vega_loss(v, vega_shock_points)),
                 factor,
                 gamma,
                 vega,

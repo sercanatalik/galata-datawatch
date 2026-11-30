@@ -26,6 +26,25 @@ break.
 
 ### Added
 
+**Valuation in one place** (`consolidate-valuation`)
+
+- **`galata-book`** (new, not published): what a holding is a holding of (its
+  risk factor, leg and units, and the `[risk_assets]` table, moved from
+  galata-risk), a Hyperliquid spot pair named by its token, and how fills
+  become positions in exact decimals (average cost with unknown entries, the
+  signed-share split, a period's difference). galata-risk, galata-markets and
+  galata-paper use it.
+- galata-risk values its book with galata-quant 0.4.0's `valuation` (the
+  fold, USD greeks, stress losses, implied discounts, moved there unchanged);
+  its published measurement is unchanged, held to a golden recording.
+- **Fixed**: a strategy's exposure now names each holding's factor as the
+  book's risk does. A Derive perpetual was stated under `BTC-PERP` rather
+  than `BTC`, and a wrapped token under itself rather than the asset it wraps.
+  Exposures are stated to the cent. galata-markets reads `[risk_assets]` and
+  refuses to start on a malformed one.
+- galata-paper's position accounting is galata-book's; fills, positions and
+  checkpoints are unchanged.
+
 **Real accounts attributed** (`attribute-real-accounts`)
 
 - galata-markets attributes real accounts (Hyperliquid, Derive) as it does

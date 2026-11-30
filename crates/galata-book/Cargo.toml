@@ -1,0 +1,17 @@
+[package]
+name = "galata-book"
+version.workspace = true
+description = "What a holding is a holding of, and how fills become positions: the rules galata-risk, galata-markets and galata-paper share"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+# Not published: services' shared rules, and it links galata-quant by git tag
+# (consolidate-valuation, design D2). No published crate depends on it.
+publish = false
+
+[dependencies]
+galata-quant = { git = "https://github.com/sercanatalik/galata-quant", tag = "v0.4.0" }
+galata-wire = { version = "0.1.0", path = "../galata-wire" }
+serde_json.workspace = true
+toml.workspace = true

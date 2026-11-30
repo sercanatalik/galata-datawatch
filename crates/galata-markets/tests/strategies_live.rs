@@ -388,7 +388,7 @@ async fn orders_are_grouped_by_strategy_moved_renamed_and_drilled_into_fills() {
         (Some("-0.025"), Some("-0.025"), Some(false)),
         "{first}"
     );
-    assert_eq!(trend["exposure"]["BTC"]["perp"], "50.025", "{first}");
+    assert_eq!(trend["exposure"]["BTC"]["perp"], "50.03", "{first}");
     let mut fields: Vec<&str> = first
         .as_object()
         .unwrap()
@@ -975,4 +975,140 @@ async fn a_real_account_is_attributed_from_its_opening_holding_by_client_id_and_
     // A client with no token issued is refused, as on every account route.
     let (status, _) = rig.ask("GET", path, "nobody", None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+// ---- consolidate-valuation --------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_derive_perpetual_is_stated_under_its_underlying_as_the_books_risk_names_it() {
+    let rig = rig().await;
+    let broker = &rig._broker;
+    // The capture's BTC mark: the factor's price.
+    let mark: galata_wire::Mark = serde_json::from_value(json!({"mark": "90000"})).unwrap();
+    capture(broker, vec![Event::Mark(mark)]).await;
+    // A Derive subaccount long 0.5 BTC-PERP, its delta per contract 1.
+    let js = async_nats::jetstream::new(connect(broker, TEST_LEDGER).await);
+    let t = now();
+    let on = |event: Event| {
+        Envelope::for_account(
+            Venue::new("derive-xyz").unwrap(),
+            galata_wire::Account::new("main_s1").unwrap(),
+            Some(t),
+            t,
+            event,
+        )
+    };
+    let fill: galata_wire::Fill = serde_json::from_value(json!({
+        "market": "BTC-PERP", "side": "bid", "price": "90000", "size": "0.5",
+        "fee": "0", "fee_token": "USDC", "order_id": "701", "trade_id": "t701",
+    }))
+    .unwrap();
+    let position: galata_wire::PositionState = serde_json::from_value(json!({
+        "instrument": "BTC-PERP", "instrument_type": "perp", "amount": "0.5",
+        "delta": "1", "mark_price": "90000",
+    }))
+    .unwrap();
+    let held = Event::StateSet(
+        galata_wire::StateSet::of(
+            galata_wire::Kind::PositionState,
+            vec![Event::PositionState(position)],
+        )
+        .unwrap(),
+    );
+    for event in [Event::Fill(fill), held] {
+        let envelope = on(event);
+        let subject = format!("accounts.derive-xyz.main_s1.{}", envelope.kind().as_str());
+        js.publish(subject, galata_broker::encode(&envelope).unwrap().into())
+            .await
+            .unwrap()
+            .await
+            .expect("stored");
+    }
+    let path = "/v1/strategies/derive-xyz/main_s1/derive-xyz";
+    let body = rig
+        .until(path, "watcher", |s, b| {
+            s == StatusCode::OK && b["instruments"][0]["exposure"].get("BTC").is_some()
+        })
+        .await;
+    let row = &body["instruments"][0];
+    assert_eq!(row["ticker"], "BTC-PERP", "{body}");
+    assert_eq!(row["exposure"]["BTC"]["perp"], "45000", "{body}");
+    assert!(row["exposure"].get("BTC-PERP").is_none(), "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_strategy_keeps_the_paper_accounts_own_position_and_realised_pnl() {
+    // `position-accounting`: the engine and the drill-down keep positions by
+    // the same accounting, so an account all under `trend` is `trend`.
+    let rig = rig().await;
+    rig.create().await;
+    rig.filled("301", json!({"strategy": "trend", "size": "0.05"}))
+        .await;
+    rig.filled(
+        "302",
+        json!({"strategy": "trend", "side": "sell", "size": "0.02"}),
+    )
+    .await;
+    let now = rig
+        .until("/v1/accounts/paper/alpha/now", "operator", |_, b| {
+            b["kinds"]["positions"]["rows"]
+                .as_array()
+                .is_some_and(|r| r.iter().any(|p| p["size"] == "0.03"))
+        })
+        .await;
+    let engine = now["kinds"]["positions"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["ticker"] == "BTC")
+        .unwrap()
+        .clone();
+    let day = 86_400_000_000;
+    let fills = rig
+        .ask(
+            "GET",
+            &format!(
+                "/v1/accounts/paper/alpha/fills?from={}&to={}",
+                now_micros() - day,
+                now_micros() + day
+            ),
+            "operator",
+            None,
+        )
+        .await
+        .1;
+    let engine_realised: Num = fills["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["closed_pnl"].as_str().map(n))
+        .sum();
+    let trend = rig
+        .until("/v1/strategies/paper/alpha/trend", "operator", |s, b| {
+            s == StatusCode::OK && b["instruments"][0]["size"] == "0.03"
+        })
+        .await;
+    let btc = &trend["instruments"][0];
+    assert_eq!(
+        n(btc["size"].as_str().unwrap()),
+        n(engine["size"].as_str().unwrap())
+    );
+    assert_eq!(
+        n(btc["entry"].as_str().unwrap()),
+        n(engine["entry_price"].as_str().unwrap()),
+        "{btc} {engine}"
+    );
+    assert_eq!(
+        n(btc["realised"].as_str().unwrap()),
+        engine_realised,
+        "{btc}"
+    );
+    assert!(
+        !engine_realised.is_zero(),
+        "the sell closed part of the position"
+    );
+}
+
+fn now_micros() -> i64 {
+    galata_markets::now_micros()
 }

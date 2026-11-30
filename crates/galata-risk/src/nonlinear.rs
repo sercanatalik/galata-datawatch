@@ -163,17 +163,27 @@ impl Live<'_> {
     }
 }
 
-/// An option's USD greeks at mark `s`, from its venue-stated greeks.
+/// An option's USD greeks at mark `s`, from its venue-stated greeks: the
+/// arithmetic is galata-quant's (`consolidate-valuation`).
 fn greeks_of(h: &Holding, s: Option<f64>) -> UsdGreeks {
-    let s = match s {
-        Some(s) => s,
-        None => return UsdGreeks::default(),
+    let Some(s) = s else {
+        return UsdGreeks::default();
     };
+    let g = galata_quant::valuation::usd_greeks(
+        h.amount,
+        galata_quant::valuation::Greeks {
+            delta: h.delta,
+            gamma: h.gamma,
+            vega: h.vega,
+            theta: h.theta,
+        },
+        s,
+    );
     UsdGreeks {
-        delta: h.delta.map(|d| h.amount * d * s),
-        gamma_1pct: h.gamma.map(|g| h.amount * g * s * s * 0.01),
-        vega_point: h.vega.map(|v| h.amount * v),
-        theta_day: h.theta.map(|t| h.amount * t),
+        delta: g.delta,
+        gamma_1pct: g.gamma_1pct,
+        vega_point: g.vega_point,
+        theta_day: g.theta_day,
     }
 }
 
@@ -384,11 +394,12 @@ fn linear_units(
     if why.is_empty() { Ok(sum) } else { Err(why) }
 }
 
-/// Each expiry's discount, implied by its live options' marks (design D5).
+/// Each expiry's discount, implied by its live options' marks (design D5);
+/// the median and its bounds are galata-quant's (`consolidate-valuation`).
 fn discounts<'a>(options: impl Iterator<Item = &'a Live<'a>>) -> BTreeMap<i64, f64> {
-    let mut ratios: BTreeMap<i64, Vec<f64>> = BTreeMap::new();
+    let mut marked: BTreeMap<i64, Vec<galata_quant::valuation::Marked>> = BTreeMap::new();
     for o in options {
-        ratios.entry(o.reference.expiry_micros).or_default();
+        marked.entry(o.reference.expiry_micros).or_default();
         let Some(mark) = o.quote.mark else { continue };
         let Ok(p) = q::black76(
             o.right(),
@@ -400,27 +411,21 @@ fn discounts<'a>(options: impl Iterator<Item = &'a Live<'a>>) -> BTreeMap<i64, f
         ) else {
             continue;
         };
-        if p.value >= DISCOUNT_FLOOR * o.quote.forward {
-            ratios
-                .entry(o.reference.expiry_micros)
-                .or_default()
-                .push(mark / p.value);
-        }
+        marked.entry(o.reference.expiry_micros).or_default().push(
+            galata_quant::valuation::Marked {
+                mark,
+                value: p.value,
+                forward: o.quote.forward,
+            },
+        );
     }
-    ratios
+    marked
         .into_iter()
-        .map(|(expiry, mut r)| {
-            if r.is_empty() {
-                return (expiry, 1.0);
-            }
-            r.sort_by(f64::total_cmp);
-            let n = r.len();
-            let median = if n % 2 == 1 {
-                r[n / 2]
-            } else {
-                0.5 * (r[n / 2 - 1] + r[n / 2])
-            };
-            (expiry, median.clamp(f64::MIN_POSITIVE, 1.0))
+        .map(|(expiry, options)| {
+            (
+                expiry,
+                galata_quant::valuation::implied_discount(&options, DISCOUNT_FLOOR),
+            )
         })
         .collect()
 }

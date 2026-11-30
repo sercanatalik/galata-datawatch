@@ -38,37 +38,24 @@ pub struct Applied {
 }
 
 impl Position {
-    /// Apply a fill of `size` (signed) at `price`.
+    /// Apply a fill of `size` (signed) at `price`, by average cost: the
+    /// arithmetic is galata-book's, shared with the strategy drill-down
+    /// (`position-accounting`). A paper fill always has a price.
     pub fn apply(&mut self, size: Num, price: Num) -> Applied {
         let before = self.size;
-        let mut realised = Num::ZERO;
-        if before.is_zero() || before.is_sign_positive() == size.is_sign_positive() {
-            // Opening or adding: the entry is the size-weighted average.
-            let total = before + size;
-            self.entry =
-                super::money((self.entry * before.abs() + price * size.abs()) / total.abs());
-            if before.is_zero() {
-                self.funding_since_open = Num::ZERO;
-            }
-            self.size = total;
-        } else {
-            let closed = size.abs().min(before.abs());
-            let direction = if before.is_sign_positive() {
-                Num::ONE
-            } else {
-                -Num::ONE
-            };
-            realised = (price - self.entry) * closed * direction;
-            self.size = before + size;
-            if self.size.is_zero() {
-                self.entry = Num::ZERO;
-            } else if self.size.is_sign_positive() != before.is_sign_positive() {
-                // Reversed through flat: the remainder opened at this price.
-                self.entry = price;
-                self.funding_since_open = Num::ZERO;
-            }
+        let a = galata_book::accounting::apply(before, Some(self.entry), size, Some(price));
+        // Opened from flat, or reversed through it: funding starts again.
+        if before.is_zero()
+            || (!a.size.is_zero() && a.size.is_sign_positive() != before.is_sign_positive())
+        {
+            self.funding_since_open = Num::ZERO;
         }
-        Applied { before, realised }
+        self.size = a.size;
+        self.entry = a.entry.unwrap_or(Num::ZERO);
+        Applied {
+            before,
+            realised: a.realised.unwrap_or(Num::ZERO),
+        }
     }
 }
 

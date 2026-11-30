@@ -64,7 +64,33 @@ use serde_json::{Value, json};
 use crate::Shared;
 use crate::access::{AccountGrant, Client, STRATEGY_CLIENTS, require_account_grant};
 use crate::accounts::{self, PAPER, Refused, Row};
-use crate::valuation::{self, Holding, Leg};
+use galata_book::accounting::{Ledger, Split, money, split_by_signed_share};
+use galata_book::assets::{Assets, Kind as AssetKind};
+use galata_book::holdings;
+pub use galata_book::spot::{spot_asset, spot_instrument};
+use galata_quant::valuation as qv;
+
+/// How a strategy holds an instrument, as the drill-down states it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Leg {
+    /// A spot balance or collateral.
+    Spot,
+    /// A perpetual.
+    Perp,
+    /// An option, by its delta.
+    Options,
+}
+
+/// How an instrument is held, by its name: an option's, else a perpetual's
+/// (galata-book's option name).
+fn leg_of(ticker: &str) -> Leg {
+    if holdings::is_option_name(ticker) {
+        Leg::Options
+    } else {
+        Leg::Perp
+    }
+}
 
 /// Where funding paid with no net position is shown (design D3): no
 /// strategy holds the position it was paid on.
@@ -499,91 +525,36 @@ fn placed(updates: &[Row]) -> BTreeMap<String, String> {
 
 // ---- the fold ------------------------------------------------------------------
 
-/// One strategy's holding in one instrument.
+/// One strategy's holding in one instrument: how it is held, and its
+/// ledger, kept by galata-book's accounting (`position-accounting`), which
+/// the paper engine keeps its positions by too.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Book {
     /// How it is held, from its fills.
     pub leg: Option<Leg>,
-    /// Signed.
-    pub size: Num,
-    /// The average entry price of what is held.
-    pub entry: Num,
-    /// Realised PnL, by the strategy's own average cost.
-    pub realised: Num,
-    /// Fees paid.
-    pub fees: Num,
-    /// Received is positive.
-    pub funding: Num,
-    /// Whether what is held has no known entry price: an opening holding the
-    /// history states no entry for (design D3). Its unrealised PnL is then
-    /// unknown.
-    pub entry_unknown: bool,
-    /// How many closes realised an unknown PnL: closes of what had no known
-    /// entry. Any makes the realised PnL over them unknown.
-    pub unknown_closes: u32,
+    /// Size, entry, realised PnL, fees and funding.
+    pub ledger: Ledger,
+}
+
+impl std::ops::Deref for Book {
+    type Target = Ledger;
+    fn deref(&self) -> &Ledger {
+        &self.ledger
+    }
+}
+
+impl std::ops::DerefMut for Book {
+    fn deref_mut(&mut self) -> &mut Ledger {
+        &mut self.ledger
+    }
 }
 
 impl Book {
-    /// Apply a fill of signed `size` at `price`, by average cost.
-    pub fn fill(&mut self, size: Num, price: Num) {
-        self.fill_at(size, Some(price));
-    }
-
-    /// Apply a fill of signed `size` at `price`, or at no known price: an
-    /// opening holding's entry the history does not state.
-    pub fn fill_at(&mut self, size: Num, price: Option<Num>) {
-        let before = self.size;
-        if before.is_zero() || before.is_sign_positive() == size.is_sign_positive() {
-            let total = before + size;
-            match price {
-                Some(price) if !total.is_zero() => {
-                    self.entry =
-                        money((self.entry * before.abs() + price * size.abs()) / total.abs());
-                }
-                Some(_) => {}
-                None => self.entry_unknown = true,
-            }
-            self.size = total;
-        } else {
-            let closed = size.abs().min(before.abs());
-            let direction = if before.is_sign_positive() {
-                Num::ONE
-            } else {
-                -Num::ONE
-            };
-            match price {
-                Some(price) if !self.entry_unknown => {
-                    self.realised += money((price - self.entry) * closed * direction);
-                }
-                _ => self.unknown_closes += 1,
-            }
-            self.size = before + size;
-            if self.size.is_zero() {
-                self.entry = Num::ZERO;
-                self.entry_unknown = false;
-            } else if self.size.is_sign_positive() != before.is_sign_positive() {
-                self.entry = price.unwrap_or(Num::ZERO);
-                self.entry_unknown = price.is_none();
-            }
-        }
-    }
-
     /// This book less an earlier one of the same strategy and instrument:
     /// the realised PnL, fees and funding between them (design D4).
     pub fn since(&self, earlier: Option<&Book>) -> (Option<Num>, Num, Num) {
-        let earlier = earlier.cloned().unwrap_or_default();
-        let realised = (self.unknown_closes == earlier.unknown_closes)
-            .then(|| money(self.realised - earlier.realised));
-        (
-            realised,
-            money(self.fees - earlier.fees),
-            money(self.funding - earlier.funding),
-        )
+        self.ledger.since(earlier.map(|b| &b.ledger))
     }
-}
-
-fn money(n: Num) -> Num {
-    n.round_dp(12).normalize()
 }
 
 /// Every strategy's books, by strategy then instrument.
@@ -609,18 +580,6 @@ pub fn fold(
     (books, attributed)
 }
 
-/// **A spot holding's instrument**: its token and `/USDC`, so a token held
-/// in spot is never the same instrument as its perpetual (`HYPE/USDC`
-/// beside `HYPE`).
-pub fn spot_instrument(token: &str) -> String {
-    format!("{token}/USDC")
-}
-
-/// The token a spot instrument holds: its pair's base.
-pub fn spot_asset(instrument: &str) -> &str {
-    instrument.split('/').next().unwrap_or(instrument)
-}
-
 /// A fill's effect on its instrument's holding, signed, and its fee in USD.
 /// A spot fill whose fee is paid in the token bought holds that much less of
 /// it, and the fee is worth its size at the fill's price.
@@ -633,9 +592,8 @@ fn effect(row: &Row) -> (Num, Num) {
     let (size, fee) = (num(row, "size"), num(row, "fee"));
     let spot = matches!(text(row, "direction"), Some("Buy" | "Sell"));
     let ticker = ticker_of(row);
-    let in_token = spot
-        && text(row, "fee_token").is_some_and(|t| t == spot_asset(&ticker))
-        && valuation::asset_factor(spot_asset(&ticker)).is_some();
+    // A fee in the token bought: a pair's base, never its stablecoin quote.
+    let in_token = spot && text(row, "fee_token").is_some_and(|t| t == spot_asset(&ticker));
     if in_token {
         (sign * size - fee, money(fee * num(row, "price")))
     } else {
@@ -677,11 +635,7 @@ pub fn fold_until(
         let order_id = text(row, "order_id").unwrap_or_default();
         let price = num(row, "price");
         let spot = matches!(text(row, "direction"), Some("Buy" | "Sell"));
-        let leg = if spot {
-            Leg::Spot
-        } else {
-            valuation::position_factor(&ticker).1
-        };
+        let leg = if spot { Leg::Spot } else { leg_of(&ticker) };
         if order_id.starts_with("settlement-") {
             // An option's settlement closes every strategy's own position.
             for (strategy, instruments) in books.iter_mut() {
@@ -721,42 +675,10 @@ pub fn fold_until(
     (books, snapshot, attributed)
 }
 
-/// **Hyperliquid's spot pairs, named by their token** (design D3): a fill
-/// names a pair, `@107` or `PURR/USDC`, while a balance names a token. A
-/// `BASE/QUOTE` pair is its base; an `@N` pair is the token a buy of it paid
-/// its fee in, which Hyperliquid charges in the token bought. Every spot fill
-/// of a resolved pair is renamed to its token; the pairs left unresolved are
-/// returned, their fills kept under the pair.
-pub fn resolve_spot(fills: &mut [Row]) -> BTreeSet<String> {
-    let spot = |row: &Row| matches!(text(row, "direction"), Some("Buy" | "Sell"));
-    let mut tokens: BTreeMap<String, String> = BTreeMap::new();
-    for row in fills.iter().filter(|r| spot(r)) {
-        let pair = ticker_of(row);
-        if let Some((base, _)) = pair.split_once('/') {
-            tokens.insert(pair.clone(), spot_instrument(base));
-        } else if pair.starts_with('@')
-            && text(row, "side") == Some("bid")
-            && let Some(token) = text(row, "fee_token")
-            && valuation::asset_factor(token).is_some()
-        {
-            tokens.insert(pair.clone(), spot_instrument(token));
-        }
-    }
-    let mut unresolved = BTreeSet::new();
-    for row in fills.iter_mut().filter(|r| spot(r)) {
-        let pair = ticker_of(row);
-        match tokens.get(&pair) {
-            Some(token) => {
-                row.insert("market".into(), json!(pair));
-                row.insert("ticker".into(), json!(token));
-            }
-            None if pair.starts_with('@') => {
-                unresolved.insert(pair);
-            }
-            None => {}
-        }
-    }
-    unresolved
+/// **Hyperliquid's spot pairs, named by their token**: galata-book's rule
+/// (`holding-factors`), its stablecoins the asset table's.
+pub fn resolve_spot(fills: &mut [Row], assets: &Assets) -> BTreeSet<String> {
+    galata_book::spot::resolve_pairs(fills, assets)
 }
 
 /// What an account holds now, by instrument: signed size and leg.
@@ -793,7 +715,7 @@ pub fn openings(
             let leg = legs
                 .get(&ticker)
                 .copied()
-                .unwrap_or_else(|| valuation::position_factor(&ticker).1);
+                .unwrap_or_else(|| leg_of(&ticker));
             (Num::ZERO, leg)
         });
         if leg == Leg::Spot && !unresolved.is_empty() {
@@ -848,32 +770,133 @@ pub fn split_funding(books: &mut Books, ticker: &str, usdc: Num) {
                 .map(|b| (s.clone(), b.size))
         })
         .collect();
-    let net: Num = holders.iter().map(|(_, size)| *size).sum();
-    if net.is_zero() {
-        books
-            .entry(UNATTRIBUTED.into())
-            .or_default()
-            .entry(ticker.into())
-            .or_default()
-            .funding += usdc;
-        return;
-    }
-    let mut parts: Vec<(String, Num, Num)> = holders
-        .iter()
-        .map(|(s, size)| (s.clone(), *size, money(usdc * size / net)))
-        .collect();
-    let remainder = usdc - parts.iter().map(|(_, _, p)| *p).sum::<Num>();
-    if let Some(largest) = parts.iter_mut().max_by_key(|(_, size, _)| size.abs()) {
-        largest.2 += remainder;
-    }
-    for (strategy, _, part) in parts {
-        if let Some(book) = books.get_mut(&strategy).and_then(|i| i.get_mut(ticker)) {
-            book.funding += part;
+    match split_by_signed_share(&holders, usdc) {
+        Split::Unattributed => {
+            books
+                .entry(UNATTRIBUTED.into())
+                .or_default()
+                .entry(ticker.into())
+                .or_default()
+                .funding += usdc;
+        }
+        Split::Parts(parts) => {
+            for (strategy, part) in parts {
+                if let Some(book) = books.get_mut(&strategy).and_then(|i| i.get_mut(ticker)) {
+                    book.funding += part;
+                }
+            }
         }
     }
 }
 
 // ---- valuing ---------------------------------------------------------------------
+
+/// Where an instrument trades: the account's venue, or, for a paper account,
+/// by the instrument's name: an option or a `-PERP` is Derive's, spot is
+/// Robinhood Crypto's, anything else a Hyperliquid perpetual.
+fn instrument_venue(venue: &str, ticker: &str, leg: Leg) -> String {
+    if venue != PAPER {
+        return venue.to_string();
+    }
+    match leg {
+        Leg::Options => "derive-xyz",
+        Leg::Spot => "rh-crypto",
+        Leg::Perp if ticker.ends_with("-PERP") => "derive-xyz",
+        Leg::Perp => "hyperliquid",
+    }
+    .to_string()
+}
+
+/// **A strategy's holding as galata-book names it** (`holding-factors`):
+/// its venue, the instrument (a spot holding's token), its leg, its signed
+/// size and, on a venue that states greeks, its delta per contract (a
+/// perpetual's is 1).
+fn book_holding(
+    venue: &str,
+    alias: &str,
+    ticker: &str,
+    leg: Leg,
+    size: f64,
+    delta: Option<f64>,
+) -> holdings::Holding {
+    let at = instrument_venue(venue, ticker, leg);
+    let greeks_venue = at.starts_with("derive");
+    holdings::Holding {
+        account: alias.to_string(),
+        instrument: match leg {
+            Leg::Spot => spot_asset(ticker).to_string(),
+            _ => ticker.to_string(),
+        },
+        leg: match leg {
+            Leg::Spot => holdings::Leg::Spot,
+            Leg::Perp => holdings::Leg::Perp,
+            Leg::Options => holdings::Leg::Option,
+        },
+        amount: size,
+        delta: delta.or((greeks_venue && leg == Leg::Perp).then_some(1.0)),
+        venue: at,
+        ..Default::default()
+    }
+}
+
+/// An instrument's risk factor, as the book's risk names it.
+fn factor_of(venue: &str, ticker: &str, leg: Leg, assets: &Assets) -> Option<String> {
+    holdings::factor(&book_holding(venue, "", ticker, leg, 0.0, None), assets)
+        .ok()
+        .flatten()
+}
+
+fn as_f64(n: Num) -> f64 {
+    f64::from_str(&n.to_string()).unwrap_or(f64::NAN)
+}
+
+/// A USD figure to the cent, as text.
+fn cents(x: f64) -> String {
+    Num::from_str(&format!("{x}"))
+        .map(|n| {
+            n.round_dp_with_strategy(2, rust_decimal::RoundingStrategy::MidpointAwayFromZero)
+                .normalize()
+                .to_string()
+        })
+        .unwrap_or_else(|_| "NaN".into())
+}
+
+/// **Holdings' exposure by factor**, named by galata-book and folded by
+/// galata-quant as the book's risk folds them (`valuation-math`), to the
+/// cent; and what could not be valued, named.
+fn exposure_json(held: &[holdings::Holding], prices: &Prices, assets: &Assets) -> (Value, Value) {
+    let mut unvalued = Vec::new();
+    let mut named = Vec::new();
+    for h in held {
+        match holdings::to_quant(h, assets) {
+            Ok(Some(q)) => named.push(q),
+            Ok(None) => {}
+            Err(u) => unvalued.push(json!({"what": u.what, "why": u.why})),
+        }
+    }
+    let factor_prices: BTreeMap<String, f64> = prices
+        .factors
+        .iter()
+        .map(|(f, m)| (f.clone(), as_f64(*m)))
+        .collect();
+    let e = qv::exposure(&named, &factor_prices);
+    unvalued.extend(
+        e.unvalued
+            .iter()
+            .map(|u| json!({"what": u.what, "why": u.why})),
+    );
+    let legs: BTreeMap<&String, Value> = e
+        .by_factor
+        .iter()
+        .map(|(f, l)| {
+            (
+                f,
+                json!({"spot": cents(l.spot), "perp": cents(l.perp), "options": cents(l.options), "net": cents(l.net)}),
+            )
+        })
+        .collect();
+    (json!(legs), json!(unvalued))
+}
 
 /// Each instrument's mark and each option's delta, where known and fresh.
 #[derive(Debug, Default, Clone)]
@@ -914,6 +937,11 @@ async fn prices(markets: &Shared, venue: &str, alias: &str, books: &Books) -> Pr
                 {
                     p.marks.insert(t.to_string(), m);
                 }
+                // Derive states each instrument's delta per contract, as the
+                // book's risk reads it.
+                if let (Some(t), Some(d)) = (row["ticker"].as_str(), row_num(row, "delta")) {
+                    p.deltas.insert(t.to_string(), d);
+                }
             }
         }
     }
@@ -938,6 +966,7 @@ async fn prices(markets: &Shared, venue: &str, alias: &str, books: &Books) -> Pr
             }
         }
         if *leg == Leg::Options
+            && !p.deltas.contains_key(ticker)
             && let Some(Event::OptionPricing(op)) =
                 newest_event(markets, "derive-xyz", ticker, Kind::OptionPricing).await
             && let Some(d) = op.delta
@@ -949,10 +978,7 @@ async fn prices(markets: &Shared, venue: &str, alias: &str, books: &Books) -> Pr
     // index on Derive.
     let factors: BTreeSet<String> = held
         .iter()
-        .filter_map(|(t, l)| match l {
-            Leg::Spot => valuation::asset_factor(spot_asset(t)),
-            _ => Some(valuation::position_factor(t).0),
-        })
+        .filter_map(|(t, l)| factor_of(venue, t, *l, &markets.assets))
         .collect();
     for factor in factors {
         let mark = match p.marks.get(&factor) {
@@ -973,7 +999,8 @@ async fn prices(markets: &Shared, venue: &str, alias: &str, books: &Books) -> Pr
     for (ticker, leg) in &held {
         if *leg == Leg::Spot
             && !p.marks.contains_key(ticker)
-            && let Some(m) = p.factors.get(spot_asset(ticker))
+            && let Some(m) =
+                factor_of(venue, ticker, *leg, &markets.assets).and_then(|f| p.factors.get(&f))
         {
             p.marks.insert(ticker.clone(), *m);
         }
@@ -1013,32 +1040,37 @@ impl Figures {
     }
 }
 
+/// Where a strategy's instruments are held: the account, its venue and alias.
+#[derive(Clone, Copy)]
+struct Account<'a> {
+    venue: &'a str,
+    alias: &'a str,
+}
+
 fn instrument_json(
+    account: Account,
     ticker: &str,
     book: &Book,
     earlier: Option<&Book>,
     all: bool,
     prices: &Prices,
-) -> (Value, Figures, Option<Holding>) {
+) -> (Value, Figures, Option<holdings::Holding>) {
     let mark = prices.marks.get(ticker).copied();
     let unknown = book.entry_unknown && !book.size.is_zero();
     let unrealised = mark
         .filter(|_| !unknown)
         .map(|m| money(book.size * (m - book.entry)));
     let leg = book.leg.unwrap_or(Leg::Perp);
-    let factor = match leg {
-        Leg::Spot => valuation::asset_factor(spot_asset(ticker)),
-        _ => Some(valuation::position_factor(ticker).0),
-    };
-    let holding = factor
-        .filter(|_| !book.size.is_zero())
-        .map(|factor| Holding {
-            what: ticker.to_string(),
-            factor,
+    let holding = (!book.size.is_zero()).then(|| {
+        book_holding(
+            account.venue,
+            account.alias,
+            ticker,
             leg,
-            units: book.size,
-            delta: prices.deltas.get(ticker).copied(),
-        });
+            as_f64(book.size),
+            prices.deltas.get(ticker).copied().map(as_f64),
+        )
+    });
     let (realised, fees, funding) = book.since(earlier);
     let figures = Figures {
         realised,
@@ -1076,7 +1108,7 @@ fn row_num(row: &Value, field: &str) -> Option<Num> {
 /// positions' signed size (Hyperliquid's `positions`, Derive's
 /// `position_state`), and every token but a stablecoin in spot
 /// (Hyperliquid's `balances`, Derive's `collateral`).
-fn held_now(now: &Value) -> Held {
+fn held_now(now: &Value, assets: &Assets) -> Held {
     let rows = |kind: &str| -> Vec<Value> {
         now["kinds"][kind]["rows"]
             .as_array()
@@ -1089,14 +1121,14 @@ fn held_now(now: &Value) -> Held {
             if let (Some(t), Some(n)) = (row["ticker"].as_str(), row_num(&row, size))
                 && !n.is_zero()
             {
-                held.insert(t.to_string(), (n, valuation::position_factor(t).1));
+                held.insert(t.to_string(), (n, leg_of(t)));
             }
         }
     }
     for (kind, amount) in [("balances", "total"), ("collateral", "amount")] {
         for row in rows(kind) {
             if let (Some(asset), Some(n)) = (row["asset"].as_str(), row_num(&row, amount))
-                && valuation::asset_factor(asset).is_some()
+                && matches!(assets.kind(asset), AssetKind::Factor(_))
                 && !n.is_zero()
             {
                 held.insert(spot_instrument(asset), (n, Leg::Spot));
@@ -1328,10 +1360,10 @@ async fn folded(
         (BTreeMap::new(), BTreeSet::new(), BTreeSet::new());
     if span.is_none() {
         if venue == "hyperliquid" {
-            unresolved = resolve_spot(&mut rows.fills);
+            unresolved = resolve_spot(&mut rows.fills, &markets.assets);
         }
         let now = accounts_now(markets, venue, alias).await?;
-        let held = held_now(&now);
+        let held = held_now(&now, &markets.assets);
         let key = (venue.to_string(), alias.to_string());
         let cached = markets
             .strategies
@@ -1473,11 +1505,15 @@ pub async fn list_route(
                     .as_ref()
                     .and_then(|e| e.get(strategy))
                     .and_then(|i| i.get(ticker));
-                let (_, figures, h) = instrument_json(ticker, book, before, all, &prices);
+                let account = Account {
+                    venue: &venue,
+                    alias: &alias,
+                };
+                let (_, figures, h) = instrument_json(account, ticker, book, before, all, &prices);
                 sum.add(&figures);
                 holdings.extend(h);
             }
-            let (legs, unvalued) = valuation::exposures(&holdings, &prices.factors);
+            let (legs, unvalued) = exposure_json(&holdings, &prices, &markets.assets);
             strategies.push(json!({
                 "strategy": strategy,
                 "realised": sum.realised.map(|r| r.normalize().to_string()),
@@ -1548,11 +1584,19 @@ pub async fn strategy_route(
                 .as_ref()
                 .and_then(|e| e.get(&strategy))
                 .and_then(|i| i.get(ticker));
-            let (mut row, _, holding) = instrument_json(ticker, book, before, all, &prices);
-            let (legs, unvalued) =
-                valuation::exposures(&holding.into_iter().collect::<Vec<_>>(), &prices.factors);
-            row["exposure"] = json!(legs);
-            row["unvalued"] = json!(unvalued);
+            let account = Account {
+                venue: &venue,
+                alias: &alias,
+            };
+            let (mut row, _, holding) =
+                instrument_json(account, ticker, book, before, all, &prices);
+            let (legs, unvalued) = exposure_json(
+                &holding.into_iter().collect::<Vec<_>>(),
+                &prices,
+                &markets.assets,
+            );
+            row["exposure"] = legs;
+            row["unvalued"] = unvalued;
             // The account's opening holding, where this strategy holds it.
             row["opening"] = json!(
                 f.openings
@@ -2341,11 +2385,13 @@ mod tests {
     fn a_stale_mark_states_no_unrealised_and_no_total() {
         let book = Book {
             leg: Some(Leg::Perp),
-            size: n("1"),
-            entry: n("90000"),
-            ..Book::default()
+            ledger: Ledger {
+                size: n("1"),
+                entry: n("90000"),
+                ..Ledger::default()
+            },
         };
-        let (row, figures, _) = instrument_json("BTC", &book, None, true, &Prices::default());
+        let (row, figures, _) = instrument_json(MAIN, "BTC", &book, None, true, &Prices::default());
         assert_eq!(
             (row["stale"].as_bool(), figures.unrealised),
             (Some(true), None)
@@ -2355,7 +2401,7 @@ mod tests {
             marks: BTreeMap::from([("BTC".into(), n("91000"))]),
             ..Prices::default()
         };
-        let (row, _, _) = instrument_json("BTC", &book, None, true, &prices);
+        let (row, _, _) = instrument_json(MAIN, "BTC", &book, None, true, &prices);
         assert_eq!(
             (row["stale"].as_bool(), row["unrealised"].as_str()),
             (Some(false), Some("1000"))
@@ -2512,7 +2558,7 @@ mod tests {
                 "price": "0.2", "fee": "0", "at_micros": 4, "direction": "Buy"}),
             ),
         ];
-        let unresolved = resolve_spot(&mut fills);
+        let unresolved = resolve_spot(&mut fills, &Assets::default());
         assert_eq!(unresolved, BTreeSet::from(["@200".to_string()]));
         assert_eq!(ticker_of(&fills[0]), "HYPE/USDC");
         assert_eq!(ticker_of(&fills[1]), "HYPE/USDC");
@@ -2579,7 +2625,7 @@ mod tests {
             ..Prices::default()
         };
         book.leg = Some(Leg::Perp);
-        let (row, figures, _) = instrument_json("BTC", &book, None, true, &prices);
+        let (row, figures, _) = instrument_json(MAIN, "BTC", &book, None, true, &prices);
         assert!(row["realised"].is_null() && row["unrealised"].is_null());
         assert!(row["total"].is_null() && row["entry_unknown"] == json!(true));
         assert_eq!(figures.total(true), None);
@@ -2620,5 +2666,113 @@ mod tests {
             "500 realised twenty days ago is outside 7D"
         );
         assert_eq!(books["trend"]["ETH"].realised, n("500"));
+    }
+
+    // ---- consolidate-valuation --------------------------------------------------
+
+    const MAIN: Account = Account {
+        venue: "hyperliquid",
+        alias: "main",
+    };
+
+    fn factor_prices(pairs: &[(&str, &str)]) -> Prices {
+        Prices {
+            factors: pairs.iter().map(|(f, p)| (f.to_string(), n(p))).collect(),
+            ..Prices::default()
+        }
+    }
+
+    #[test]
+    fn a_hedged_strategy_nets_to_zero() {
+        let held = [
+            book_holding("hyperliquid", "main", "ETH/USDC", Leg::Spot, 3.0, None),
+            book_holding("hyperliquid", "main", "ETH", Leg::Perp, -3.0, None),
+        ];
+        let (legs, unvalued) = exposure_json(
+            &held,
+            &factor_prices(&[("ETH", "3000")]),
+            &Assets::default(),
+        );
+        assert_eq!(
+            legs["ETH"],
+            json!({"spot": "9000", "perp": "-9000", "options": "0", "net": "0"})
+        );
+        assert_eq!(unvalued, json!([]));
+    }
+
+    #[test]
+    fn a_derive_perpetual_is_under_its_underlying_as_the_books_risk_names_it() {
+        let held = [book_holding(
+            "derive-xyz",
+            "main_s1",
+            "BTC-PERP",
+            Leg::Perp,
+            -0.5,
+            None,
+        )];
+        let (legs, unvalued) = exposure_json(
+            &held,
+            &factor_prices(&[("BTC", "90000")]),
+            &Assets::default(),
+        );
+        assert_eq!(legs["BTC"]["perp"], "-45000");
+        assert!(legs.get("BTC-PERP").is_none());
+        assert_eq!(unvalued, json!([]));
+        // On a paper account too: a `-PERP` is Derive's.
+        let paper = [book_holding(
+            PAPER,
+            "alpha",
+            "BTC-PERP",
+            Leg::Perp,
+            1.0,
+            None,
+        )];
+        let (legs, _) = exposure_json(
+            &paper,
+            &factor_prices(&[("BTC", "90000")]),
+            &Assets::default(),
+        );
+        assert_eq!(legs["BTC"]["perp"], "90000");
+    }
+
+    #[test]
+    fn a_wrapped_token_is_under_the_asset_it_wraps() {
+        let table: toml::Table = toml::from_str("aliases = { UBTC = \"BTC\" }").unwrap();
+        let assets = Assets::parse(Some(&table)).unwrap();
+        let held = [book_holding(
+            "hyperliquid",
+            "main",
+            "UBTC/USDC",
+            Leg::Spot,
+            0.5,
+            None,
+        )];
+        let (legs, _) = exposure_json(&held, &factor_prices(&[("BTC", "90000")]), &assets);
+        assert_eq!(legs["BTC"]["spot"], "45000");
+        assert_eq!(
+            factor_of("hyperliquid", "UBTC/USDC", Leg::Spot, &assets).as_deref(),
+            Some("BTC")
+        );
+    }
+
+    #[test]
+    fn exposure_is_stated_to_the_cent_and_an_option_without_a_delta_is_named() {
+        assert_eq!(cents(50.025), "50.03");
+        assert_eq!(cents(-0.004), "0");
+        let held = [book_holding(
+            PAPER,
+            "alpha",
+            "ETH-20261225-2000-C",
+            Leg::Options,
+            2.0,
+            None,
+        )];
+        let (legs, unvalued) = exposure_json(
+            &held,
+            &factor_prices(&[("ETH", "3000")]),
+            &Assets::default(),
+        );
+        assert!(legs.get("ETH").is_none());
+        assert_eq!(unvalued[0]["why"], "its venue states no delta for it");
     }
 }
