@@ -146,8 +146,13 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
     // async on it. So it is built by `for_replay`, which takes no secret source:
     // a keyed provider is withheld rather than read, and the scheduled lane,
     // which passes this process no credential, can rebuild every venue.
-    let adapter = adapters::build(AdapterConfig::for_replay(&venue_name, venue)?)?;
     let scope = format!("venue={venue_name}");
+    // What capture followed, as its reference answers name it, beside what
+    // was declared (`AdapterConfig::with_replayed`): the instruments partition
+    // only, which is small, read once for the window.
+    let seen = replayed_instruments(&config.paths.archive, &venue_name, from_micros, to_micros)?;
+    let adapter =
+        adapters::build(AdapterConfig::for_replay(&venue_name, venue)?.with_replayed(&seen))?;
 
     // **A root that cannot be read is a refusal, not an empty result.** No
     // partitions means nothing to rebuild, which is indistinguishable from a
@@ -207,4 +212,29 @@ fn hold_or_wait(root: &std::path::Path, mode: Mode) -> Result<Hold, galata_segme
         }
         taken => taken,
     }
+}
+
+/// **The instruments the venue's record answered reference data for** in
+/// `[from, to)`: what its capture followed, declared or named by the shared
+/// watchlist. Read from the venue's `instruments` partitions only, a
+/// payload at a time.
+fn replayed_instruments(
+    archive: &std::path::Path,
+    venue: &str,
+    from_micros: i64,
+    to_micros: i64,
+) -> Result<std::collections::BTreeSet<String>, galata_datawatch::replay::ReplayError> {
+    let scope = format!("venue={venue}/kind=instruments");
+    let mut seen = std::collections::BTreeSet::new();
+    for replayed in galata_datawatch::replay::stream_range(
+        archive,
+        Some(&[scope.as_str()]),
+        from_micros,
+        to_micros,
+    ) {
+        if let Some(symbol) = &replayed?.payload().symbol {
+            seen.insert(symbol.clone());
+        }
+    }
+    Ok(seen)
 }

@@ -423,6 +423,30 @@ impl AdapterConfig {
         AdapterConfig::resolve(name, venue, Secrets::Withhold)
     }
 
+    /// **A replay's adapter knows what capture followed, not only what was
+    /// declared**: `seen` names the instruments the record holds reference
+    /// answers for. A venue whose capture follows the shared watchlist
+    /// declares few instruments or none; its record holds what the watchlist
+    /// named. Derive's adapter recognises only the options it was built
+    /// with, so a replay of a capture that pinned none read every payload as
+    /// "not an instrument this capture declared" (measured 2026-11-30:
+    /// 39,137 rows of quotes, spot and reference unparsed on the tape). Each
+    /// seen name that is an option is added; other venues, whose adapters
+    /// resolve any listed instrument, are unchanged.
+    #[allow(unused_mut, unused_variables)]
+    pub fn with_replayed(mut self, seen: &std::collections::BTreeSet<String>) -> AdapterConfig {
+        #[cfg(feature = "derive-xyz")]
+        if let AdapterConfig::DeriveXyz(config) = &mut self {
+            for name in seen {
+                if !config.instruments.contains(name) && derive_xyz::OptionName::parse(name).is_ok()
+                {
+                    config.instruments.push(name.clone());
+                }
+            }
+        }
+        self
+    }
+
     #[cfg_attr(not(feature = "hyperliquid"), allow(unused_variables))]
     #[allow(unused_variables)]
     fn resolve(

@@ -1682,3 +1682,25 @@ fn a_listing_refresh_fits_far_inside_its_interval() {
         "{whole_refresh_micros} µs of requests in a {LISTING_INTERVAL_MICROS} µs interval"
     );
 }
+
+#[test]
+fn a_replay_knows_the_options_the_record_holds_beside_those_declared() {
+    // `instruments = []`: capture followed the watchlist. The record's
+    // reference answers name what it followed; a replay must parse them.
+    let declared = crate::adapters::AdapterConfig::DeriveXyz(Config {
+        market: Market::Mainnet,
+        instruments: vec![ETH_CALL.to_string()],
+    });
+    let seen: std::collections::BTreeSet<String> = [ETH_CALL, BTC_PUT, "ETH-PERP", "not an option"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let crate::adapters::AdapterConfig::DeriveXyz(config) = declared.with_replayed(&seen) else {
+        panic!("still Derive's");
+    };
+    assert_eq!(
+        config.instruments,
+        [ETH_CALL, BTC_PUT],
+        "each seen option once; a perpetual or a stray name is not an option"
+    );
+}
