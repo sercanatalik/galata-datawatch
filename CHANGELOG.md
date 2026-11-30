@@ -26,7 +26,13 @@ break.
 
 ### Added
 
-**An algo reads its instruments' terms** (`add-punter-algo`)
+**The watcher reads paper accounts** (`add-algo-trade-alerts`)
+
+- `watcher` joins the clients granted paper reads, so galata-watcher can
+  follow each algo's paper account and post its trades. It is still refused
+  every paper write.
+
+**An algo reads its instruments' terms** (`add-algo-instrument-terms`)
 
 - `galata_algo::Ctx::terms(venue, ticker)` gives the size step, minimum size,
   minimum notional and tick of each instrument the algo declares. The runner

@@ -1094,3 +1094,43 @@ async fn an_order_outside_the_scope_is_refused_uncounted_and_a_resting_one_still
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     rig.until_open("p1", "s1", 0).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_watcher_reads_paper_accounts_and_writes_none() {
+    // `add-algo-trade-alerts`: the watcher follows an algo's paper account.
+    let rig = rig().await;
+    rig.account("p1").await;
+    let (status, listed) = rig
+        .ask("GET", "/v1/accounts", Who::Client("watcher"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let p1 = listed["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["venue"] == "paper" && a["alias"] == "p1")
+        .cloned();
+    assert!(p1.is_some(), "listed to the watcher: {listed}");
+    let (status, body) = rig
+        .ask(
+            "GET",
+            "/v1/accounts/paper/p1/now",
+            Who::Client("watcher"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = rig
+        .ask(
+            "POST",
+            "/v1/paper/accounts/p1/orders",
+            Who::Client("watcher"),
+            Some(order("w-1", json!({}))),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a paper read is no paper write: {body}"
+    );
+}

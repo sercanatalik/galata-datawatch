@@ -118,6 +118,11 @@ struct Rig {
 }
 
 async fn rig() -> Rig {
+    rig_reading_paper(&galata_markets::access::PAPER_READ_CLIENTS).await
+}
+
+/// The rig, with paper reads granted to `paper_clients` alone.
+async fn rig_reading_paper(paper_clients: &'static [&'static str]) -> Rig {
     let broker = Broker::start();
     let admin = connect_with(
         &broker,
@@ -154,6 +159,7 @@ async fn rig() -> Rig {
     .await;
     let mut markets = Markets::over(dir.path().join("tape"));
     markets.bus = Some(bus);
+    markets.paper_clients = paper_clients;
     let markets = Arc::new(markets);
     let app = app(
         Tokens::from_source(&Stand).unwrap(),
@@ -598,9 +604,10 @@ async fn orders_are_grouped_by_strategy_moved_renamed_and_drilled_into_fills() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_paper_account_is_hidden_from_the_watcher_and_a_reset_starts_a_new_drilldown() {
-    let rig = rig().await;
-    // A client not granted paper data finds no paper account.
+async fn a_paper_account_is_hidden_from_a_client_without_paper_reads_and_a_reset_starts_a_new_drilldown()
+ {
+    // The watcher, here granted no paper reads, finds no paper account.
+    let rig = rig_reading_paper(&["controlboard", "operator", "risk"]).await;
     let (status, _) = rig
         .ask("GET", "/v1/strategies/paper/alpha", "watcher", None)
         .await;

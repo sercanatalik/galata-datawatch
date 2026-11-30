@@ -277,7 +277,7 @@ async fn the_books_measurement_carries_its_strategies_as_published() {
 }
 
 #[tokio::test]
-async fn a_paper_accounts_measurement_is_served_to_the_desk_alone() {
+async fn a_paper_accounts_measurement_is_served_to_the_clients_granted_paper_reads() {
     let h = Harness::start().await;
     let (status, _) = h.get("controlboard", "/v1/risk/paper/alpha", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "not measured yet");
@@ -296,11 +296,9 @@ async fn a_paper_accounts_measurement_is_served_to_the_desk_alone() {
     // The book's measurement is still the book's, not the newest paper one.
     let (_, body) = h.get("controlboard", "/v1/risk", None).await;
     assert_eq!(answer(body).await["measurement"]["var_99_usd"], 1000.0);
-    // To the watcher, granted risk data but not paper, it does not exist.
-    let (status, body) = h.get("watcher", "/v1/risk/paper/alpha", None).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    let text = axum::body::to_bytes(body, 1 << 16).await.unwrap();
-    assert!(String::from_utf8_lossy(&text).contains("no account paper/alpha is held"));
+    // The watcher is granted paper reads (`add-algo-trade-alerts`).
+    let (status, _) = h.get("watcher", "/v1/risk/paper/alpha", None).await;
+    assert_eq!(status, StatusCode::OK);
     // A name that is no subject token is no account.
     let (status, _) = h.get("controlboard", "/v1/risk/paper/a.b", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);

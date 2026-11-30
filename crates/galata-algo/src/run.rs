@@ -314,7 +314,7 @@ pub async fn run(
 
     let mut queue: VecDeque<Input> = VecDeque::new();
     // Each declared instrument's terms, as galata-markets states them now
-    // (`add-punter-algo`, design D2): the market window only carries the
+    // (`add-algo-instrument-terms`, design D2): the market window only carries the
     // ones capture publishes from here on. None is no reason not to start.
     for instrument in &declared.instruments {
         match markets.terms(&instrument.venue, &instrument.ticker).await {

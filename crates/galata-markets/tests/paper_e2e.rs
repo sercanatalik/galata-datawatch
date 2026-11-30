@@ -520,8 +520,8 @@ async fn paper_trading_end_to_end_on_recorded_market_data() {
     assert_eq!(margin["margin_model"], "paper-simple-v1");
     assert_eq!(margin["below_maintenance"], false);
 
-    // The watcher never sees it; galata-risk reads it, marked paper, to
-    // measure it apart from the real book (`add-strategy-risk`).
+    // galata-risk reads it, marked paper, to measure it apart from the real
+    // book (`add-strategy-risk`).
     let (_, listed) = ask.call("GET", "/v1/accounts", "risk", None).await;
     assert!(
         listed["accounts"]
@@ -531,17 +531,16 @@ async fn paper_trading_end_to_end_on_recorded_market_data() {
             .any(|a| a["venue"] == "paper" && a["paper"] == true),
         "risk: {listed}"
     );
-    for client in ["watcher"] {
-        let (_, listed) = ask.call("GET", "/v1/accounts", client, None).await;
-        assert!(
-            !listed["accounts"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|a| a["venue"] == "paper"),
-            "{client}: {listed}"
-        );
-    }
+    // The watcher too (`add-algo-trade-alerts`): it follows algo accounts.
+    let (_, listed) = ask.call("GET", "/v1/accounts", "watcher", None).await;
+    assert!(
+        listed["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["venue"] == "paper" && a["paper"] == true),
+        "watcher: {listed}"
+    );
 
     // ---- the live stream carries the reset --------------------------------
     let live = ask

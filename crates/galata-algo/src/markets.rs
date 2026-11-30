@@ -201,7 +201,7 @@ impl Markets {
 }
 
 impl Markets {
-    /// **An instrument's terms** (`add-punter-algo`, design D2): its size
+    /// **An instrument's terms** (`add-algo-instrument-terms`, design D2): its size
     /// step, minimums and tick, as galata-markets last read them from the
     /// venue's reference data. `None` where it knows the instrument but no
     /// terms, or not the instrument at all.

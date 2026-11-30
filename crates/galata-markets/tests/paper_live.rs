@@ -123,6 +123,11 @@ struct Rig {
 }
 
 async fn rig() -> Rig {
+    rig_reading_paper(&galata_markets::access::PAPER_READ_CLIENTS).await
+}
+
+/// The rig, with paper reads granted to `paper_clients` alone.
+async fn rig_reading_paper(paper_clients: &'static [&'static str]) -> Rig {
     let broker = Broker::start();
     let admin = connect_with(
         &broker,
@@ -159,6 +164,7 @@ async fn rig() -> Rig {
     .await;
     let mut markets = Markets::over(dir.path().join("tape"));
     markets.bus = Some(bus);
+    markets.paper_clients = paper_clients;
     let app = app(
         Tokens::from_source(&Stand).unwrap(),
         routes(Arc::new(markets)),
@@ -323,35 +329,21 @@ async fn a_paper_account_is_seen_only_by_clients_granted_paper_data() {
         assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {body}");
     }
 
-    for client in ["watcher"] {
-        let (_, listed) = rig.ask("GET", "/v1/accounts", client, None).await;
-        assert!(
-            paper_alpha(&listed).is_none(),
-            "{client} sees no paper account: {listed}"
-        );
-        let (status, _) = rig
-            .ask("GET", "/v1/accounts/paper/alpha/now", client, None)
-            .await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{client}: not held");
-        let (status, _) = rig
-            .ask(
-                "GET",
-                "/v1/accounts/paper/alpha/fills?from=0&to=9000000000000000",
-                client,
-                None,
-            )
-            .await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
-        let (status, _) = rig
-            .ask(
-                "GET",
-                "/v1/accounts/live?accounts=paper/alpha",
-                client,
-                None,
-            )
-            .await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
+    // The watcher reads them too (`add-algo-trade-alerts`), and writes none.
+    let (_, listed) = rig.ask("GET", "/v1/accounts", "watcher", None).await;
+    assert!(paper_alpha(&listed).is_some(), "watcher: {listed}");
+    let now = galata_markets::now_micros();
+    for path in [
+        "/v1/accounts/paper/alpha/now".to_string(),
+        format!(
+            "/v1/accounts/paper/alpha/fills?from={}&to={now}",
+            now - 86_400_000_000
+        ),
+    ] {
+        let (status, body) = rig.ask("GET", &path, "watcher", None).await;
+        assert_eq!(status, StatusCode::OK, "watcher: {path}: {body}");
     }
+
     // A second create of the same alias is refused.
     let (status, body) = rig
         .ask(
@@ -576,4 +568,42 @@ async fn a_reset_starts_the_next_epoch_and_keeps_the_last_readable() {
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paper_account_does_not_exist_for_a_client_without_paper_reads() {
+    // Paper reads granted without the watcher: to it, no paper account is held.
+    let rig = rig_reading_paper(&["controlboard", "operator", "risk"]).await;
+    rig.create().await;
+    rig.until("/v1/accounts", "operator", |_, b| paper_alpha(b).is_some())
+        .await;
+    for client in ["watcher"] {
+        let (_, listed) = rig.ask("GET", "/v1/accounts", client, None).await;
+        assert!(
+            paper_alpha(&listed).is_none(),
+            "{client} sees no paper account: {listed}"
+        );
+        let (status, _) = rig
+            .ask("GET", "/v1/accounts/paper/alpha/now", client, None)
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{client}: not held");
+        let (status, _) = rig
+            .ask(
+                "GET",
+                "/v1/accounts/paper/alpha/fills?from=0&to=9000000000000000",
+                client,
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = rig
+            .ask(
+                "GET",
+                "/v1/accounts/live?accounts=paper/alpha",
+                client,
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
 }

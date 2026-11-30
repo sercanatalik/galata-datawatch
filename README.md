@@ -769,9 +769,10 @@ replay has caught up.**
 publish only `accounts.paper.>`, and read the market window and the paper
 order stream; it cannot place a paper order. Only galata-markets publishes
 `paper.orders.>`, and no ledger may be named `paper`. A paper account is
-served only to the clients granted paper reads: galata-risk reads one to
-measure it apart from the real book, and cannot place or cancel on it; the
-watcher never sees one.
+served only to the clients granted paper reads (`controlboard`, `operator`,
+`risk`, `watcher`): galata-risk reads one to measure it apart from the real
+book, and the watcher reads an algo's to post its trades
+(`add-algo-trade-alerts`); neither can place or cancel on it.
 
 **As a service**, `scripts/run-service.sh paper` (and `install-services.sh
 paper`), from the markets image, with `var/paper` and `var/paper-tape` mounted

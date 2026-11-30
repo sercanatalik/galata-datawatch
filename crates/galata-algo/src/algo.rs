@@ -366,7 +366,7 @@ impl Ctx<'_> {
     }
 
     /// **An instrument's terms**, as the runner last knew them
-    /// (`add-punter-algo`): its size step (`lot_size`), minimum size,
+    /// (`add-algo-instrument-terms`): its size step (`lot_size`), minimum size,
     /// minimum notional and tick, read from galata-markets at the runner's
     /// start and replaced by each newer instrument message. `None` for an
     /// instrument it did not declare, or whose terms are not yet known.

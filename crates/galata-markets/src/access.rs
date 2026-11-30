@@ -79,9 +79,10 @@ pub const STRATEGY_CLIENTS: [&str; 2] = ["controlboard", "operator"];
 /// **The clients granted paper reads** (`add-paper-trading`, design D10;
 /// `add-strategy-risk`, design D3): they see paper accounts. galata-risk reads
 /// them to measure each as a book of its own, and keeps every one out of the
-/// real book. To every other client a paper account does not exist, so the
-/// watcher's alerts can never hold one.
-pub const PAPER_READ_CLIENTS: [&str; 3] = ["controlboard", "operator", "risk"];
+/// real book. The watcher reads them to tell the owner what each algo trades
+/// (`add-algo-trade-alerts`), and alerts on no other paper account. To every
+/// other client a paper account does not exist.
+pub const PAPER_READ_CLIENTS: [&str; 4] = ["controlboard", "operator", "risk", "watcher"];
 
 /// **The clients granted paper writes**: they create and reset paper
 /// accounts, and place, amend and cancel paper orders. A paper read is not a
