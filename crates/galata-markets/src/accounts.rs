@@ -569,6 +569,51 @@ pub async fn rows_between(
     )
 }
 
+/// **One kind's `n` oldest rows of an account in the projection**, oldest
+/// first, by the venue's time, else the receipt. Only those rows are
+/// converted, so a long history of snapshots is never read into an answer
+/// whole (`attribute-real-accounts`: an opening holding's entry is the
+/// oldest the history states). Empty where the projection holds none.
+pub async fn oldest_rows(
+    markets: &Shared,
+    venue: &str,
+    alias: &str,
+    kind: Kind,
+    n: usize,
+) -> Result<Vec<Row>, Refused> {
+    let Some(root) = projection_root(markets, venue) else {
+        return Ok(Vec::new());
+    };
+    let (v, a) = (venue.to_string(), alias.to_string());
+    tokio::task::spawn_blocking(move || {
+        let Some(batch) = project::read(&root, &v, &a, kind).map_err(unreadable)? else {
+            return Ok(Vec::new());
+        };
+        let times = |name: &str| {
+            batch
+                .column_by_name(name)
+                .and_then(|c| c.as_any().downcast_ref::<Int64Array>().cloned())
+        };
+        let (at, recv) = (times("at_micros"), times("recv_micros"));
+        let time = |i: usize| {
+            at.as_ref()
+                .filter(|c| c.is_valid(i))
+                .map(|c| c.value(i))
+                .or_else(|| recv.as_ref().filter(|c| c.is_valid(i)).map(|c| c.value(i)))
+                .unwrap_or_default()
+        };
+        let mut order: Vec<usize> = (0..batch.num_rows()).collect();
+        order.sort_by_key(|&i| time(i));
+        order.truncate(n);
+        let indices =
+            arrow::array::UInt32Array::from(order.iter().map(|&i| i as u32).collect::<Vec<_>>());
+        let taken = arrow::compute::take_record_batch(&batch, &indices).map_err(unreadable)?;
+        Ok(rows_json(&taken))
+    })
+    .await
+    .map_err(unreadable)?
+}
+
 /// **A paper account's epochs**, each by when it began: the account's
 /// `paper_epoch` ledger updates, in order (`add-paper-trading`, design D9).
 /// Empty where the account does not exist.

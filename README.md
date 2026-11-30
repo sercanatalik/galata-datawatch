@@ -1107,32 +1107,67 @@ DELETE /v1/paper/accounts/{alias}/orders             every open order           
 ### Strategies
 
 Every order belongs to a strategy, and galata-markets folds an account's
-executions by it (`add-strategy-attribution`): positions, PnL and exposure per
-strategy, down to each fill. **A strategy is a label, never part of
-execution**: moving an order changes no fill, position or cash, only how the
-account's executions are grouped here.
+executions by it (`add-strategy-attribution`, `attribute-real-accounts`):
+positions, PnL and exposure per strategy, down to each fill, for real and
+paper accounts alike. **A strategy is a label, never part of execution**:
+moving an order changes no fill, position or cash, only how the account's
+executions are grouped here.
 
 ```text
-GET    /v1/strategies/{venue}/{alias}[?epoch=n]                          every strategy, totals
-GET    /v1/strategies/{venue}/{alias}/{strategy}[?epoch=n]               its instruments
+GET    /v1/strategies/{venue}/{alias}[?epoch=n&period=p]                 every strategy, totals
+GET    /v1/strategies/{venue}/{alias}/{strategy}[?epoch=n&period=p]      its instruments
 GET    /v1/strategies/{venue}/{alias}/{strategy}/fills[?ticker&from&to&epoch]   newest first
 GET    /v1/strategies/{venue}/{alias}/orders/{order_id}/history          each move: strategy, from, by, at
 PUT    /v1/strategies/{venue}/{alias}/orders/{order_id}  {strategy}      move one order
 DELETE /v1/strategies/{venue}/{alias}/orders/{order_id}                  clear its override
+PUT    /v1/strategies/{venue}/{alias}/client-ids/{client_id} {strategy}  set by the id it is placed with
+DELETE /v1/strategies/{venue}/{alias}/client-ids/{client_id}
+PUT    /v1/strategies/{venue}/{alias}/openings/{ticker}  {strategy}      move an opening holding, whole
+DELETE /v1/strategies/{venue}/{alias}/openings/{ticker}                  back under `opening`
+GET    /v1/strategies/{venue}/{alias}/openings/{ticker}/history
 POST   /v1/strategies/{venue}/{alias}/move    {order_ids, strategy}      move several, all or none checked
-POST   /v1/strategies/{venue}/{alias}/rename  {from, to}                 move every order under `from`
+POST   /v1/strategies/{venue}/{alias}/rename  {from, to}                 move everything under `from`
 ```
 
-- **An order's strategy** is its override, else the strategy it was placed
-  with, else its venue's name. Overrides live in the broker's `STRATEGIES`
-  bucket, one key per order (`<venue>.<alias>.<order_id>`), keeping 64
-  changes each; only galata-markets writes it. Clearing returns the order to
-  the strategy it was placed with.
+- **An order's strategy** is its override by its venue order id, else its
+  override by the client id it was placed with (Hyperliquid's `cloid`), else
+  the strategy it was placed with, else its venue's name. A real order is
+  placed with none, so it is its venue's until it is moved. Overrides live in
+  the broker's `STRATEGIES` bucket, keeping 64 changes each, under
+  `<venue>.<alias>.<order_id>`, `<venue>.<alias>.cid.<client_id>` and
+  `<venue>.<alias>.opening.<ticker>` (the ticker escaped: every byte outside
+  `[A-Za-z0-9_-]` as `=XX`, so `xyz:TSLA` is `xyz=3ATSLA`); only
+  galata-markets writes it. Clearing returns the order to its client id's
+  strategy, else the one it was placed with.
+- **A client id may be set before any order carries it**, so a ticket can
+  name the strategy before it sends the order, and an order whose sending
+  got no answer still lands under it. It must be its venue's form:
+  Hyperliquid's `0x` and 32 hex digits, any other venue's a token (422).
 - **Reads** need the account grant, and for a paper account the paper grant
   (`controlboard`, `operator`). **Writes** need the strategy grant
   (`controlboard`, `operator`); any other client is refused (403) and nothing
   is stored. A strategy's name is a token, and never `orders`, `move`,
-  `rename` or `unattributed` (422).
+  `rename`, `openings`, `client-ids`, `opening` or `unattributed` (422).
+- **A paper account** answers one epoch: the newest, or `?epoch=n`. **A real
+  account** answers its whole history, from its oldest fill or funding
+  payment (`history_from`); `?epoch` is refused (400).
+- **A real account's opening holding** is what its fills do not explain: per
+  instrument, its position now less every fill since the history began, held
+  from that start under `opening`, its entry the oldest the history states
+  (a position's entry price, a spot balance's entry notional over its total)
+  or `entry_unknown`. A token deposited after the start is part of it. It is
+  moved, and renamed, as a whole; its fill reads as order `opening:<ticker>`.
+  A close of what has no known entry realises an unknown: no realised PnL or
+  total is stated over it.
+- **Spot** is its own instrument, `<TOKEN>/USDC`, beside the token's
+  perpetual. Hyperliquid names a spot pair `@107`: it is resolved to the token
+  a buy of it paid its fee in. While a pair has no buy to resolve it by, no
+  spot opening is stated (`openings_unknown`, `unresolved_pairs`).
+- **Periods**: `?period=24h|7d|30d|all`, `all` by default. Realised PnL, fees
+  and funding are the period's, by the whole history's average cost;
+  positions, entries, unrealised PnL and exposure are now's. Over a period the
+  `total` is realised less fees plus funding, and
+  `total_includes_unrealised` is `false`.
 - **Each strategy keeps its own book per instrument**: its signed position,
   average entry, realised PnL by its own average cost, unrealised PnL at the
   mark, fees and funding. Positions, totals, fees and funding sum to the
@@ -1148,16 +1183,14 @@ POST   /v1/strategies/{venue}/{alias}/rename  {from, to}                 move ev
   values the book (`book-risk`). A holding that cannot be valued is named
   under `unvalued`; a mark older than a minute is `stale`, with no unrealised
   PnL or total stated.
-- **Every answer** states `computed_at`, the `epoch`, and the account stream
-  `position` it reflects. A paper account answers one epoch: the newest, or
-  `?epoch=n`.
-- **Paper accounts only, for now.** A real account is refused (422)
-  `not_yet_attributed` until it has an opening position for history older
-  than the fill window.
+- **Every answer** states `computed_at` and the account stream `position` it
+  reflects. It is cached per account until that account's own fills, funding,
+  orders or holdings, or the overrides, change.
 
 ```json
-{"venue": "paper", "alias": "alpha", "epoch": 1, "computed_at": 1795981706120555,
- "position": 14, "strategies": [
+{"venue": "paper", "alias": "alpha", "epoch": 1, "history_from": null,
+ "period": "all", "total_includes_unrealised": true, "computed_at": 1795981706120555,
+ "position": 9, "openings_unknown": [], "unresolved_pairs": [], "strategies": [
   {"strategy": "trend", "realised": "0", "unrealised": "-0.025", "fees": "0",
    "funding": "0", "total": "-0.025", "stale": false, "unvalued": [],
    "exposure": {"BTC": {"spot": "0", "perp": "50.025", "options": "0", "net": "50.025"}}}]}

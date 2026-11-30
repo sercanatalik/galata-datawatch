@@ -26,6 +26,26 @@ break.
 
 ### Added
 
+**Real accounts attributed** (`attribute-real-accounts`)
+
+- galata-markets attributes real accounts (Hyperliquid, Derive) as it does
+  paper ones, over their whole history: `not_yet_attributed` is gone. What a
+  real account's fills do not explain is an **opening holding** per
+  instrument, under `opening` until moved, as a whole, with
+  `PUT`/`DELETE /openings/{ticker}` and its history.
+- An override may name an order by the **client id** it is placed with
+  (`/client-ids/{client_id}`), set before the order exists; an order id's
+  override wins over it.
+- `?period=24h|7d|30d|all` on the list and strategy routes: realised PnL, fees
+  and funding over the period, by the whole history's average cost.
+- Hyperliquid spot is its own instrument, `<TOKEN>/USDC`, a pair resolved to
+  the token its buys paid fees in. A fee paid in the token bought counts
+  against the holding and in USD.
+- The drill-down's cache follows each account's own subjects, so another
+  account's snapshots no longer refold it.
+- `strategies_live`'s paper test waits for the position's mark before reading
+  its figures (it read too early about one run in six).
+
 **Strategy attribution** (`add-strategy-attribution`)
 
 - `galata-broker`: the `STRATEGIES` key-value bucket (`KV_STRATEGIES`, 64

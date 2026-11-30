@@ -1,34 +1,45 @@
-//! **Strategy attribution and its drill-down** (`add-strategy-attribution`).
+//! **Strategy attribution and its drill-down** (`add-strategy-attribution`,
+//! `attribute-real-accounts`).
 //!
 //! ```text
-//!   GET    /v1/strategies/{venue}/{alias}[?epoch]                          strategies, with totals
-//!   GET    /v1/strategies/{venue}/{alias}/{strategy}[?epoch]               its instruments
+//!   GET    /v1/strategies/{venue}/{alias}[?epoch&period]                   strategies, with totals
+//!   GET    /v1/strategies/{venue}/{alias}/{strategy}[?epoch&period]        its instruments
 //!   GET    /v1/strategies/{venue}/{alias}/{strategy}/fills[?ticker&from&to&epoch]
 //!   GET    /v1/strategies/{venue}/{alias}/orders/{order_id}/history        its label's changes
 //!   PUT    /v1/strategies/{venue}/{alias}/orders/{order_id}   {strategy}   move one order
 //!   DELETE /v1/strategies/{venue}/{alias}/orders/{order_id}                clear its override
+//!   PUT    /v1/strategies/{venue}/{alias}/client-ids/{client_id} {strategy} set by client id
+//!   DELETE /v1/strategies/{venue}/{alias}/client-ids/{client_id}
+//!   PUT    /v1/strategies/{venue}/{alias}/openings/{ticker}   {strategy}   move an opening holding
+//!   DELETE /v1/strategies/{venue}/{alias}/openings/{ticker}                back to `opening`
+//!   GET    /v1/strategies/{venue}/{alias}/openings/{ticker}/history
 //!   POST   /v1/strategies/{venue}/{alias}/move    {order_ids, strategy}    move several
 //!   POST   /v1/strategies/{venue}/{alias}/rename  {from, to}               rename
 //! ```
 //!
-//! **A strategy is a label, never part of execution** (design D1, D2): an
-//! order's strategy is its override in the `STRATEGIES` bucket, else the
-//! strategy it was placed with (its order updates' `strategy`), else its
-//! venue's name. Moving an order changes no fill, position or cash; it
-//! changes only how the account's executions are grouped here.
+//! **A strategy is a label, never part of execution**: an order's strategy is
+//! its override in the `STRATEGIES` bucket, by its venue order id, else by the
+//! client id it was placed with, else the strategy it was placed with (its
+//! order updates' `strategy`), else its venue's name. Moving an order changes
+//! no fill, position or cash; it changes only how the account's executions
+//! are grouped here.
 //!
-//! **The fold** (design D3) runs over one epoch of the account's fills and
-//! funding, in time order, each strategy holding its own position per
+//! **The fold** runs over a paper account's epoch, or a real account's whole
+//! history, in time order, each strategy holding its own position per
 //! instrument by its own average cost. A funding payment on a net position is
 //! split by each strategy's signed share of it; an option's settlement closes
 //! each strategy's own position at the settlement price. Totals, fees, funding
 //! and positions reconcile with the account's; realised and unrealised are
-//! each strategy's own split.
+//! each strategy's own split. A period's realised PnL, fees and funding are
+//! the books at its end less the books at its start, so a period never
+//! changes how an average cost is reached.
 //!
-//! **Paper accounts only, for now**: a real account is refused as
-//! `not_yet_attributed` at one check here, which the follow-up removes
-//! (design D5). Reads need the account and paper grants; writes need
-//! [`STRATEGY_CLIENTS`].
+//! **A real account's opening holding** is what its fills do not explain:
+//! each instrument's position now less every fill since the history began,
+//! held from that start under `opening` until it is moved, as a whole.
+//!
+//! Reads need the account grant, and the paper grant for a paper account;
+//! writes need [`STRATEGY_CLIENTS`].
 
 // A refusal is the answer here, as in `paper`: built once, returned once.
 #![allow(clippy::result_large_err)]
@@ -60,7 +71,15 @@ use crate::valuation::{self, Holding, Leg};
 pub const UNATTRIBUTED: &str = "unattributed";
 
 /// Words the routes use where a strategy's name would go: never a name.
-const RESERVED: [&str; 3] = ["orders", "move", "rename"];
+const RESERVED: [&str; 5] = ["orders", "move", "rename", "openings", "client-ids"];
+
+/// The strategy an opening holding is under until it is moved: cleared, it
+/// returns here, so nothing is moved *to* it.
+pub const OPENING: &str = "opening";
+
+/// How a synthetic opening fill names its order: never a venue's order id,
+/// which is a token and holds no `:`.
+const OPENING_ORDER: &str = "opening:";
 
 /// A mark older than this is stale: its unrealised PnL is not stated.
 const FRESH_MICROS: i64 = 60_000_000;
@@ -75,6 +94,14 @@ pub fn routes(markets: Shared, grant: AccountGrant) -> Router {
             "/v1/strategies/{venue}/{alias}/orders/{order_id}",
             axum::routing::put(move_route).delete(clear_route),
         )
+        .route(
+            "/v1/strategies/{venue}/{alias}/client-ids/{client_id}",
+            axum::routing::put(client_id_route).delete(clear_client_id_route),
+        )
+        .route(
+            "/v1/strategies/{venue}/{alias}/openings/{ticker}",
+            axum::routing::put(move_opening_route).delete(clear_opening_route),
+        )
         .route("/v1/strategies/{venue}/{alias}/move", post(move_many_route))
         .route("/v1/strategies/{venue}/{alias}/rename", post(rename_route))
         .layer(axum::middleware::from_fn(require_strategy_grant));
@@ -83,6 +110,10 @@ pub fn routes(markets: Shared, grant: AccountGrant) -> Router {
         .route(
             "/v1/strategies/{venue}/{alias}/orders/{order_id}/history",
             get(history_route),
+        )
+        .route(
+            "/v1/strategies/{venue}/{alias}/openings/{ticker}/history",
+            get(opening_history_route),
         )
         .route(
             "/v1/strategies/{venue}/{alias}/{strategy}",
@@ -120,9 +151,10 @@ fn invalid(error: impl Into<String>) -> Response {
     refuse(StatusCode::UNPROCESSABLE_ENTITY, error.into())
 }
 
-/// The account, if this client may have it attributed: a paper account it
-/// is granted. A real account is not yet attributed; a paper account the
-/// client does not see does not exist.
+/// The account, if this client may have it attributed: any real account it
+/// is granted account data on (the layer before this checks that), and a
+/// paper account only where it is granted paper data as well. A paper
+/// account the client does not see does not exist.
 fn attributed(markets: &Shared, client: &str, venue: &str, alias: &str) -> Result<(), Response> {
     if venue == PAPER && !accounts::sees_paper(markets, client) {
         return Err(Refused::NotHeld {
@@ -131,16 +163,25 @@ fn attributed(markets: &Shared, client: &str, venue: &str, alias: &str) -> Resul
         }
         .into_response());
     }
-    if venue != PAPER {
-        return Err(refuse(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            format!(
-                "not_yet_attributed: {venue}/{alias} is a real account; strategies are attributed \
-                 for paper accounts until real accounts' opening positions are"
-            ),
-        ));
-    }
+    token("the venue", venue)?;
     token("the alias", alias)
+}
+
+/// A client id in its venue's form (design D1): Hyperliquid's `cloid` is
+/// `0x` and 32 hex digits; any other venue's, a token.
+fn client_id(venue: &str, value: &str) -> Result<(), Response> {
+    if venue == "hyperliquid" {
+        let ok = value.len() == 34
+            && value.starts_with("0x")
+            && value[2..].chars().all(|c| c.is_ascii_hexdigit());
+        if !ok {
+            return Err(invalid(format!(
+                "{value:?} is not Hyperliquid's client id form: 0x and 32 hex digits"
+            )));
+        }
+        return Ok(());
+    }
+    token("the client id", value)
 }
 
 fn token(what: &str, value: &str) -> Result<(), Response> {
@@ -160,7 +201,7 @@ fn token(what: &str, value: &str) -> Result<(), Response> {
 
 fn strategy_name(value: &str) -> Result<(), Response> {
     token("the strategy", value)?;
-    if RESERVED.contains(&value) || value == UNATTRIBUTED {
+    if RESERVED.contains(&value) || value == UNATTRIBUTED || value == OPENING {
         return Err(invalid(format!(
             "{value:?} is a word the routes use, not a strategy"
         )));
@@ -188,6 +229,84 @@ pub fn key(venue: &str, alias: &str, order_id: &str) -> String {
     format!("{venue}.{alias}.{order_id}")
 }
 
+/// The key of an override by client id (design D1).
+pub fn client_key(venue: &str, alias: &str, client_id: &str) -> String {
+    format!("{venue}.{alias}.cid.{client_id}")
+}
+
+/// The key of an opening holding's override (design D3), its ticker escaped.
+pub fn opening_key(venue: &str, alias: &str, ticker: &str) -> String {
+    format!("{venue}.{alias}.opening.{}", escape(ticker))
+}
+
+/// **A ticker as a key's last token**: the bucket's keys hold only
+/// `[-/_=.A-Za-z0-9]`, and tickers hold `:` (`xyz:TSLA`) and `@` (`@107`).
+/// Every byte outside `[A-Za-z0-9_-]` is written `=XX`, so it reads back.
+pub fn escape(ticker: &str) -> String {
+    let mut out = String::new();
+    for b in ticker.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("={b:02X}"));
+        }
+    }
+    out
+}
+
+/// [`escape`] undone; `None` where it is not one.
+pub fn unescape(escaped: &str) -> Option<String> {
+    let bytes = escaped.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'=' {
+            let hex = escaped.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// **An account's overrides**, by the form each names what it moves.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Labels {
+    /// By venue order id.
+    pub orders: BTreeMap<String, String>,
+    /// By the client id an order was placed with.
+    pub client_ids: BTreeMap<String, String>,
+    /// By the instrument of an opening holding.
+    pub openings: BTreeMap<String, String>,
+}
+
+impl Labels {
+    /// **Every order's override, by order id** (design D1): its own, else its
+    /// client id's. `client_of` is each order's client id.
+    pub fn by_order(&self, client_of: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+        let mut held = self.orders.clone();
+        for (order_id, client) in client_of {
+            if !held.contains_key(order_id)
+                && let Some(strategy) = self.client_ids.get(client)
+            {
+                held.insert(order_id.clone(), strategy.clone());
+            }
+        }
+        held
+    }
+
+    /// An opening holding's strategy.
+    pub fn opening(&self, ticker: &str) -> String {
+        self.openings
+            .get(ticker)
+            .cloned()
+            .unwrap_or_else(|| OPENING.to_string())
+    }
+}
+
 async fn bucket(markets: &Shared) -> Result<kv::Store, Response> {
     let bus = markets.bus.clone().ok_or_else(|| {
         refuse(
@@ -206,12 +325,8 @@ async fn bucket(markets: &Shared) -> Result<kv::Store, Response> {
         })
 }
 
-/// Every override the account has, by order id.
-async fn overrides(
-    store: &kv::Store,
-    venue: &str,
-    alias: &str,
-) -> Result<BTreeMap<String, String>, Response> {
+/// Every override the account has, by the form it names what it moves.
+async fn overrides(store: &kv::Store, venue: &str, alias: &str) -> Result<Labels, Response> {
     let prefix = format!("{venue}.{alias}.");
     let unavailable = |e: String| {
         refuse(
@@ -220,20 +335,31 @@ async fn overrides(
         )
     };
     let mut keys = store.keys().await.map_err(|e| unavailable(e.to_string()))?;
-    let mut held = BTreeMap::new();
+    let mut held = Labels::default();
     while let Some(key) = keys.next().await {
         let key = key.map_err(|e| unavailable(e.to_string()))?;
-        let Some(order_id) = key.strip_prefix(&prefix) else {
+        let Some(rest) = key.strip_prefix(&prefix) else {
             continue;
         };
-        if let Some(value) = store
+        let Some(value) = store
             .get(&key)
             .await
             .map_err(|e| unavailable(e.to_string()))?
-            && let Ok(o) = serde_json::from_slice::<Override>(&value)
-            && let Some(strategy) = o.strategy
-        {
-            held.insert(order_id.to_string(), strategy);
+        else {
+            continue;
+        };
+        let Some(strategy) = serde_json::from_slice::<Override>(&value)
+            .ok()
+            .and_then(|o| o.strategy)
+        else {
+            continue;
+        };
+        if let Some(client) = rest.strip_prefix("cid.") {
+            held.client_ids.insert(client.to_string(), strategy);
+        } else if let Some(ticker) = rest.strip_prefix("opening.").and_then(unescape) {
+            held.openings.insert(ticker, strategy);
+        } else if !rest.contains('.') {
+            held.orders.insert(rest.to_string(), strategy);
         }
     }
     Ok(held)
@@ -346,6 +472,18 @@ async fn epoch(markets: &Shared, alias: &str, span: Span) -> Result<Epoch, Respo
     })
 }
 
+/// Each order's client id, from its updates.
+fn client_ids(updates: &[Row]) -> BTreeMap<String, String> {
+    let mut held = BTreeMap::new();
+    for row in updates {
+        if let (Some(id), Some(client)) = (text(row, "order_id"), text(row, "client_id")) {
+            held.entry(id.to_string())
+                .or_insert_with(|| client.to_string());
+        }
+    }
+    held
+}
+
 /// Each order's placed strategy, from its updates.
 fn placed(updates: &[Row]) -> BTreeMap<String, String> {
     let mut placed = BTreeMap::new();
@@ -376,16 +514,34 @@ pub struct Book {
     pub fees: Num,
     /// Received is positive.
     pub funding: Num,
+    /// Whether what is held has no known entry price: an opening holding the
+    /// history states no entry for (design D3). Its unrealised PnL is then
+    /// unknown.
+    pub entry_unknown: bool,
+    /// How many closes realised an unknown PnL: closes of what had no known
+    /// entry. Any makes the realised PnL over them unknown.
+    pub unknown_closes: u32,
 }
 
 impl Book {
     /// Apply a fill of signed `size` at `price`, by average cost.
     pub fn fill(&mut self, size: Num, price: Num) {
+        self.fill_at(size, Some(price));
+    }
+
+    /// Apply a fill of signed `size` at `price`, or at no known price: an
+    /// opening holding's entry the history does not state.
+    pub fn fill_at(&mut self, size: Num, price: Option<Num>) {
         let before = self.size;
         if before.is_zero() || before.is_sign_positive() == size.is_sign_positive() {
             let total = before + size;
-            if !total.is_zero() {
-                self.entry = money((self.entry * before.abs() + price * size.abs()) / total.abs());
+            match price {
+                Some(price) if !total.is_zero() => {
+                    self.entry =
+                        money((self.entry * before.abs() + price * size.abs()) / total.abs());
+                }
+                Some(_) => {}
+                None => self.entry_unknown = true,
             }
             self.size = total;
         } else {
@@ -395,14 +551,34 @@ impl Book {
             } else {
                 -Num::ONE
             };
-            self.realised += money((price - self.entry) * closed * direction);
+            match price {
+                Some(price) if !self.entry_unknown => {
+                    self.realised += money((price - self.entry) * closed * direction);
+                }
+                _ => self.unknown_closes += 1,
+            }
             self.size = before + size;
             if self.size.is_zero() {
                 self.entry = Num::ZERO;
+                self.entry_unknown = false;
             } else if self.size.is_sign_positive() != before.is_sign_positive() {
-                self.entry = price;
+                self.entry = price.unwrap_or(Num::ZERO);
+                self.entry_unknown = price.is_none();
             }
         }
+    }
+
+    /// This book less an earlier one of the same strategy and instrument:
+    /// the realised PnL, fees and funding between them (design D4).
+    pub fn since(&self, earlier: Option<&Book>) -> (Option<Num>, Num, Num) {
+        let earlier = earlier.cloned().unwrap_or_default();
+        let realised = (self.unknown_closes == earlier.unknown_closes)
+            .then(|| money(self.realised - earlier.realised));
+        (
+            realised,
+            money(self.fees - earlier.fees),
+            money(self.funding - earlier.funding),
+        )
     }
 }
 
@@ -429,6 +605,52 @@ pub fn fold(
     funding: &[Row],
     strategy_of: impl Fn(&str) -> String,
 ) -> (Books, Vec<Attributed>) {
+    let (books, _, attributed) = fold_until(fills, funding, strategy_of, None);
+    (books, attributed)
+}
+
+/// **A spot holding's instrument**: its token and `/USDC`, so a token held
+/// in spot is never the same instrument as its perpetual (`HYPE/USDC`
+/// beside `HYPE`).
+pub fn spot_instrument(token: &str) -> String {
+    format!("{token}/USDC")
+}
+
+/// The token a spot instrument holds: its pair's base.
+pub fn spot_asset(instrument: &str) -> &str {
+    instrument.split('/').next().unwrap_or(instrument)
+}
+
+/// A fill's effect on its instrument's holding, signed, and its fee in USD.
+/// A spot fill whose fee is paid in the token bought holds that much less of
+/// it, and the fee is worth its size at the fill's price.
+fn effect(row: &Row) -> (Num, Num) {
+    let sign = if text(row, "side") == Some("ask") {
+        -Num::ONE
+    } else {
+        Num::ONE
+    };
+    let (size, fee) = (num(row, "size"), num(row, "fee"));
+    let spot = matches!(text(row, "direction"), Some("Buy" | "Sell"));
+    let ticker = ticker_of(row);
+    let in_token = spot
+        && text(row, "fee_token").is_some_and(|t| t == spot_asset(&ticker))
+        && valuation::asset_factor(spot_asset(&ticker)).is_some();
+    if in_token {
+        (sign * size - fee, money(fee * num(row, "price")))
+    } else {
+        (sign * size, fee)
+    }
+}
+
+/// The fold of [`fold`], and the books as they stood when it reached
+/// `snapshot_at`: a period's start (design D4). With no time, no copy.
+pub fn fold_until(
+    fills: &[Row],
+    funding: &[Row],
+    strategy_of: impl Fn(&str) -> String,
+    snapshot_at: Option<i64>,
+) -> (Books, Option<Books>, Vec<Attributed>) {
     // Fills before funding at one time: a payment settles on the position
     // as it stands after that moment's fills.
     let mut events: Vec<(i64, u8, &Row)> = fills
@@ -438,20 +660,22 @@ pub fn fold(
         .collect();
     events.sort_by_key(|(t, k, r)| (*t, *k, r.get("recv_micros").and_then(Value::as_i64)));
     let mut books: Books = BTreeMap::new();
+    let mut snapshot = None;
     let mut attributed = Vec::new();
-    for (_, kind, row) in events {
+    for (t, kind, row) in events {
+        if snapshot.is_none()
+            && let Some(at) = snapshot_at
+            && t >= at
+        {
+            snapshot = Some(books.clone());
+        }
         let ticker = ticker_of(row);
         if kind == 1 {
             split_funding(&mut books, &ticker, num(row, "usdc"));
             continue;
         }
         let order_id = text(row, "order_id").unwrap_or_default();
-        let sign = if text(row, "side") == Some("ask") {
-            -Num::ONE
-        } else {
-            Num::ONE
-        };
-        let (price, size) = (num(row, "price"), num(row, "size"));
+        let price = num(row, "price");
         let spot = matches!(text(row, "direction"), Some("Buy" | "Sell"));
         let leg = if spot {
             Leg::Spot
@@ -481,14 +705,134 @@ pub fn fold(
             .entry(ticker)
             .or_default();
         book.leg = Some(leg);
-        book.fill(sign * size, price);
-        book.fees += num(row, "fee");
+        let (signed, fee) = effect(row);
+        // An opening holding's entry may be unknown: its row states none.
+        let known = row.get("price").is_some_and(|p| !p.is_null());
+        book.fill_at(signed, known.then_some(price));
+        book.fees += fee;
         attributed.push(Attributed {
             strategy,
             row: row.clone(),
         });
     }
-    (books, attributed)
+    if snapshot.is_none() && snapshot_at.is_some() {
+        snapshot = Some(books.clone());
+    }
+    (books, snapshot, attributed)
+}
+
+/// **Hyperliquid's spot pairs, named by their token** (design D3): a fill
+/// names a pair, `@107` or `PURR/USDC`, while a balance names a token. A
+/// `BASE/QUOTE` pair is its base; an `@N` pair is the token a buy of it paid
+/// its fee in, which Hyperliquid charges in the token bought. Every spot fill
+/// of a resolved pair is renamed to its token; the pairs left unresolved are
+/// returned, their fills kept under the pair.
+pub fn resolve_spot(fills: &mut [Row]) -> BTreeSet<String> {
+    let spot = |row: &Row| matches!(text(row, "direction"), Some("Buy" | "Sell"));
+    let mut tokens: BTreeMap<String, String> = BTreeMap::new();
+    for row in fills.iter().filter(|r| spot(r)) {
+        let pair = ticker_of(row);
+        if let Some((base, _)) = pair.split_once('/') {
+            tokens.insert(pair.clone(), spot_instrument(base));
+        } else if pair.starts_with('@')
+            && text(row, "side") == Some("bid")
+            && let Some(token) = text(row, "fee_token")
+            && valuation::asset_factor(token).is_some()
+        {
+            tokens.insert(pair.clone(), spot_instrument(token));
+        }
+    }
+    let mut unresolved = BTreeSet::new();
+    for row in fills.iter_mut().filter(|r| spot(r)) {
+        let pair = ticker_of(row);
+        match tokens.get(&pair) {
+            Some(token) => {
+                row.insert("market".into(), json!(pair));
+                row.insert("ticker".into(), json!(token));
+            }
+            None if pair.starts_with('@') => {
+                unresolved.insert(pair);
+            }
+            None => {}
+        }
+    }
+    unresolved
+}
+
+/// What an account holds now, by instrument: signed size and leg.
+pub type Held = BTreeMap<String, (Num, Leg)>;
+
+/// **The opening holdings** (design D3): for each instrument, held now less
+/// the signed fills since the history began, as a fill at `start` with the
+/// entry `entries` states, or none. A spot token's opening is not computed
+/// while a pair is unresolved: the fills it may hold are not known; those
+/// tokens are returned instead.
+pub fn openings(
+    held: &Held,
+    fills: &[Row],
+    entries: &BTreeMap<String, Num>,
+    start: i64,
+    unresolved: &BTreeSet<String>,
+) -> (Vec<Row>, BTreeSet<String>) {
+    let mut moved: BTreeMap<String, Num> = BTreeMap::new();
+    let mut legs: BTreeMap<String, Leg> = BTreeMap::new();
+    for row in fills {
+        let ticker = ticker_of(row);
+        if !unresolved.contains(&ticker) {
+            *moved.entry(ticker.clone()).or_default() += effect(row).0;
+            if matches!(text(row, "direction"), Some("Buy" | "Sell")) {
+                legs.insert(ticker, Leg::Spot);
+            }
+        }
+    }
+    let mut tickers: BTreeSet<String> = moved.keys().cloned().collect();
+    tickers.extend(held.keys().cloned());
+    let (mut rows, mut unknown) = (Vec::new(), BTreeSet::new());
+    for ticker in tickers {
+        let (now, leg) = held.get(&ticker).copied().unwrap_or_else(|| {
+            let leg = legs
+                .get(&ticker)
+                .copied()
+                .unwrap_or_else(|| valuation::position_factor(&ticker).1);
+            (Num::ZERO, leg)
+        });
+        if leg == Leg::Spot && !unresolved.is_empty() {
+            unknown.insert(ticker);
+            continue;
+        }
+        let opening = (now - moved.get(&ticker).copied().unwrap_or_default()).normalize();
+        if opening.is_zero() {
+            continue;
+        }
+        let spot = leg == Leg::Spot;
+        let side = if opening.is_sign_positive() {
+            "bid"
+        } else {
+            "ask"
+        };
+        let direction = match (spot, opening.is_sign_positive()) {
+            (true, true) => "Buy",
+            (true, false) => "Sell",
+            (false, true) => "Open Long",
+            (false, false) => "Open Short",
+        };
+        let mut row = Row::new();
+        row.insert("ticker".into(), json!(ticker));
+        row.insert("order_id".into(), json!(format!("{OPENING_ORDER}{ticker}")));
+        row.insert("side".into(), json!(side));
+        row.insert("size".into(), json!(opening.abs().to_string()));
+        row.insert(
+            "price".into(),
+            json!(entries.get(&ticker).map(|e| e.normalize().to_string())),
+        );
+        row.insert("fee".into(), json!("0"));
+        row.insert("direction".into(), json!(direction));
+        row.insert("fill_model".into(), json!(OPENING));
+        // Before every event of the history: the holding precedes it.
+        row.insert("at_micros".into(), json!(start - 1));
+        rows.push(row);
+    }
+    (rows, unknown)
 }
 
 /// **A funding payment split by signed share** (design D3): each strategy's
@@ -557,19 +901,19 @@ fn mark_of(event: Event) -> Option<Num> {
 }
 
 /// The prices the books are valued at: the account's own positions' marks
-/// first (galata-paper's, as it valued them), the market window after.
-async fn prices(markets: &Shared, alias: &str, books: &Books) -> Prices {
+/// first (galata-paper's, or the venue's, as they were valued), the market
+/// window after.
+async fn prices(markets: &Shared, venue: &str, alias: &str, books: &Books) -> Prices {
     let mut p = Prices::default();
-    if let Ok(now) = accounts_now(markets, alias).await {
-        for row in now["kinds"]["positions"]["rows"]
-            .as_array()
-            .into_iter()
-            .flatten()
-        {
-            if let (Some(t), Some(m)) = (row["ticker"].as_str(), row["mark"].as_str())
-                && let Ok(m) = Num::from_str(m)
-            {
-                p.marks.insert(t.to_string(), m);
+    if let Ok(now) = accounts_now(markets, venue, alias).await {
+        for kind in ["positions", "position_state"] {
+            for row in now["kinds"][kind]["rows"].as_array().into_iter().flatten() {
+                let mark = row["mark"].as_str().or_else(|| row["mark_price"].as_str());
+                if let (Some(t), Some(m)) = (row["ticker"].as_str(), mark)
+                    && let Ok(m) = Num::from_str(m)
+                {
+                    p.marks.insert(t.to_string(), m);
+                }
             }
         }
     }
@@ -606,7 +950,7 @@ async fn prices(markets: &Shared, alias: &str, books: &Books) -> Prices {
     let factors: BTreeSet<String> = held
         .iter()
         .filter_map(|(t, l)| match l {
-            Leg::Spot => valuation::asset_factor(t),
+            Leg::Spot => valuation::asset_factor(spot_asset(t)),
             _ => Some(valuation::position_factor(t).0),
         })
         .collect();
@@ -624,24 +968,66 @@ async fn prices(markets: &Shared, alias: &str, books: &Books) -> Prices {
             p.factors.insert(factor, m);
         }
     }
+    // A spot holding with no quote of its own is valued at its token's mark,
+    // as `book-risk` values spot.
+    for (ticker, leg) in &held {
+        if *leg == Leg::Spot
+            && !p.marks.contains_key(ticker)
+            && let Some(m) = p.factors.get(spot_asset(ticker))
+        {
+            p.marks.insert(ticker.clone(), *m);
+        }
+    }
     p
 }
 
-async fn accounts_now(markets: &Shared, alias: &str) -> Result<Value, Response> {
-    let response = crate::accounts::now(markets, PAPER, alias).await;
+async fn accounts_now(markets: &Shared, venue: &str, alias: &str) -> Result<Value, Response> {
+    let response = crate::accounts::now(markets, venue, alias).await;
     response.map_err(IntoResponse::into_response)
+}
+
+/// One instrument's figures for a period: realised PnL, fees and funding
+/// over the period; unrealised as of now.
+#[derive(Debug, Clone, Copy, Default)]
+struct Figures {
+    realised: Option<Num>,
+    unrealised: Option<Num>,
+    fees: Num,
+    funding: Num,
+}
+
+impl Figures {
+    /// Their total: with the unrealised PnL over all of the history, without
+    /// it over a period (design D4). `None` where a part is unknown or stale.
+    fn total(&self, all: bool) -> Option<Num> {
+        let realised = self.realised?;
+        let unrealised = if all { self.unrealised? } else { Num::ZERO };
+        Some(money(realised + unrealised - self.fees + self.funding))
+    }
+
+    fn add(&mut self, other: &Figures) {
+        self.realised = self.realised.zip(other.realised).map(|(a, b)| a + b);
+        self.unrealised = self.unrealised.zip(other.unrealised).map(|(a, b)| a + b);
+        self.fees += other.fees;
+        self.funding += other.funding;
+    }
 }
 
 fn instrument_json(
     ticker: &str,
     book: &Book,
+    earlier: Option<&Book>,
+    all: bool,
     prices: &Prices,
-) -> (Value, Option<Num>, Option<Holding>) {
+) -> (Value, Figures, Option<Holding>) {
     let mark = prices.marks.get(ticker).copied();
-    let unrealised = mark.map(|m| money(book.size * (m - book.entry)));
+    let unknown = book.entry_unknown && !book.size.is_zero();
+    let unrealised = mark
+        .filter(|_| !unknown)
+        .map(|m| money(book.size * (m - book.entry)));
     let leg = book.leg.unwrap_or(Leg::Perp);
     let factor = match leg {
-        Leg::Spot => valuation::asset_factor(ticker),
+        Leg::Spot => valuation::asset_factor(spot_asset(ticker)),
         _ => Some(valuation::position_factor(ticker).0),
     };
     let holding = factor
@@ -653,124 +1039,411 @@ fn instrument_json(
             units: book.size,
             delta: prices.deltas.get(ticker).copied(),
         });
-    let total = unrealised.map(|u| money(book.realised + u - book.fees + book.funding));
+    let (realised, fees, funding) = book.since(earlier);
+    let figures = Figures {
+        realised,
+        unrealised: unrealised.or(book.size.is_zero().then_some(Num::ZERO)),
+        fees,
+        funding,
+    };
     (
         json!({
             "ticker": ticker,
             "leg": leg,
             "size": book.size.normalize().to_string(),
-            "entry": (!book.size.is_zero()).then(|| book.entry.normalize().to_string()),
+            "entry": (!book.size.is_zero() && !unknown).then(|| book.entry.normalize().to_string()),
+            "entry_unknown": unknown,
             "mark": mark.map(|m| m.normalize().to_string()),
-            "realised": book.realised.normalize().to_string(),
+            "realised": realised.map(|r| r.normalize().to_string()),
             "unrealised": unrealised.map(|u| u.to_string()),
-            "fees": book.fees.normalize().to_string(),
-            "funding": book.funding.normalize().to_string(),
-            "total": total.map(|t| t.to_string()),
-            "stale": mark.is_none() && !book.size.is_zero(),
+            "fees": fees.normalize().to_string(),
+            "funding": funding.normalize().to_string(),
+            "total": figures.total(all).map(|t| t.to_string()),
+            "stale": mark.is_none() && !book.size.is_zero() && !unknown,
         }),
-        unrealised.or(book.size.is_zero().then_some(Num::ZERO)),
+        figures,
         holding,
     )
 }
 
+// ---- a real account's inputs --------------------------------------------------------
+
+fn row_num(row: &Value, field: &str) -> Option<Num> {
+    row[field].as_str().and_then(|s| Num::from_str(s).ok())
+}
+
+/// **What a real account holds now** (design D3), from its newest state:
+/// positions' signed size (Hyperliquid's `positions`, Derive's
+/// `position_state`), and every token but a stablecoin in spot
+/// (Hyperliquid's `balances`, Derive's `collateral`).
+fn held_now(now: &Value) -> Held {
+    let rows = |kind: &str| -> Vec<Value> {
+        now["kinds"][kind]["rows"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut held = Held::new();
+    for (kind, size) in [("positions", "size"), ("position_state", "amount")] {
+        for row in rows(kind) {
+            if let (Some(t), Some(n)) = (row["ticker"].as_str(), row_num(&row, size))
+                && !n.is_zero()
+            {
+                held.insert(t.to_string(), (n, valuation::position_factor(t).1));
+            }
+        }
+    }
+    for (kind, amount) in [("balances", "total"), ("collateral", "amount")] {
+        for row in rows(kind) {
+            if let (Some(asset), Some(n)) = (row["asset"].as_str(), row_num(&row, amount))
+                && valuation::asset_factor(asset).is_some()
+                && !n.is_zero()
+            {
+                held.insert(spot_instrument(asset), (n, Leg::Spot));
+            }
+        }
+    }
+    held
+}
+
+/// How many of a kind's oldest rows are looked through for each
+/// instrument's first stated entry.
+const OLDEST_ROWS: usize = 5_000;
+
+/// **Each instrument's entry as the history first states it** (design D3):
+/// the oldest position with an entry price, or the oldest balance with an
+/// entry notional, per instrument.
+async fn first_entries(markets: &Shared, venue: &str, alias: &str) -> BTreeMap<String, Num> {
+    let mut entries = BTreeMap::new();
+    for kind in [Kind::Positions, Kind::PositionState, Kind::Balances] {
+        let Ok(rows) = accounts::oldest_rows(markets, venue, alias, kind, OLDEST_ROWS).await else {
+            continue;
+        };
+        for row in rows {
+            let row = Value::Object(row);
+            let found = match kind {
+                Kind::Balances => row["asset"].as_str().and_then(|asset| {
+                    let total = row_num(&row, "total").filter(|t| !t.is_zero())?;
+                    let notional = row_num(&row, "entry_notional")?;
+                    Some((spot_instrument(asset), money(notional / total)))
+                }),
+                _ => row["ticker"].as_str().and_then(|t| {
+                    let entry =
+                        row_num(&row, "entry_price").or_else(|| row_num(&row, "average_price"))?;
+                    Some((t.to_string(), entry))
+                }),
+            };
+            if let Some((ticker, entry)) = found {
+                entries.entry(ticker).or_insert(entry);
+            }
+        }
+    }
+    entries
+}
+
 // ---- the drill-down, cached -------------------------------------------------------
 
-/// The drill-down folded for one account and epoch, and the stream positions
-/// it reflects (design D3: invalidated by any new account message or
-/// override).
+/// The drill-down's inputs per account and epoch, and each real account's
+/// first stated entries (design D5).
 #[derive(Debug, Clone, Default)]
-pub struct Cache(Arc<Mutex<HashMap<CacheKey, Cached>>>);
+pub struct Cache {
+    folds: Arc<Mutex<HashMap<CacheKey, Cached>>>,
+    entries: Arc<Mutex<HashMap<(String, String), Entries>>>,
+    reads: Arc<std::sync::atomic::AtomicU64>,
+}
 
-/// A fold and the version it was folded at.
+impl Cache {
+    /// How many times an account's rows have been read for a drill-down:
+    /// each a miss of the cache.
+    pub fn reads(&self) -> u64 {
+        self.reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// Each instrument's first stated entry.
+type Entries = BTreeMap<String, Num>;
+
+/// Inputs and the version they were read at.
 type Cached = (Version, Arc<Folded>);
 
-/// An account and epoch.
-type CacheKey = (String, u32);
+/// A venue, an alias and an epoch: 0 for a real account.
+type CacheKey = (String, String, u32);
 
-/// The account stream's and the overrides' last sequences.
-type Version = (u64, u64);
+/// The last sequence on each of the account's own subjects, then the
+/// overrides' (design D5): another account's messages leave it unchanged.
+type Version = Vec<u64>;
 
-/// One account and epoch, folded.
+/// The kinds whose new messages change an account's drill-down: what it
+/// folds, how its orders are named, its epochs, and what it holds now.
+const VERSIONED: [Kind; 8] = [
+    Kind::Fills,
+    Kind::FundingPayments,
+    Kind::OrderUpdates,
+    Kind::LedgerUpdates,
+    Kind::Positions,
+    Kind::Balances,
+    Kind::PositionState,
+    Kind::Collateral,
+];
+
+/// One account's drill-down inputs: its rows in their span, its opening
+/// holdings, its labels and each order's strategy now.
 #[derive(Debug)]
 pub struct Folded {
-    epoch: u32,
+    venue: String,
+    /// The paper epoch; `None` for a real account.
+    epoch: Option<u32>,
     from: i64,
     to: i64,
-    books: Books,
-    attributed: Vec<Attributed>,
-    /// The orders of the epoch and their strategies now.
+    /// Every fill, the opening holdings' first.
+    fills: Vec<Row>,
+    funding: Vec<Row>,
+    labels: Labels,
+    placed: BTreeMap<String, String>,
+    client_of: BTreeMap<String, String>,
+    /// Each order's strategy now: every order with an update or a fill,
+    /// never a settlement or an opening holding.
     orders: BTreeMap<String, String>,
-    /// The account stream position it reflects.
+    /// Each opening holding's signed size.
+    openings: BTreeMap<String, Num>,
+    /// Spot tokens whose opening is not known, and the pairs that made it so.
+    openings_unknown: BTreeSet<String>,
+    unresolved: BTreeSet<String>,
+    /// The newest account stream position it reflects.
     position: u64,
 }
 
-async fn positions(markets: &Shared) -> (u64, u64) {
+impl Folded {
+    fn strategy_of(&self, order_id: &str) -> String {
+        match order_id.strip_prefix(OPENING_ORDER) {
+            Some(ticker) => self.labels.opening(ticker),
+            None => self
+                .orders
+                .get(order_id)
+                .cloned()
+                .unwrap_or_else(|| self.venue.clone()),
+        }
+    }
+
+    /// The fold, with the books copied at `since`, a period's start.
+    fn run(&self, since: Option<i64>) -> (Books, Option<Books>, Vec<Attributed>) {
+        fold_until(&self.fills, &self.funding, |id| self.strategy_of(id), since)
+    }
+}
+
+async fn version(markets: &Shared, venue: &str, alias: &str) -> Version {
     let Some(bus) = markets.bus.clone() else {
-        return (0, 0);
+        return Vec::new();
     };
     let js = jetstream::new(bus);
-    let last = |name: &'static str| {
-        let js = js.clone();
-        async move {
-            match js.get_stream(name).await {
-                Ok(mut s) => s.info().await.map(|i| i.state.last_sequence).unwrap_or(0),
-                Err(_) => 0,
-            }
+    let mut version = Vec::new();
+    if let Ok(stream) = js.get_stream(ACCOUNT_STREAM).await {
+        for kind in VERSIONED {
+            let last = stream
+                .get_last_raw_message_by_subject(&accounts::subject(venue, alias, kind))
+                .await
+                .map(|m| m.sequence)
+                .unwrap_or(0);
+            version.push(last);
         }
+    }
+    let strategies = match js.get_stream(STRATEGIES_STREAM).await {
+        Ok(mut s) => s.info().await.map(|i| i.state.last_sequence).unwrap_or(0),
+        Err(_) => 0,
     };
-    (last(ACCOUNT_STREAM).await, last(STRATEGIES_STREAM).await)
+    version.push(strategies);
+    version
+}
+
+/// A real account's whole history: its fills, funding and order updates.
+async fn history(markets: &Shared, venue: &str, alias: &str) -> Result<Epoch, Response> {
+    let read = |kind| accounts::rows_between(markets, venue, alias, kind, (i64::MIN, i64::MAX));
+    Ok(Epoch {
+        updates: read(Kind::OrderUpdates)
+            .await
+            .map_err(IntoResponse::into_response)?
+            .rows,
+        fills: read(Kind::Fills)
+            .await
+            .map_err(IntoResponse::into_response)?
+            .rows,
+        funding: read(Kind::FundingPayments)
+            .await
+            .map_err(IntoResponse::into_response)?
+            .rows,
+    })
 }
 
 async fn folded(
     markets: &Shared,
+    venue: &str,
     alias: &str,
     asked: Option<u32>,
 ) -> Result<Arc<Folded>, Response> {
-    let version = positions(markets).await;
-    let span = span(markets, alias, asked).await?;
-    let cache_key = (alias.to_string(), span.number);
-    if let Ok(cache) = markets.strategies.0.lock()
+    let version = version(markets, venue, alias).await;
+    let span = if venue == PAPER {
+        Some(span(markets, alias, asked).await?)
+    } else if asked.is_some() {
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            format!("{venue}/{alias} is a real account: it has no epochs"),
+        ));
+    } else {
+        None
+    };
+    let cache_key = (
+        venue.to_string(),
+        alias.to_string(),
+        span.map_or(0, |s| s.number),
+    );
+    if let Ok(cache) = markets.strategies.folds.lock()
         && let Some((v, f)) = cache.get(&cache_key)
         && *v == version
     {
         return Ok(f.clone());
     }
-    let e = epoch(markets, alias, span).await?;
+    markets
+        .strategies
+        .reads
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (mut rows, from, to) = match span {
+        Some(span) => (epoch(markets, alias, span).await?, span.from, span.to),
+        None => {
+            let rows = history(markets, venue, alias).await?;
+            let from = rows
+                .fills
+                .iter()
+                .chain(&rows.funding)
+                .map(time_of)
+                .min()
+                .unwrap_or_else(crate::now_micros);
+            (rows, from, i64::MAX)
+        }
+    };
     let store = bucket(markets).await?;
-    let held = overrides(&store, PAPER, alias).await?;
-    let placed = placed(&e.updates);
-    let (books, attributed) = fold(&e.fills, &e.funding, |id| {
-        effective(id, &held, &placed, PAPER)
-    });
-    // The epoch's orders: every order with an update or a fill (design D2),
-    // never a settlement.
+    let labels = overrides(&store, venue, alias).await?;
+    let placed = placed(&rows.updates);
+    let client_of = client_ids(&rows.updates);
+    let (mut openings_at, mut openings_unknown, mut unresolved) =
+        (BTreeMap::new(), BTreeSet::new(), BTreeSet::new());
+    if span.is_none() {
+        if venue == "hyperliquid" {
+            unresolved = resolve_spot(&mut rows.fills);
+        }
+        let now = accounts_now(markets, venue, alias).await?;
+        let held = held_now(&now);
+        let key = (venue.to_string(), alias.to_string());
+        let cached = markets
+            .strategies
+            .entries
+            .lock()
+            .ok()
+            .and_then(|c| c.get(&key).cloned());
+        let entries = match cached {
+            Some(entries) => entries,
+            None => {
+                let entries = first_entries(markets, venue, alias).await;
+                if !entries.is_empty()
+                    && let Ok(mut c) = markets.strategies.entries.lock()
+                {
+                    c.insert(key, entries.clone());
+                }
+                entries
+            }
+        };
+        let (opening_rows, unknown) = openings(&held, &rows.fills, &entries, from, &unresolved);
+        for row in &opening_rows {
+            let (signed, _) = effect(row);
+            openings_at.insert(ticker_of(row), signed);
+        }
+        openings_unknown = unknown;
+        let mut fills = opening_rows;
+        fills.append(&mut rows.fills);
+        rows.fills = fills;
+    }
+    let by_order = labels.by_order(&client_of);
     let orders = placed
         .keys()
         .map(String::as_str)
-        .chain(e.fills.iter().filter_map(|r| text(r, "order_id")))
-        .filter(|id| !id.starts_with("settlement-"))
-        .map(|id| (id.to_string(), effective(id, &held, &placed, PAPER)))
+        .chain(rows.fills.iter().filter_map(|r| text(r, "order_id")))
+        .filter(|id| !id.starts_with("settlement-") && !id.starts_with(OPENING_ORDER))
+        .map(|id| (id.to_string(), effective(id, &by_order, &placed, venue)))
         .collect();
+    let position = version
+        .iter()
+        .take(VERSIONED.len())
+        .copied()
+        .max()
+        .unwrap_or(0);
     let f = Arc::new(Folded {
-        epoch: span.number,
-        from: span.from,
-        to: span.to,
-        books,
-        attributed,
+        venue: venue.to_string(),
+        epoch: span.map(|s| s.number),
+        from,
+        to,
+        fills: rows.fills,
+        funding: rows.funding,
+        labels,
+        placed,
+        client_of,
         orders,
-        position: version.0,
+        openings: openings_at,
+        openings_unknown,
+        unresolved,
+        position,
     });
-    if let Ok(mut cache) = markets.strategies.0.lock() {
+    if let Ok(mut cache) = markets.strategies.folds.lock() {
         cache.insert(cache_key, (version, f.clone()));
     }
     Ok(f)
 }
 
-/// Which epoch to read.
+/// Which epoch and period to read.
 #[derive(Debug, Default, Deserialize)]
-pub struct EpochQuery {
-    /// The epoch; the newest when not given.
+pub struct ReadQuery {
+    /// The paper epoch; the newest when not given. Refused for a real
+    /// account.
     pub epoch: Option<u32>,
+    /// `24h`, `7d`, `30d` or `all`, the default (design D4).
+    pub period: Option<String>,
+}
+
+/// A period's length, or `None` for all of it.
+fn period(asked: Option<&str>) -> Result<Option<i64>, Response> {
+    const HOUR: i64 = 3_600_000_000;
+    match asked.unwrap_or("all") {
+        "all" => Ok(None),
+        "24h" => Ok(Some(24 * HOUR)),
+        "7d" => Ok(Some(7 * 24 * HOUR)),
+        "30d" => Ok(Some(30 * 24 * HOUR)),
+        other => Err(refuse(
+            StatusCode::BAD_REQUEST,
+            format!("{other:?} is not a period: 24h, 7d, 30d or all"),
+        )),
+    }
+}
+
+/// What every read answers beside its own: the account, its span, and what
+/// it reflects.
+fn heading(f: &Folded, alias: &str, period: Option<&str>) -> Value {
+    json!({
+        "venue": f.venue,
+        "alias": alias,
+        "epoch": f.epoch,
+        "history_from": (f.epoch.is_none()).then_some(f.from),
+        "period": period.unwrap_or("all"),
+        "total_includes_unrealised": period.unwrap_or("all") == "all",
+        "computed_at": crate::now_micros(),
+        "position": f.position,
+        "openings_unknown": f.openings_unknown,
+        "unresolved_pairs": f.unresolved,
+    })
+}
+
+fn merge(mut into: Value, more: Value) -> Value {
+    if let (Some(a), Value::Object(b)) = (into.as_object_mut(), more) {
+        a.extend(b);
+    }
+    into
 }
 
 /// `GET /v1/strategies/{venue}/{alias}`: every strategy with its totals.
@@ -778,41 +1451,48 @@ pub async fn list_route(
     State(markets): State<Shared>,
     Extension(Client(client)): Extension<Client>,
     Path((venue, alias)): Path<(String, String)>,
-    Query(q): Query<EpochQuery>,
+    Query(q): Query<ReadQuery>,
 ) -> Response {
     let answer = async {
         attributed(&markets, client, &venue, &alias)?;
-        let f = folded(&markets, &alias, q.epoch).await?;
-        let prices = prices(&markets, &alias, &f.books).await;
+        let length = period(q.period.as_deref())?;
+        let all = length.is_none();
+        let f = folded(&markets, &venue, &alias, q.epoch).await?;
+        let (books, earlier, attributed) = f.run(length.map(|l| crate::now_micros() - l));
+        let prices = prices(&markets, &venue, &alias, &books).await;
         let mut strategies = Vec::new();
-        for (strategy, instruments) in &f.books {
-            let (mut realised, mut unrealised, mut fees, mut funding) =
-                (Num::ZERO, Some(Num::ZERO), Num::ZERO, Num::ZERO);
+        for (strategy, instruments) in &books {
+            let mut sum = Figures {
+                realised: Some(Num::ZERO),
+                unrealised: Some(Num::ZERO),
+                ..Figures::default()
+            };
             let mut holdings = Vec::new();
             for (ticker, book) in instruments {
-                let (_, u, h) = instrument_json(ticker, book, &prices);
-                realised += book.realised;
-                fees += book.fees;
-                funding += book.funding;
-                unrealised = unrealised.zip(u).map(|(a, b)| a + b);
+                let before = earlier
+                    .as_ref()
+                    .and_then(|e| e.get(strategy))
+                    .and_then(|i| i.get(ticker));
+                let (_, figures, h) = instrument_json(ticker, book, before, all, &prices);
+                sum.add(&figures);
                 holdings.extend(h);
             }
             let (legs, unvalued) = valuation::exposures(&holdings, &prices.factors);
             strategies.push(json!({
                 "strategy": strategy,
-                "realised": realised.normalize().to_string(),
-                "unrealised": unrealised.map(|u| u.normalize().to_string()),
-                "fees": fees.normalize().to_string(),
-                "funding": funding.normalize().to_string(),
-                "total": unrealised.map(|u| money(realised + u - fees + funding).to_string()),
+                "realised": sum.realised.map(|r| r.normalize().to_string()),
+                "unrealised": sum.unrealised.map(|u| u.normalize().to_string()),
+                "fees": sum.fees.normalize().to_string(),
+                "funding": sum.funding.normalize().to_string(),
+                "total": sum.total(all).map(|t| t.to_string()),
                 "exposure": legs,
                 "unvalued": unvalued,
-                "stale": unrealised.is_none(),
+                "stale": sum.unrealised.is_none(),
             }));
         }
         // Most recent first: the strategy whose newest fill is latest.
         let mut latest: BTreeMap<&str, i64> = BTreeMap::new();
-        for a in &f.attributed {
+        for a in &attributed {
             let t = time_of(&a.row);
             let e = latest.entry(a.strategy.as_str()).or_default();
             *e = (*e).max(t);
@@ -826,14 +1506,10 @@ pub async fn list_route(
             )
         });
         Ok::<_, Response>(
-            Json(json!({
-                "venue": venue,
-                "alias": alias,
-                "epoch": f.epoch,
-                "computed_at": crate::now_micros(),
-                "position": f.position,
-                "strategies": strategies,
-            }))
+            Json(merge(
+                heading(&f, &alias, q.period.as_deref()),
+                json!({ "strategies": strategies }),
+            ))
             .into_response(),
         )
     };
@@ -847,39 +1523,49 @@ pub async fn strategy_route(
     State(markets): State<Shared>,
     Extension(Client(client)): Extension<Client>,
     Path((venue, alias, strategy)): Path<(String, String, String)>,
-    Query(q): Query<EpochQuery>,
+    Query(q): Query<ReadQuery>,
 ) -> Response {
     let answer = async {
         attributed(&markets, client, &venue, &alias)?;
-        let f = folded(&markets, &alias, q.epoch).await?;
-        let Some(instruments) = f.books.get(&strategy) else {
+        let length = period(q.period.as_deref())?;
+        let all = length.is_none();
+        let f = folded(&markets, &venue, &alias, q.epoch).await?;
+        let (books, earlier, _) = f.run(length.map(|l| crate::now_micros() - l));
+        let Some(instruments) = books.get(&strategy) else {
+            let within = f
+                .epoch
+                .map(|e| format!(" in epoch {e}"))
+                .unwrap_or_default();
             return Err(refuse(
                 StatusCode::NOT_FOUND,
-                format!(
-                    "no strategy {strategy} on paper/{alias} in epoch {}",
-                    f.epoch
-                ),
+                format!("no strategy {strategy} on {venue}/{alias}{within}"),
             ));
         };
-        let prices = prices(&markets, &alias, &f.books).await;
+        let prices = prices(&markets, &venue, &alias, &books).await;
         let mut rows = Vec::new();
         for (ticker, book) in instruments {
-            let (mut row, _, holding) = instrument_json(ticker, book, &prices);
+            let before = earlier
+                .as_ref()
+                .and_then(|e| e.get(&strategy))
+                .and_then(|i| i.get(ticker));
+            let (mut row, _, holding) = instrument_json(ticker, book, before, all, &prices);
             let (legs, unvalued) =
                 valuation::exposures(&holding.into_iter().collect::<Vec<_>>(), &prices.factors);
             row["exposure"] = json!(legs);
             row["unvalued"] = json!(unvalued);
+            // The account's opening holding, where this strategy holds it.
+            row["opening"] = json!(
+                f.openings
+                    .get(ticker)
+                    .filter(|_| f.labels.opening(ticker) == strategy)
+                    .map(|n| n.normalize().to_string())
+            );
             rows.push(row);
         }
-        Ok(Json(json!({
-            "venue": venue,
-            "alias": alias,
-            "epoch": f.epoch,
-            "strategy": strategy,
-            "computed_at": crate::now_micros(),
-            "position": f.position,
-            "instruments": rows,
-        }))
+        Ok(Json(merge(
+            heading(&f, &alias, q.period.as_deref()),
+            json!({ "strategy": strategy, "instruments": rows }),
+        ))
         .into_response())
     };
     match answer.await {
@@ -901,7 +1587,8 @@ pub struct FillsQuery {
 }
 
 /// `GET /v1/strategies/{venue}/{alias}/{strategy}/fills`: its fills, newest
-/// first, each with its order id.
+/// first, each with its order id; an opening holding is one fill, its order
+/// id `opening:<ticker>`.
 pub async fn fills_route(
     State(markets): State<Shared>,
     Extension(Client(client)): Extension<Client>,
@@ -910,10 +1597,11 @@ pub async fn fills_route(
 ) -> Response {
     let answer = async {
         attributed(&markets, client, &venue, &alias)?;
-        let f = folded(&markets, &alias, q.epoch).await?;
-        let (from, to) = (q.from.unwrap_or(f.from), q.to.unwrap_or(f.to));
-        let mut rows: Vec<&Row> = f
-            .attributed
+        let f = folded(&markets, &venue, &alias, q.epoch).await?;
+        let (_, _, attributed) = f.run(None);
+        // An opening holding is stated just before the history's start.
+        let (from, to) = (q.from.unwrap_or(f.from - 1), q.to.unwrap_or(f.to));
+        let mut rows: Vec<&Row> = attributed
             .iter()
             .filter(|a| a.strategy == strategy)
             .map(|a| &a.row)
@@ -922,15 +1610,10 @@ pub async fn fills_route(
             .collect();
         rows.sort_by_key(|r| std::cmp::Reverse(time_of(r)));
         Ok::<_, Response>(
-            Json(json!({
-                "venue": venue,
-                "alias": alias,
-                "epoch": f.epoch,
-                "strategy": strategy,
-                "computed_at": crate::now_micros(),
-                "position": f.position,
-                "rows": rows,
-            }))
+            Json(merge(
+                heading(&f, &alias, None),
+                json!({ "strategy": strategy, "rows": rows }),
+            ))
             .into_response(),
         )
     };
@@ -986,11 +1669,15 @@ async fn store_override(
     Err(format!("{key} changed while it was written; ask again"))
 }
 
-/// A move of one order.
+/// A move of one order, client id or opening holding.
 #[derive(Debug, Deserialize)]
 pub struct MoveBody {
-    /// The strategy they move to.
+    /// The strategy it moves to.
     pub strategy: String,
+}
+
+fn conflict(e: String) -> Response {
+    refuse(StatusCode::CONFLICT, e)
 }
 
 /// `PUT /v1/strategies/{venue}/{alias}/orders/{order_id}`.
@@ -1004,11 +1691,11 @@ pub async fn move_route(
         attributed(&markets, client, &venue, &alias)?;
         token("the order id", &order_id)?;
         strategy_name(&body.strategy)?;
-        let f = folded(&markets, &alias, None).await?;
+        let f = folded(&markets, &venue, &alias, None).await?;
         let Some(from) = f.orders.get(&order_id) else {
             return Err(refuse(
                 StatusCode::NOT_FOUND,
-                format!("no order {order_id} on paper/{alias}"),
+                format!("no order {order_id} on {venue}/{alias}"),
             ));
         };
         let store = bucket(&markets).await?;
@@ -1020,7 +1707,7 @@ pub async fn move_route(
             client,
         )
         .await
-        .map_err(|e| refuse(StatusCode::CONFLICT, e))?;
+        .map_err(conflict)?;
         Ok(
             Json(json!({"order_id": order_id, "strategy": body.strategy, "from": from}))
                 .into_response(),
@@ -1040,11 +1727,11 @@ pub async fn clear_route(
     let answer = async {
         attributed(&markets, client, &venue, &alias)?;
         token("the order id", &order_id)?;
-        let f = folded(&markets, &alias, None).await?;
+        let f = folded(&markets, &venue, &alias, None).await?;
         let Some(from) = f.orders.get(&order_id) else {
             return Err(refuse(
                 StatusCode::NOT_FOUND,
-                format!("no order {order_id} on paper/{alias}"),
+                format!("no order {order_id} on {venue}/{alias}"),
             ));
         };
         let store = bucket(&markets).await?;
@@ -1061,11 +1748,162 @@ pub async fn clear_route(
         }
         store_override(&store, &key, None, from, client)
             .await
-            .map_err(|e| refuse(StatusCode::CONFLICT, e))?;
-        let newest = span(&markets, &alias, None).await?;
-        let placed_now = placed(&epoch(&markets, &alias, newest).await?.updates);
-        let now = effective(&order_id, &BTreeMap::new(), &placed_now, &venue);
+            .map_err(conflict)?;
+        // Without its own override: its client id's, else as placed, else
+        // its venue.
+        let mut labels = f.labels.clone();
+        labels.orders.remove(&order_id);
+        let now = effective(&order_id, &labels.by_order(&f.client_of), &f.placed, &venue);
         Ok(Json(json!({"order_id": order_id, "strategy": now, "cleared": true})).into_response())
+    };
+    match answer.await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+/// `PUT /v1/strategies/{venue}/{alias}/client-ids/{client_id}`: an order's
+/// strategy by the client id it is, or will be, placed with (design D1). No
+/// order need carry it yet.
+pub async fn client_id_route(
+    State(markets): State<Shared>,
+    Extension(Client(client)): Extension<Client>,
+    Path((venue, alias, cid)): Path<(String, String, String)>,
+    Json(body): Json<MoveBody>,
+) -> Response {
+    let answer = async {
+        attributed(&markets, client, &venue, &alias)?;
+        client_id(&venue, &cid)?;
+        strategy_name(&body.strategy)?;
+        let store = bucket(&markets).await?;
+        let labels = overrides(&store, &venue, &alias).await?;
+        let from = labels
+            .client_ids
+            .get(&cid)
+            .cloned()
+            .unwrap_or_else(|| venue.clone());
+        store_override(
+            &store,
+            &client_key(&venue, &alias, &cid),
+            Some(&body.strategy),
+            &from,
+            client,
+        )
+        .await
+        .map_err(conflict)?;
+        Ok(
+            Json(json!({"client_id": cid, "strategy": body.strategy, "from": from}))
+                .into_response(),
+        )
+    };
+    match answer.await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+/// `DELETE /v1/strategies/{venue}/{alias}/client-ids/{client_id}`.
+pub async fn clear_client_id_route(
+    State(markets): State<Shared>,
+    Extension(Client(client)): Extension<Client>,
+    Path((venue, alias, cid)): Path<(String, String, String)>,
+) -> Response {
+    let answer = async {
+        attributed(&markets, client, &venue, &alias)?;
+        client_id(&venue, &cid)?;
+        let store = bucket(&markets).await?;
+        let labels = overrides(&store, &venue, &alias).await?;
+        let Some(from) = labels.client_ids.get(&cid) else {
+            return Ok(Json(json!({"client_id": cid, "cleared": false})).into_response());
+        };
+        store_override(
+            &store,
+            &client_key(&venue, &alias, &cid),
+            None,
+            from,
+            client,
+        )
+        .await
+        .map_err(conflict)?;
+        Ok(Json(json!({"client_id": cid, "cleared": true})).into_response())
+    };
+    match answer.await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+/// The opening holding of `ticker`, and its strategy now: refused where the
+/// account holds none.
+fn opening_of(f: &Folded, venue: &str, alias: &str, ticker: &str) -> Result<String, Response> {
+    if f.openings.contains_key(ticker) {
+        Ok(f.labels.opening(ticker))
+    } else {
+        Err(refuse(
+            StatusCode::NOT_FOUND,
+            format!("{venue}/{alias} has no opening holding in {ticker}"),
+        ))
+    }
+}
+
+/// `PUT /v1/strategies/{venue}/{alias}/openings/{ticker}`: the whole opening
+/// holding moved to one strategy.
+pub async fn move_opening_route(
+    State(markets): State<Shared>,
+    Extension(Client(client)): Extension<Client>,
+    Path((venue, alias, ticker)): Path<(String, String, String)>,
+    Json(body): Json<MoveBody>,
+) -> Response {
+    let answer = async {
+        attributed(&markets, client, &venue, &alias)?;
+        strategy_name(&body.strategy)?;
+        let f = folded(&markets, &venue, &alias, None).await?;
+        let from = opening_of(&f, &venue, &alias, &ticker)?;
+        let store = bucket(&markets).await?;
+        store_override(
+            &store,
+            &opening_key(&venue, &alias, &ticker),
+            Some(&body.strategy),
+            &from,
+            client,
+        )
+        .await
+        .map_err(conflict)?;
+        Ok(
+            Json(json!({"ticker": ticker, "strategy": body.strategy, "from": from}))
+                .into_response(),
+        )
+    };
+    match answer.await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+/// `DELETE /v1/strategies/{venue}/{alias}/openings/{ticker}`: back under
+/// `opening`.
+pub async fn clear_opening_route(
+    State(markets): State<Shared>,
+    Extension(Client(client)): Extension<Client>,
+    Path((venue, alias, ticker)): Path<(String, String, String)>,
+) -> Response {
+    let answer = async {
+        attributed(&markets, client, &venue, &alias)?;
+        let f = folded(&markets, &venue, &alias, None).await?;
+        let from = opening_of(&f, &venue, &alias, &ticker)?;
+        if !f.labels.openings.contains_key(&ticker) {
+            return Ok(
+                Json(json!({"ticker": ticker, "strategy": OPENING, "cleared": false}))
+                    .into_response(),
+            );
+        }
+        let store = bucket(&markets).await?;
+        store_override(
+            &store,
+            &opening_key(&venue, &alias, &ticker),
+            None,
+            &from,
+            client,
+        )
+        .await
+        .map_err(conflict)?;
+        Ok(Json(json!({"ticker": ticker, "strategy": OPENING, "cleared": true})).into_response())
     };
     match answer.await {
         Ok(r) | Err(r) => r,
@@ -1081,31 +1919,24 @@ pub struct MoveManyBody {
     pub strategy: String,
 }
 
-async fn move_orders(
-    markets: &Shared,
-    client: &str,
-    venue: &str,
-    alias: &str,
-    orders: Vec<(String, String)>,
-    to: &str,
-) -> Response {
+/// One thing a move or a rename writes: its key, how the answer names it,
+/// and its strategy before.
+struct Moving {
+    key: String,
+    name: String,
+    from: String,
+}
+
+async fn move_all(markets: &Shared, client: &str, moving: Vec<Moving>, to: &str) -> Response {
     let store = match bucket(markets).await {
         Ok(s) => s,
         Err(r) => return r,
     };
     let (mut moved, mut not_moved) = (Vec::new(), Vec::new());
-    for (order_id, from) in orders {
-        match store_override(
-            &store,
-            &key(venue, alias, &order_id),
-            Some(to),
-            &from,
-            client,
-        )
-        .await
-        {
-            Ok(()) => moved.push(order_id),
-            Err(why) => not_moved.push(json!({"order_id": order_id, "why": why})),
+    for m in moving {
+        match store_override(&store, &m.key, Some(to), &m.from, client).await {
+            Ok(()) => moved.push(m.name),
+            Err(why) => not_moved.push(json!({"order_id": m.name, "why": why})),
         }
     }
     let status = if not_moved.is_empty() {
@@ -1131,19 +1962,23 @@ pub async fn move_many_route(
     let answer = async {
         attributed(&markets, client, &venue, &alias)?;
         strategy_name(&body.strategy)?;
-        let f = folded(&markets, &alias, None).await?;
-        let mut orders = Vec::new();
+        let f = folded(&markets, &venue, &alias, None).await?;
+        let mut moving = Vec::new();
         for id in &body.order_ids {
             token("the order id", id)?;
             let Some(from) = f.orders.get(id) else {
                 return Err(refuse(
                     StatusCode::NOT_FOUND,
-                    format!("no order {id} on paper/{alias}; no order was moved"),
+                    format!("no order {id} on {venue}/{alias}; no order was moved"),
                 ));
             };
-            orders.push((id.clone(), from.clone()));
+            moving.push(Moving {
+                key: key(&venue, &alias, id),
+                name: id.clone(),
+                from: from.clone(),
+            });
         }
-        Ok(move_orders(&markets, client, &venue, &alias, orders, &body.strategy).await)
+        Ok(move_all(&markets, client, moving, &body.strategy).await)
     };
     match answer.await {
         Ok(r) | Err(r) => r,
@@ -1159,8 +1994,8 @@ pub struct RenameBody {
     pub to: String,
 }
 
-/// `POST /v1/strategies/{venue}/{alias}/rename`: every order whose strategy
-/// is `from` now, by default included, moved to `to`.
+/// `POST /v1/strategies/{venue}/{alias}/rename`: every order and opening
+/// holding whose strategy is `from` now, by default included, moved to `to`.
 pub async fn rename_route(
     State(markets): State<Shared>,
     Extension(Client(client)): Extension<Client>,
@@ -1170,24 +2005,59 @@ pub async fn rename_route(
     let answer = async {
         attributed(&markets, client, &venue, &alias)?;
         strategy_name(&body.to)?;
-        let f = folded(&markets, &alias, None).await?;
-        let orders: Vec<(String, String)> = f
+        let f = folded(&markets, &venue, &alias, None).await?;
+        let mut moving: Vec<Moving> = f
             .orders
             .iter()
             .filter(|(_, s)| **s == body.from)
-            .map(|(id, s)| (id.clone(), s.clone()))
+            .map(|(id, s)| Moving {
+                key: key(&venue, &alias, id),
+                name: id.clone(),
+                from: s.clone(),
+            })
             .collect();
-        if orders.is_empty() {
+        for ticker in f.openings.keys() {
+            let now = f.labels.opening(ticker);
+            if now == body.from {
+                moving.push(Moving {
+                    key: opening_key(&venue, &alias, ticker),
+                    name: format!("{OPENING_ORDER}{ticker}"),
+                    from: now,
+                });
+            }
+        }
+        if moving.is_empty() {
             return Err(refuse(
                 StatusCode::NOT_FOUND,
-                format!("no order on paper/{alias} is under {}", body.from),
+                format!("nothing on {venue}/{alias} is under {}", body.from),
             ));
         }
-        Ok(move_orders(&markets, client, &venue, &alias, orders, &body.to).await)
+        Ok(move_all(&markets, client, moving, &body.to).await)
     };
     match answer.await {
         Ok(r) | Err(r) => r,
     }
+}
+
+/// Each change kept under one key, in order.
+async fn changes(store: &kv::Store, key: String) -> Vec<Value> {
+    let mut changes = Vec::new();
+    if let Ok(mut history) = store.history(key).await {
+        while let Some(Ok(entry)) = history.next().await {
+            if let Ok(o) = serde_json::from_slice::<Override>(&entry.value) {
+                changes.push(json!({
+                    "strategy": o.strategy,
+                    "from": o.from,
+                    "by": o.by,
+                    "at": o.at,
+                }));
+            }
+            if entry.delta == 0 {
+                break;
+            }
+        }
+    }
+    changes
 }
 
 /// `GET /v1/strategies/{venue}/{alias}/orders/{order_id}/history`: each
@@ -1201,23 +2071,25 @@ pub async fn history_route(
         attributed(&markets, client, &venue, &alias)?;
         token("the order id", &order_id)?;
         let store = bucket(&markets).await?;
-        let mut changes = Vec::new();
-        if let Ok(mut history) = store.history(key(&venue, &alias, &order_id)).await {
-            while let Some(Ok(entry)) = history.next().await {
-                if let Ok(o) = serde_json::from_slice::<Override>(&entry.value) {
-                    changes.push(json!({
-                        "strategy": o.strategy,
-                        "from": o.from,
-                        "by": o.by,
-                        "at": o.at,
-                    }));
-                }
-                if entry.delta == 0 {
-                    break;
-                }
-            }
-        }
+        let changes = changes(&store, key(&venue, &alias, &order_id)).await;
         Ok::<_, Response>(Json(json!({"order_id": order_id, "changes": changes})).into_response())
+    };
+    match answer.await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+/// `GET /v1/strategies/{venue}/{alias}/openings/{ticker}/history`.
+pub async fn opening_history_route(
+    State(markets): State<Shared>,
+    Extension(Client(client)): Extension<Client>,
+    Path((venue, alias, ticker)): Path<(String, String, String)>,
+) -> Response {
+    let answer = async {
+        attributed(&markets, client, &venue, &alias)?;
+        let store = bucket(&markets).await?;
+        let changes = changes(&store, opening_key(&venue, &alias, &ticker)).await;
+        Ok::<_, Response>(Json(json!({"ticker": ticker, "changes": changes})).into_response())
     };
     match answer.await {
         Ok(r) | Err(r) => r,
@@ -1473,17 +2345,280 @@ mod tests {
             entry: n("90000"),
             ..Book::default()
         };
-        let (row, unrealised, _) = instrument_json("BTC", &book, &Prices::default());
-        assert_eq!((row["stale"].as_bool(), unrealised), (Some(true), None));
+        let (row, figures, _) = instrument_json("BTC", &book, None, true, &Prices::default());
+        assert_eq!(
+            (row["stale"].as_bool(), figures.unrealised),
+            (Some(true), None)
+        );
         assert!(row["unrealised"].is_null() && row["total"].is_null());
         let prices = Prices {
             marks: BTreeMap::from([("BTC".into(), n("91000"))]),
             ..Prices::default()
         };
-        let (row, _, _) = instrument_json("BTC", &book, &prices);
+        let (row, _, _) = instrument_json("BTC", &book, None, true, &prices);
         assert_eq!(
             (row["stale"].as_bool(), row["unrealised"].as_str()),
             (Some(false), Some("1000"))
         );
+    }
+
+    // ---- attribute-real-accounts ---------------------------------------------
+
+    fn row(v: Value) -> Row {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn an_override_by_client_id_and_an_order_ids_wins_over_it() {
+        let cid = "0x00000000000000000000000000000abc";
+        let labels = Labels {
+            client_ids: BTreeMap::from([(cid.to_string(), "trend".to_string())]),
+            ..Labels::default()
+        };
+        let client_of = BTreeMap::from([("91234567".to_string(), cid.to_string())]);
+        let by_order = labels.by_order(&client_of);
+        assert_eq!(
+            effective("91234567", &by_order, &BTreeMap::new(), "hyperliquid"),
+            "trend"
+        );
+        // Both forms set: the order id's wins.
+        let both = Labels {
+            orders: BTreeMap::from([("91234567".to_string(), "momentum".to_string())]),
+            ..labels
+        };
+        assert_eq!(
+            effective(
+                "91234567",
+                &both.by_order(&client_of),
+                &BTreeMap::new(),
+                "hyperliquid"
+            ),
+            "momentum"
+        );
+    }
+
+    #[test]
+    fn an_opening_ticker_reads_back_from_its_key() {
+        for ticker in [
+            "xyz:TSLA",
+            "@107",
+            "BTC",
+            "HYPE/USDC",
+            "ETH-20261225-2000-C",
+        ] {
+            let escaped = escape(ticker);
+            assert!(
+                escaped
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_=".contains(c)),
+                "{escaped}"
+            );
+            assert_eq!(unescape(&escaped).as_deref(), Some(ticker));
+        }
+        assert_eq!(escape("xyz:TSLA"), "xyz=3ATSLA");
+        assert_eq!(
+            opening_key("hyperliquid", "main", "@107"),
+            "hyperliquid.main.opening.=40107"
+        );
+    }
+
+    #[test]
+    fn a_client_id_is_checked_against_its_venues_form() {
+        assert!(client_id("hyperliquid", "0x00000000000000000000000000000abc").is_ok());
+        assert!(client_id("hyperliquid", "abc").is_err());
+        assert!(client_id("hyperliquid", "0x0000000000000000000000000000zabc").is_err());
+        assert!(client_id("derive-xyz", "my-label_1").is_ok());
+        for word in ["openings", "client-ids", "opening"] {
+            assert!(strategy_name(word).is_err(), "{word}");
+        }
+    }
+
+    fn real_fill(ticker: &str, side: &str, size: &str, price: &str, at: i64) -> Row {
+        row(
+            json!({"ticker": ticker, "order_id": format!("o{at}"), "side": side,
+            "size": size, "price": price, "fee": "0", "at_micros": at,
+            "direction": "Open Long"}),
+        )
+    }
+
+    #[test]
+    fn a_position_older_than_the_history_is_an_opening_holding() {
+        let held = Held::from([("BTC".to_string(), (n("1.5"), Leg::Perp))]);
+        let fills = [real_fill("BTC", "bid", "1", "90000", 10)];
+        let entries = BTreeMap::from([("BTC".to_string(), n("80000"))]);
+        let (rows, unknown) = openings(&held, &fills, &entries, 10, &BTreeSet::new());
+        assert!(unknown.is_empty());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0]["size"].as_str(), rows[0]["side"].as_str()),
+            (Some("0.5"), Some("bid"))
+        );
+        assert_eq!(rows[0]["price"].as_str(), Some("80000"));
+        assert!(time_of(&rows[0]) < 10, "held from before the history");
+        // Folded: positions sum to the account's now, `opening` holds 0.5.
+        let mut all = rows;
+        all.extend(fills);
+        let (books, _) = fold(&all, &[], |id| {
+            if id.starts_with(OPENING_ORDER) {
+                OPENING.into()
+            } else {
+                "hyperliquid".into()
+            }
+        });
+        assert_eq!(books[OPENING]["BTC"].size, n("0.5"));
+        assert_eq!(books["hyperliquid"]["BTC"].size, n("1"));
+    }
+
+    #[test]
+    fn everything_explained_by_fills_holds_no_opening() {
+        let held = Held::from([("ETH".to_string(), (n("2"), Leg::Perp))]);
+        let fills = [
+            real_fill("ETH", "bid", "3", "3000", 1),
+            real_fill("ETH", "ask", "1", "3100", 2),
+        ];
+        let (rows, _) = openings(&held, &fills, &BTreeMap::new(), 1, &BTreeSet::new());
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn a_spot_token_deposited_later_is_an_opening_holding() {
+        let held = Held::from([(spot_instrument("HYPE"), (n("100"), Leg::Spot))]);
+        let (rows, _) = openings(&held, &[], &BTreeMap::new(), 5, &BTreeSet::new());
+        assert_eq!(rows[0]["ticker"].as_str(), Some("HYPE/USDC"));
+        assert_eq!(rows[0]["direction"].as_str(), Some("Buy"));
+        assert!(rows[0]["price"].is_null(), "no entry stated: unknown");
+    }
+
+    #[test]
+    fn spot_pairs_are_named_by_the_token_their_buys_paid_fees_in() {
+        let mut fills = vec![
+            row(
+                json!({"ticker": "@107", "order_id": "1", "side": "bid", "size": "10",
+                "price": "40", "fee": "0.01", "fee_token": "HYPE", "at_micros": 1,
+                "direction": "Buy"}),
+            ),
+            row(
+                json!({"ticker": "@107", "order_id": "2", "side": "ask", "size": "4",
+                "price": "41", "fee": "0.1", "fee_token": "USDC", "at_micros": 2,
+                "direction": "Sell"}),
+            ),
+            row(
+                json!({"ticker": "@200", "order_id": "3", "side": "ask", "size": "1",
+                "price": "1", "fee": "0", "fee_token": "USDC", "at_micros": 3,
+                "direction": "Sell"}),
+            ),
+            row(
+                json!({"ticker": "PURR/USDC", "order_id": "4", "side": "bid", "size": "5",
+                "price": "0.2", "fee": "0", "at_micros": 4, "direction": "Buy"}),
+            ),
+        ];
+        let unresolved = resolve_spot(&mut fills);
+        assert_eq!(unresolved, BTreeSet::from(["@200".to_string()]));
+        assert_eq!(ticker_of(&fills[0]), "HYPE/USDC");
+        assert_eq!(ticker_of(&fills[1]), "HYPE/USDC");
+        assert_eq!(ticker_of(&fills[3]), "PURR/USDC");
+        // A buy's fee paid in the token holds that much less of it, and is
+        // worth its size at the price.
+        assert_eq!(effect(&fills[0]), (n("9.99"), n("0.4")));
+        // With HYPE held now as the fills leave it, no opening; while @200 is
+        // unresolved, no spot opening is stated at all.
+        let held = Held::from([(spot_instrument("HYPE"), (n("5.99"), Leg::Spot))]);
+        let (rows, unknown) = openings(&held, &fills, &BTreeMap::new(), 1, &unresolved);
+        assert!(rows.is_empty());
+        assert!(unknown.contains("HYPE/USDC"));
+        let (rows, _) = openings(&held, &fills[..2], &BTreeMap::new(), 1, &BTreeSet::new());
+        assert!(rows.is_empty(), "{rows:?}");
+    }
+
+    #[test]
+    fn strategy_positions_sum_to_the_accounts_position_now() {
+        let mut rng = Lcg(11);
+        for _ in 0..200 {
+            let held_size = Num::from(rng.next(9)) - Num::from(4);
+            let held = Held::from([("BTC".to_string(), (held_size, Leg::Perp))]);
+            let mut fills = Vec::new();
+            for i in 0..8 {
+                let side = if rng.next(2) == 0 { "bid" } else { "ask" };
+                let size = Num::from(rng.next(5) + 1) / Num::from(2);
+                fills.push(real_fill("BTC", side, &size.to_string(), "90000", 10 + i));
+            }
+            let (mut rows, _) = openings(&held, &fills, &BTreeMap::new(), 10, &BTreeSet::new());
+            rows.extend(fills);
+            let (books, _) = fold(&rows, &[], |id| {
+                if id.starts_with(OPENING_ORDER) {
+                    OPENING.into()
+                } else if id.ends_with('1') {
+                    "trend".into()
+                } else {
+                    "hyperliquid".into()
+                }
+            });
+            let sum: Num = books
+                .values()
+                .filter_map(|i| i.get("BTC"))
+                .map(|b| b.size)
+                .sum();
+            assert_eq!(sum, held_size);
+        }
+    }
+
+    #[test]
+    fn a_close_of_an_opening_with_no_known_entry_realises_an_unknown() {
+        let mut book = Book::default();
+        book.fill_at(n("2"), None);
+        assert!(book.entry_unknown);
+        let before = book.clone();
+        book.fill(n("-1"), n("95000"));
+        assert_eq!(book.unknown_closes, 1);
+        let (realised, _, _) = book.since(None);
+        assert_eq!(realised, None);
+        // Over a period before the close, the realised PnL is known: none.
+        assert_eq!(before.since(None).0, Some(Num::ZERO));
+        let prices = Prices {
+            marks: BTreeMap::from([("BTC".into(), n("96000"))]),
+            ..Prices::default()
+        };
+        book.leg = Some(Leg::Perp);
+        let (row, figures, _) = instrument_json("BTC", &book, None, true, &prices);
+        assert!(row["realised"].is_null() && row["unrealised"].is_null());
+        assert!(row["total"].is_null() && row["entry_unknown"] == json!(true));
+        assert_eq!(figures.total(true), None);
+        // Closed out entirely, a new position has a known entry again.
+        book.fill(n("-1"), n("95000"));
+        book.fill(n("1"), n("97000"));
+        assert!(!book.entry_unknown);
+    }
+
+    #[test]
+    fn a_period_states_what_was_realised_inside_it_by_the_whole_average_cost() {
+        const DAY: i64 = 86_400_000_000;
+        let now = 100 * DAY;
+        let fills = [
+            fill("t1", "bid", "1", "80000", now - 40 * DAY),
+            fill("t2", "ask", "1", "90000", now - 2 * DAY),
+            fill("t3", "bid", "2", "1000", now - 20 * DAY),
+        ];
+        let mut fills = fills.to_vec();
+        for f in &mut fills {
+            if f["order_id"] == "t3" {
+                f.insert("ticker".into(), json!("ETH"));
+            }
+        }
+        fills.push(row(
+            json!({"ticker": "ETH", "order_id": "t4", "side": "ask",
+            "size": "1", "price": "1500", "fee": "0", "at_micros": now - 20 * DAY + 1,
+            "direction": "Close Long"}),
+        ));
+        let (books, earlier, _) = fold_until(&fills, &[], |_| "trend".into(), Some(now - 7 * DAY));
+        let earlier = earlier.unwrap();
+        let btc = books["trend"]["BTC"].since(earlier.get("trend").and_then(|i| i.get("BTC")));
+        let eth = books["trend"]["ETH"].since(earlier.get("trend").and_then(|i| i.get("ETH")));
+        assert_eq!(btc.0, Some(n("10000")));
+        assert_eq!(
+            eth.0,
+            Some(Num::ZERO),
+            "500 realised twenty days ago is outside 7D"
+        );
+        assert_eq!(books["trend"]["ETH"].realised, n("500"));
     }
 }

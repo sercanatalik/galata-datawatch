@@ -492,3 +492,51 @@ async fn a_position_older_than_the_stream_holds_is_refused_naming_the_oldest() {
     let mut carried = String::new();
     assert_eq!(read(&mut body, 1, &mut carried).await[0].id, 9);
 }
+
+#[tokio::test]
+async fn the_oldest_rows_of_a_kind_come_first_and_only_as_many_as_asked() {
+    // An opening holding's entry is the oldest the history states
+    // (`attribute-real-accounts`): three positions sets, written out of order.
+    let h = Harness::start().await;
+    let position = |size: &str, entry: &str| -> Event {
+        Event::Position(
+            serde_json::from_value(
+                serde_json::json!({"ticker": "BTC", "size": size, "entry_price": entry}),
+            )
+            .unwrap(),
+        )
+    };
+    let sets: Vec<Envelope> = [
+        (300, "3", "93000"),
+        (100, "1", "91000"),
+        (200, "2", "92000"),
+    ]
+    .into_iter()
+    .map(|(at, size, entry)| on("hyperliquid", "main", at, position(size, entry)))
+    .collect();
+    project::write(&h.root, "hyperliquid", "main", &sets).unwrap();
+    let rows = galata_markets::accounts::oldest_rows(
+        &h.markets,
+        "hyperliquid",
+        "main",
+        Kind::Positions,
+        2,
+    )
+    .await
+    .unwrap();
+    let entries: Vec<&str> = rows
+        .iter()
+        .map(|r| r["entry_price"].as_str().unwrap())
+        .collect();
+    assert_eq!(entries, ["91000", "92000"]);
+    let none = galata_markets::accounts::oldest_rows(
+        &h.markets,
+        "hyperliquid",
+        "nobody",
+        Kind::Positions,
+        2,
+    )
+    .await
+    .unwrap();
+    assert!(none.is_empty());
+}

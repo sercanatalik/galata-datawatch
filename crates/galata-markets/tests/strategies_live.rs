@@ -26,7 +26,7 @@ use galata_paper::run::{Settings, run};
 use galata_wire::{Envelope, Event, Instrument, Num, Quote, Ticker, Venue};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use support::{Broker, connect, connect_with};
+use support::{Broker, TEST_LEDGER, connect, connect_with};
 use tower::ServiceExt;
 
 struct Stand;
@@ -112,6 +112,7 @@ async fn capture(broker: &Broker, events: Vec<Event>) {
 struct Rig {
     _broker: Broker,
     app: Router,
+    markets: Arc<Markets>,
     _dir: tempfile::TempDir,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
 }
@@ -153,13 +154,15 @@ async fn rig() -> Rig {
     .await;
     let mut markets = Markets::over(dir.path().join("tape"));
     markets.bus = Some(bus);
+    let markets = Arc::new(markets);
     let app = app(
         Tokens::from_source(&Stand).unwrap(),
-        routes(Arc::new(markets)),
+        routes(markets.clone()),
     );
     Rig {
         _broker: broker,
         app,
+        markets,
         _dir: dir,
         stop: Some(stop),
     }
@@ -356,7 +359,23 @@ async fn orders_are_grouped_by_strategy_moved_renamed_and_drilled_into_fills() {
     rig.filled("101", json!({"strategy": "trend", "size": "0.05"}))
         .await;
     // Read once, so a fold is cached; the next fill must invalidate it.
-    let first = rig.strategies("").await;
+    // galata-paper states the position's mark a moment after the fill: wait
+    // for it, as the figures below are valued at it.
+    let first = rig
+        .until("/v1/strategies/paper/alpha", "operator", |s, b| {
+            s == StatusCode::OK && b["strategies"][0]["stale"] == false
+        })
+        .await;
+    // A period inside the epoch: the fill is minutes old, so 24H is All.
+    let day = rig.strategies("?period=24h").await;
+    assert_eq!(
+        (
+            day["period"].as_str(),
+            day["strategies"][0]["realised"].as_str()
+        ),
+        (Some("24h"), first["strategies"][0]["realised"].as_str()),
+        "{day}"
+    );
     // The README's example is this answer: its fields, and its figures for
     // 0.05 BTC bought at 1,001 against a 1,000/1,001 quote, with no fee.
     let trend = &first["strategies"][0];
@@ -370,6 +389,30 @@ async fn orders_are_grouped_by_strategy_moved_renamed_and_drilled_into_fills() {
         "{first}"
     );
     assert_eq!(trend["exposure"]["BTC"]["perp"], "50.025", "{first}");
+    let mut fields: Vec<&str> = first
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    fields.sort_unstable();
+    assert_eq!(
+        fields,
+        [
+            "alias",
+            "computed_at",
+            "epoch",
+            "history_from",
+            "openings_unknown",
+            "period",
+            "position",
+            "strategies",
+            "total_includes_unrealised",
+            "unresolved_pairs",
+            "venue"
+        ],
+        "the README's example names these"
+    );
     assert_eq!(names(&first), ["trend"]);
     rig.filled("102", json!({"size": "0.03"})).await;
 
@@ -554,28 +597,8 @@ async fn orders_are_grouped_by_strategy_moved_renamed_and_drilled_into_fills() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_real_account_is_not_yet_attributed_and_a_reset_starts_a_new_drilldown() {
+async fn a_paper_account_is_hidden_from_the_watcher_and_a_reset_starts_a_new_drilldown() {
     let rig = rig().await;
-    let (status, body) = rig
-        .ask(
-            "PUT",
-            "/v1/strategies/hyperliquid/main/orders/1",
-            "operator",
-            Some(json!({"strategy": "trend"})),
-        )
-        .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    assert!(
-        body["error"]
-            .as_str()
-            .unwrap()
-            .starts_with("not_yet_attributed"),
-        "{body}"
-    );
-    let (status, _) = rig
-        .ask("GET", "/v1/strategies/hyperliquid/main", "operator", None)
-        .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     // A client not granted paper data finds no paper account.
     let (status, _) = rig
         .ask("GET", "/v1/strategies/paper/alpha", "watcher", None)
@@ -614,4 +637,342 @@ async fn a_real_account_is_not_yet_attributed_and_a_reset_starts_a_new_drilldown
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+// ---- attribute-real-accounts -------------------------------------------------------
+
+/// The ledger publishing one of `hyperliquid/main`'s messages, acknowledged.
+async fn ledger(broker: &Broker, at: i64, event: Event) {
+    let js = async_nats::jetstream::new(connect(broker, TEST_LEDGER).await);
+    let envelope = Envelope::for_account(
+        Venue::new("hyperliquid").unwrap(),
+        galata_wire::Account::new("main").unwrap(),
+        Some(at),
+        at,
+        event,
+    );
+    let subject = format!("accounts.hyperliquid.main.{}", envelope.kind().as_str());
+    js.publish(subject, galata_broker::encode(&envelope).unwrap().into())
+        .await
+        .unwrap()
+        .await
+        .expect("stored");
+}
+
+fn real_fill(order: &str, side: &str, size: &str, price: &str) -> Event {
+    Event::Fill(
+        serde_json::from_value(json!({
+            "market": "BTC", "side": side, "price": price, "size": size,
+            "direction": if side == "bid" { "Open Long" } else { "Close Long" },
+            "fee": "0", "fee_token": "USDC", "order_id": order, "trade_id": format!("t{order}"),
+        }))
+        .unwrap(),
+    )
+}
+
+fn real_order(order: &str, client_id: Option<&str>) -> Event {
+    Event::OrderUpdate(
+        serde_json::from_value(json!({
+            "market": "BTC", "side": "bid", "order_id": order, "client_id": client_id,
+            "order_type": "Limit", "status": "filled",
+        }))
+        .unwrap(),
+    )
+}
+
+fn btc_held(size: &str) -> Event {
+    let position: galata_wire::Position =
+        serde_json::from_value(json!({"ticker": "BTC", "size": size})).unwrap();
+    Event::StateSet(
+        galata_wire::StateSet::of(
+            galata_wire::Kind::Positions,
+            vec![Event::Position(position)],
+        )
+        .unwrap(),
+    )
+}
+
+fn strategy<'a>(listing: &'a Value, name: &str) -> Option<&'a Value> {
+    listing["strategies"]
+        .as_array()?
+        .iter()
+        .find(|s| s["strategy"] == name)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_account_is_attributed_from_its_opening_holding_by_client_id_and_period() {
+    const DAY: i64 = 86_400_000_000;
+    let rig = rig().await;
+    let cid = "0x00000000000000000000000000000abc";
+    // Set by client id before any order carries it (the ticket's way).
+    let (status, body) = rig
+        .ask(
+            "PUT",
+            &format!("/v1/strategies/hyperliquid/main/client-ids/{cid}"),
+            "operator",
+            Some(json!({"strategy": "trend"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = rig
+        .ask(
+            "PUT",
+            "/v1/strategies/hyperliquid/main/client-ids/abc",
+            "operator",
+            Some(json!({"strategy": "trend"})),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "not Hyperliquid's form"
+    );
+
+    // `trend`, by its client id: bought 1 at 90,000 and sold 0.5 at 95,000
+    // twenty days ago (2,500 realised), sold 0.25 at 98,000 two days ago
+    // (2,000). `hyperliquid`, by default: sold 0.5 at 92,000 two days ago.
+    // The account holds 1.75 now: 2 of it older than the history.
+    let broker = &rig._broker;
+    let t = now();
+    ledger(broker, t - 20 * DAY, real_order("501", Some(cid))).await;
+    ledger(broker, t - 20 * DAY, real_fill("501", "bid", "1", "90000")).await;
+    ledger(broker, t - 20 * DAY + 1, real_order("503", Some(cid))).await;
+    ledger(
+        broker,
+        t - 20 * DAY + 1,
+        real_fill("503", "ask", "0.5", "95000"),
+    )
+    .await;
+    ledger(broker, t - 2 * DAY, real_order("505", Some(cid))).await;
+    ledger(
+        broker,
+        t - 2 * DAY,
+        real_fill("505", "ask", "0.25", "98000"),
+    )
+    .await;
+    ledger(
+        broker,
+        t - 2 * DAY + 1,
+        real_fill("502", "ask", "0.5", "92000"),
+    )
+    .await;
+    ledger(broker, t, btc_held("1.75")).await;
+
+    let all = rig
+        .until("/v1/strategies/hyperliquid/main", "watcher", |s, b| {
+            s == StatusCode::OK && strategy(b, "opening").is_some()
+        })
+        .await;
+    assert_eq!(all["history_from"], json!(t - 20 * DAY), "{all}");
+    assert_eq!(all["epoch"], Value::Null);
+    assert_eq!(
+        strategy(&all, "trend").unwrap()["realised"],
+        "4500",
+        "{all}"
+    );
+    assert_eq!(strategy(&all, "hyperliquid").unwrap()["realised"], "0");
+    let week = rig
+        .ask(
+            "GET",
+            "/v1/strategies/hyperliquid/main?period=7d",
+            "watcher",
+            None,
+        )
+        .await
+        .1;
+    assert_eq!(
+        strategy(&week, "trend").unwrap()["realised"],
+        "2000",
+        "{week}"
+    );
+    assert_eq!(week["total_includes_unrealised"], false);
+
+    // The opening holding: 2 BTC, its entry not stated by any history here.
+    let opening = rig
+        .ask(
+            "GET",
+            "/v1/strategies/hyperliquid/main/opening",
+            "watcher",
+            None,
+        )
+        .await
+        .1;
+    let btc = &opening["instruments"][0];
+    assert_eq!(btc["opening"], "2", "{opening}");
+    assert_eq!(
+        (btc["size"].as_str(), btc["entry_unknown"].as_bool()),
+        (Some("2"), Some(true)),
+        "{opening}"
+    );
+    // Strategies' positions sum to the account's 1.75.
+    let mut sum = Num::ZERO;
+    for name in ["trend", "hyperliquid", "opening"] {
+        let one = rig
+            .ask(
+                "GET",
+                &format!("/v1/strategies/hyperliquid/main/{name}"),
+                "watcher",
+                None,
+            )
+            .await
+            .1;
+        sum += n(one["instruments"][0]["size"].as_str().unwrap());
+    }
+    assert_eq!(sum, n("1.75"));
+
+    // The watcher reads, and is refused a write.
+    let (status, _) = rig
+        .ask(
+            "PUT",
+            "/v1/strategies/hyperliquid/main/openings/BTC",
+            "watcher",
+            Some(json!({"strategy": "carry"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // Moved as a whole, kept with its history, and cleared back.
+    let (status, body) = rig
+        .ask(
+            "PUT",
+            "/v1/strategies/hyperliquid/main/openings/BTC",
+            "operator",
+            Some(json!({"strategy": "carry"})),
+        )
+        .await;
+    assert_eq!(
+        (status, &body["from"]),
+        (StatusCode::OK, &json!("opening")),
+        "{body}"
+    );
+    let moved = rig
+        .until("/v1/strategies/hyperliquid/main", "watcher", |_, b| {
+            strategy(b, "carry").is_some()
+        })
+        .await;
+    assert!(strategy(&moved, "opening").is_none(), "{moved}");
+    let history = rig
+        .ask(
+            "GET",
+            "/v1/strategies/hyperliquid/main/openings/BTC/history",
+            "watcher",
+            None,
+        )
+        .await
+        .1;
+    assert_eq!(history["changes"][0]["by"], "operator", "{history}");
+    let (status, body) = rig
+        .ask(
+            "DELETE",
+            "/v1/strategies/hyperliquid/main/openings/BTC",
+            "operator",
+            None,
+        )
+        .await;
+    assert_eq!(
+        (status, &body["cleared"]),
+        (StatusCode::OK, &json!(true)),
+        "{body}"
+    );
+    rig.until("/v1/strategies/hyperliquid/main", "watcher", |_, b| {
+        strategy(b, "opening").is_some() && strategy(b, "carry").is_none()
+    })
+    .await;
+
+    // An order moved by its id wins over its client id's strategy.
+    let (status, _) = rig
+        .ask(
+            "PUT",
+            "/v1/strategies/hyperliquid/main/orders/505",
+            "operator",
+            Some(json!({"strategy": "momentum"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let after = rig
+        .until("/v1/strategies/hyperliquid/main", "watcher", |_, b| {
+            strategy(b, "momentum").is_some()
+        })
+        .await;
+    assert_eq!(
+        strategy(&after, "momentum").unwrap()["realised"],
+        "0",
+        "{after}"
+    );
+
+    // A real account has no epochs, and a period is one of four.
+    for path in ["?epoch=1", "?period=1w"] {
+        let (status, _) = rig
+            .ask(
+                "GET",
+                &format!("/v1/strategies/hyperliquid/main{path}"),
+                "watcher",
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+    }
+
+    // The cache follows this account alone (design D5): a read again, or
+    // another account's snapshot, reads nothing; a fill, an override or a
+    // changed position here reads the history again.
+    let path = "/v1/strategies/hyperliquid/main";
+    let reads = || rig.markets.strategies.reads();
+    rig.ask("GET", path, "watcher", None).await;
+    let before = reads();
+    rig.ask("GET", path, "watcher", None).await;
+    assert_eq!(reads(), before, "a second read is served from the cache");
+    let other = async_nats::jetstream::new(connect(broker, TEST_LEDGER).await);
+    let envelope = Envelope::for_account(
+        Venue::new("hyperliquid").unwrap(),
+        galata_wire::Account::new("other").unwrap(),
+        Some(t),
+        t,
+        btc_held("3"),
+    );
+    other
+        .publish(
+            "accounts.hyperliquid.other.positions",
+            galata_broker::encode(&envelope).unwrap().into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .expect("stored");
+    rig.ask("GET", path, "watcher", None).await;
+    assert_eq!(reads(), before, "another account's snapshot");
+    ledger(broker, t + 1, btc_held("1.5")).await;
+    rig.ask("GET", path, "watcher", None).await;
+    assert_eq!(reads(), before + 1, "a changed position");
+    ledger(broker, t + 2, real_fill("506", "ask", "0.25", "99000")).await;
+    rig.ask("GET", path, "watcher", None).await;
+    assert_eq!(reads(), before + 2, "a new fill");
+    rig.ask(
+        "PUT",
+        "/v1/strategies/hyperliquid/main/orders/506",
+        "operator",
+        Some(json!({"strategy": "trend"})),
+    )
+    .await;
+    let after = reads();
+    rig.ask("GET", path, "watcher", None).await;
+    assert_eq!(reads(), after + 1, "an override");
+
+    // Renaming `opening` moves every opening holding.
+    let (status, body) = rig
+        .ask(
+            "POST",
+            "/v1/strategies/hyperliquid/main/rename",
+            "operator",
+            Some(json!({"from": "opening", "to": "legacy"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["moved"], json!(["opening:BTC"]));
+    let renamed = rig
+        .until(path, "watcher", |_, b| strategy(b, "legacy").is_some())
+        .await;
+    assert!(strategy(&renamed, "opening").is_none(), "{renamed}");
+    // A client with no token issued is refused, as on every account route.
+    let (status, _) = rig.ask("GET", path, "nobody", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
