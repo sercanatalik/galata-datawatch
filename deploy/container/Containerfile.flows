@@ -31,7 +31,14 @@ COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
 COPY crates ./crates
 # And galata-quant-signals (add-galata-quant): the EWMA covariance in Rust,
 # which fetches galata-quant from GitHub by its tag.
+#
+# **With `derive-xyz`, as the datawatch image is.** Every binary here reads
+# the deployment's one document, and a venue it does not implement is
+# refused at load: from 2026-11-30 01:47, when the lane first started with
+# [venue.derive-xyz] declared, the judge, the compaction and every venue's
+# tape projection exited 1 on that refusal, for two hours.
 RUN cargo build --release --locked -p galata-datawatch --bins -p galata-signals \
+      --features galata-datawatch/derive-xyz \
  && mkdir /out \
  && cp target/release/galata-datawatch target/release/galata-ledger \
        target/release/galata-compact target/release/galata-tape-rebuild \
