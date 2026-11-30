@@ -23,6 +23,12 @@ public; the algos are not, and this repository names none of them.
   through one consumer; its own paper account's events; the newest rows of the
   signals it declares, from galata-markets; and its timer. One at a time,
   never concurrently.
+- **Its instruments' terms**, readable in any callback as
+  `ctx.terms(venue, ticker)`: the size step (`lot_size`), minimum size,
+  minimum notional and tick of each instrument it declares, read from
+  galata-markets at the runner's start and replaced by each newer instrument
+  message the market window carries; `None` until known. An algo sizes its
+  orders by them, as galata-markets checks them.
 - **Its orders go through galata-markets alone**, each under its record's
   strategy and on its record's paper account whatever it asks, with a client
   id `<name>-<run>-<seq>` no other run of it shares. galata-markets checks

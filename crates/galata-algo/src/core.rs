@@ -20,7 +20,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use galata_wire::Envelope;
 use serde::Deserialize;
 
-use crate::algo::{Algo, Book, Ctx, Declared, Intent, Scope, SignalRow};
+use crate::algo::{Algo, Book, Ctx, Declared, Instrument, Intent, Scope, SignalRow};
 use crate::ids::Ids;
 
 /// An algo's record, as much of it as the runner reads: never the digest.
@@ -50,6 +50,8 @@ pub enum Input {
     Account(Envelope),
     /// A signal's newest row.
     Signal(SignalRow),
+    /// An instrument's terms, as galata-markets stated them at the start.
+    Terms(Instrument, galata_wire::Instrument),
     /// Its timer.
     Timer,
     /// galata-markets refused what was sent under this client id.
@@ -119,6 +121,8 @@ pub struct Core {
     /// resting at a start: venue and ticker, or the ticker alone for a row
     /// from before paper rows stated their venue.
     placed: HashMap<String, (Option<String>, String)>,
+    /// Each declared instrument's latest terms (design D1).
+    terms: BTreeMap<Instrument, galata_wire::Instrument>,
     placed_order: VecDeque<String>,
     ids: Ids,
     record: Option<Record>,
@@ -147,6 +151,7 @@ impl Core {
             declared,
             scope,
             placed: HashMap::new(),
+            terms: BTreeMap::new(),
             placed_order: VecDeque::new(),
             ids,
             record: None,
@@ -183,7 +188,24 @@ impl Core {
     /// **Hand the core one input at `now_micros`**: what to do, or the
     /// algo's failure.
     pub fn handle(&mut self, input: Input, now_micros: i64) -> Result<Vec<Out>, Failure> {
+        // Terms are kept in every phase, whatever kinds the algo declared:
+        // they are read when needed, not handed (design D1).
+        if let Input::Market(envelope) = &input
+            && let galata_wire::Event::Instrument(terms) = &envelope.event
+            && let (Some(venue), Some(ticker)) = (envelope.venue(), envelope.ticker())
+        {
+            let key = Instrument::new(venue.as_str(), ticker.as_str());
+            if self.declared.instruments.contains(&key) {
+                self.terms.insert(key, terms.clone());
+            }
+        }
         match input {
+            Input::Terms(instrument, terms) => {
+                if self.declared.instruments.contains(&instrument) {
+                    self.terms.insert(instrument, terms);
+                }
+                Ok(Vec::new())
+            }
             Input::Record(record) => {
                 let enabled = record.as_ref().is_some_and(|r| r.enabled);
                 self.record = record;
@@ -268,6 +290,7 @@ impl Core {
             now_micros,
             ids: &mut self.ids,
             intents: Vec::new(),
+            terms: &self.terms,
         };
         let algo = &mut *self.algo;
         catch_unwind(AssertUnwindSafe(|| f(algo, &mut ctx))).map_err(|panic| Failure {
@@ -444,6 +467,76 @@ mod tests {
                 ask_spread: None,
             }),
         )
+    }
+
+    fn terms(lot: &str) -> galata_wire::Instrument {
+        serde_json::from_value(serde_json::json!({
+            "tick_size": "1", "lot_size": lot, "min_size": lot, "contract_type": "perp",
+            "base": "BTC", "quote": "USDC", "hours": "24/7", "active": true,
+            "observed_at": 1,
+        }))
+        .unwrap()
+    }
+
+    /// Records the BTC size step it reads on each quote.
+    struct Reader {
+        steps: Arc<Mutex<Vec<Option<Num>>>>,
+    }
+
+    impl Algo for Reader {
+        fn declare(&self, scope: &Scope) -> Declared {
+            Declared::market(scope.instruments(), [Kind::Quotes])
+        }
+        fn on_start(&mut self, _ctx: &mut Ctx, _book: &Book) {}
+        fn on_market(&mut self, ctx: &mut Ctx, _envelope: &Envelope) {
+            let step = ctx.terms("hyperliquid", "BTC").map(|t| t.lot_size);
+            self.steps.lock().unwrap().push(step);
+            assert!(ctx.terms("hyperliquid", "ETH").is_none(), "undeclared");
+        }
+    }
+
+    #[test]
+    fn terms_are_kept_in_every_phase_and_replaced_by_newer_ones() {
+        let steps = Arc::new(Mutex::new(Vec::new()));
+        let ids = Ids::new("a1", 1_795_900_000_000_000).unwrap();
+        let mut core = Core::new(
+            Box::new(Reader {
+                steps: steps.clone(),
+            }),
+            ids,
+            btc(),
+        );
+        // Handed while disabled, from galata-markets at the start.
+        core.handle(
+            Input::Terms(Instrument::new("hyperliquid", "BTC"), terms("0.001")),
+            0,
+        )
+        .unwrap();
+        core.handle(
+            Input::Terms(Instrument::new("hyperliquid", "ETH"), terms("1")),
+            0,
+        )
+        .unwrap();
+        core.handle(Input::Record(Some(record(true))), 0).unwrap();
+        core.handle(Input::Book(Book::default()), 0).unwrap();
+        core.handle(Input::Market(quote("hyperliquid", "BTC")), 0)
+            .unwrap();
+        // A newer instrument message over the market window replaces them,
+        // though the algo declared quotes alone.
+        let newer = Envelope::new(
+            Venue::new("hyperliquid").unwrap(),
+            Ticker::new("BTC").unwrap(),
+            Some(2),
+            2,
+            Event::Instrument(terms("0.01")),
+        );
+        assert!(core.handle(Input::Market(newer), 0).unwrap().is_empty());
+        core.handle(Input::Market(quote("hyperliquid", "BTC")), 0)
+            .unwrap();
+        assert_eq!(
+            *steps.lock().unwrap(),
+            vec![Some(n("0.001")), Some(n("0.01"))]
+        );
     }
 
     fn record(enabled: bool) -> Record {

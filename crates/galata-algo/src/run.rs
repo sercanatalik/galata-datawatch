@@ -313,6 +313,33 @@ pub async fn run(
     drop(tx);
 
     let mut queue: VecDeque<Input> = VecDeque::new();
+    // Each declared instrument's terms, as galata-markets states them now
+    // (`add-punter-algo`, design D2): the market window only carries the
+    // ones capture publishes from here on. None is no reason not to start.
+    for instrument in &declared.instruments {
+        match markets.terms(&instrument.venue, &instrument.ticker).await {
+            Ok(Some(terms)) => {
+                tracing::info!(
+                    venue = instrument.venue,
+                    ticker = instrument.ticker,
+                    step = %terms.lot_size,
+                    "terms read"
+                );
+                queue.push_back(Input::Terms(instrument.clone(), terms));
+            }
+            Ok(None) => tracing::warn!(
+                venue = instrument.venue,
+                ticker = instrument.ticker,
+                "galata-markets states no terms; they come with capture's next"
+            ),
+            Err(error) => tracing::warn!(
+                venue = instrument.venue,
+                ticker = instrument.ticker,
+                %error,
+                "terms not read; they come with capture's next"
+            ),
+        }
+    }
     let mut flush = tokio::time::interval(crate::report::EVERY);
     tokio::pin!(stop);
     let outcome = loop {

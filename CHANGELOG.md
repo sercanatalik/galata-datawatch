@@ -26,6 +26,14 @@ break.
 
 ### Added
 
+**An algo reads its instruments' terms** (`add-punter-algo`)
+
+- `galata_algo::Ctx::terms(venue, ticker)` gives the size step, minimum size,
+  minimum notional and tick of each instrument the algo declares. The runner
+  reads them from galata-markets (`/v1/instruments/{venue}/{ticker}`) at its
+  start, and replaces them with each newer instrument message on the market
+  window; it starts without them where galata-markets has none.
+
 **An algo's scope** (`add-algo-scope`)
 
 - An algo's record carries a `scope`: the instruments it may trade, each a

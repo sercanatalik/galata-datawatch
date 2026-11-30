@@ -356,12 +356,22 @@ pub struct Ctx<'a> {
     pub(crate) now_micros: i64,
     pub(crate) ids: &'a mut crate::ids::Ids,
     pub(crate) intents: Vec<Intent>,
+    pub(crate) terms: &'a BTreeMap<Instrument, galata_wire::Instrument>,
 }
 
 impl Ctx<'_> {
     /// Now, as the runner read it for this call, in micros since the epoch.
     pub fn now_micros(&self) -> i64 {
         self.now_micros
+    }
+
+    /// **An instrument's terms**, as the runner last knew them
+    /// (`add-punter-algo`): its size step (`lot_size`), minimum size,
+    /// minimum notional and tick, read from galata-markets at the runner's
+    /// start and replaced by each newer instrument message. `None` for an
+    /// instrument it did not declare, or whose terms are not yet known.
+    pub fn terms(&self, venue: &str, ticker: &str) -> Option<&galata_wire::Instrument> {
+        self.terms.get(&Instrument::new(venue, ticker))
     }
 
     /// Ask for an order to be placed; its client id, which every later event

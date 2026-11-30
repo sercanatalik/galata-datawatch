@@ -1,5 +1,6 @@
 //! **galata-markets, as an algo reaches it**: its orders on its paper
-//! account, and the newest signals. Nothing else is granted to it.
+//! account, the newest signals, and its instruments' terms. Nothing else is
+//! granted to it.
 //!
 //! A send that gets no answer is sent again with the same client id, and
 //! galata-markets answers the second as a repeat of the first: an order is
@@ -199,6 +200,42 @@ impl Markets {
     }
 }
 
+impl Markets {
+    /// **An instrument's terms** (`add-punter-algo`, design D2): its size
+    /// step, minimums and tick, as galata-markets last read them from the
+    /// venue's reference data. `None` where it knows the instrument but no
+    /// terms, or not the instrument at all.
+    pub async fn terms(
+        &self,
+        venue: &str,
+        ticker: &str,
+    ) -> Result<Option<galata_wire::Instrument>, String> {
+        let response = self
+            .request(
+                reqwest::Method::GET,
+                &format!("/v1/instruments/{venue}/{ticker}"),
+            )
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        match response.status() {
+            StatusCode::NOT_FOUND => Ok(None),
+            status if status.is_success() => {
+                let body: Value = response.json().await.map_err(|e| e.to_string())?;
+                if body["reference"].is_null() {
+                    return Ok(None);
+                }
+                serde_json::from_value(body["reference"].clone())
+                    .map(Some)
+                    .map_err(|e| format!("{venue} {ticker}'s terms could not be read: {e}"))
+            }
+            status => Err(format!(
+                "galata-markets answered {status} for {venue} {ticker}'s terms"
+            )),
+        }
+    }
+}
+
 fn reason(body: &Value, status: StatusCode) -> String {
     body["error"]
         .as_str()
@@ -302,5 +339,42 @@ mod tests {
         let answer = markets.send("p1", "s1", &intent).await.unwrap();
         assert_eq!(answer, Answer::Accepted { duplicate: true });
         assert_eq!(seen.lock().unwrap().ids, vec!["a1-x-1", "a1-x-1"]);
+    }
+
+    /// A stand-in galata-markets stating HYPE's terms, knowing BTC with
+    /// none, and no other instrument.
+    #[tokio::test]
+    async fn an_instruments_terms_are_read_and_an_unknown_one_has_none() {
+        use axum::extract::Path;
+        use axum::routing::get;
+        async fn one(Path((venue, ticker)): Path<(String, String)>) -> (Http, axum::Json<Value>) {
+            match ticker.as_str() {
+                "HYPE" => (
+                    Http::OK,
+                    axum::Json(json!({"venue": venue, "ticker": ticker, "reference": {
+                        "tick_size": "0.0001", "lot_size": "0.01", "min_size": "0.01",
+                        "contract_type": "perp", "base": "HYPE", "quote": "USDC",
+                        "hours": "continuous", "active": true, "observed_at": 1,
+                        "min_notional": "10"
+                    }})),
+                ),
+                "BTC" => (
+                    Http::OK,
+                    axum::Json(json!({"venue": venue, "ticker": ticker, "reference": null})),
+                ),
+                _ => (Http::NOT_FOUND, axum::Json(Value::Null)),
+            }
+        }
+        let app = Router::new().route("/v1/instruments/{venue}/{ticker}", get(one));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let markets = Markets::new(&format!("http://{addr}"), "t").unwrap();
+
+        let hype = markets.terms("hyperliquid", "HYPE").await.unwrap().unwrap();
+        assert_eq!(hype.lot_size, n("0.01"));
+        assert_eq!(hype.min_notional, Some(n("10")));
+        assert_eq!(markets.terms("hyperliquid", "BTC").await.unwrap(), None);
+        assert_eq!(markets.terms("hyperliquid", "NOPE").await.unwrap(), None);
     }
 }

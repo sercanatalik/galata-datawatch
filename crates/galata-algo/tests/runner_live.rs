@@ -81,7 +81,7 @@ struct Rig {
     broker: Broker,
     markets: String,
     http: reqwest::Client,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     status: std::path::PathBuf,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
 }
@@ -143,7 +143,7 @@ async fn rig() -> Rig {
         broker,
         markets: format!("http://{addr}"),
         http: reqwest::Client::new(),
-        _dir: dir,
+        dir,
         status,
         stop: Some(stop),
     };
@@ -152,6 +152,32 @@ async fn rig() -> Rig {
 }
 
 impl Rig {
+    /// Put an instrument's terms on galata-markets' tape, as capture records
+    /// them: galata-markets answers `/v1/instruments/{venue}/{ticker}` from it.
+    fn state_terms(&self, ticker: &str, lot: &str) {
+        let at = galata_markets::now_micros();
+        let mut terms = match terms() {
+            Event::Instrument(i) => i,
+            _ => unreachable!(),
+        };
+        terms.lot_size = n(lot);
+        terms.min_size = n(lot);
+        terms.observed_at = at;
+        let mut tape = galata_datawatch::tape::Tape::open(self.dir.path().join("tape"));
+        tape.take(galata_datawatch::tape::Row {
+            stream_seq: 1,
+            source_recv_micros: at,
+            envelope: Envelope::new(
+                Venue::new("hyperliquid").unwrap(),
+                Ticker::new(ticker).unwrap(),
+                None,
+                at,
+                Event::Instrument(terms),
+            ),
+        });
+        tape.commit().unwrap();
+    }
+
     async fn publish(&self, tickers: &[&str], events: Vec<Event>) {
         self.publish_on("hyperliquid", tickers, events).await
     }
@@ -742,4 +768,62 @@ async fn an_order_outside_the_scope_is_not_sent_and_a_scope_change_restarts_the_
         .unwrap()
         .unwrap_err();
     assert!(why.contains("scope of a1 changed"), "{why}");
+}
+
+/// Records the HYPE size step it reads on each quote.
+struct StepReader {
+    steps: Arc<Mutex<Vec<Option<Num>>>>,
+}
+
+impl Algo for StepReader {
+    fn declare(&self, scope: &Scope) -> Declared {
+        Declared::market(scope.instruments(), [Kind::Quotes])
+    }
+    fn on_start(&mut self, _ctx: &mut Ctx, _book: &Book) {}
+    fn on_market(&mut self, ctx: &mut Ctx, _envelope: &Envelope) {
+        let step = ctx.terms("hyperliquid", "HYPE").map(|t| t.lot_size);
+        self.steps.lock().unwrap().push(step);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_algo_reads_the_terms_galata_markets_states_and_newer_ones_replace_them() {
+    let rig = rig().await;
+    rig.publish(&["HYPE"], vec![quote()]).await;
+    rig.state_terms("HYPE", "0.01");
+    rig.setup_in(json!([{"venue": "hyperliquid", "ticker": "HYPE"}]))
+        .await;
+    rig.switch(true).await;
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let reading = steps.clone();
+    let registry = Registry::new().register("a1", move || {
+        Box::new(StepReader {
+            steps: reading.clone(),
+        })
+    });
+    let (stop, handle) = start(registry, rig.settings());
+    until("running", || async { rig.report()["phase"] == "running" }).await;
+    // No instrument message has crossed the window since the runner began.
+    rig.publish(&["HYPE"], vec![quote()]).await;
+    until("a quote", || async { !steps.lock().unwrap().is_empty() }).await;
+    assert_eq!(
+        steps.lock().unwrap()[0],
+        Some(n("0.01")),
+        "galata-markets' terms"
+    );
+
+    // Capture publishes newer terms: they replace galata-markets'.
+    let mut newer = match terms() {
+        Event::Instrument(i) => i,
+        _ => unreachable!(),
+    };
+    newer.lot_size = n("0.1");
+    rig.publish(&["HYPE"], vec![Event::Instrument(newer), quote()])
+        .await;
+    until("the newer step", || async {
+        steps.lock().unwrap().last() == Some(&Some(n("0.1")))
+    })
+    .await;
+    stop.send(()).unwrap();
+    handle.await.unwrap().unwrap();
 }
