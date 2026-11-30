@@ -214,18 +214,21 @@ fn hold_or_wait(root: &std::path::Path, mode: Mode) -> Result<Hold, galata_segme
     }
 }
 
-/// **The instruments the venue's record answered reference data for** in
-/// `[from, to)`: what its capture followed, declared or named by the shared
-/// watchlist. Read from the venue's `instruments` partitions only, a
-/// payload at a time.
+/// **The instruments the venue's record names** in `[from, to)`: what its
+/// capture followed, declared or named by the shared watchlist. Read from the
+/// one kind that names them ([`adapters::replay_seen_kind`]), a payload at a
+/// time.
 fn replayed_instruments(
     archive: &std::path::Path,
     venue: &str,
     from_micros: i64,
     to_micros: i64,
 ) -> Result<std::collections::BTreeSet<String>, galata_datawatch::replay::ReplayError> {
-    let scope = format!("venue={venue}/kind=instruments");
     let mut seen = std::collections::BTreeSet::new();
+    let Some(kind) = adapters::replay_seen_kind(venue) else {
+        return Ok(seen);
+    };
+    let scope = format!("venue={venue}/kind={}", kind.as_str());
     for replayed in galata_datawatch::replay::stream_range(
         archive,
         Some(&[scope.as_str()]),

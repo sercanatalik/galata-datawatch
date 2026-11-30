@@ -430,19 +430,53 @@ impl AdapterConfig {
     /// named. Derive's adapter recognises only the options it was built
     /// with, so a replay of a capture that pinned none read every payload as
     /// "not an instrument this capture declared" (measured 2026-11-30:
-    /// 39,137 rows of quotes, spot and reference unparsed on the tape). Each
-    /// seen name that is an option is added; other venues, whose adapters
-    /// resolve any listed instrument, are unchanged.
+    /// 39,137 rows of quotes, spot and reference unparsed on the tape).
+    /// Hyperliquid's drops an undeclared coin without a word: its xyz markets,
+    /// followed from the watchlist once they were no longer pinned, vanished
+    /// from four days of the tape on the first hourly run that replaced them,
+    /// and with their daily history the book's VaR.
+    ///
+    /// Each seen name the venue would capture is added: a Derive option, or a
+    /// Hyperliquid perp (`BTC`, `xyz:BRENTOIL`). [`replay_seen_kind`] says
+    /// which of the record's kinds names them.
     #[allow(unused_mut, unused_variables)]
     pub fn with_replayed(mut self, seen: &std::collections::BTreeSet<String>) -> AdapterConfig {
-        #[cfg(feature = "derive-xyz")]
-        if let AdapterConfig::DeriveXyz(config) = &mut self {
-            for name in seen {
-                if !config.instruments.contains(name) && derive_xyz::OptionName::parse(name).is_ok()
-                {
-                    config.instruments.push(name.clone());
+        match &mut self {
+            #[cfg(feature = "derive-xyz")]
+            AdapterConfig::DeriveXyz(config) => {
+                for name in seen {
+                    if !config.instruments.contains(name)
+                        && derive_xyz::OptionName::parse(name).is_ok()
+                    {
+                        config.instruments.push(name.clone());
+                    }
                 }
             }
+            #[cfg(feature = "hyperliquid")]
+            AdapterConfig::Hyperliquid(config) => {
+                for symbol in seen {
+                    let instrument = match symbol.split_once(':') {
+                        Some((dex, ticker)) => hyperliquid::Instrument::on_dex(ticker, dex),
+                        None => hyperliquid::Instrument::main(symbol),
+                    };
+                    let token =
+                        |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric());
+                    // A perp's name only: a spot pair (`@107`, `PURR/USDC`)
+                    // is never captured, and is not one.
+                    let well_formed =
+                        token(&instrument.ticker) && instrument.dex.as_deref().is_none_or(token);
+                    if well_formed
+                        && !config
+                            .instruments
+                            .iter()
+                            .any(|i| i.venue_symbol() == instrument.venue_symbol())
+                    {
+                        config.instruments.push(instrument);
+                    }
+                }
+            }
+            #[allow(unreachable_patterns)]
+            _ => {}
         }
         self
     }
@@ -1304,6 +1338,35 @@ mod candle_tests {
         }
     }
 
+    #[cfg(feature = "hyperliquid")]
+    #[test]
+    fn a_hyperliquid_replay_knows_the_perps_its_candles_name() {
+        // BTC pinned; the xyz markets followed from the watchlist, and named
+        // by the record's candles. A spot pair and a malformed name are not
+        // perps; BTC is not declared twice.
+        let seen: std::collections::BTreeSet<String> =
+            ["BTC", "xyz:BRENTOIL", "xyz:CL", "@107", "PURR/USDC", "xyz:"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+        let config = AdapterConfig::for_replay(hyperliquid::VENUE, &venue(Some("1m")))
+            .unwrap()
+            .with_replayed(&seen);
+        let AdapterConfig::Hyperliquid(config) = config else {
+            panic!("still Hyperliquid's");
+        };
+        let symbols: Vec<String> = config
+            .instruments
+            .iter()
+            .map(|i| i.venue_symbol())
+            .collect();
+        assert_eq!(symbols, ["BTC", "xyz:BRENTOIL", "xyz:CL"]);
+        assert_eq!(
+            replay_seen_kind(hyperliquid::VENUE),
+            Some(galata_wire::Kind::Candles)
+        );
+    }
+
     #[test]
     fn a_venue_that_pushes_bars_refuses_a_block_with_no_width() {
         // Optional in the configuration, because a venue of options has none.
@@ -1426,6 +1489,21 @@ mod derive_xyz_tests {
             .unwrap_err()
             .to_string();
         assert!(refusal.contains("staging"), "{refusal}");
+    }
+}
+
+/// **The record's kind that names what a venue's capture followed**, for a
+/// replay ([`AdapterConfig::with_replayed`]): Derive's reference answers are
+/// one per option; Hyperliquid's are one per dex, listing every coin, so its
+/// one-minute candles, which every captured perp is subscribed to, name them
+/// instead. `None` for a venue whose replay needs none.
+pub fn replay_seen_kind(name: &str) -> Option<galata_wire::Kind> {
+    match name {
+        #[cfg(feature = "derive-xyz")]
+        derive_xyz::VENUE => Some(galata_wire::Kind::Instruments),
+        #[cfg(feature = "hyperliquid")]
+        hyperliquid::VENUE => Some(galata_wire::Kind::Candles),
+        _ => None,
     }
 }
 
