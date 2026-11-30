@@ -466,12 +466,17 @@ impl Adapter for DeriveXyz {
         listing_of_pages(pages)
     }
 
+    /// **Asked even with nothing declared.** A capture that pins no option
+    /// follows the watchlist's, and the adapter it is rebuilt with names them;
+    /// this interval is what makes the loop keep a refresh to ask about them.
+    /// Until 2026-11-30 an empty set answered `None`, so a capture with
+    /// `instruments = []` never had a refresh, and every option it followed
+    /// was captured with no reference row: no strike, right or expiry to price
+    /// it by (measured 2026-11-30, two held options, both unmeasured).
     fn reference(&self) -> Option<Reference> {
-        if self.options.is_empty() {
-            return None;
-        }
         // The options, then the perpetual of each underlying. One the loop
-        // has retired is left out of a refresh by the loop.
+        // has retired is left out of a refresh by the loop. Empty until the
+        // watchlist names an option; an empty refresh asks nothing.
         let mut symbols = self.options.clone();
         symbols.extend(self.perpetuals());
         Some(Reference {

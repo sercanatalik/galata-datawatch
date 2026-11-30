@@ -589,6 +589,21 @@ fn the_reference_asks_about_every_option_then_each_perpetual_and_no_index() {
 }
 
 #[test]
+fn a_capture_pinning_no_option_still_keeps_a_reference_refresh() {
+    // `instruments = []`: what is captured is the watchlist's. The refresh
+    // must exist from the start, asking nothing, so the adapter rebuilt with
+    // the watchlist's options has somewhere to ask about them.
+    let empty = adapter(&[])
+        .reference()
+        .expect("a refresh, with nothing to ask yet");
+    assert_eq!(empty.interval_micros, REFERENCE_INTERVAL_MICROS);
+    assert!(empty.symbols.is_empty(), "{:?}", empty.symbols);
+    // And the adapter rebuilt with a followed option asks about it.
+    let followed = adapter(&[ETH_CALL]).reference().unwrap();
+    assert_eq!(followed.symbols, [ETH_CALL, "ETH-PERP"]);
+}
+
+#[test]
 fn a_reference_refresh_of_a_full_set_fits_far_inside_its_interval() {
     // A hundred and twenty requests — a large watchlist, with no cap of
     // galata's own — paced at the declared budget, against a five-minute
