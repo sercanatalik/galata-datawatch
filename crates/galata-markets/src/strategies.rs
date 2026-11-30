@@ -861,7 +861,9 @@ fn cents(x: f64) -> String {
 
 /// **Holdings' exposure by factor**, named by galata-book and folded by
 /// galata-quant as the book's risk folds them (`valuation-math`), to the
-/// cent; and what could not be valued, named.
+/// cent; and what could not be valued, named, with whether its units are
+/// known (`fix-strategy-risk-reasons`): not when galata-book cannot name the
+/// holding as units of a factor, but when only the factor's price is missing.
 fn exposure_json(held: &[holdings::Holding], prices: &Prices, assets: &Assets) -> (Value, Value) {
     let mut unvalued = Vec::new();
     let mut named = Vec::new();
@@ -869,7 +871,7 @@ fn exposure_json(held: &[holdings::Holding], prices: &Prices, assets: &Assets) -
         match holdings::to_quant(h, assets) {
             Ok(Some(q)) => named.push(q),
             Ok(None) => {}
-            Err(u) => unvalued.push(json!({"what": u.what, "why": u.why})),
+            Err(u) => unvalued.push(json!({"what": u.what, "why": u.why, "units_known": false})),
         }
     }
     let factor_prices: BTreeMap<String, f64> = prices
@@ -881,7 +883,7 @@ fn exposure_json(held: &[holdings::Holding], prices: &Prices, assets: &Assets) -
     unvalued.extend(
         e.unvalued
             .iter()
-            .map(|u| json!({"what": u.what, "why": u.why})),
+            .map(|u| json!({"what": u.what, "why": u.why, "units_known": true})),
     );
     // Each factor's signed units, priced or not, so galata-risk values a
     // strategy at its own prices (`add-strategy-risk`, D2).
@@ -2782,5 +2784,41 @@ mod tests {
         );
         assert!(legs.get("ETH").is_none());
         assert_eq!(unvalued[0]["why"], "its venue states no delta for it");
+        assert_eq!(
+            unvalued[0]["units_known"], false,
+            "no units without a delta"
+        );
+    }
+
+    #[test]
+    fn a_factor_with_no_price_states_its_units_and_names_the_holding_as_unpriced() {
+        let held = [book_holding(
+            "hyperliquid",
+            "main",
+            "xyz:30Y",
+            Leg::Perp,
+            2.0,
+            None,
+        )];
+        let (legs, unvalued) = exposure_json(
+            &held,
+            &factor_prices(&[("BTC", "90000")]),
+            &Assets::default(),
+        );
+        let factor = legs.as_object().unwrap().keys().next().unwrap().clone();
+        assert_eq!(
+            legs[&factor],
+            json!({"units": 2.0}),
+            "units, and no USD legs"
+        );
+        assert_eq!(unvalued.as_array().unwrap().len(), 1, "{unvalued}");
+        assert_eq!(unvalued[0]["units_known"], true, "{unvalued}");
+        assert!(
+            unvalued[0]["why"]
+                .as_str()
+                .unwrap()
+                .starts_with("no price for its factor"),
+            "{unvalued}"
+        );
     }
 }

@@ -436,6 +436,13 @@ break.
 
 ### Fixed
 
+- **A strategy is no longer unmeasured because galata-markets lacks a price**
+  (`fix-strategy-risk-reasons`). The drill-down's `unvalued` entries state
+  `units_known`; galata-risk counts only holdings whose units cannot be known,
+  and values the rest at its own prices, so one price missing in
+  galata-markets no longer hides every strategy's VaR. A reason names its
+  holding once, not with the account prefixed twice.
+
 - **A quiet market's candles are no longer judged a subscription shortfall**
   (`judge-quiet-candles-as-held`). A candle is pushed on a trade, so a thin
   market has no bar for minutes on a working connection: `xyz:BABA`, about

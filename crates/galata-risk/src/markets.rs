@@ -119,8 +119,13 @@ fn paper_holdings(alias: &str, now: &Value) -> Vec<Holding> {
     out
 }
 
-/// `/v1/strategies/{venue}/{alias}`' answer as each strategy's units.
-fn strategy_units(venue: &str, alias: &str, answer: &Value) -> StrategyUnits {
+/// `/v1/strategies/{venue}/{alias}`' answer as each strategy's units. A
+/// holding the drill-down could not value is a reason only when its units
+/// are not known: one it names only for want of a price is valued here at
+/// galata-risk's own prices, and an entry with no flag, from a galata-markets
+/// before the flag, counts as units not known (`fix-strategy-risk-reasons`,
+/// D2). Its `what` already names the venue and account (D3).
+fn strategy_units(answer: &Value) -> StrategyUnits {
     let mut out = StrategyUnits::new();
     for s in answer["strategies"].as_array().cloned().unwrap_or_default() {
         let Some(name) = s["strategy"].as_str() else {
@@ -131,9 +136,10 @@ fn strategy_units(venue: &str, alias: &str, answer: &Value) -> StrategyUnits {
             .cloned()
             .unwrap_or_default()
             .iter()
+            .filter(|u| u["units_known"] != true)
             .map(|u| {
                 Unmeasured::new(
-                    format!("{venue}/{alias} {}", u["what"].as_str().unwrap_or("?")),
+                    u["what"].as_str().unwrap_or("a holding"),
                     u["why"].as_str().unwrap_or("it cannot be valued"),
                 )
             })
@@ -360,7 +366,7 @@ impl Markets {
             .get(&format!("/v1/strategies/{venue}/{alias}"))
             .await?
             .unwrap_or(Value::Null);
-        Ok(strategy_units(venue, alias, &answer))
+        Ok(strategy_units(&answer))
     }
 
     /// Each factor's latest price on Hyperliquid, the market that carries its
@@ -667,11 +673,111 @@ mod tests {
     fn a_strategys_units_are_read_and_an_unvalued_holding_is_its_reason() {
         let answer = json!({"strategies": [
             {"strategy": "trend", "exposure": {"BTC": {"units": 1.2, "perp": "60000"}}, "unvalued": []},
-            {"strategy": "mm", "exposure": {}, "unvalued": [{"what": "ETH-20261225-2000-C", "why": "its venue states no delta for it"}]},
+            {"strategy": "mm", "exposure": {}, "unvalued": [{"what": "derive-xyz/alpha ETH-20261225-2000-C",
+                "why": "its venue states no delta for it", "units_known": false}]},
         ]});
-        let u = strategy_units("paper", "alpha", &answer);
+        let u = strategy_units(&answer);
         assert_eq!(u["trend"].as_ref().unwrap()["BTC"], 1.2);
         let why = u["mm"].as_ref().unwrap_err();
-        assert_eq!(why[0].what, "paper/alpha ETH-20261225-2000-C");
+        assert_eq!(
+            why[0].what, "derive-xyz/alpha ETH-20261225-2000-C",
+            "the holding named once, as the drill-down names it"
+        );
+    }
+
+    #[test]
+    fn a_holding_named_only_for_want_of_a_price_leaves_its_units_read() {
+        let answer = json!({"strategies": [
+            {"strategy": "rates", "exposure": {"30Y": {"units": 2.0}, "BTC": {"units": 0.1, "perp": "9000"}},
+             "unvalued": [{"what": "hyperliquid/main xyz:30Y", "why": "no price for its factor 30Y", "units_known": true}]},
+        ]});
+        let u = strategy_units(&answer);
+        let rates = u["rates"]
+            .as_ref()
+            .expect("measured at galata-risk's prices");
+        assert_eq!((rates["30Y"], rates["BTC"]), (2.0, 0.1));
+    }
+
+    #[test]
+    fn an_entry_without_the_flag_is_still_a_reason() {
+        let answer = json!({"strategies": [
+            {"strategy": "rates", "exposure": {"30Y": {"units": 2.0}},
+             "unvalued": [{"what": "hyperliquid/main xyz:30Y", "why": "no price for its factor 30Y"}]},
+        ]});
+        let u = strategy_units(&answer);
+        assert_eq!(
+            u["rates"].as_ref().unwrap_err()[0].why,
+            "no price for its factor 30Y"
+        );
+    }
+
+    /// The live case (`fix-strategy-risk-reasons`): the drill-down lacks a
+    /// price the book has. Synthetic figures.
+    #[test]
+    fn a_price_only_miss_is_measured_at_the_books_prices_and_shares_sum() {
+        use crate::assets::Assets;
+        use crate::book::book;
+        use crate::measure::Risk;
+        use crate::strategies::{Units, add, measure};
+        use galata_quant::var;
+        let perp = |instrument: &str, amount: f64| Holding {
+            venue: "hyperliquid".into(),
+            account: "main".into(),
+            instrument: instrument.into(),
+            leg: Leg::Perp,
+            amount,
+            ..Default::default()
+        };
+        let answer = json!({"strategies": [
+            {"strategy": "rates", "exposure": {"30Y": {"units": 2.0}},
+             "unvalued": [{"what": "hyperliquid/main xyz:30Y", "why": "no price for its factor 30Y", "units_known": true}]},
+            {"strategy": "trend", "exposure": {"BTC": {"units": 0.1, "perp": "5000"}}, "unvalued": []},
+        ]});
+        let mut units = Units::new();
+        add(&mut units, strategy_units(&answer));
+
+        // The book holds and prices both factors.
+        let prices: BTreeMap<String, f64> =
+            [("30Y".to_string(), 100.0), ("BTC".to_string(), 50_000.0)].into();
+        let b = book(
+            &[perp("xyz:30Y", 2.0), perp("BTC", 0.1)],
+            &prices,
+            &Assets::default(),
+        );
+        assert!(b.unmeasured.is_empty(), "{:?}", b.unmeasured);
+        let factors: Vec<String> = b.exposures.keys().cloned().collect();
+        let sigma = nalgebra::DMatrix::from_row_slice(2, 2, &[0.0004, 0.00005, 0.00005, 0.0001]);
+        let w: Vec<f64> = factors.iter().map(|f| b.exposures[f]).collect();
+        let risk = Ok(Risk {
+            var_99_usd: var::parametric(&sigma, &w, var::Z99).unwrap(),
+            factors,
+            sigma,
+            ..Risk::default()
+        });
+        let s = measure(&b, &risk, &prices, &units);
+        assert!(s.unmeasured.is_empty(), "{:?}", s.unmeasured);
+        assert_eq!(s.rows.len(), 2);
+        let var = risk.as_ref().unwrap().var_99_usd;
+        let sum: f64 = s.rows.iter().map(|r| r.var_share_usd).sum();
+        assert!((sum - var).abs() < 1e-6 * var, "{sum} != {var}");
+        assert!(s.rows.iter().all(|r| r.var_alone_usd > 0.0));
+
+        // A book that does not value 30Y still names the strategy.
+        let btc_only: BTreeMap<String, f64> = [("BTC".to_string(), 50_000.0)].into();
+        let b = book(&[perp("BTC", 0.1)], &btc_only, &Assets::default());
+        let sigma = nalgebra::DMatrix::from_element(1, 1, 0.0004);
+        let risk = Ok(Risk {
+            var_99_usd: var::parametric(&sigma, &[b.exposures["BTC"]], var::Z99).unwrap(),
+            factors: vec!["BTC".into()],
+            sigma,
+            ..Risk::default()
+        });
+        let s = measure(&b, &risk, &btc_only, &units);
+        assert!(s.rows.is_empty());
+        assert_eq!(s.unmeasured[0].what, "rates");
+        assert_eq!(
+            s.unmeasured[0].why,
+            "it holds 30Y, which the book does not value"
+        );
     }
 }

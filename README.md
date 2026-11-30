@@ -1215,7 +1215,10 @@ POST   /v1/strategies/{venue}/{alias}/rename  {from, to}                 move ev
   states the strategy's signed `units` of it, priced or not, which galata-risk
   values at its own prices for each strategy's risk (`add-strategy-risk`). A
   holding that
-  cannot be valued is named under `unvalued`; a mark older than a minute is
+  cannot be valued is named under `unvalued`, with `units_known`: `false`
+  when it cannot be named as units of a factor (an option with no delta),
+  `true` when only its factor's price is missing, so its units are still
+  stated (`fix-strategy-risk-reasons`); a mark older than a minute is
   `stale`, with no unrealised PnL or total stated.
 - **Every answer** states `computed_at` and the account stream `position` it
   reflects. It is cached per account until that account's own fills, funding,
