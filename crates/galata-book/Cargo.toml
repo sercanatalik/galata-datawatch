@@ -11,7 +11,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-galata-quant = { git = "https://github.com/sercanatalik/galata-quant", tag = "v0.4.0" }
+galata-quant = { git = "https://github.com/sercanatalik/galata-quant", tag = "v0.5.0" }
 galata-wire = { version = "0.1.0", path = "../galata-wire" }
 serde_json.workspace = true
 toml.workspace = true

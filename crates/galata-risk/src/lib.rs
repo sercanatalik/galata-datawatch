@@ -19,3 +19,5 @@ pub mod markets;
 pub mod measure;
 pub mod message;
 pub mod nonlinear;
+pub mod paper;
+pub mod strategies;

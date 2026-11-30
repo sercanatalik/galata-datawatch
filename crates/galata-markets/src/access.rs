@@ -76,11 +76,17 @@ pub const WATCHLIST_CLIENTS: [&str; 3] = ["controlboard", "operator", "risk"];
 /// Reading the drill-down needs only the account (and paper) grant.
 pub const STRATEGY_CLIENTS: [&str; 2] = ["controlboard", "operator"];
 
-/// **The clients granted paper data** (`add-paper-trading`, design D10): they
-/// see paper accounts, and place, amend and cancel paper orders. To every
-/// other client a paper account does not exist, so neither galata-risk's
-/// book nor the watcher's alerts can ever hold one.
-pub const PAPER_CLIENTS: [&str; 2] = ["controlboard", "operator"];
+/// **The clients granted paper reads** (`add-paper-trading`, design D10;
+/// `add-strategy-risk`, design D3): they see paper accounts. galata-risk reads
+/// them to measure each as a book of its own, and keeps every one out of the
+/// real book. To every other client a paper account does not exist, so the
+/// watcher's alerts can never hold one.
+pub const PAPER_READ_CLIENTS: [&str; 3] = ["controlboard", "operator", "risk"];
+
+/// **The clients granted paper writes**: they create and reset paper
+/// accounts, and place, amend and cancel paper orders. A paper read is not a
+/// paper write: galata-risk reads and never writes.
+pub const PAPER_WRITE_CLIENTS: [&str; 2] = ["controlboard", "operator"];
 
 /// The clients a watchlist write answers: [`WATCHLIST_CLIENTS`] on the
 /// service, a narrower list in a test.

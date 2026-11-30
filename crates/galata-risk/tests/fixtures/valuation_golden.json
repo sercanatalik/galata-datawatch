@@ -111,6 +111,7 @@
       }
     ],
     "code": "golden",
+    "diversification_usd": 0.0,
     "factors": [
       {
         "component_var_usd": 12997.801219686617,
@@ -315,6 +316,20 @@
         "venue": "hyperliquid"
       }
     ],
+    "strategies": [],
+    "strategies_unmeasured": [],
+    "unattributed": {
+      "exposure_usd": {
+        "BTC": 517500.0,
+        "ETH": 2250.0,
+        "HYPE": 4000.0,
+        "NVDA": 720.0
+      },
+      "share_pct": 99.99999999999999,
+      "strategy": "unattributed",
+      "var_alone_usd": 12986.203633511017,
+      "var_share_usd": 12986.203633511015
+    },
     "unmeasured": [],
     "var_99_usd": 12986.203633511017
   },
@@ -430,6 +445,7 @@
       }
     ],
     "code": "golden",
+    "diversification_usd": null,
     "factors": [
       {
         "component_var_usd": 12997.801219686617,
@@ -660,6 +676,18 @@
         "venue": "hyperliquid"
       }
     ],
+    "strategies": [],
+    "strategies_unmeasured": [
+      {
+        "what": "derive-xyz/synthetic ETH-20270129-2500-P",
+        "why": "its venue states no delta for it"
+      },
+      {
+        "what": "hyperliquid/synthetic PURR",
+        "why": "no price for its factor PURR"
+      }
+    ],
+    "unattributed": null,
     "unmeasured": [
       {
         "what": "derive-xyz/synthetic ETH-20270129-2500-P",

@@ -75,8 +75,11 @@ pub struct Markets {
     /// its bound (`add-paper-trading`). `None` where none is mounted.
     pub paper_tape: Option<PathBuf>,
     /// The clients that see paper accounts and place paper orders
-    /// ([`access::PAPER_CLIENTS`]; narrower in a test).
+    /// ([`access::PAPER_READ_CLIENTS`]; narrower in a test).
     pub paper_clients: &'static [&'static str],
+    /// The clients that create, reset and place, amend and cancel on paper
+    /// accounts ([`access::PAPER_WRITE_CLIENTS`]).
+    pub paper_writers: &'static [&'static str],
     /// Each account's strategy drill-down, as last folded, by account and
     /// epoch (`add-strategy-attribution`, design D3).
     pub strategies: strategies::Cache,
@@ -105,7 +108,8 @@ impl Markets {
             listings: watchlist::Listings::default(),
             pinned: Vec::new(),
             paper_tape: None,
-            paper_clients: &access::PAPER_CLIENTS,
+            paper_clients: &access::PAPER_READ_CLIENTS,
+            paper_writers: &access::PAPER_WRITE_CLIENTS,
             strategies: strategies::Cache::default(),
             assets: galata_book::assets::Assets::default(),
         }

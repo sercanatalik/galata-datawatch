@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::book::{Holding, Leg};
+use crate::book::{Holding, Leg, Unmeasured};
 use crate::measure::Daily;
 
 const DAY: i64 = 86_400_000_000;
@@ -40,6 +40,9 @@ pub struct OptionQuote {
     pub at_micros: i64,
     /// The venue's mark per unit, where served.
     pub mark: Option<f64>,
+    /// The venue's delta per contract, where its pricing states one: a paper
+    /// option's delta (`add-strategy-risk`, D5).
+    pub delta: Option<f64>,
 }
 
 /// An option's contract terms, from its reference data.
@@ -48,6 +51,108 @@ pub struct Reference {
     pub strike: f64,
     pub call: bool,
     pub expiry_micros: i64,
+}
+
+/// What galata-risk has to tell paper accounts apart by.
+pub const PAPER: &str = "paper";
+
+/// The real book's holdings, and each paper account's, by alias.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Books {
+    pub real: Vec<Holding>,
+    pub paper: BTreeMap<String, Vec<Holding>>,
+}
+
+/// Each strategy's units by factor, or why it cannot be measured.
+pub type StrategyUnits = BTreeMap<String, Result<BTreeMap<String, f64>, Vec<Unmeasured>>>;
+
+/// **A paper account's holdings**: paper states every position as a
+/// `positions` row and every spot token as a `balances` row, whatever the
+/// instrument's venue, so each is named under the venue its name implies
+/// (galata-book's `paper_venue`), as the drill-down names it. An option's
+/// delta is filled in from its pricing when it is measured.
+fn paper_holdings(alias: &str, now: &Value) -> Vec<Holding> {
+    let rows = |kind: &str| {
+        now["kinds"][kind]["rows"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut out = Vec::new();
+    for row in rows("positions") {
+        if let (Some(ticker), Some(size)) = (row["ticker"].as_str(), number(&row["size"]))
+            && size != 0.0
+        {
+            let leg = if galata_book::holdings::is_option_name(ticker) {
+                Leg::Option
+            } else {
+                Leg::Perp
+            };
+            let venue = galata_book::holdings::paper_venue(ticker, leg);
+            out.push(Holding {
+                venue: venue.into(),
+                account: alias.into(),
+                instrument: ticker.into(),
+                leg,
+                amount: size,
+                // Derive states a perpetual's delta as 1 per contract.
+                delta: (venue == OPTIONS_VENUE && leg == Leg::Perp).then_some(1.0),
+                ..Default::default()
+            });
+        }
+    }
+    for row in rows("balances") {
+        if let (Some(asset), Some(amount)) = (row["asset"].as_str(), number(&row["total"]))
+            && amount != 0.0
+        {
+            out.push(Holding {
+                venue: galata_book::holdings::paper_venue(asset, Leg::Spot).into(),
+                account: alias.into(),
+                instrument: asset.into(),
+                leg: Leg::Spot,
+                amount,
+                ..Default::default()
+            });
+        }
+    }
+    out.sort_by(|a, b| (&a.venue, &a.instrument).cmp(&(&b.venue, &b.instrument)));
+    out
+}
+
+/// `/v1/strategies/{venue}/{alias}`' answer as each strategy's units.
+fn strategy_units(venue: &str, alias: &str, answer: &Value) -> StrategyUnits {
+    let mut out = StrategyUnits::new();
+    for s in answer["strategies"].as_array().cloned().unwrap_or_default() {
+        let Some(name) = s["strategy"].as_str() else {
+            continue;
+        };
+        let unvalued: Vec<Unmeasured> = s["unvalued"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .map(|u| {
+                Unmeasured::new(
+                    format!("{venue}/{alias} {}", u["what"].as_str().unwrap_or("?")),
+                    u["why"].as_str().unwrap_or("it cannot be valued"),
+                )
+            })
+            .collect();
+        if !unvalued.is_empty() {
+            out.insert(name.to_string(), Err(unvalued));
+            continue;
+        }
+        let units = s["exposure"]
+            .as_object()
+            .map(|by| {
+                by.iter()
+                    .filter_map(|(f, e)| e["units"].as_f64().map(|u| (f.clone(), u)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.insert(name.to_string(), Ok(units));
+    }
+    out
 }
 
 /// `/v1/prices`' answer as each option's quote; an option without both an
@@ -71,6 +176,7 @@ fn option_quotes(answer: &Value) -> BTreeMap<String, OptionQuote> {
                     forward,
                     at_micros,
                     mark: number(&p["mark"]["value"]),
+                    delta: number(&pricing["delta"]),
                 },
             );
         }
@@ -161,15 +267,30 @@ impl Markets {
             .map_err(|e| format!("galata-markets {path}: {e}"))
     }
 
-    /// Every position of every account galata-markets serves.
-    pub async fn holdings(&self) -> Result<Vec<Holding>, String> {
+    /// **Every position of every account galata-markets serves, the real
+    /// book apart from each paper account** (`add-strategy-risk`, D4): a
+    /// paper account, marked paper or under the venue `paper`, never enters
+    /// the real book.
+    pub async fn books(&self) -> Result<Books, String> {
         let listing = self.get("/v1/accounts").await?.unwrap_or(Value::Null);
-        let mut out = Vec::new();
+        let mut books = Books::default();
         for account in listing["accounts"].as_array().cloned().unwrap_or_default() {
             let (Some(venue), Some(alias)) = (account["venue"].as_str(), account["alias"].as_str())
             else {
                 continue;
             };
+            if account["paper"] == true || venue == PAPER {
+                if let Some(now) = self
+                    .get(&format!("/v1/accounts/{venue}/{alias}/now"))
+                    .await?
+                {
+                    books
+                        .paper
+                        .insert(alias.to_string(), paper_holdings(alias, &now));
+                }
+                continue;
+            }
+            let out = &mut books.real;
             let Some(now) = self
                 .get(&format!("/v1/accounts/{venue}/{alias}/now"))
                 .await?
@@ -225,10 +346,21 @@ impl Markets {
                 }
             }
         }
-        out.sort_by(|a, b| {
+        books.real.sort_by(|a, b| {
             (&a.venue, &a.account, &a.instrument).cmp(&(&b.venue, &b.account, &b.instrument))
         });
-        Ok(out)
+        Ok(books)
+    }
+
+    /// **Each strategy's signed units of each factor on one account**, as the
+    /// drill-down names them (`add-strategy-risk`, D2); a strategy holding
+    /// something the drill-down cannot value is its reasons instead.
+    pub async fn strategy_units(&self, venue: &str, alias: &str) -> Result<StrategyUnits, String> {
+        let answer = self
+            .get(&format!("/v1/strategies/{venue}/{alias}"))
+            .await?
+            .unwrap_or(Value::Null);
+        Ok(strategy_units(venue, alias, &answer))
     }
 
     /// Each factor's latest price on Hyperliquid, the market that carries its
@@ -405,7 +537,8 @@ mod tests {
                 iv: 0.63408,
                 forward: 2011.5,
                 at_micros: 1_795_900_000_500_000,
-                mark: Some(61.4)
+                mark: Some(61.4),
+                delta: Some(0.41),
             }
         );
     }
@@ -440,5 +573,105 @@ mod tests {
     fn a_row_with_no_amount_is_no_holding() {
         let row = json!({"ticker": "ETH-PERP", "instrument_type": "perp", "amount": "0"});
         assert_eq!(position_state("derive-xyz", "sub1", &row), None);
+    }
+
+    // ---- add-strategy-risk --------------------------------------------------------
+
+    /// A stand-in galata-markets answering `answer(path)`, at a URL.
+    async fn stand_in(answer: fn(&str) -> Option<Value>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = text.split(' ').nth(1).unwrap_or("").to_string();
+                    let (status, body) = match answer(&path) {
+                        Some(v) => (200, v.to_string()),
+                        None => (404, r#"{"error":"not held"}"#.to_string()),
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        url
+    }
+
+    fn btc(size: &str) -> Value {
+        json!({"kinds": {"positions": {"rows": [{"ticker": "BTC", "size": size}]}}})
+    }
+
+    #[tokio::test]
+    async fn a_paper_account_beside_the_real_book_never_enters_it() {
+        // As galata-risk's start does: the HTTP client's crypto provider.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let url = stand_in(|path| match path {
+            "/v1/accounts" => Some(json!({"accounts": [
+                {"venue": "hyperliquid", "alias": "main", "paper": false},
+                {"venue": "paper", "alias": "alpha", "paper": true},
+            ]})),
+            "/v1/accounts/hyperliquid/main/now" => Some(btc("1")),
+            "/v1/accounts/paper/alpha/now" => Some(json!({"kinds": {
+                "positions": {"rows": [
+                    {"ticker": "BTC", "size": "2"},
+                    {"ticker": "ETH-20261225-2000-C", "size": "-3"},
+                    {"ticker": "BTC-PERP", "size": "0.5"},
+                ]},
+                "balances": {"rows": [{"asset": "ETH", "total": "4"}, {"asset": "USDC", "total": "1000"}]},
+            }})),
+            _ => None,
+        })
+        .await;
+        let books = Markets::new(&url, "token".into()).books().await.unwrap();
+        assert_eq!(books.real.len(), 1);
+        assert_eq!(
+            (books.real[0].account.as_str(), books.real[0].amount),
+            ("main", 1.0)
+        );
+        let alpha = &books.paper["alpha"];
+        let by = |name: &str| alpha.iter().find(|h| h.instrument == name).unwrap();
+        // Named as the drill-down names a paper holding.
+        assert_eq!(
+            (by("BTC").venue.as_str(), by("BTC").leg),
+            ("hyperliquid", Leg::Perp)
+        );
+        let call = by("ETH-20261225-2000-C");
+        assert_eq!(
+            (call.venue.as_str(), call.leg, call.delta),
+            ("derive-xyz", Leg::Option, None)
+        );
+        let perp = by("BTC-PERP");
+        assert_eq!((perp.venue.as_str(), perp.delta), ("derive-xyz", Some(1.0)));
+        assert_eq!(
+            (by("ETH").venue.as_str(), by("ETH").leg),
+            ("rh-crypto", Leg::Spot)
+        );
+        assert_eq!(
+            by("USDC").leg,
+            Leg::Spot,
+            "a stablecoin is listed, named apart by the book"
+        );
+    }
+
+    #[test]
+    fn a_strategys_units_are_read_and_an_unvalued_holding_is_its_reason() {
+        let answer = json!({"strategies": [
+            {"strategy": "trend", "exposure": {"BTC": {"units": 1.2, "perp": "60000"}}, "unvalued": []},
+            {"strategy": "mm", "exposure": {}, "unvalued": [{"what": "ETH-20261225-2000-C", "why": "its venue states no delta for it"}]},
+        ]});
+        let u = strategy_units("paper", "alpha", &answer);
+        assert_eq!(u["trend"].as_ref().unwrap()["BTC"], 1.2);
+        let why = u["mm"].as_ref().unwrap_err();
+        assert_eq!(why[0].what, "paper/alpha ETH-20261225-2000-C");
     }
 }

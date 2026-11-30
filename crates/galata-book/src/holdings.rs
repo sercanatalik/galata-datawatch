@@ -157,6 +157,20 @@ pub fn is_option_name(name: &str) -> bool {
             && matches!(right, "C" | "P"))
 }
 
+/// **Where a paper account's instrument trades**: paper fills and positions
+/// name no instrument venue, so it is read from the name: an option or a
+/// `-PERP` is Derive's, spot is Robinhood Crypto's, anything else a
+/// Hyperliquid perpetual (`add-strategy-risk`, moved from galata-markets so
+/// galata-risk names a paper holding as the drill-down does).
+pub fn paper_venue(instrument: &str, leg: Leg) -> &'static str {
+    match leg {
+        Leg::Option => "derive-xyz",
+        Leg::Spot => "rh-crypto",
+        _ if instrument.ends_with("-PERP") || is_option_name(instrument) => "derive-xyz",
+        _ => "hyperliquid",
+    }
+}
+
 /// **A holding as galata-quant values it**: its factor, leg and units, or
 /// `None` for a stablecoin, or why it cannot be named.
 pub fn to_quant(h: &Holding, assets: &Assets) -> Result<Option<valuation::Held>, Unmeasured> {
@@ -264,6 +278,18 @@ mod tests {
         ] {
             assert!(!is_option_name(not), "{not}");
         }
+    }
+
+    #[test]
+    fn a_paper_instruments_venue_is_read_from_its_name() {
+        assert_eq!(
+            paper_venue("ETH-20261225-2000-C", Leg::Option),
+            "derive-xyz"
+        );
+        assert_eq!(paper_venue("BTC-PERP", Leg::Perp), "derive-xyz");
+        assert_eq!(paper_venue("ETH", Leg::Spot), "rh-crypto");
+        assert_eq!(paper_venue("BTC", Leg::Perp), "hyperliquid");
+        assert_eq!(paper_venue("xyz:NVDA", Leg::Perp), "hyperliquid");
     }
 
     #[test]

@@ -253,7 +253,7 @@ value (`consolidate-valuation`).
 | `galata-watch` | judge the record's freshness and completeness, per venue |
 | `galata-retain` | report, and optionally delete, what a retention horizon would expire |
 | `galata-signals-commit` | check one run of computed signals against the dataset's schema and write it to the tape |
-| `galata-risk` | measure the whole book across every venue from galata-markets with galata-quant (1-day VaR 99%, gross, each factor's share), counting perpetuals, options by their delta, and spot balances and collateral named through the committed `[risk_assets]`; state each factor's basis breakdown (spot, perp, options, net) and, beside the VaR, the options' gamma loss at 99% and vega loss at the overlay's `[risk] vega_shock_points` (default 5); evaluate the owner's three limits from the overlay's `[risk]`, and publish schema 2 to `risk.>`; `--print-once` measures once with no bus (`add-risk-controls`, `extend-book-risk`) |
+| `galata-risk` | measure the whole book across every venue from galata-markets with galata-quant (1-day VaR 99%, gross, each factor's share), counting perpetuals, options by their delta, and spot balances and collateral named through the committed `[risk_assets]`; state each factor's basis breakdown (spot, perp, options, net) and, beside the VaR, the options' gamma loss at 99% and vega loss at the overlay's `[risk] vega_shock_points` (default 5); evaluate the owner's three limits from the overlay's `[risk]`, and publish schema 2 to `risk.>`; state each strategy's VaR alone and share of the book's, and measure each paper account as a book of its own under `risk.paper.<alias>.figures`, never in the book's (`add-strategy-risk`); `--print-once` measures once with no bus (`add-risk-controls`, `extend-book-risk`) |
 | `galata-quant-signals` | compute `varcov`'s EWMA horizons (30m, 1d, 1w) and what is derived from their Σ with [galata-quant](https://github.com/sercanatalik/galata-quant), and write them to the tape; refuses a run already there |
 | `galata-bus` | the broker's process: applies the stream table once the server answers, and is `nats-server` meanwhile |
 | `galata-margin` | advise where to place an option on Derive and its perpetual hedge, and what each placement costs against the owner's book ([Margin advice](#margin-advice)); acts on nothing |
@@ -769,8 +769,9 @@ replay has caught up.**
 publish only `accounts.paper.>`, and read the market window and the paper
 order stream; it cannot place a paper order. Only galata-markets publishes
 `paper.orders.>`, and no ledger may be named `paper`. A paper account is
-served only to the clients granted paper data, so galata-risk and the watcher
-never see one.
+served only to the clients granted paper reads: galata-risk reads one to
+measure it apart from the real book, and cannot place or cancel on it; the
+watcher never sees one.
 
 **As a service**, `scripts/run-service.sh paper` (and `install-services.sh
 paper`), from the markets image, with `var/paper` and `var/paper-tape` mounted
@@ -813,8 +814,9 @@ alike, and the refusal names no client.
 | `/v1/venues` | each venue, its dexes, and its capture's latest health | JSON |
 | `/v1/instruments?venue&base&contract_type&active&at` | each instrument's reference data, in the one format | JSON |
 | `/v1/instruments/{venue}/{ticker}` | the same, and what the tape holds for it | JSON |
-| `/v1/risk` | the book's newest risk measurement across every venue, from galata-risk (`add-risk-controls`): VaR, gross, factors, the basis breakdown, the options' gamma and vega losses and the stablecoins held (schema 2, `extend-book-risk`); to the clients granted risk data | JSON |
-| `/v1/risk/live` | every measurement and limit change, resumable by `Last-Event-ID` | server-sent events |
+| `/v1/risk` | the book's newest risk measurement across every venue, from galata-risk (`add-risk-controls`): VaR, gross, factors, the basis breakdown, the options' gamma and vega losses and the stablecoins held (schema 2, `extend-book-risk`), and each strategy's risk (below); to the clients granted risk data | JSON |
+| `/v1/risk/paper/{alias}` | a paper account's newest measurement, as `/v1/risk`'s, with its own strategies and no limits (`add-strategy-risk`); to the clients granted risk data and paper reads, and to any other the account does not exist | JSON |
+| `/v1/risk/live` | the book's every measurement and limit change, resumable by `Last-Event-ID`; never a paper account's | server-sent events |
 | `/v1/watchlist` | the shared watchlist: the pinned set, then every entry by when it was added (`watchlist-api`) | JSON |
 | `/v1/watchlist/live` | the same as `event: snapshot`, then each `add` and `remove` | server-sent events |
 | `POST /v1/watchlist` | add a perpetual (`venue`, `dex`, `ticker`) or an option (`venue`, `underlying`, `expiry`, `strike` as a string, `right`); to the clients granted watchlist writes | JSON |
@@ -823,6 +825,18 @@ alike, and the refusal names no client.
 | `/v1/watchlist/candidates/{venue}/{underlying}[/{expiry}]` | an underlying's expiries, then one expiry's strikes with the call and put listed at each | JSON |
 | `/v1/health` | every service's state and findings, judged when asked; no token | JSON |
 | `/health` | that it answers; no token | text |
+
+**Each strategy's risk** (`add-strategy-risk`) rides in the same
+measurement, under schema 3 and optional, so a reader that does not know it
+reads the measurement as before. galata-risk sums the drill-down's `units` by
+strategy name across the book's accounts, values them at the book's prices,
+and weighs them under the book's own Σ: `strategies` lists each one's
+`exposure_usd` by factor, `var_alone_usd` (as if it were the whole book) and
+`var_share_usd` with `share_pct`, its share of the book's VaR, negative for a
+hedge. The shares sum to the book's VaR; what no strategy accounts for (a fill
+between two reads) is the `unattributed` row, and `diversification_usd` is
+the sum of VaR alone less the book's. While any strategy cannot be measured,
+no strategy's figures are stated and `strategies_unmeasured` names why.
 
 ```sh
 T="Authorization: Bearer $GALATA_MARKETS_TOKEN_OPERATOR"
@@ -1069,9 +1083,12 @@ The one write galata-markets makes to account data, and it reaches no venue
 (`add-paper-trading`): an accepted command is published to
 `paper.orders.<alias>` and answered once the broker has stored it; galata-paper
 executes it ([Paper trading](#paper-trading)), and its outcome is read on the
-account routes as `paper/<alias>`. **Only `controlboard` and `operator` are
-granted paper data**: to every other client a paper account does not exist,
-in the listing, `now`, history and the live stream alike.
+account routes as `paper/<alias>`. **Paper reads and writes are granted
+apart** (`add-strategy-risk`): `controlboard`, `operator` and `risk` read paper
+accounts, and only `controlboard` and `operator` write (create, reset, place,
+cancel), so galata-risk meets 403 on every write. To every other client a
+paper account does not exist, in the listing, `now`, history and the live
+stream alike.
 
 ```text
 POST   /v1/paper/accounts                            {alias, cash}                201
@@ -1194,7 +1211,10 @@ POST   /v1/strategies/{venue}/{alias}/rename  {from, to}                 move ev
   `BTC`, a stablecoin has no exposure), which galata-markets reads at start
   as galata-risk does, and refuses to start on when malformed. It is folded
   by galata-quant's `valuation`, the arithmetic the book's risk uses, so a
-  holding is under the same factor here and in `/v1/risk`. A holding that
+  holding is under the same factor here and in `/v1/risk`. Each factor also
+  states the strategy's signed `units` of it, priced or not, which galata-risk
+  values at its own prices for each strategy's risk (`add-strategy-risk`). A
+  holding that
   cannot be valued is named under `unvalued`; a mark older than a minute is
   `stale`, with no unrealised PnL or total stated.
 - **Every answer** states `computed_at` and the account stream `position` it
@@ -1207,7 +1227,7 @@ POST   /v1/strategies/{venue}/{alias}/rename  {from, to}                 move ev
  "position": 9, "openings_unknown": [], "unresolved_pairs": [], "strategies": [
   {"strategy": "trend", "realised": "0", "unrealised": "-0.025", "fees": "0",
    "funding": "0", "total": "-0.025", "stale": false, "unvalued": [],
-   "exposure": {"BTC": {"spot": "0", "perp": "50.03", "options": "0", "net": "50.03"}}}]}
+   "exposure": {"BTC": {"spot": "0", "perp": "50.03", "options": "0", "net": "50.03", "units": 0.05}}}]}
 ```
 
 That is 0.05 BTC bought at 1,001 under `trend`, marked at the 1,000/1,001

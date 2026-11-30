@@ -254,3 +254,67 @@ async fn galata_risk_is_granted_account_data() {
     let (status, _) = h.get("risk", "/v1/accounts", None).await;
     assert_eq!(status, StatusCode::OK);
 }
+
+// ---- add-strategy-risk ------------------------------------------------------------
+
+async fn answer(body: Body) -> Value {
+    serde_json::from_slice(&axum::body::to_bytes(body, 1 << 20).await.unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn the_books_measurement_carries_its_strategies_as_published() {
+    let h = Harness::start().await;
+    let mut m = measurement(1000.0);
+    m["strategies"] = json!([{"strategy": "trend", "exposure_usd": {"BTC": 60000.0},
+        "var_alone_usd": 1500.0, "var_share_usd": 1500.0, "share_pct": 150.0}]);
+    m["unattributed"] = Value::Null;
+    m["diversification_usd"] = json!(500.0);
+    m["strategies_unmeasured"] = json!([]);
+    h.publish("risk.book.figures", m.clone()).await;
+    let (status, body) = h.get("controlboard", "/v1/risk", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answer(body).await["measurement"], m);
+}
+
+#[tokio::test]
+async fn a_paper_accounts_measurement_is_served_to_the_desk_alone() {
+    let h = Harness::start().await;
+    let (status, _) = h.get("controlboard", "/v1/risk/paper/alpha", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "not measured yet");
+    h.publish("risk.book.figures", measurement(1000.0)).await;
+    let mut paper = measurement(30.0);
+    paper["account"] = json!("paper/alpha");
+    h.publish("risk.paper.alpha.figures", paper.clone()).await;
+    h.publish("risk.paper.beta.figures", measurement(7.0)).await;
+    let (status, body) = h.get("controlboard", "/v1/risk/paper/alpha", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let a = answer(body).await;
+    assert_eq!(
+        (a["position"].clone(), a["measurement"].clone()),
+        (json!(2), paper)
+    );
+    // The book's measurement is still the book's, not the newest paper one.
+    let (_, body) = h.get("controlboard", "/v1/risk", None).await;
+    assert_eq!(answer(body).await["measurement"]["var_99_usd"], 1000.0);
+    // To the watcher, granted risk data but not paper, it does not exist.
+    let (status, body) = h.get("watcher", "/v1/risk/paper/alpha", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let text = axum::body::to_bytes(body, 1 << 16).await.unwrap();
+    assert!(String::from_utf8_lossy(&text).contains("no account paper/alpha is held"));
+    // A name that is no subject token is no account.
+    let (status, _) = h.get("controlboard", "/v1/risk/paper/a.b", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn the_live_stream_carries_no_paper_measurement() {
+    let h = Harness::start().await;
+    let (status, body) = h.get("watcher", "/v1/risk/live?after=0", None).await;
+    assert_eq!(status, StatusCode::OK);
+    h.publish("risk.paper.alpha.figures", measurement(30.0))
+        .await;
+    h.publish("risk.book.figures", measurement(1000.0)).await;
+    let got = events(body, 1).await;
+    assert_eq!(got[0].0, 2, "the book's, after the paper one");
+    assert_eq!(got[0].1["var_99_usd"], 1000.0);
+}

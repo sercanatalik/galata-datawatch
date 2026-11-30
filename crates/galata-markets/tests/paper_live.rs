@@ -289,7 +289,41 @@ async fn a_paper_account_is_seen_only_by_clients_granted_paper_data() {
     assert_eq!(alpha["paper"], true);
     assert_eq!(alpha["epoch"], 1);
 
-    for client in ["watcher", "risk"] {
+    // galata-risk reads paper accounts, marked paper, to measure each as a
+    // book of its own; it never writes one (`add-strategy-risk`, D3).
+    let (_, listed) = rig.ask("GET", "/v1/accounts", "risk", None).await;
+    assert_eq!(paper_alpha(&listed).unwrap()["paper"], true, "{listed}");
+    let (status, _) = rig
+        .ask("GET", "/v1/accounts/paper/alpha/now", "risk", None)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    for (method, path, body) in [
+        (
+            "POST",
+            "/v1/paper/accounts",
+            Some(json!({"alias": "beta", "cash": "1000"})),
+        ),
+        (
+            "POST",
+            "/v1/paper/accounts/alpha/reset",
+            Some(json!({"cash": "1000"})),
+        ),
+        (
+            "POST",
+            "/v1/paper/accounts/alpha/orders",
+            Some(
+                json!({"client_order_id": "r1", "venue": "hyperliquid", "ticker": "BTC",
+                "side": "buy", "size": "0.01", "type": "market"}),
+            ),
+        ),
+        ("DELETE", "/v1/paper/accounts/alpha/orders", None),
+        ("DELETE", "/v1/paper/accounts/alpha/orders/r1", None),
+    ] {
+        let (status, body) = rig.ask(method, path, "risk", body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {body}");
+    }
+
+    for client in ["watcher"] {
         let (_, listed) = rig.ask("GET", "/v1/accounts", client, None).await;
         assert!(
             paper_alpha(&listed).is_none(),

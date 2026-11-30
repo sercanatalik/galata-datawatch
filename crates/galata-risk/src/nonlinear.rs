@@ -526,6 +526,7 @@ mod tests {
             forward,
             at_micros: NOW - 1_000_000,
             mark: value,
+            delta: None,
         }
     }
 

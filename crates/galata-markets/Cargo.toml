@@ -29,7 +29,7 @@ galata-wire = { version = "0.1.0", path = "../galata-wire" }
 # galata-risk and galata-paper; and galata-quant's arithmetic of value
 # (consolidate-valuation). Not published, so a git tag is allowed.
 galata-book = { path = "../galata-book" }
-galata-quant = { git = "https://github.com/sercanatalik/galata-quant", tag = "v0.4.0" }
+galata-quant = { git = "https://github.com/sercanatalik/galata-quant", tag = "v0.5.0" }
 arrow.workspace = true
 async-nats.workspace = true
 # The server: routes, query strings, JSON and server-sent events.

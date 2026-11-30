@@ -798,13 +798,15 @@ fn instrument_venue(venue: &str, ticker: &str, leg: Leg) -> String {
     if venue != PAPER {
         return venue.to_string();
     }
+    holdings::paper_venue(ticker, book_leg(leg)).to_string()
+}
+
+fn book_leg(leg: Leg) -> holdings::Leg {
     match leg {
-        Leg::Options => "derive-xyz",
-        Leg::Spot => "rh-crypto",
-        Leg::Perp if ticker.ends_with("-PERP") => "derive-xyz",
-        Leg::Perp => "hyperliquid",
+        Leg::Spot => holdings::Leg::Spot,
+        Leg::Perp => holdings::Leg::Perp,
+        Leg::Options => holdings::Leg::Option,
     }
-    .to_string()
 }
 
 /// **A strategy's holding as galata-book names it** (`holding-factors`):
@@ -827,11 +829,7 @@ fn book_holding(
             Leg::Spot => spot_asset(ticker).to_string(),
             _ => ticker.to_string(),
         },
-        leg: match leg {
-            Leg::Spot => holdings::Leg::Spot,
-            Leg::Perp => holdings::Leg::Perp,
-            Leg::Options => holdings::Leg::Option,
-        },
+        leg: book_leg(leg),
         amount: size,
         delta: delta.or((greeks_venue && leg == Leg::Perp).then_some(1.0)),
         venue: at,
@@ -885,14 +883,23 @@ fn exposure_json(held: &[holdings::Holding], prices: &Prices, assets: &Assets) -
             .iter()
             .map(|u| json!({"what": u.what, "why": u.why})),
     );
-    let legs: BTreeMap<&String, Value> = e
-        .by_factor
+    // Each factor's signed units, priced or not, so galata-risk values a
+    // strategy at its own prices (`add-strategy-risk`, D2).
+    let mut units: BTreeMap<&String, f64> = BTreeMap::new();
+    for held in &named {
+        *units.entry(&held.factor).or_default() += held.units;
+    }
+    let legs: BTreeMap<&String, Value> = units
         .iter()
-        .map(|(f, l)| {
-            (
-                f,
-                json!({"spot": cents(l.spot), "perp": cents(l.perp), "options": cents(l.options), "net": cents(l.net)}),
-            )
+        .map(|(f, u)| {
+            let mut entry = json!({ "units": u });
+            if let Some(l) = e.by_factor.get(*f) {
+                entry["spot"] = json!(cents(l.spot));
+                entry["perp"] = json!(cents(l.perp));
+                entry["options"] = json!(cents(l.options));
+                entry["net"] = json!(cents(l.net));
+            }
+            (*f, entry)
         })
         .collect();
     (json!(legs), json!(unvalued))
@@ -2695,7 +2702,7 @@ mod tests {
         );
         assert_eq!(
             legs["ETH"],
-            json!({"spot": "9000", "perp": "-9000", "options": "0", "net": "0"})
+            json!({"spot": "9000", "perp": "-9000", "options": "0", "net": "0", "units": 0.0})
         );
         assert_eq!(unvalued, json!([]));
     }
@@ -2716,6 +2723,7 @@ mod tests {
             &Assets::default(),
         );
         assert_eq!(legs["BTC"]["perp"], "-45000");
+        assert_eq!(legs["BTC"]["units"], -0.5);
         assert!(legs.get("BTC-PERP").is_none());
         assert_eq!(unvalued, json!([]));
         // On a paper account too: a `-PERP` is Derive's.

@@ -39,7 +39,7 @@ pub struct Share {
 }
 
 /// The VaR figures of a measured book.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Risk {
     /// 1-day VaR at 99%, USD.
     pub var_99_usd: f64,
@@ -50,6 +50,10 @@ pub struct Risk {
     /// Each factor's daily volatility, √Σ_ff, from the same fit
     /// (`extend-book-risk` D4).
     pub vols: BTreeMap<String, f64>,
+    /// The factors in Σ's order, and Σ itself, so a strategy's risk is
+    /// measured under exactly the book's (`add-strategy-risk`, D2).
+    pub factors: Vec<String>,
+    pub sigma: nalgebra::DMatrix<f64>,
 }
 
 const DAY: i64 = 86_400_000_000;
@@ -64,6 +68,8 @@ pub fn risk(book: &Book, history: &BTreeMap<String, Vec<Daily>>) -> Result<Risk,
             shares: Vec::new(),
             returns: 0,
             vols: BTreeMap::new(),
+            factors: Vec::new(),
+            sigma: nalgebra::DMatrix::zeros(0, 0),
         });
     }
     let mut missing = Vec::new();
@@ -145,6 +151,8 @@ pub fn risk(book: &Book, history: &BTreeMap<String, Vec<Daily>>) -> Result<Risk,
         shares,
         returns,
         vols,
+        factors: order,
+        sigma,
     })
 }
 
@@ -361,6 +369,7 @@ mod tests {
             shares: Vec::new(),
             returns: 100,
             vols: [(factor.to_string(), vol)].into(),
+            ..Risk::default()
         }
     }
 

@@ -7,10 +7,14 @@
 //!
 //! - `GET /v1/risk`: the newest measurement, as published, with its stream
 //!   position — the last message on `risk.book.figures`;
+//! - `GET /v1/risk/paper/{alias}`: a paper account's newest measurement,
+//!   the last message on `risk.paper.<alias>.figures` (`add-strategy-risk`),
+//!   to a client granted paper data as well; to any other, the account does
+//!   not exist;
 //! - `GET /v1/risk/live`: every measurement and limit change, as server-sent
 //!   events whose ids are stream positions, resumable by `Last-Event-ID`
 //!   (or `?after=` a position, or `?from=` a moment), within the stream's
-//!   window.
+//!   window. Only the book's: a paper account's measurement is never on it.
 //!
 //! Neither acts on anything. A position older than the window is refused,
 //! naming the oldest still held, rather than resumed with a silent gap.
@@ -21,7 +25,7 @@ use std::time::Duration;
 
 use async_nats::jetstream::{self, consumer::DeliverPolicy, consumer::pull::OrderedConfig};
 use axum::Router;
-use axum::extract::{Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::sse::{KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -31,7 +35,7 @@ use galata_broker::streams::RISK_STREAM;
 use serde::Deserialize;
 
 use crate::Shared;
-use crate::access::{RiskGrant, require_risk_grant};
+use crate::access::{Client, RiskGrant, require_risk_grant};
 use crate::live::Sent;
 
 /// The subject each measurement is published under.
@@ -53,6 +57,7 @@ fn bus(error: impl std::fmt::Display) -> Response {
 pub fn routes(markets: Shared, grant: RiskGrant) -> Router {
     Router::new()
         .route("/v1/risk", get(now_route))
+        .route("/v1/risk/paper/{alias}", get(paper_route))
         .route("/v1/risk/live", get(live_route))
         .layer(axum::middleware::from_fn_with_state(
             grant,
@@ -61,8 +66,42 @@ pub fn routes(markets: Shared, grant: RiskGrant) -> Router {
         .with_state(markets)
 }
 
+/// A paper account's measurement's subject.
+pub fn paper_figures(alias: &str) -> String {
+    format!("risk.paper.{alias}.figures")
+}
+
 /// `GET /v1/risk`: `{"position": <stream position>, "measurement": <as published>}`.
 pub async fn now_route(State(markets): State<Shared>) -> Response {
+    newest(&markets, FIGURES, "the book has not been measured yet").await
+}
+
+/// `GET /v1/risk/paper/{alias}`: as `/v1/risk`, for one paper account.
+pub async fn paper_route(
+    State(markets): State<Shared>,
+    Extension(Client(client)): Extension<Client>,
+    Path(alias): Path<String>,
+) -> Response {
+    let named = !alias.is_empty()
+        && alias
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if !named || !crate::accounts::sees_paper(&markets, client) {
+        return refused(
+            StatusCode::NOT_FOUND,
+            format!("no account paper/{alias} is held"),
+        );
+    }
+    newest(
+        &markets,
+        &paper_figures(&alias),
+        &format!("paper/{alias} has not been measured yet"),
+    )
+    .await
+}
+
+/// The newest message on `subject`, with its stream position.
+async fn newest(markets: &Shared, subject: &str, unmeasured: &str) -> Response {
     let Some(client) = markets.bus.clone() else {
         return refused(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -73,7 +112,7 @@ pub async fn now_route(State(markets): State<Shared>) -> Response {
         Ok(stream) => stream,
         Err(error) => return bus(error),
     };
-    match stream.get_last_raw_message_by_subject(FIGURES).await {
+    match stream.get_last_raw_message_by_subject(subject).await {
         Ok(message) => {
             let Ok(measurement) = serde_json::from_slice::<serde_json::Value>(&message.payload)
             else {
@@ -90,7 +129,7 @@ pub async fn now_route(State(markets): State<Shared>) -> Response {
         Err(error)
             if error.kind() == jetstream::stream::LastRawMessageErrorKind::NoMessageFound =>
         {
-            refused(StatusCode::NOT_FOUND, "the book has not been measured yet")
+            refused(StatusCode::NOT_FOUND, unmeasured)
         }
         Err(error) => bus(error),
     }

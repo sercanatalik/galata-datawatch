@@ -115,6 +115,33 @@ pub fn figures(
     })
 }
 
+/// A paper account's measurement's subject: `risk.paper.<alias>.figures`,
+/// never the book's (`add-strategy-risk`, D4).
+pub fn paper_figures(alias: &str) -> String {
+    format!("risk.paper.{alias}.figures")
+}
+
+/// **A measurement's strategies** (`add-strategy-risk`, D6): each
+/// strategy's exposure by factor, its VaR alone and its share of the book's,
+/// what no strategy accounts for, the diversification, and why none is
+/// stated where none is. Optional and additive under schema 3: a reader that
+/// does not know it reads the measurement as before.
+pub fn add_strategies(measurement: &mut Value, s: &crate::strategies::Strategies) {
+    let row = |r: &crate::strategies::StrategyRisk| {
+        json!({
+            "strategy": r.strategy,
+            "exposure_usd": r.exposure_usd,
+            "var_alone_usd": r.var_alone_usd,
+            "var_share_usd": r.var_share_usd,
+            "share_pct": r.share_pct,
+        })
+    };
+    measurement["strategies"] = json!(s.rows.iter().map(row).collect::<Vec<_>>());
+    measurement["unattributed"] = s.unattributed.as_ref().map(row).unwrap_or(Value::Null);
+    measurement["diversification_usd"] = json!(s.diversification_usd);
+    measurement["strategies_unmeasured"] = reasons(&s.unmeasured);
+}
+
 fn greeks(g: &UsdGreeks) -> Value {
     json!({"delta": g.delta, "gamma_1pct": g.gamma_1pct, "vega_point": g.vega_point, "theta_day": g.theta_day})
 }
@@ -284,6 +311,7 @@ mod tests {
             shares: Vec::new(),
             returns: 100,
             vols: [("ETH".to_string(), 0.03)].into(),
+            ..Risk::default()
         };
         let o = options(&holdings, &prices, &Assets::default(), Some(&risk), 5.0);
         let m = figures(7, "test", &b, &Ok(risk), &o, &no_option_risk(), &[]);
@@ -302,5 +330,28 @@ mod tests {
         assert_eq!(m["options"]["underlyings"][0]["factor"], "ETH");
         assert!(m["options"]["gamma_loss_99_usd"].as_f64().unwrap() > 0.0);
         assert_eq!(m["options"]["unmeasured"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn a_measurements_strategies_are_an_added_section() {
+        let mut m = json!({"schema": 3, "var_99_usd": 1000.0});
+        let s = crate::strategies::Strategies {
+            rows: vec![crate::strategies::StrategyRisk {
+                strategy: "trend".into(),
+                exposure_usd: [("BTC".to_string(), 60_000.0)].into(),
+                var_alone_usd: 1500.0,
+                var_share_usd: 1500.0,
+                share_pct: 150.0,
+            }],
+            unattributed: None,
+            diversification_usd: Some(500.0),
+            unmeasured: Vec::new(),
+        };
+        add_strategies(&mut m, &s);
+        assert_eq!(m["schema"], 3, "additive: no new schema");
+        assert_eq!(m["strategies"][0]["var_share_usd"], 1500.0);
+        assert_eq!(m["unattributed"], Value::Null);
+        assert_eq!(m["diversification_usd"], 500.0);
+        assert_eq!(m["strategies_unmeasured"], json!([]));
     }
 }

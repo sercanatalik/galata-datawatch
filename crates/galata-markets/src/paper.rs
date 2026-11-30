@@ -18,7 +18,9 @@
 //! (`PAPER_ORDERS`) and the client is answered once the broker has stored it.
 //! galata-paper executes it; its outcome arrives on the account's own routes.
 //!
-//! **Only clients granted paper data** (`PAPER_CLIENTS`) reach these routes.
+//! **Only clients granted paper data** reach these routes: a paper read
+//! (`PAPER_READ_CLIENTS`) to read an order, a paper write
+//! (`PAPER_WRITE_CLIENTS`) to change anything (`add-strategy-risk`, D3).
 //!
 //! **An order's id is the client's `client_order_id`**, a galata token: a
 //! retried request names the same order, so it is placed once however often
@@ -86,18 +88,30 @@ pub fn routes(markets: Shared) -> Router {
         .with_state(markets)
 }
 
-/// The layer on the paper routes, inside the token's: a client not granted
-/// paper data is refused as forbidden, and nothing is published.
+/// The layer on the paper routes, inside the token's: reading an order needs
+/// a paper read, anything else a paper write; a client without it is refused
+/// as forbidden, and nothing is published.
 pub async fn require_paper_grant(
     State(markets): State<Shared>,
     request: Request,
     next: Next,
 ) -> Response {
+    let reads = request.method() == axum::http::Method::GET;
     match request.extensions().get::<Client>() {
-        Some(Client(client)) if accounts::sees_paper(&markets, client) => next.run(request).await,
+        Some(Client(client)) if reads && accounts::sees_paper(&markets, client) => {
+            next.run(request).await
+        }
+        Some(Client(client)) if !reads && markets.paper_writers.contains(client) => {
+            next.run(request).await
+        }
         _ => refuse(
             StatusCode::FORBIDDEN,
-            "this client is not granted paper data".into(),
+            if reads {
+                "this client is not granted paper data"
+            } else {
+                "this client is not granted paper writes"
+            }
+            .into(),
         ),
     }
 }

@@ -30,6 +30,7 @@ use galata_risk::markets::{Markets, OPTIONS_VENUE};
 use galata_risk::measure::{self, Daily};
 use galata_risk::message;
 use galata_risk::nonlinear;
+use galata_risk::strategies::{self, Units};
 
 const POLL: Duration = Duration::from_secs(30);
 const MARKS: Duration = Duration::from_secs(5 * 60);
@@ -130,11 +131,16 @@ fn figures(
 async fn print_once() -> Result<(), String> {
     let cfg = config()?;
     let markets = Markets::new(&markets_url()?, secret("GALATA_MARKETS_TOKEN_RISK")?);
-    let holdings = markets.holdings().await?;
+    let books = markets.books().await?;
     let mut history = BTreeMap::new();
     let (figures, _) =
-        measure_once(&markets, &holdings, &mut history, now_micros(), &cfg, &[]).await?;
+        measure_once(&markets, &books.real, &mut history, now_micros(), &cfg, &[]).await?;
     println!("{}", serde_json::to_string_pretty(&figures).expect("JSON"));
+    for (alias, holdings) in &books.paper {
+        let paper =
+            measure_paper(&markets, alias, holdings, &mut history, now_micros(), &cfg).await?;
+        println!("{}", serde_json::to_string_pretty(&paper).expect("JSON"));
+    }
     Ok(())
 }
 
@@ -157,11 +163,36 @@ async fn run() -> Result<(), String> {
     let mut history: BTreeMap<String, (i64, Vec<Daily>)> = BTreeMap::new();
     let mut last_book: Option<Vec<Holding>> = None;
     let mut last_measured = std::time::Instant::now() - MARKS;
+    // Each paper account, measured apart (`add-strategy-risk`, D4).
+    let mut last_paper: BTreeMap<String, (Vec<Holding>, std::time::Instant)> = BTreeMap::new();
     let mut follower = Follower::default();
     loop {
-        match markets.holdings().await {
+        match markets.books().await {
             Err(e) => tracing::warn!(error = %e, "the book could not be read; trying again"),
-            Ok(holdings) => {
+            Ok(books) => {
+                for (alias, holdings) in &books.paper {
+                    let due = last_paper
+                        .get(alias)
+                        .is_none_or(|(held, at)| held != holdings || at.elapsed() >= MARKS);
+                    if !due {
+                        continue;
+                    }
+                    let now = now_micros();
+                    match measure_paper(&markets, alias, holdings, &mut history, now, &cfg).await {
+                        Err(e) => {
+                            tracing::warn!(%alias, error = %e, "a paper account could not be measured; trying again")
+                        }
+                        Ok(figures_msg) => {
+                            publish(&js, &message::paper_figures(alias), &figures_msg).await?;
+                            last_paper.insert(
+                                alias.clone(),
+                                (holdings.clone(), std::time::Instant::now()),
+                            );
+                        }
+                    }
+                }
+                last_paper.retain(|alias, _| books.paper.contains_key(alias));
+                let holdings = books.real;
                 let changed = last_book.as_ref() != Some(&holdings);
                 if changed || last_measured.elapsed() >= MARKS {
                     // Held options, followed into capture before they are
@@ -250,9 +281,96 @@ async fn measure_once(
     let option_risk = option_risk(markets, holdings, &prices, now, cfg).await?;
     let [var, gross, share] = figures(&book, &risk);
     let states = limits::evaluate_all(&cfg.limits, [&var, &gross, &share], before);
-    Ok((
-        message::figures(now, &code(), &book, &risk, &options, &option_risk, &states),
-        states,
+    let mut measurement =
+        message::figures(now, &code(), &book, &risk, &options, &option_risk, &states);
+    // Each strategy's risk in the book, from each account's drill-down.
+    let mut accounts: Vec<(&str, &str)> = holdings
+        .iter()
+        .map(|h| (h.venue.as_str(), h.account.as_str()))
+        .collect();
+    accounts.sort();
+    accounts.dedup();
+    let units = strategy_units(markets, &accounts).await;
+    message::add_strategies(
+        &mut measurement,
+        &strategies::measure(&book, &risk, &prices, &units),
+    );
+    Ok((measurement, states))
+}
+
+/// Every account's strategies, summed by name; an account whose strategies
+/// could not be read is a reason, never a strategy left out.
+async fn strategy_units(markets: &Markets, accounts: &[(&str, &str)]) -> Units {
+    let mut units = Units::new();
+    for (venue, alias) in accounts {
+        match markets.strategy_units(venue, alias).await {
+            Ok(account) => strategies::add(&mut units, account),
+            Err(e) => {
+                units.insert(
+                    format!("{venue}/{alias}"),
+                    Err(vec![Unmeasured::new(
+                        format!("{venue}/{alias}"),
+                        format!("its strategies could not be read: {e}"),
+                    )]),
+                );
+            }
+        }
+    }
+    units
+}
+
+/// **A paper account measured as a book of its own** (`add-strategy-risk`,
+/// D4): its holdings (each option's delta from its pricing), Σ over its own
+/// factors, its strategies, and no limits. It never touches the real book.
+async fn measure_paper(
+    markets: &Markets,
+    alias: &str,
+    holdings: &[Holding],
+    history: &mut BTreeMap<String, (i64, Vec<Daily>)>,
+    now: i64,
+    cfg: &Config,
+) -> Result<serde_json::Value, String> {
+    let options: Vec<String> = holdings
+        .iter()
+        .filter(|h| h.leg == Leg::Option)
+        .map(|h| h.instrument.clone())
+        .collect();
+    let quotes = markets.option_quotes(&options).await?;
+    let holdings = galata_risk::paper::with_deltas(holdings, &quotes);
+    let mut factors: Vec<String> = holdings
+        .iter()
+        .filter_map(|h| book::factor(h, &cfg.assets).ok().flatten())
+        .collect();
+    factors.sort();
+    factors.dedup();
+    let prices = markets.prices(&factors).await?;
+    // Each held factor's history, read once a UTC day, shared with the book.
+    let today = now - now.rem_euclid(DAY);
+    for f in &factors {
+        if prices.contains_key(f) && history.get(f).is_none_or(|(day, _)| *day != today) {
+            history.insert(
+                f.clone(),
+                (today, markets.daily(f, now, HISTORY_DAYS).await?),
+            );
+        }
+    }
+    let held: BTreeMap<String, Vec<Daily>> = factors
+        .iter()
+        .filter_map(|f| history.get(f).map(|(_, h)| (f.clone(), h.clone())))
+        .collect();
+    let units = strategy_units(markets, &[("paper", alias)]).await;
+    Ok(galata_risk::paper::measurement(
+        &galata_risk::paper::Inputs {
+            alias,
+            holdings: &holdings,
+            prices: &prices,
+            assets: &cfg.assets,
+            history: &held,
+            units: &units,
+            now_micros: now,
+            code: &code(),
+            vega_shock_points: cfg.vega_shock_points,
+        },
     ))
 }
 

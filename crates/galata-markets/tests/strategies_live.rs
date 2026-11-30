@@ -389,6 +389,7 @@ async fn orders_are_grouped_by_strategy_moved_renamed_and_drilled_into_fills() {
         "{first}"
     );
     assert_eq!(trend["exposure"]["BTC"]["perp"], "50.03", "{first}");
+    assert_eq!(trend["exposure"]["BTC"]["units"], 0.05, "{first}");
     let mut fields: Vec<&str> = first
         .as_object()
         .unwrap()

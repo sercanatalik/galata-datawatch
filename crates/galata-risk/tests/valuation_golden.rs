@@ -168,6 +168,7 @@ fn quotes(references: &BTreeMap<String, Reference>) -> BTreeMap<String, OptionQu
                 forward,
                 at_micros: NOW - 1_000_000,
                 mark,
+                delta: None,
             },
         )
     })
@@ -192,7 +193,17 @@ fn published(holdings: &[Holding]) -> Value {
         expiries_shown: 3,
         now_micros: NOW,
     });
-    message::figures(NOW, "golden", &b, &risk, &options, &option_risk, &[])
+    let mut m = message::figures(NOW, "golden", &b, &risk, &options, &option_risk, &[]);
+    // The strategies' section (`add-strategy-risk`): with no drill-down's
+    // units, every exposure is unattributed.
+    let strategies = galata_risk::strategies::measure(
+        &b,
+        &risk,
+        &prices,
+        &galata_risk::strategies::Units::new(),
+    );
+    message::add_strategies(&mut m, &strategies);
+    m
 }
 
 /// Equal, numbers within a relative 1e-12; names the path that differs.

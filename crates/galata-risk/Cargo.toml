@@ -15,7 +15,7 @@ name = "galata-risk"
 path = "src/main.rs"
 
 [dependencies]
-galata-quant = { git = "https://github.com/sercanatalik/galata-quant", tag = "v0.4.0" }
+galata-quant = { git = "https://github.com/sercanatalik/galata-quant", tag = "v0.5.0" }
 # What a holding is a holding of, shared with galata-markets
 # (consolidate-valuation).
 galata-book = { path = "../galata-book" }
@@ -38,3 +38,12 @@ tracing-subscriber.workspace = true
 jiff = { version = "0.2.37", default-features = false, features = ["std", "tzdb-bundle-always"] }
 
 [dev-dependencies]
+# A stand-in galata-markets over HTTP for the book's reads (add-strategy-risk).
+tokio = { workspace = true, features = ["net", "io-util"] }
+# books_live.rs (add-strategy-risk): galata-risk's own binary against a
+# broker, galata-paper and galata-markets served on a socket. By path only.
+galata-markets = { path = "../galata-markets" }
+galata-paper = { path = "../galata-paper" }
+galata-wire = { version = "0.1.0", path = "../galata-wire" }
+axum = "0.8"
+tempfile = "3"

@@ -26,6 +26,20 @@ break.
 
 ### Added
 
+**Each strategy's risk** (`add-strategy-risk`)
+
+- galata-risk states each strategy's VaR alone and its share of the book's
+  VaR (galata-quant 0.5.0's `var::grouped`), with what no strategy accounts
+  for as `unattributed` and the diversification, in the measurement it
+  publishes: `strategies`, `unattributed`, `diversification_usd` and
+  `strategies_unmeasured`, optional under schema 3.
+- **Paper accounts are measured apart.** galata-risk reads each paper account
+  and publishes its measurement under `risk.paper.<alias>.figures`, with its
+  strategies and no limits; it never enters the real book, which it did not
+  before either. galata-markets serves it as `/v1/risk/paper/{alias}` to the
+  clients granted risk data and paper reads.
+- The strategy drill-down states each factor's signed `units`.
+
 **Valuation in one place** (`consolidate-valuation`)
 
 - **`galata-book`** (new, not published): what a holding is a holding of (its
@@ -350,6 +364,11 @@ break.
 
 ### Changed
 
+- **Paper reads and writes are granted apart** (`add-strategy-risk`):
+  `controlboard`, `operator` and `risk` read paper accounts; only
+  `controlboard` and `operator` write. galata-risk now sees paper accounts in
+  `/v1/accounts`, marked paper.
+- galata-book, galata-risk and galata-markets move to galata-quant `v0.5.0`.
 - **Breaking: no instrument cap of galata's own** (`dynamic-watchlist-on-bus`).
   `Adapters::max_instruments` is now `Adapters::subscription_limit`, the
   venue's own limit in subscriptions (Hyperliquid's 1000 per address, half

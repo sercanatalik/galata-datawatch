@@ -145,6 +145,7 @@ fn quotes(references: &BTreeMap<String, Reference>) -> BTreeMap<String, OptionQu
                     forward,
                     at_micros: NOW - 1_000_000,
                     mark,
+                    delta: None,
                 },
             )
         })
@@ -204,6 +205,7 @@ fn oracle() -> BTreeMap<&'static str, Value> {
         shares: Vec::new(),
         returns: 0,
         vols: [("BTC".to_string(), 0.031), ("ETH".to_string(), 0.042)].into(),
+        ..Risk::default()
     };
     let o = measure::options(&holdings, &prices, &assets, Some(&risk), VEGA_SHOCK_POINTS);
     files.insert(

@@ -520,8 +520,18 @@ async fn paper_trading_end_to_end_on_recorded_market_data() {
     assert_eq!(margin["margin_model"], "paper-simple-v1");
     assert_eq!(margin["below_maintenance"], false);
 
-    // galata-risk, and the watcher, never see it.
-    for client in ["risk", "watcher"] {
+    // The watcher never sees it; galata-risk reads it, marked paper, to
+    // measure it apart from the real book (`add-strategy-risk`).
+    let (_, listed) = ask.call("GET", "/v1/accounts", "risk", None).await;
+    assert!(
+        listed["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["venue"] == "paper" && a["paper"] == true),
+        "risk: {listed}"
+    );
+    for client in ["watcher"] {
         let (_, listed) = ask.call("GET", "/v1/accounts", client, None).await;
         assert!(
             !listed["accounts"]
