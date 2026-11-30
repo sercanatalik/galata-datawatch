@@ -48,7 +48,16 @@ CONFIG="$(python3 "$ROOT/scripts/lib/compose_config.py" "$ROOT" 2>&1)" \
 ledger_venues="$(python3 "$ROOT/scripts/lib/ledger_vars.py" "$CONFIG" --venues 2>/dev/null)" \
     || { ledger_venues=""; echo "no ledger declared in $CONFIG — no ledger token"; }
 
-known=(nats capture-hyperliquid markets risk paper)
+# Capture, one per declared venue, as required-secrets.sh and run-service.sh
+# name it: a venue declared here is a capture whose token can be minted.
+capture_venues="$(python3 - "$CONFIG" <<'PY'
+import pathlib, sys, tomllib
+print("\n".join(sorted(tomllib.loads(pathlib.Path(sys.argv[1]).read_text()).get("venue", {}))))
+PY
+)" || { echo "mint-service-tokens: $CONFIG does not parse" >&2; exit 1; }
+
+known=(nats markets risk paper)
+for venue in $capture_venues; do known+=("capture-$venue"); done
 for venue in $ledger_venues; do known+=("ledger-$venue"); done
 for asked in ${ONLY_SERVICES[@]+"${ONLY_SERVICES[@]}"}; do
     [[ " ${known[*]} " == *" $asked "* ]] \
@@ -133,7 +142,10 @@ while read -r id; do
 done < <(awk '$1 == "user:" { print $2 }' "$ROOT/config/nats-authorization.conf")
 (( ${#broker_names[@]} )) || { echo "mint-service-tokens: config/nats-authorization.conf names no identity" >&2; exit 1; }
 mint nats "${broker_names[@]}"
-mint capture-hyperliquid GALATA_BROKER_PASSWORD_DATAWATCH_HYPERLIQUID
+# Capture, per venue: that venue's broker password and nothing else.
+for venue in $capture_venues; do
+    mint "capture-$venue" "$(password_var "datawatch-$venue")"
+done
 # galata-markets: its bus password and its clients' tokens.
 markets_names=()
 while read -r name; do markets_names+=("$name"); done < <(markets_secrets)

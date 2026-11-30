@@ -230,12 +230,9 @@ pub fn boot(
                 // and every child process can read it — and no caller could
                 // say otherwise. `password_var` names where the password is;
                 // what that name MEANS is the source's to decide.
-                let password = secrets.secret(&broker.password_var)?;
-                let identity = BrokerIdentity::new(
-                    broker.user.clone(),
-                    password.expose(),
-                    broker.password_var.clone(),
-                );
+                let (user, var) = capture_identity(broker, adapter.venue().as_str());
+                let password = secrets.secret(&var)?;
+                let identity = BrokerIdentity::new(user.clone(), password.expose(), var);
                 match NatsPublisher::connect(&broker.url, &identity).await {
                     Ok(publisher) => {
                         let (tx, rx) = tokio::sync::mpsc::channel::<Outbound>(broker.queue);
@@ -243,7 +240,7 @@ pub fn boot(
                         let declarer =
                             Declarer::for_capture(adapter.venue(), &declared, sink.unpublished());
                         tokio::spawn(publish_loop(publisher, rx, declarer));
-                        tracing::info!(url = broker.url, user = broker.user, "publishing");
+                        tracing::info!(url = broker.url, user, "publishing");
                         Arc::new(sink)
                     }
                     // Fatal: it will never fix itself.
@@ -261,7 +258,6 @@ pub fn boot(
                         let declarer =
                             Declarer::for_capture(adapter.venue(), &declared, sink.unpublished());
                         let url = broker.url.clone();
-                        let user = broker.user.clone();
                         let connect_url = url.clone();
                         tokio::spawn(reach_broker(
                             move || {
@@ -441,12 +437,9 @@ pub fn boot(
         if let Some(broker) = &config.broker
             && adapters::follows_watchlist(&walk_config)
         {
-            let password = secrets.secret(&broker.password_var)?;
-            let identity = BrokerIdentity::new(
-                broker.user.clone(),
-                password.expose(),
-                broker.password_var.clone(),
-            );
+            let (user, var) = capture_identity(broker, &venue_name);
+            let password = secrets.secret(&var)?;
+            let identity = BrokerIdentity::new(user, password.expose(), var);
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             tokio::spawn(watch_watchlist(
                 broker.url.clone(),
@@ -927,6 +920,29 @@ async fn watch_watchlist(
     }
 }
 
+/// **Who one venue's capture is on the bus**: `datawatch-<venue>`, the identity
+/// the grants table gives that venue's subjects (`galata_broker::table`), and
+/// the reference its password is read by.
+///
+/// The configured `[broker]` names one user, and until 2026-11-29 every capture
+/// presented it. One machine composes one document for every service, so a
+/// second venue's capture presented the first venue's identity, whose password
+/// its launcher does not hand it, and whose grants would refuse its subjects
+/// anyway. Now the identity follows the venue, as the ledger's does
+/// (`ledger-<venue>`). The configured `password_var` is kept when the
+/// configured user IS this venue's identity, so a single-venue deployment that
+/// names its own variable reads it as before; any other venue's is
+/// `GALATA_BROKER_PASSWORD_DATAWATCH_<VENUE>`, the name its launcher hands it.
+fn capture_identity(broker: &crate::config::Broker, venue: &str) -> (String, String) {
+    let user = format!("datawatch-{venue}");
+    let var = if broker.user == user {
+        broker.password_var.clone()
+    } else {
+        galata_broker::password_var(&user)
+    };
+    (user, var)
+}
+
 fn broker_backoff() -> crate::source::Backoff {
     crate::source::Backoff::new(
         std::time::Duration::from_secs(1),
@@ -1192,6 +1208,70 @@ mod tests {
     use galata_broker::ConnectRefusal;
 
     use super::*;
+
+    fn configured(user: &str, password_var: &str) -> crate::config::Broker {
+        crate::config::Broker {
+            url: "nats://127.0.0.1:4222".into(),
+            user: user.into(),
+            password_var: password_var.into(),
+            queue: 8,
+        }
+    }
+
+    #[test]
+    fn a_capture_is_its_own_venue_on_the_bus_whoever_the_document_names() {
+        // One machine, one composed document naming hyperliquid's capture:
+        // Derive's capture is still Derive's, with the variable its launcher
+        // hands it.
+        let broker = configured(
+            "datawatch-hyperliquid",
+            "GALATA_BROKER_PASSWORD_DATAWATCH_HYPERLIQUID",
+        );
+        assert_eq!(
+            capture_identity(&broker, "derive-xyz"),
+            (
+                "datawatch-derive-xyz".to_string(),
+                "GALATA_BROKER_PASSWORD_DATAWATCH_DERIVE_XYZ".to_string()
+            )
+        );
+        // And hyperliquid's is exactly what it was.
+        assert_eq!(
+            capture_identity(&broker, "hyperliquid"),
+            (
+                "datawatch-hyperliquid".to_string(),
+                "GALATA_BROKER_PASSWORD_DATAWATCH_HYPERLIQUID".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn a_document_naming_this_venue_keeps_its_own_variable() {
+        // The file binary reads `password_var` as an environment variable;
+        // a single-venue deployment that named its own keeps reading it.
+        let broker = configured("datawatch-hyperliquid", "GALATA_DATAWATCH_PASSWORD");
+        assert_eq!(
+            capture_identity(&broker, "hyperliquid").1,
+            "GALATA_DATAWATCH_PASSWORD"
+        );
+    }
+
+    #[test]
+    fn the_identity_a_capture_presents_is_the_one_its_venue_is_granted() {
+        let broker = configured("datawatch-hyperliquid", "V");
+        for venue in ["hyperliquid", "derive-xyz"] {
+            let (user, _) = capture_identity(&broker, venue);
+            let grants = galata_broker::grants::table(&[venue], &[]);
+            let grant = grants
+                .iter()
+                .find(|g| g.identity == user)
+                .unwrap_or_else(|| panic!("no grant for {user}"));
+            assert!(
+                grant.publish.contains(&format!("markets.{venue}.>")),
+                "{user} may not publish its own venue: {:?}",
+                grant.publish
+            );
+        }
+    }
 
     fn unreachable() -> ConnectRefusal {
         ConnectRefusal::Unreachable {

@@ -148,7 +148,17 @@ instruments = [
 # before and after a corporate action would otherwise carry amounts computed
 # under different multipliers with nothing saying which.
 
-# DERIVE IS NOT DECLARED HERE, AND ITS INSTRUMENTS EXPIRE.
+# DERIVE: options from public data, declared 2026-11-29 for galata-risk's
+# option-risk (`add-nonlinear-risk-report`). Nothing is pinned: every option
+# the book holds is added to the shared watchlist by galata-risk, and options
+# to watch by hand are added there too, so capture follows both while it runs.
+# The notes below on what a declaration means still hold.
+[venue.derive-xyz]
+market = "mainnet"
+series = ["quotes"]
+instruments = []
+
+# DERIVE IS DECLARED ABOVE, AND ITS INSTRUMENTS EXPIRE.
 #
 # Options on Derive (derive.xyz), from public data, behind the `derive-xyz`
 # feature. To capture them:
@@ -272,8 +282,11 @@ instruments = [
 #   # A URL CARRYING `user:password@` IS REFUSED AT LOAD. The password has a
 #   # variable of its own, so userinfo here would be a credential in a
 #   # committed file -- and the connect line logs this URL.
-#   # Nothing connects anonymously. The identity is `datawatch-<venue>`, the
-#   # name config/nats-authorization.conf grants: `datawatch` alone is refused.
+#   # Nothing connects anonymously. Capture presents `datawatch-<venue>` for
+#   # the venue it runs, the name config/nats-authorization.conf grants, so one
+#   # document serves every venue's capture. `password_var` below is read only
+#   # by the venue `user` names; every other venue's capture reads
+#   # GALATA_BROKER_PASSWORD_DATAWATCH_<VENUE>.
 #   user = "datawatch-hyperliquid"
 #   # A REFERENCE, never a secret. The file binary reads this as an environment
 #   # variable; the vault binary reads it as a vault secret name.
