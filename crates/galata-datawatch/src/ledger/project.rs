@@ -16,11 +16,30 @@
 //! aliases our own counterparties through the fingerprint key, and the lane
 //! holds no credential, which is why the fold runs there (roadmap Tier 14).
 //!
-//! **One file per kind, rewritten whole each pass** (`galata_segments::
-//! write_file`): hundreds of rows today, so a rewrite is deterministic, never
-//! duplicates, and needs no replacement rule. An empty kind is still a file,
-//! with zero rows: *this account has no fills* is a statement a reader can
-//! find.
+//! **Events: one file per kind, rewritten whole each pass** (`galata_segments::
+//! write_file`): fills, funding, ledger updates, order updates and PnL points
+//! are thousands of rows, so a rewrite is deterministic, never duplicates, and
+//! needs no replacement rule. An empty kind is still a file, with zero rows:
+//! *this account has no fills* is a statement a reader can find.
+//!
+//! **State: appended as segments** (`bound-ledger-memory`). Margin, positions,
+//! balances and the rest of an account's state are a statement every read,
+//! hundreds of thousands of rows within days, and writing them whole meant the
+//! ledger holding them all. Each pass appends the state rows it read as one
+//! segment per kind and receipt day, `<kind>/date=<day>/t-<first>_<last>_
+//! <pid>_<seq>.parquet`, after the **mark**: the newest receipt the kind
+//! already holds, read from disk at a start, so a start that reads the record
+//! again appends nothing twice. A closed day's segments are merged into one
+//! by the ledger's first pass of the next ([`StateWriter::compact_closed`]);
+//! interrupted, a day is on disk twice and read once. The whole file a kind
+//! was written as before this change stays, read before its segments: no
+//! migration. A state kind with neither is written as an empty whole file,
+//! the statement an empty kind always was ([`ensure_kind`]).
+//!
+//! [`read`] and [`newest`] read both forms. **To roll the ledger back** to a
+//! build that writes state whole, remove the state kinds' `date=*` segments
+//! first: that build rewrites every row whole from its record, and a reader
+//! of both would see each twice.
 //!
 //! **`orders` is the newest read's set, and only that.** An open order is
 //! state, and a read that found none leaves no row to be newest: kept with
@@ -92,12 +111,22 @@ pub fn newest(
     account: &str,
     kind: Kind,
 ) -> Result<Option<(i64, RecordBatch)>, ProjectError> {
-    let path = path_of(root, venue, account, kind);
     let schema = schema_for(kind).ok_or(ProjectError::Arrow {
         kind,
         detail: "not a projected kind".into(),
     })?;
-    let batches = to_schema(&schema, kind, galata_segments::read_segment(&path)?)?;
+    // **The newest segment holds the newest read whole** (`bound-ledger-
+    // memory`, D5): a pass writes each read's rows in one segment. Without
+    // segments, the whole file, as before.
+    let path = path_of(root, venue, account, kind);
+    let newest_segment = segments(root, venue, account, kind)
+        .into_iter()
+        .max_by_key(|s| (s.last_micros, s.first_micros));
+    let batches = match newest_segment {
+        Some(segment) => galata_segments::read_segment(&segment.path)?,
+        None => galata_segments::read_segment(&path)?,
+    };
+    let batches = to_schema(&schema, kind, batches)?;
     let all =
         arrow::compute::concat_batches(&schema, &batches).map_err(|e| ProjectError::Arrow {
             kind,
@@ -183,21 +212,308 @@ pub fn read(
     account: &str,
     kind: Kind,
 ) -> Result<Option<RecordBatch>, ProjectError> {
+    read_window(root, venue, account, kind, None)
+}
+
+/// [`read`], **skipping segments a receipt window cannot reach**: those whose
+/// name says every row was received before `from` or after `to`, both
+/// inclusive. The whole file a kind was written as before `bound-ledger-
+/// memory` has no range in its name, so it is always read; rows outside the
+/// window are the caller's to drop, as they always were.
+pub fn read_window(
+    root: &Path,
+    venue: &str,
+    account: &str,
+    kind: Kind,
+    window: Option<(i64, i64)>,
+) -> Result<Option<RecordBatch>, ProjectError> {
     let path = path_of(root, venue, account, kind);
     let schema = schema_for(kind).ok_or(ProjectError::Arrow {
         kind,
         detail: "not a projected kind".into(),
     })?;
-    if !path.is_file() {
+    let whole = path.is_file();
+    let mut parts: Vec<Segment> = segments(root, venue, account, kind)
+        .into_iter()
+        .filter(|s| window.is_none_or(|(from, to)| s.last_micros >= from && s.first_micros <= to))
+        .collect();
+    if !whole && parts.is_empty() && !has_segments(root, venue, account, kind) {
         return Ok(None);
     }
-    let batches = to_schema(&schema, kind, galata_segments::read_segment(&path)?)?;
+    parts.sort_by_key(|s| (s.first_micros, s.last_micros));
+    let mut batches = Vec::new();
+    if whole {
+        batches.extend(galata_segments::read_segment(&path)?);
+    }
+    for part in &parts {
+        batches.extend(galata_segments::read_segment(&part.path)?);
+    }
+    let batches = to_schema(&schema, kind, batches)?;
     arrow::compute::concat_batches(&schema, &batches)
         .map(Some)
         .map_err(|e| ProjectError::Arrow {
             kind,
             detail: e.to_string(),
         })
+}
+
+/// **The kinds whose rows are an account's state, read again and again**
+/// (`bound-ledger-memory`, D1): a statement per read, not an event. Their
+/// history is projected as segments, appended, and never held whole by the
+/// ledger. Open orders are state too, but only the newest read's set is
+/// projected, whole, so they are not among these.
+pub fn is_state(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Margin
+            | Kind::Positions
+            | Kind::Balances
+            | Kind::BorrowLend
+            | Kind::LendHealth
+            | Kind::PortfolioMargin
+            | Kind::TokenMargin
+            | Kind::MarginState
+            | Kind::PositionState
+            | Kind::Collateral
+    )
+}
+
+/// One appended segment of a state kind: `<kind>/date=<day>/t-<first>_<last>_
+/// <pid>_<seq>.parquet`, named by the receipts it holds.
+#[derive(Debug, Clone)]
+struct Segment {
+    first_micros: i64,
+    last_micros: i64,
+    path: PathBuf,
+}
+
+/// Every segment of one account's kind, **less what an interrupted
+/// compaction left twice** (`galata_segments::nested_in`): a range on disk
+/// twice is read once.
+fn segments(root: &Path, venue: &str, account: &str, kind: Kind) -> Vec<Segment> {
+    let Some(dir) = path_of(root, venue, account, kind)
+        .parent()
+        .map(Path::to_path_buf)
+    else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut days: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("date="))
+        })
+        .collect();
+    days.sort();
+    for day in days {
+        let listed = galata_segments::list_segments(&day);
+        let doubled: std::collections::BTreeSet<PathBuf> =
+            galata_segments::nested_in(&listed).into_iter().collect();
+        for (cursor, path) in listed {
+            if doubled.contains(&path) {
+                continue;
+            }
+            if let galata_segments::Cursor::Time {
+                first_micros,
+                last_micros,
+                ..
+            } = cursor
+            {
+                out.push(Segment {
+                    first_micros,
+                    last_micros,
+                    path,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn has_segments(root: &Path, venue: &str, account: &str, kind: Kind) -> bool {
+    !segments(root, venue, account, kind).is_empty()
+}
+
+/// **The newest receipt one account's kind holds**, across the whole file and
+/// the segments: what the ledger has already projected, so a start appends
+/// only what came after it (`bound-ledger-memory`, D4). `None` where nothing
+/// was ever projected.
+pub fn mark(
+    root: &Path,
+    venue: &str,
+    account: &str,
+    kind: Kind,
+) -> Result<Option<i64>, ProjectError> {
+    let mut newest = segments(root, venue, account, kind)
+        .iter()
+        .map(|s| s.last_micros)
+        .max();
+    let path = path_of(root, venue, account, kind);
+    if path.is_file() {
+        for batch in galata_segments::read_segment(&path)? {
+            if let Some(recv) = batch
+                .column_by_name("recv_micros")
+                .and_then(|c| c.as_any().downcast_ref::<arrow::array::Int64Array>())
+                .and_then(arrow::compute::max)
+            {
+                newest = Some(newest.map_or(recv, |n: i64| n.max(recv)));
+            }
+        }
+    }
+    Ok(newest)
+}
+
+/// **A state kind with nothing projected is still a statement** (`bound-
+/// ledger-memory`): where an account's kind has neither a whole file nor a
+/// segment, an empty whole file says *read, and none*, as an empty kind always
+/// did, so a reader keeps telling it from *never projected*. Returns whether
+/// it wrote one.
+pub fn ensure_kind(
+    root: &Path,
+    venue: &str,
+    account: &str,
+    kind: Kind,
+) -> Result<bool, ProjectError> {
+    let path = path_of(root, venue, account, kind);
+    if path.is_file() || has_segments(root, venue, account, kind) {
+        return Ok(false);
+    }
+    crate::ledger::accounts::check_root(root)?;
+    let batch = batch_for(kind, venue, account, &[])?;
+    galata_segments::write_file(&path, &batch, galata_segments::Codec::Zstd)?;
+    Ok(true)
+}
+
+/// Distinguishes two segments one process writes in one microsecond.
+static SEGMENT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// **Writes one account's state rows as they are read** (`bound-ledger-
+/// memory`, D4): each call appends what is newer than the account's mark for
+/// that kind, one segment per kind and receipt day, and moves the mark. The
+/// rows given are kept by the caller until a call succeeds, so a write that
+/// fails is a write that is tried again, never a hole; a row at or before the
+/// mark is already on disk, and is dropped.
+///
+/// `by_account`: a wallet's rows (Derive) are its subaccounts', each written
+/// under the row's own account, as [`write_by_account`] does.
+#[derive(Debug)]
+pub struct StateWriter {
+    root: PathBuf,
+    venue: String,
+    account: String,
+    by_account: bool,
+    marks: std::collections::BTreeMap<(String, Kind), Option<i64>>,
+    compacted_before: Option<String>,
+}
+
+impl StateWriter {
+    /// A writer for one account's state, under the projection's `root`.
+    pub fn new(root: &Path, venue: &str, account: &str, by_account: bool) -> StateWriter {
+        StateWriter {
+            root: root.to_path_buf(),
+            venue: venue.to_string(),
+            account: account.to_string(),
+            by_account,
+            marks: std::collections::BTreeMap::new(),
+            compacted_before: None,
+        }
+    }
+
+    /// Write `rows` and empty it; on an error, `rows` is left as it was given
+    /// less nothing (what was written moved its mark, and is dropped on the
+    /// retry). Rows of a kind that is not [`is_state`] are refused by
+    /// leaving them out: they are not this writer's.
+    pub fn write(&mut self, rows: &mut Vec<Envelope>) -> Result<usize, ProjectError> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        crate::ledger::accounts::check_root(&self.root)?;
+        type Group<'a> = std::collections::BTreeMap<(String, Kind, String), Vec<&'a Envelope>>;
+        let mut groups: Group<'_> = std::collections::BTreeMap::new();
+        for row in rows.iter() {
+            let kind = row.kind();
+            if !is_state(kind) {
+                continue;
+            }
+            let account = if self.by_account {
+                match row.account() {
+                    Some(a) => a.as_str().to_string(),
+                    None => continue,
+                }
+            } else {
+                self.account.clone()
+            };
+            let day = crate::calendar::date_of(row.recv_micros);
+            groups.entry((account, kind, day)).or_default().push(row);
+        }
+        let mut written = 0;
+        for ((account, kind, day), group) in groups {
+            let key = (account.clone(), kind);
+            let mark = match self.marks.get(&key) {
+                Some(mark) => *mark,
+                None => {
+                    let found = mark(&self.root, &self.venue, &account, kind)?;
+                    self.marks.insert(key.clone(), found);
+                    found
+                }
+            };
+            let mut fresh: Vec<&Envelope> = group
+                .into_iter()
+                .filter(|e| mark.is_none_or(|m| e.recv_micros > m))
+                .collect();
+            if fresh.is_empty() {
+                continue;
+            }
+            fresh.sort_by_key(|e| e.recv_micros);
+            let first = fresh[0].recv_micros;
+            let last = fresh[fresh.len() - 1].recv_micros;
+            let batch = batch_for(kind, &self.venue, &account, &fresh)?;
+            let cursor = galata_segments::Cursor::Time {
+                first_micros: first,
+                last_micros: last,
+                pid: std::process::id(),
+                seq: SEGMENT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            };
+            let dir = path_of(&self.root, &self.venue, &account, kind)
+                .parent()
+                .expect("a kind's file has a directory")
+                .join(format!("date={day}"));
+            galata_segments::write_file(
+                &dir.join(cursor.file_name()),
+                &batch,
+                galata_segments::Codec::Zstd,
+            )?;
+            written += fresh.len();
+            self.marks
+                .insert(key, Some(mark.map_or(last, |m| m.max(last))));
+        }
+        rows.clear();
+        Ok(written)
+    }
+
+    /// **Merge each closed day's segments into one**, once a day: the first
+    /// call on a new `today` compacts every day before it, for every kind
+    /// this writer has written. Streamed by `galata_segments`, a segment at a
+    /// time; interrupted, a day is on disk twice and read once.
+    pub fn compact_closed(&mut self, today: &str) -> Result<(), ProjectError> {
+        if self.compacted_before.as_deref() == Some(today) {
+            return Ok(());
+        }
+        for (account, kind) in self.marks.keys() {
+            if let Some(dir) = path_of(&self.root, &self.venue, account, *kind).parent() {
+                galata_segments::compact_closed(dir, today, galata_segments::Codec::Zstd)?;
+            }
+        }
+        self.compacted_before = Some(today.to_string());
+        Ok(())
+    }
 }
 
 /// **Rows in the projection's columns, from envelopes**: what the account
@@ -1799,5 +2115,301 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    mod segments {
+        //! `bound-ledger-memory`, D4 and D5: state appended as segments,
+        //! read with the whole file a kind was written as before.
+        use super::*;
+        use galata_wire::{Account, Balance};
+
+        const DAY: i64 = 86_400_000_000;
+
+        fn balance(asset: &str, total: &str, recv: i64) -> Envelope {
+            Envelope::for_account(
+                Venue::new("hyperliquid").unwrap(),
+                Account::new("main").unwrap(),
+                None,
+                recv,
+                Event::Balance(Balance {
+                    asset: asset.into(),
+                    token_index: None,
+                    total: Num::from_str(total).unwrap(),
+                    hold: None,
+                    entry_notional: None,
+                    spot_hold: None,
+                    ltv: None,
+                    supplied: None,
+                }),
+            )
+        }
+        fn recvs(batch: &RecordBatch) -> Vec<i64> {
+            batch
+                .column_by_name("recv_micros")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<arrow::array::Int64Array>()
+                .unwrap()
+                .values()
+                .to_vec()
+        }
+        fn read_all(root: &Path) -> Option<Vec<i64>> {
+            read(root, "hyperliquid", "main", Kind::Balances)
+                .unwrap()
+                .map(|b| recvs(&b))
+        }
+        fn writer(root: &Path) -> StateWriter {
+            StateWriter::new(root, "hyperliquid", "main", false)
+        }
+
+        #[test]
+        fn a_kind_never_projected_reads_as_none() {
+            let root = owner_only();
+            assert_eq!(read_all(root.path()), None);
+            assert!(!matches!(
+                newest(root.path(), "hyperliquid", "main", Kind::Balances),
+                Ok(Some(_))
+            ));
+            assert_eq!(
+                mark(root.path(), "hyperliquid", "main", Kind::Balances).unwrap(),
+                None
+            );
+        }
+
+        #[test]
+        fn the_whole_file_alone_reads_as_before() {
+            let root = owner_only();
+            write(
+                root.path(),
+                "hyperliquid",
+                "main",
+                &[balance("USDC", "1", 10), balance("USDC", "2", 20)],
+            )
+            .unwrap();
+            assert_eq!(read_all(root.path()), Some(vec![10, 20]));
+            let (at, rows) = newest(root.path(), "hyperliquid", "main", Kind::Balances)
+                .unwrap()
+                .unwrap();
+            assert_eq!((at, rows.num_rows()), (20, 1));
+            assert_eq!(
+                mark(root.path(), "hyperliquid", "main", Kind::Balances).unwrap(),
+                Some(20)
+            );
+        }
+
+        #[test]
+        fn segments_alone_read_in_receipt_order_and_the_newest_is_the_last_read() {
+            let root = owner_only();
+            let mut w = writer(root.path());
+            let mut rows = vec![balance("USDC", "1", 10), balance("ETH", "1", 10)];
+            assert_eq!(w.write(&mut rows).unwrap(), 2);
+            assert!(rows.is_empty(), "taken once written");
+            let mut rows = vec![balance("USDC", "3", 30), balance("ETH", "2", 30)];
+            w.write(&mut rows).unwrap();
+            assert_eq!(read_all(root.path()), Some(vec![10, 10, 30, 30]));
+            let (at, newest_rows) = newest(root.path(), "hyperliquid", "main", Kind::Balances)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                (at, newest_rows.num_rows()),
+                (30, 2),
+                "the 30 read's set, whole"
+            );
+            assert!(
+                !path_of(root.path(), "hyperliquid", "main", Kind::Balances).exists(),
+                "no whole file"
+            );
+        }
+
+        #[test]
+        fn a_whole_file_then_segments_read_each_row_once() {
+            // The spec's scenario: margin history across the change.
+            let root = owner_only();
+            write(
+                root.path(),
+                "hyperliquid",
+                "main",
+                &[balance("USDC", "1", 10), balance("USDC", "2", 20)],
+            )
+            .unwrap();
+            let mut w = writer(root.path());
+            // A start reads the record again: rows the whole file already
+            // holds are dropped by the mark, only what came after is added.
+            let mut rows = vec![
+                balance("USDC", "1", 10),
+                balance("USDC", "2", 20),
+                balance("USDC", "3", 30),
+            ];
+            assert_eq!(w.write(&mut rows).unwrap(), 1);
+            assert_eq!(read_all(root.path()), Some(vec![10, 20, 30]));
+            assert_eq!(
+                mark(root.path(), "hyperliquid", "main", Kind::Balances).unwrap(),
+                Some(30)
+            );
+        }
+
+        #[test]
+        fn a_window_skips_segments_by_name_and_the_whole_file_is_always_read() {
+            let root = owner_only();
+            write(
+                root.path(),
+                "hyperliquid",
+                "main",
+                &[balance("USDC", "1", 10)],
+            )
+            .unwrap();
+            let mut w = writer(root.path());
+            for recv in [100, 200, 300] {
+                w.write(&mut vec![balance("USDC", "1", recv)]).unwrap();
+            }
+            let windowed = read_window(
+                root.path(),
+                "hyperliquid",
+                "main",
+                Kind::Balances,
+                Some((150, 250)),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(recvs(&windowed), vec![10, 200]);
+            let empty = read_window(
+                root.path(),
+                "hyperliquid",
+                "main",
+                Kind::Balances,
+                Some((1_000, 2_000)),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                recvs(&empty),
+                vec![10],
+                "Some, not None: the kind was projected"
+            );
+        }
+
+        #[test]
+        fn a_restart_appends_nothing_twice() {
+            let root = owner_only();
+            writer(root.path())
+                .write(&mut vec![
+                    balance("USDC", "1", 10),
+                    balance("USDC", "2", 20),
+                ])
+                .unwrap();
+            // A new process: its writer learns the mark from disk.
+            let mut again = writer(root.path());
+            again
+                .write(&mut vec![
+                    balance("USDC", "2", 20),
+                    balance("USDC", "3", 30),
+                ])
+                .unwrap();
+            assert_eq!(read_all(root.path()), Some(vec![10, 20, 30]));
+        }
+
+        #[test]
+        fn an_unwritable_projection_keeps_the_rows_for_the_next_pass() {
+            // The spec's scenario: a root that refuses one pass.
+            let root = owner_only();
+            let mut w = writer(root.path());
+            w.write(&mut vec![balance("USDC", "1", 10)]).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                let mut pending = vec![balance("USDC", "2", 20)];
+                assert!(
+                    w.write(&mut pending).is_err(),
+                    "a root others can read is refused"
+                );
+                assert_eq!(pending.len(), 1, "kept");
+                std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+                pending.push(balance("USDC", "3", 30));
+                w.write(&mut pending).unwrap();
+                assert!(pending.is_empty());
+            }
+            assert_eq!(read_all(root.path()), Some(vec![10, 20, 30]));
+        }
+
+        #[test]
+        fn a_closed_day_compacts_to_one_segment_and_reads_the_same() {
+            let root = owner_only();
+            let mut w = writer(root.path());
+            let monday = 20_000 * DAY;
+            for minute in 0..30 {
+                w.write(&mut vec![balance(
+                    "USDC",
+                    "1",
+                    monday + minute * 60_000_000,
+                )])
+                .unwrap();
+            }
+            w.write(&mut vec![balance("USDC", "2", monday + DAY)])
+                .unwrap();
+            let before = read_all(root.path()).unwrap();
+            let day_dir = path_of(root.path(), "hyperliquid", "main", Kind::Balances)
+                .parent()
+                .unwrap()
+                .join(format!("date={}", crate::calendar::date_of(monday)));
+            assert_eq!(galata_segments::list_segments(&day_dir).len(), 30);
+
+            let tuesday = crate::calendar::date_of(monday + DAY);
+            w.compact_closed(&tuesday).unwrap();
+            assert_eq!(
+                galata_segments::list_segments(&day_dir).len(),
+                1,
+                "a closed day is one segment"
+            );
+            assert_eq!(read_all(root.path()).unwrap(), before, "and reads the same");
+            // Today is never touched.
+            let today_dir = day_dir.with_file_name(format!("date={tuesday}"));
+            assert_eq!(galata_segments::list_segments(&today_dir).len(), 1);
+        }
+
+        #[test]
+        fn a_compaction_interrupted_after_its_merge_reads_each_row_once() {
+            let root = owner_only();
+            let mut w = writer(root.path());
+            let monday = 20_000 * DAY;
+            for minute in 0..5 {
+                w.write(&mut vec![balance(
+                    "USDC",
+                    "1",
+                    monday + minute * 60_000_000,
+                )])
+                .unwrap();
+            }
+            let day_dir = path_of(root.path(), "hyperliquid", "main", Kind::Balances)
+                .parent()
+                .unwrap()
+                .join(format!("date={}", crate::calendar::date_of(monday)));
+            // Keep a copy of the parts, compact, then put the parts back: the
+            // state a crash between the merge and the removals leaves.
+            let parts: Vec<(PathBuf, Vec<u8>)> = galata_segments::list_segments(&day_dir)
+                .into_iter()
+                .map(|(_, p)| (p.clone(), std::fs::read(&p).unwrap()))
+                .collect();
+            w.compact_closed(&crate::calendar::date_of(monday + DAY))
+                .unwrap();
+            for (path, bytes) in &parts {
+                std::fs::write(path, bytes).unwrap();
+            }
+            assert_eq!(galata_segments::list_segments(&day_dir).len(), 6);
+            assert_eq!(read_all(root.path()).unwrap().len(), 5, "each row once");
+        }
+
+        #[test]
+        fn an_empty_state_kind_is_a_statement() {
+            let root = owner_only();
+            assert!(ensure_kind(root.path(), "hyperliquid", "main", Kind::Balances).unwrap());
+            assert_eq!(read_all(root.path()), Some(vec![]), "read, and none");
+            assert!(
+                !ensure_kind(root.path(), "hyperliquid", "main", Kind::Balances).unwrap(),
+                "once"
+            );
+        }
     }
 }

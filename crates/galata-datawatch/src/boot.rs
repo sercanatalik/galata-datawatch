@@ -752,6 +752,7 @@ fn run_ledger_for(
             fold_tolerances,
         ),
         projection: ledger.tape.clone(),
+        settle_allowance_micros: ledger.settle_secs.map(|s| s as i64 * 1_000_000),
         bus: None,
     };
     let mut parts = parts;

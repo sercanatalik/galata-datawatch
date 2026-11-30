@@ -537,10 +537,19 @@ pub async fn rows_between(
     let projection = match projection_root(markets, venue) {
         Some(root) => {
             let (v, a) = (venue.to_string(), alias.to_string());
-            tokio::task::spawn_blocking(move || project::read(&root, &v, &a, kind))
-                .await
-                .map_err(unreadable)?
-                .map_err(unreadable)?
+            // **Segments wholly received before the window are skipped**
+            // (`bound-ledger-memory`, D5). Only below it: a row is never
+            // stated before it happened, so one received before `from`
+            // happened before it; above it, a row can be received after the
+            // window closes that happened inside it, and the newest segments
+            // are where the bound below comes from.
+            let from = window.0;
+            tokio::task::spawn_blocking(move || {
+                project::read_window(&root, &v, &a, kind, Some((from, i64::MAX)))
+            })
+            .await
+            .map_err(unreadable)?
+            .map_err(unreadable)?
         }
         None => None,
     };
@@ -1305,6 +1314,73 @@ mod tests {
         assert_eq!(decimal(1, 18), "0.000000000000000001");
         assert_eq!(decimal(3, 0), "3");
         assert_eq!(decimal(-12_000_000_000_000_000_000, 18), "-12");
+    }
+
+    fn balance(total: &str, recv: i64) -> Envelope {
+        Envelope::for_account(
+            galata_wire::Venue::new("hyperliquid").unwrap(),
+            galata_wire::Account::new("main").unwrap(),
+            None,
+            recv,
+            Event::Balance(galata_wire::Balance {
+                asset: "USDC".into(),
+                token_index: None,
+                total: n(total),
+                hold: None,
+                entry_notional: None,
+                spot_hold: None,
+                ltv: None,
+                supplied: None,
+            }),
+        )
+    }
+
+    #[test]
+    fn state_history_spans_the_whole_file_and_the_segments_after_it() {
+        // `bound-ledger-memory`, spec: *history of margin across the change*.
+        // A kind projected whole before the change, appended to as segments
+        // after it: one answer, each row once, the bound the newest receipt.
+        let dir = root();
+        project::write(
+            dir.path(),
+            "hyperliquid",
+            "main",
+            &[balance("1", 100), balance("2", 200)],
+        )
+        .unwrap();
+        let mut writer = project::StateWriter::new(dir.path(), "hyperliquid", "main", false);
+        writer
+            .write(&mut vec![balance("2", 200), balance("3", 300)])
+            .unwrap();
+        writer.write(&mut vec![balance("4", 400)]).unwrap();
+        // As `rows_between` reads it: segments before the window skipped.
+        let projection = project::read_window(
+            dir.path(),
+            "hyperliquid",
+            "main",
+            Kind::Balances,
+            Some((150, i64::MAX)),
+        )
+        .unwrap()
+        .unwrap();
+        let all = join(
+            Kind::Balances,
+            "hyperliquid",
+            "main",
+            Some(&projection),
+            &[balance("5", 500)],
+            9,
+            (150, 1_000),
+            10,
+        )
+        .unwrap();
+        assert_eq!(all.bound, Some(400), "the newest segment's receipt");
+        let recv: Vec<i64> = all
+            .rows
+            .iter()
+            .map(|r| r["recv_micros"].as_i64().unwrap())
+            .collect();
+        assert_eq!(recv, [200, 300, 400, 500], "each once, in time order");
     }
 
     #[test]

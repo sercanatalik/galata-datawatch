@@ -534,19 +534,42 @@ impl Bindings {
 
     /// Read one venue's bindings back out of the ledger root.
     pub fn read(root: &Path, venue: &str) -> Result<Bindings, LedgerError> {
-        let scope = format!("venue={venue}");
-        let rows = crate::replay::read_range(root, Some(&[scope.as_str()]), i64::MIN, i64::MAX)?
+        // **Each account's `accounts` partition only, streamed**
+        // (`bound-ledger-memory`): this read collected the venue's whole
+        // record, every snapshot of every kind, to find a few rows, about
+        // 170 MiB of raw answers at every start by 2026-11-30.
+        let venue_dir = root.join(format!("venue={venue}"));
+        let mut scopes: Vec<String> = std::fs::read_dir(&venue_dir)
             .into_iter()
-            .filter(|r| {
-                r.payload().kind == galata_wire::Kind::Accounts.as_str()
-                    && r.payload().origin == Origin::Generated
+            .flatten()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .filter(|name| name.starts_with("account="))
+            .map(|account| {
+                format!(
+                    "venue={venue}/{account}/kind={}",
+                    galata_wire::Kind::Accounts.as_str()
+                )
             })
-            .filter_map(|r| crate::ingest::generated_envelope(&r.payload().payload).ok())
-            .filter_map(|envelope| match envelope.event {
-                Event::AccountSeen(seen) => Some(seen),
-                _ => None,
-            });
-        Ok(Bindings::from_seen(rows))
+            .collect();
+        scopes.sort();
+        let scopes: Vec<&str> = scopes.iter().map(String::as_str).collect();
+        let mut seen = Vec::new();
+        for replayed in crate::replay::stream_range(root, Some(&scopes), i64::MIN, i64::MAX) {
+            let replayed = replayed?;
+            let payload = replayed.payload();
+            if payload.kind != galata_wire::Kind::Accounts.as_str()
+                || payload.origin != Origin::Generated
+            {
+                continue;
+            }
+            if let Ok(envelope) = crate::ingest::generated_envelope(&payload.payload)
+                && let Event::AccountSeen(s) = envelope.event
+            {
+                seen.push(s);
+            }
+        }
+        Ok(Bindings::from_seen(seen))
     }
 
     /// The name a fingerprint bound under a master was last recorded with:
@@ -654,6 +677,7 @@ mod tests {
             events_secs: Some(300),
             fold_position_tolerance: Some(0.0),
             fold_relative_tolerance: Some(0.00002),
+            settle_secs: None,
             ledger_share: 0.25,
             fingerprint_key_var: "KEY".into(),
             account: [(

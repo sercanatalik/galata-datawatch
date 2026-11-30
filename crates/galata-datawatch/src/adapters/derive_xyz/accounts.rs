@@ -493,6 +493,7 @@ mod tests {
             events_secs: None,
             fold_position_tolerance: None,
             fold_relative_tolerance: None,
+            settle_secs: None,
             ledger_share: 0.25,
             fingerprint_key_var: "FP".into(),
             account: [(
@@ -1017,6 +1018,7 @@ mod tests {
                 events_secs: None,
                 fold_position_tolerance: None,
                 fold_relative_tolerance: None,
+                settle_secs: None,
                 ledger_share: 0.25,
                 fingerprint_key_var: "FP".into(),
                 account: [(
@@ -1829,21 +1831,21 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
-            // Two reads of the same flat figures are two rows in the file.
-            let all: usize = galata_segments::read_segment(&path_of(
-                &tape,
-                "derive-xyz",
-                "owner_s1",
-                Kind::MarginState,
-            ))
-            .unwrap()
-            .iter()
-            .map(|b| b.num_rows())
-            .sum();
+            // Two reads of the same flat figures are two rows projected,
+            // appended as segments (`bound-ledger-memory`).
+            let all =
+                crate::ledger::project::read(&tape, "derive-xyz", "owner_s1", Kind::MarginState)
+                    .unwrap()
+                    .unwrap()
+                    .num_rows();
             assert_eq!(all, 2);
             // The wallet itself is projected as nothing: its rows are its
             // subaccounts'.
-            assert!(!path_of(&tape, "derive-xyz", "owner", Kind::MarginState).exists());
+            assert!(
+                crate::ledger::project::read(&tape, "derive-xyz", "owner", Kind::MarginState)
+                    .unwrap()
+                    .is_none()
+            );
             assert!(!path_of(&tape, "derive-xyz", "owner", Kind::Fills).exists());
         }
     }

@@ -23,6 +23,10 @@
 //! identical updates in one millisecond would read as one; none was seen in
 //! 5,275 measured.
 //!
+//! **What the running ledger holds** is bounded (`bound-ledger-memory`): the
+//! events, and an account's state only until it is folded and projected. See
+//! [`History`].
+//!
 //! Also here, pure: the reach judged by evidence, and the check that says a
 //! page after a break starts beyond what the venue still holds.
 
@@ -102,8 +106,10 @@ pub fn identity(envelope: &Envelope) -> String {
     }
 }
 
-/// One account's events of the given kinds, one row per identity, oldest
-/// first, a counterparty that is one of ours named by alias.
+/// One account's rows of the given kinds, one row per identity, oldest
+/// first, a counterparty that is one of ours named by alias. **Every kind is
+/// kept**, state included: a reader asking for a few kinds of a record, not
+/// the running ledger, whose [`History`] holds a bounded set.
 ///
 /// `ours` maps an address fingerprint to the alias it is bound to: every
 /// declared master and every bound sub-account.
@@ -115,29 +121,148 @@ pub fn read(
     normaliser: &dyn Normalise,
     ours: &BTreeMap<String, Account>,
 ) -> Result<Vec<Envelope>, LedgerError> {
-    let mut history = History::default();
+    let mut history = History {
+        keep_state: true,
+        ..History::default()
+    };
     history.extend(root, venue, account, kinds, normaliser, ours)?;
     Ok(history.rows)
 }
 
+/// The kinds the fold reads that are events, not snapshots: an events read
+/// of any of them is what settles the rows before it (D2).
+const SETTLING_KINDS: [Kind; 3] = [Kind::Fills, Kind::FundingPayments, Kind::LedgerUpdates];
+
+/// How much venue time a state row's identity is kept for: an hour. A
+/// snapshot is reached again within minutes, if at all.
+const STATE_IDENTITY_MICROS: i64 = 3_600_000_000;
+
+/// Rows written as a segment during a read once this many are waiting, so a
+/// start over a record never projected holds no more than this
+/// (`bound-ledger-memory`, D4).
+pub const FLUSH_ROWS: usize = 50_000;
+
+/// How the fold is fed as rows settle (`bound-ledger-memory`, D2 and D3).
+#[derive(Debug)]
+struct Settling {
+    /// How long after an events read a row's venue time must lie behind it
+    /// to be folded: the venue returns a fill to the read after it.
+    allowance_micros: i64,
+    /// A wallet's rows are its subaccounts', each folded on its own.
+    by_account: bool,
+    tolerances: crate::ledger::fold::Tolerances,
+    /// Rows at or before this venue time have been folded.
+    horizon: Option<i64>,
+    /// The newest venue time of a snapshot checked: a row at or before it
+    /// came too late for a check it belonged to.
+    checked_through: Option<i64>,
+    /// The fold's rows read and not yet folded.
+    unsettled: Vec<Envelope>,
+    /// One fold per account the rows name (`""` unless `by_account`).
+    folders: BTreeMap<String, crate::ledger::fold::Folder>,
+}
+
+impl Settling {
+    fn new(
+        tolerances: crate::ledger::fold::Tolerances,
+        allowance_micros: i64,
+        by_account: bool,
+    ) -> Settling {
+        Settling {
+            allowance_micros,
+            by_account,
+            tolerances,
+            horizon: None,
+            checked_through: None,
+            unsettled: Vec::new(),
+            folders: BTreeMap::new(),
+        }
+    }
+
+    /// Fold every waiting row at or before `horizon`, and release it.
+    fn settle(&mut self, horizon: i64) {
+        let horizon = self.horizon.map_or(horizon, |h| h.max(horizon));
+        self.horizon = Some(horizon);
+        let (ready, waiting): (Vec<Envelope>, Vec<Envelope>) = std::mem::take(&mut self.unsettled)
+            .into_iter()
+            .partition(|e| e.at_micros.unwrap_or(e.recv_micros) <= horizon);
+        self.unsettled = waiting;
+        if ready.is_empty() {
+            return;
+        }
+        if let Some(newest) = ready
+            .iter()
+            .filter(|e| matches!(e.event, Event::Margin(_)))
+            .map(|e| e.at_micros.unwrap_or(e.recv_micros))
+            .max()
+        {
+            self.checked_through = Some(self.checked_through.map_or(newest, |c| c.max(newest)));
+        }
+        let mut by_folder: BTreeMap<String, Vec<Envelope>> = BTreeMap::new();
+        for row in ready {
+            let key = if self.by_account {
+                match row.account() {
+                    Some(a) => a.as_str().to_string(),
+                    None => continue,
+                }
+            } else {
+                String::new()
+            };
+            by_folder.entry(key).or_default().push(row);
+        }
+        for (key, rows) in by_folder {
+            let tolerances = self.tolerances;
+            self.folders
+                .entry(key)
+                .or_insert_with(|| crate::ledger::fold::Folder::new(tolerances))
+                .apply(&rows);
+        }
+    }
+}
+
 /// One account's history, kept between reads and **extended** rather than
-/// read again.
+/// read again — and **bounded** (`bound-ledger-memory`).
 ///
-/// The fold runs every events cadence over the account's whole history, and
-/// reading that back from the record each time — every margin and position
-/// snapshot since the account was first polled — made each pass slower than
-/// the last, without bound. The ledger commits every answer as it arrives
-/// (`Origin::Fetched`), so by the time a pass runs, everything received up to
-/// the last pass is on disk and nothing new is older than it: the next pass
-/// reads only receipts from that point on.
+/// What it holds, and no more:
+///
+/// - **the events**: fills, funding payments, ledger updates, order updates,
+///   PnL points and the ledger's own rows, one per identity. They grow with
+///   trading, not with time;
+/// - **each channel's newest open orders**, the set the projection writes;
+/// - **the fold's rows not yet settled**: a snapshot waits until an events
+///   read received the allowance after its venue time has been taken, so the
+///   fills before it are in the books it is checked against, then it is
+///   folded once and released (D2). The fold itself is kept here, one per
+///   account, so the rows of a whole record are never held at once;
+/// - **state rows not yet projected**: written as segments by the
+///   [`crate::ledger::project::StateWriter`] each pass, and during a read
+///   once [`FLUSH_ROWS`] wait.
+///
+/// Until 2026-11-30 it held every row of every kind since the record began:
+/// 416,000 rows by then, 402,000 of them snapshots, about 1 GB resident, and
+/// the ledger was killed at its 512 MiB limit on every start.
+///
+/// **Resumable, not all or nothing.** The record is read in receipt order and
+/// each payload is taken whole before the next: a read that fails part way
+/// keeps what it took, and the next starts at the newest receipt taken,
+/// inclusive, where identity drops what was taken already. Holding a whole
+/// read back for an all-or-nothing merge was holding the whole record, on a
+/// start.
 ///
 /// Rebuilt from nothing when the kinds asked for or the aliases of our own
-/// accounts change, since cached rows carry the aliasing they were read with.
+/// accounts change, since rows carry the aliasing they were read with.
 #[derive(Debug, Default)]
 pub struct History {
     rows: Vec<Envelope>,
     seen: HashSet<String>,
-    /// The newest receipt read. The next read starts **at** it, inclusive:
+    /// Identities of state rows, by venue time, for the last
+    /// [`STATE_IDENTITY_MICROS`] of it: a snapshot reached twice (streamed and
+    /// read, or re-read at the inclusive boundary) arrives within minutes of
+    /// itself, so that is all a state row's identity is kept for.
+    recent: BTreeMap<i64, Vec<String>>,
+    /// The same identities, to look up.
+    recent_ids: HashSet<String>,
+    /// The newest receipt taken. The next read starts **at** it, inclusive:
     /// two payloads can share a microsecond, and identity drops the repeat.
     through_micros: Option<i64>,
     /// The newest receipt of an answer on each channel that normalised, rows
@@ -146,12 +271,50 @@ pub struct History {
     /// one dex shares its kind with the read of every dex, and must not stand
     /// for it.
     read_at: BTreeMap<String, i64>,
+    /// Each channel's newest open orders: its receipt and rows.
+    orders: BTreeMap<String, (i64, Vec<Envelope>)>,
     kinds: Vec<Kind>,
     ours: BTreeMap<String, Account>,
+    /// Keep state rows among `rows`, as [`read`] does.
+    keep_state: bool,
+    settling: Option<Settling>,
+    writer: Option<crate::ledger::project::StateWriter>,
+    unprojected: Vec<Envelope>,
+    /// Rows that arrived with a venue time the fold had already passed,
+    /// by kind, since last taken.
+    late: BTreeMap<Kind, u64>,
+    /// The newest receipt the first read took: what a start replays. Rows
+    /// received by then are folded as they were, but not reported late
+    /// again: the ledger said so when they arrived.
+    replayed_through: Option<i64>,
 }
 
 impl History {
-    /// The rows so far, venue time then receipt.
+    /// **Fold as rows settle**: from now on the fold's rows are kept until
+    /// settled and folded once ([`History::folds`]). Set before the first
+    /// read; asked again, it changes nothing.
+    pub fn fold_with(
+        &mut self,
+        tolerances: crate::ledger::fold::Tolerances,
+        allowance_micros: i64,
+        by_account: bool,
+    ) {
+        if self.settling.is_none() {
+            self.settling = Some(Settling::new(tolerances, allowance_micros, by_account));
+        }
+    }
+
+    /// **Project state as it is read**, through `writer`. Set before the
+    /// first read; asked again, it changes nothing.
+    pub fn project_with(&mut self, writer: crate::ledger::project::StateWriter) {
+        if self.writer.is_none() {
+            self.writer = Some(writer);
+        }
+    }
+
+    /// The events so far, venue time then receipt. State rows are not among
+    /// them (unless read by [`read`]); see [`History::orders`] for the open
+    /// orders.
     pub fn rows(&self) -> &[Envelope] {
         &self.rows
     }
@@ -163,10 +326,83 @@ impl History {
         self.read_at.get(channel).copied()
     }
 
-    /// Read what the record gained since the last call, and merge it in.
+    /// The open orders the newest answer on `channel` held: empty where it
+    /// held none or none was read.
+    pub fn orders(&self, channel: &str) -> &[Envelope] {
+        self.orders
+            .get(channel)
+            .map(|(_, rows)| rows.as_slice())
+            .unwrap_or_default()
+    }
+
+    /// Each fold's report, by the account its rows name (`""` for one not
+    /// folded by account). Empty where nothing settled yet, or no fold is set.
+    pub fn folds(&self) -> BTreeMap<String, crate::ledger::fold::AccountFold> {
+        self.settling
+            .as_ref()
+            .map(|s| {
+                s.folders
+                    .iter()
+                    .map(|(k, f)| (k.clone(), f.report()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// **Everything held**, counted in rows and identities: the events, the
+    /// rows waiting to settle or to be projected, the open orders and the
+    /// state identities kept. What `bound-ledger-memory` bounds.
+    pub fn held(&self) -> usize {
+        self.rows.len()
+            + self.seen.len()
+            + self.unsettled()
+            + self.unprojected.len()
+            + self
+                .orders
+                .values()
+                .map(|(_, rows)| rows.len())
+                .sum::<usize>()
+            + self.recent_ids.len()
+    }
+
+    /// The rows the fold has not yet taken: how far the settling lags.
+    pub fn unsettled(&self) -> usize {
+        self.settling.as_ref().map_or(0, |s| s.unsettled.len())
+    }
+
+    /// Rows that arrived after the fold had passed their venue time, by kind,
+    /// since last asked; the count is reset.
+    pub fn take_late(&mut self) -> BTreeMap<Kind, u64> {
+        std::mem::take(&mut self.late)
+    }
+
+    /// Write the state rows waiting to be projected. On an error they stay,
+    /// for the next call.
+    pub fn flush_state(&mut self) -> Result<usize, crate::ledger::project::ProjectError> {
+        match &mut self.writer {
+            Some(writer) => writer.write(&mut self.unprojected),
+            None => {
+                self.unprojected.clear();
+                Ok(0)
+            }
+        }
+    }
+
+    /// Merge each closed day's state segments, once a day.
+    pub fn compact_state(
+        &mut self,
+        today: &str,
+    ) -> Result<(), crate::ledger::project::ProjectError> {
+        match &mut self.writer {
+            Some(writer) => writer.compact_closed(today),
+            None => Ok(()),
+        }
+    }
+
+    /// Read what the record gained since the last call, and take it in.
     ///
-    /// **All or nothing**: a read that fails leaves the history as it was, so
-    /// the next call asks the same range again.
+    /// **Resumable**: a read that fails keeps every payload taken before the
+    /// failure, and the next call resumes there (see the type's docs).
     pub fn extend(
         &mut self,
         root: &Path,
@@ -177,9 +413,16 @@ impl History {
         ours: &BTreeMap<String, Account>,
     ) -> Result<usize, LedgerError> {
         if self.kinds != kinds || &self.ours != ours {
+            let settling = self
+                .settling
+                .take()
+                .map(|s| Settling::new(s.tolerances, s.allowance_micros, s.by_account));
             *self = History {
                 kinds: kinds.to_vec(),
                 ours: ours.clone(),
+                keep_state: self.keep_state,
+                settling,
+                writer: self.writer.take(),
                 ..History::default()
             };
         }
@@ -193,61 +436,156 @@ impl History {
             .collect();
         let scopes: Vec<&str> = scopes.iter().map(String::as_str).collect();
         let from = self.through_micros.unwrap_or(i64::MIN);
-        let replayed = crate::replay::read_range(root, Some(&scopes), from, i64::MAX)?;
-
+        // **Streamed, never collected.** The first pass after a start reads
+        // the account's whole record: 171 MiB of raw answers by 2026-11-30.
+        let replayed = crate::replay::stream_range(root, Some(&scopes), from, i64::MAX);
         let wanted: BTreeSet<&str> = kinds.iter().map(|k| k.as_str()).collect();
-        let mut through = self.through_micros;
-        // Merged on success only, as the rows are: all or nothing.
-        let mut read_at = self.read_at.clone();
-        let mut fresh = Vec::new();
-        let mut fresh_ids: HashSet<String> = HashSet::new();
-        for replayed in replayed {
-            let payload = replayed.payload();
-            through = Some(through.map_or(payload.recv_micros, |t| t.max(payload.recv_micros)));
-            if !wanted.contains(payload.kind.as_str()) {
-                continue;
-            }
-            // A page that would not normalise is still in the record, with a
-            // failure row naming it; it contributes no rows here.
-            let Ok(rows) = normaliser.normalise(payload) else {
-                continue;
-            };
-            let at = read_at
-                .entry(payload.channel.clone())
-                .or_insert(payload.recv_micros);
-            *at = (*at).max(payload.recv_micros);
-            for mut row in rows {
-                if !wanted.contains(row.kind().as_str()) {
-                    continue;
-                }
-                let id = identity(&row);
-                if self.seen.contains(&id) || !fresh_ids.insert(id) {
-                    continue;
-                }
-                if let Event::LedgerUpdate(update) = &mut row.event
-                    && let Some(Counterparty::Fingerprint(fp)) = &update.counterparty
-                    && let Some(alias) = ours.get(fp)
-                {
-                    update.counterparty = Some(Counterparty::Account(alias.clone()));
-                }
-                fresh.push(row);
-            }
-        }
 
-        let added = fresh.len();
-        self.seen.extend(fresh_ids);
-        self.through_micros = through;
-        self.read_at = read_at;
-        if added > 0 {
-            self.rows.extend(fresh);
-            // Venue time, then receipt: the order the events happened in. The
-            // rows already held are sorted, so this is a sorted run plus a
-            // short tail — which the standard library's stable sort detects
-            // and merges in close to linear time.
-            self.rows
-                .sort_by_key(|e| (e.at_micros.unwrap_or(e.recv_micros), e.recv_micros));
+        let mut added = 0;
+        let mut outcome = Ok(());
+        for replayed in replayed {
+            let replayed = match replayed {
+                Ok(r) => r,
+                Err(error) => {
+                    outcome = Err(LedgerError::from(error));
+                    break;
+                }
+            };
+            added += self.take(replayed.payload(), &wanted, normaliser, ours);
+            if self.unprojected.len() >= FLUSH_ROWS
+                && let Err(error) = self.flush_state()
+            {
+                tracing::warn!(account, %error, "state rows were not projected; kept for the next pass");
+            }
         }
-        Ok(added)
+        if self.replayed_through.is_none() {
+            self.replayed_through = self.through_micros;
+        }
+        // Venue time, then receipt: the order the events happened in. The
+        // rows already held are sorted, so this is a sorted run plus a short
+        // tail, which the standard library's stable sort merges in close to
+        // linear time.
+        self.rows
+            .sort_by_key(|e| (e.at_micros.unwrap_or(e.recv_micros), e.recv_micros));
+        outcome.map(|()| added)
+    }
+
+    /// Take one payload whole: its rows, its channel's read time, and what
+    /// it settles. Returns the rows it added.
+    fn take(
+        &mut self,
+        payload: &crate::record::Payload,
+        wanted: &BTreeSet<&str>,
+        normaliser: &dyn Normalise,
+        ours: &BTreeMap<String, Account>,
+    ) -> usize {
+        let recv = payload.recv_micros;
+        if self.through_micros.is_none_or(|t| recv > t) {
+            self.through_micros = Some(recv);
+        }
+        if !wanted.contains(payload.kind.as_str()) {
+            return 0;
+        }
+        // A page that would not normalise is still in the record, with a
+        // failure row naming it; it contributes no rows here.
+        let Ok(rows) = normaliser.normalise(payload) else {
+            return 0;
+        };
+        let at = self.read_at.entry(payload.channel.clone()).or_insert(recv);
+        *at = (*at).max(recv);
+
+        let mut added = 0;
+        for mut row in rows {
+            let kind = row.kind();
+            if !wanted.contains(kind.as_str()) {
+                continue;
+            }
+            let state = crate::ledger::project::is_state(kind) || kind == Kind::Orders;
+            let id = identity(&row);
+            if state && !self.keep_state {
+                let at = row.at_micros.unwrap_or(row.recv_micros);
+                if !self.recent_ids.insert(id.clone()) {
+                    continue;
+                }
+                self.recent.entry(at).or_default().push(id);
+                // Forget what lies more than the window behind the newest.
+                if let Some((&newest, _)) = self.recent.last_key_value() {
+                    let keep = self.recent.split_off(&(newest - STATE_IDENTITY_MICROS));
+                    for ids in std::mem::replace(&mut self.recent, keep).into_values() {
+                        for id in ids {
+                            self.recent_ids.remove(&id);
+                        }
+                    }
+                }
+            } else if !self.seen.insert(id) {
+                continue;
+            }
+            if let Event::LedgerUpdate(update) = &mut row.event
+                && let Some(Counterparty::Fingerprint(fp)) = &update.counterparty
+                && let Some(alias) = ours.get(fp)
+            {
+                update.counterparty = Some(Counterparty::Account(alias.clone()));
+            }
+            added += 1;
+
+            self.admit(&row);
+            if kind == Kind::Orders {
+                let entry = self
+                    .orders
+                    .entry(payload.channel.clone())
+                    .or_insert((recv, Vec::new()));
+                if recv > entry.0 {
+                    *entry = (recv, Vec::new());
+                }
+                if recv == entry.0 {
+                    entry.1.push(row.clone());
+                }
+            }
+            if self.keep_state || !state {
+                self.rows.push(row);
+            } else if crate::ledger::project::is_state(kind) && self.writer.is_some() {
+                self.unprojected.push(row);
+            }
+        }
+        // **An events read settles what lies the allowance behind it.**
+        if SETTLING_KINDS
+            .iter()
+            .any(|k| k.as_str() == payload.kind.as_str())
+        {
+            self.events_read(recv);
+        }
+        added
+    }
+
+    /// A row the fold reads waits to settle. One at or before a snapshot
+    /// already checked came too late for that check: it is counted late, and
+    /// folded at the next settling. A row older than every snapshot checked
+    /// (the venue's history, walked back on a first read) is not late: no
+    /// check it belongs to has been made.
+    fn admit(&mut self, row: &Envelope) {
+        let kind = row.kind();
+        let Some(settling) = &mut self.settling else {
+            return;
+        };
+        if !crate::ledger::fold::FOLD_KINDS.contains(&kind) {
+            return;
+        }
+        if settling
+            .checked_through
+            .is_some_and(|c| row.at_micros.unwrap_or(row.recv_micros) <= c)
+            && self.replayed_through.is_some_and(|r| row.recv_micros > r)
+        {
+            *self.late.entry(kind).or_default() += 1;
+        }
+        settling.unsettled.push(row.clone());
+    }
+
+    /// An events read received at `recv` was taken: fold what lies the
+    /// allowance behind it (D2).
+    fn events_read(&mut self, recv: i64) {
+        if let Some(settling) = &mut self.settling {
+            settling.settle(recv - settling.allowance_micros);
+        }
     }
 }
 
@@ -419,6 +757,191 @@ mod tests {
         );
         assert_ne!(identity(&one), identity(&two));
         assert_eq!(identity(&one), identity(&one.clone()));
+    }
+
+    mod settling {
+        use super::*;
+        use galata_wire::{AccountMode, Fill, Margin, Position, Ticker};
+
+        const MINUTE: i64 = 60_000_000;
+
+        fn hl(at: i64, recv: i64, event: Event) -> Envelope {
+            Envelope::for_account(
+                Venue::new("hyperliquid").unwrap(),
+                Account::new("main").unwrap(),
+                Some(at),
+                recv,
+                event,
+            )
+        }
+        fn n(s: &str) -> galata_wire::Num {
+            galata_wire::Num::from_str(s).unwrap()
+        }
+        fn buy(id: u64, at: i64, recv: i64) -> Envelope {
+            hl(
+                at,
+                recv,
+                Event::Fill(Fill {
+                    dex: None,
+                    market: "BTC".into(),
+                    side: Side::Bid,
+                    price: n("100"),
+                    size: n("1"),
+                    start_position: Some(n("0")),
+                    direction: None,
+                    closed_pnl: None,
+                    fee: Some(n("0")),
+                    fee_token: None,
+                    builder_fee: None,
+                    crossed: None,
+                    order_id: id.to_string(),
+                    trade_id: id.to_string(),
+                    twap_id: None,
+                    liquidated: None,
+                    fill_model: None,
+                }),
+            )
+        }
+        /// A snapshot holding one BTC at 100: a margin row and its position.
+        fn holding_one(at: i64, recv: i64) -> Vec<Envelope> {
+            vec![
+                hl(
+                    at,
+                    recv,
+                    Event::Margin(Margin {
+                        dex: None,
+                        mode: AccountMode::Disabled,
+                        equity_not_held: None,
+                        account_value: None,
+                        total_notional: None,
+                        total_raw_usd: None,
+                        margin_used: None,
+                        maintenance_margin_used: None,
+                        withdrawable: None,
+                        below_maintenance: None,
+                        margin_model: None,
+                    }),
+                ),
+                hl(
+                    at,
+                    recv,
+                    Event::Position(Position {
+                        dex: None,
+                        ticker: Ticker::new("BTC").unwrap(),
+                        size: n("1"),
+                        entry_price: Some(n("100")),
+                        mark: None,
+                        position_value: None,
+                        unrealised_pnl: None,
+                        return_on_equity: None,
+                        liquidation_price: None,
+                        leverage: None,
+                        leverage_type: None,
+                        max_leverage: None,
+                        margin_used: None,
+                        funding_all_time: None,
+                        funding_since_open: None,
+                        funding_since_change: None,
+                    }),
+                ),
+            ]
+        }
+        fn folding() -> History {
+            let mut history = History::default();
+            history.fold_with(
+                crate::ledger::fold::Tolerances {
+                    position: n("0"),
+                    relative: n("0.00002"),
+                },
+                10 * MINUTE,
+                false,
+            );
+            history
+        }
+        fn agreements(history: &History) -> (u64, usize) {
+            let folds = history.folds();
+            let f = &folds[""];
+            (f.snapshot_agreements, f.snapshot_differences.len())
+        }
+
+        #[test]
+        fn a_fill_read_after_the_snapshot_it_precedes_is_in_its_books() {
+            // The spec's scenario: a snapshot streamed at 12:00:10, the fill
+            // at 12:00:05 returned by the 12:05 events read.
+            let t = 12 * 60 * MINUTE;
+            let mut history = folding();
+            for row in holding_one(t + 10_000_000, t + 10_000_000) {
+                history.admit(&row);
+            }
+            // The 12:05 read brings the fill; nothing is the allowance old.
+            history.admit(&buy(1, t + 5_000_000, t + 5 * MINUTE));
+            history.events_read(t + 5 * MINUTE);
+            assert_eq!(history.unsettled(), 3, "nothing settled yet");
+            // The next read, ten minutes on, settles both, in venue order.
+            history.events_read(t + 20 * MINUTE + 10_000_000);
+            assert_eq!(history.unsettled(), 0, "folded and released");
+            // Its position and its basis, each agreeing: two checks.
+            assert_eq!(agreements(&history), (2, 0), "the fill is in its books");
+            assert!(history.take_late().is_empty());
+        }
+
+        #[test]
+        fn a_snapshot_is_counted_once_however_many_reads_follow() {
+            let mut history = folding();
+            history.admit(&buy(1, MINUTE, MINUTE));
+            for row in holding_one(2 * MINUTE, 2 * MINUTE) {
+                history.admit(&row);
+            }
+            for read in 1..=20 {
+                history.events_read(read * 15 * MINUTE);
+            }
+            // One snapshot: its position and basis checked, once each.
+            assert_eq!(agreements(&history), (2, 0));
+        }
+
+        #[test]
+        fn a_row_behind_a_checked_snapshot_is_counted_late_and_folded() {
+            let mut history = folding();
+            history.replayed_through = Some(0);
+            for row in holding_one(10 * MINUTE, 10 * MINUTE) {
+                history.admit(&row);
+            }
+            history.events_read(60 * MINUTE);
+            // The fill that snapshot held, returned an hour after it was made:
+            // the check it belonged to has been made without it.
+            history.admit(&buy(1, 5 * MINUTE, 61 * MINUTE));
+            assert_eq!(history.take_late(), BTreeMap::from([(Kind::Fills, 1)]));
+            assert!(history.take_late().is_empty(), "taken once");
+            history.events_read(75 * MINUTE);
+            let folds = history.folds();
+            assert_eq!(folds[""].books[0].position, Some(n("1")), "folded, late");
+            assert_eq!(agreements(&history).1, 1, "and the check it missed differs");
+        }
+
+        #[test]
+        fn lateness_a_start_replays_is_not_reported_again() {
+            // The record holds a fill that arrived late at 121 minutes; the
+            // ledger said so then. A start reads it again: it is folded as
+            // it was, and not reported a second time.
+            let mut history = folding();
+            history.replayed_through = Some(200 * MINUTE);
+            for row in holding_one(100 * MINUTE, 100 * MINUTE) {
+                history.admit(&row);
+            }
+            history.events_read(120 * MINUTE);
+            history.admit(&buy(2, MINUTE, 121 * MINUTE));
+            assert!(history.take_late().is_empty());
+        }
+
+        #[test]
+        fn without_a_fold_nothing_waits() {
+            let mut history = History::default();
+            for row in holding_one(MINUTE, MINUTE) {
+                history.admit(&row);
+            }
+            assert_eq!(history.unsettled(), 0);
+            assert!(history.folds().is_empty());
+        }
     }
 
     #[test]

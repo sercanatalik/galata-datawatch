@@ -6617,3 +6617,40 @@ stated vega to within 1%.
 
 So an underlying's gamma is Σ amount × gamma and its vega Σ amount × vega,
 and galata-risk computes them so (`extend-book-risk` D4, D5).
+
+## The ledger's memory, bounded — 2026-11-30
+
+`bound-ledger-memory`. From 00:23 the Hyperliquid ledger was killed at its
+512 MiB container limit about 15 s after every start (exit 137, about 200
+starts in 50 minutes). Profiled natively on a copy of its record, publishing
+nothing:
+
+- **The record:** 14 MiB on disk, **171 MiB of raw answers**, 164,653
+  payloads. It grew about 1 MiB a day until 11-27 and 60–90 MiB a day from
+  11-28, mostly `margin`, `balances` and `order_updates`.
+- **What the running ledger held:** every normalised row since the record
+  began. That was 416,000 rows: `token_margin` 158k, `balances` 95k,
+  `margin` 63k, `positions` 55k, `portfolio_margin` 32k, and about 2,800 rows
+  of fills, funding and ledger updates. On top of that, 95 MB of identity
+  strings.
+- **Two more whole-record reads at every start:** `Bindings::read` and the
+  publication's `load` each collected the venue's whole record, about
+  250 MiB transient each, before anything was folded.
+
+**Physical footprint** (macOS `vmmap --summary`; resident size also counts
+about 190 MiB of the binary's own code pages), same record copy, same machine:
+
+| | before (`cac8912`) | after |
+|---|---|---|
+| at 3 s, boot | 87 MiB, peak 337 MiB | 8 MiB |
+| peak in the first minute | 841 MiB | 223 MiB |
+| at 63 s | 694 MiB | 119 MiB |
+
+The fold report on the same record matches the old ledger's:
+- 0 snapshot differences, 0 breaks and 0 skews, before and after;
+- 13 books, 86 realised agreements and 13 spot fills, before and after;
+- snapshot agreements 114,360 after against 114,738 before.
+
+The 378 checks missing are the last ten minutes of snapshots, which wait for
+the next events read before they are checked (the settling allowance, twice
+`events_secs`).

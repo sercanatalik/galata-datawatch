@@ -560,6 +560,13 @@ pub struct Ledger {
     /// notional on 779 closing fills; 2×10⁻⁵ is the suggested value.
     #[serde(default)]
     pub fold_relative_tolerance: Option<f64>,
+    /// How long after an events read a row's venue time must lie behind it
+    /// for the fold to take it (`bound-ledger-memory`, D2): the fills before
+    /// a snapshot must be read before the snapshot is checked. Optional, for
+    /// the reason `events_secs` is; absent, twice `events_secs`, so the read
+    /// after a fill has always run.
+    #[serde(default)]
+    pub settle_secs: Option<u64>,
     /// The share of the venue's stated budget the ledger may take, **beside**
     /// capture's `walk_share`: the venue counts both against one allowance.
     pub ledger_share: f64,

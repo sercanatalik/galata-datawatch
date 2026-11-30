@@ -346,6 +346,10 @@ instruments = []
 #   # How far the fold's book may stray from a snapshot before it says so.
 #   fold_position_tolerance = 0.0
 #   fold_relative_tolerance = 0.00002
+#   # Seconds an events read must lie past a row's venue time before the
+#   # fold takes the row: a snapshot is checked once the fills before it are
+#   # read. Optional; absent, twice events_secs.
+#   settle_secs = 600
 #   # The ledger's share of the venue's request budget; with walk_share, at
 #   # most the whole. Cadences the share cannot afford are refused at load.
 #   ledger_share = 0.25

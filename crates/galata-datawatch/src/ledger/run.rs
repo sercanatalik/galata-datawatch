@@ -574,6 +574,9 @@ pub struct LedgerRun<V: AccountVenue, C: Clock> {
     fold: Option<(StatusFile, crate::ledger::fold::Tolerances)>,
     /// Where each fold pass projects the rows it read, if anywhere.
     projection: Option<std::path::PathBuf>,
+    /// How far behind an events read a row must lie to be folded
+    /// (`bound-ledger-memory`, D2). `None`: twice the events cadence.
+    settle_allowance_micros: Option<i64>,
     /// The name last projected for each sub-account, so an unchanged one is
     /// not written again (`show-venue-account-labels`, design D2).
     names_projected: BTreeMap<Account, Option<String>>,
@@ -670,6 +673,7 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
             reached: BTreeSet::new(),
             fold: None,
             projection: None,
+            settle_allowance_micros: None,
             names_projected: BTreeMap::new(),
             stream: None,
             reconnect: Backoff::new(Duration::from_secs(1), Duration::from_secs(60), 0.2),
@@ -693,6 +697,39 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
     pub fn with_projection(mut self, root: Option<std::path::PathBuf>) -> LedgerRun<V, C> {
         self.projection = root;
         self
+    }
+
+    /// Fold a row once an events read received this long after its venue
+    /// time has been taken (`[ledger] settle_secs`). `None` keeps the
+    /// default: twice the events cadence, so the read after a fill has
+    /// always run.
+    pub fn with_settle_allowance(mut self, micros: Option<i64>) -> LedgerRun<V, C> {
+        self.settle_allowance_micros = micros;
+        self
+    }
+
+    /// Make one account's history **the same way whoever asks first**: folded
+    /// as rows settle where a fold is kept, and its state projected as read
+    /// where a projection is.
+    fn configure_history(&mut self, account: &ResolvedAccount) {
+        let fold = self.fold.as_ref().map(|(_, tolerances)| *tolerances);
+        let allowance = self
+            .settle_allowance_micros
+            .unwrap_or(2 * self.cadences.events_micros);
+        let by_wallet = self.venue.reads_by_wallet();
+        let projection = self.projection.clone();
+        let history = self.histories.entry(account.alias.clone()).or_default();
+        if let Some(tolerances) = fold {
+            history.fold_with(tolerances, allowance, by_wallet);
+            if let Some(root) = projection {
+                history.project_with(crate::ledger::project::StateWriter::new(
+                    &root,
+                    account.venue.as_str(),
+                    account.alias.as_str(),
+                    by_wallet,
+                ));
+            }
+        }
     }
 
     /// Publish the record to the account stream through `bus`
@@ -754,15 +791,26 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
             return Ok(None);
         };
         let ours = self.ours();
+        let now = self.clock.now_micros();
         let mut report = crate::ledger::fold::FoldReport {
             venue: self.venue.venue().to_string(),
-            at_micros: self.clock.now_micros(),
+            at_micros: now,
             position_tolerance: tolerances.position,
             relative_tolerance: tolerances.relative,
             ..Default::default()
         };
         let kinds = self.venue.projected_kinds();
+        // Written whole each pass: the events, and the newest open orders.
+        // State kinds are appended as segments by the history as it reads.
+        let whole: Vec<Kind> = kinds
+            .iter()
+            .copied()
+            .filter(|k| !crate::ledger::project::is_state(*k))
+            .collect();
         let by_wallet = self.venue.reads_by_wallet();
+        let orders_answer = self.venue.orders_answer();
+        let projection = self.projection.clone();
+        let today = crate::calendar::date_of(now);
         for account in self.polled() {
             // On a venue read by wallet, a subaccount's rows are its wallet's
             // answer's, read and projected with the wallet below; its own
@@ -770,75 +818,131 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
             if by_wallet && self.subs.contains_key(&account.alias) {
                 continue;
             }
-            let history = self.histories.entry(account.alias.clone()).or_default();
+            // A wallet's subaccounts: each is written under its own alias,
+            // read or not this pass, as each snapshot always named them all.
+            let subs: Vec<String> = self
+                .subs
+                .iter()
+                .filter(|(_, (under, _))| *under == account.alias)
+                .map(|(alias, _)| alias.to_string())
+                .collect();
+            self.configure_history(&account);
+            let normaliser = self.venue.normaliser();
+            let root = self.archive.root().to_path_buf();
+            let history = self
+                .histories
+                .get_mut(&account.alias)
+                .expect("configured above");
             // **Best effort, like the writes below.** One unreadable segment
             // under one account used to end the whole ledger, so a report
             // about the recording stopped the recording. The account is left
-            // out of this report, by name, and asked again next pass.
-            // Every kind projected: the fold's own and the account's state,
-            // which the fold passes over.
+            // out of this report, by name, and asked again next pass; what
+            // was read before the failure is kept, and the next pass resumes
+            // after it.
             if let Err(error) = history.extend(
-                self.archive.root(),
+                &root,
                 account.venue.as_str(),
                 account.alias.as_str(),
                 kinds,
-                self.venue.normaliser(),
+                normaliser,
                 &ours,
             ) {
                 tracing::warn!(account = account.alias.as_str(), %error, "the ledger was not folded");
                 report.unread.push(account.alias.to_string());
                 continue;
             }
-            let rows = history.rows();
-            let orders_read = self
-                .venue
-                .orders_answer()
-                .and_then(|channel| history.read_at(channel));
-            // The same rows, projected. Best effort, as the report's own write
-            // is: a projection that cannot be written must not stop the ledger
+            for (kind, rows) in history.take_late() {
+                tracing::warn!(
+                    account = account.alias.as_str(),
+                    %kind,
+                    rows,
+                    "rows arrived after the fold had passed their venue time; folded late"
+                );
+            }
+            // The projection. Best effort, as the report's own write is: a
+            // projection that cannot be written must not stop the ledger
             // recording, which is what it projects.
-            if let Some(root) = &self.projection
-                && let Err(error) = if by_wallet {
-                    // Each subaccount under its own alias.
-                    crate::ledger::project::write_by_account(
-                        root,
-                        account.venue.as_str(),
-                        rows,
-                        kinds,
-                        orders_read,
-                    )
+            if let Some(root) = &projection {
+                let orders_read = orders_answer.and_then(|channel| history.read_at(channel));
+                let mut rows: Vec<Envelope> = history.rows().to_vec();
+                if let Some(channel) = orders_answer {
+                    rows.extend(history.orders(channel).iter().cloned());
+                }
+                let written = if by_wallet {
+                    // Each subaccount under its own alias, with its own rows.
+                    subs.iter().try_for_each(|sub| {
+                        let own: Vec<Envelope> = rows
+                            .iter()
+                            .filter(|e| e.account().is_some_and(|a| a.as_str() == sub))
+                            .cloned()
+                            .collect();
+                        crate::ledger::project::write_kinds(
+                            root,
+                            account.venue.as_str(),
+                            sub,
+                            &own,
+                            &whole,
+                            orders_read,
+                        )
+                        .map(|_| ())
+                    })
                 } else {
                     crate::ledger::project::write_kinds(
                         root,
                         account.venue.as_str(),
                         account.alias.as_str(),
-                        rows,
-                        kinds,
+                        &rows,
+                        &whole,
                         orders_read,
                     )
+                    .map(|_| ())
+                };
+                // The accounts these rows are written under: a wallet's
+                // subaccounts, or the account itself.
+                let accounts: BTreeSet<String> = if by_wallet {
+                    subs.iter().cloned().collect()
+                } else {
+                    BTreeSet::from([account.alias.to_string()])
+                };
+                let state_kinds = kinds
+                    .iter()
+                    .copied()
+                    .filter(|k| crate::ledger::project::is_state(*k));
+                if let Err(error) = written
+                    .and_then(|()| history.flush_state().map(|_| ()))
+                    .and_then(|()| {
+                        for kind in state_kinds {
+                            for alias in &accounts {
+                                crate::ledger::project::ensure_kind(
+                                    root,
+                                    account.venue.as_str(),
+                                    alias,
+                                    kind,
+                                )?;
+                            }
+                        }
+                        Ok(())
+                    })
+                    .and_then(|()| history.compact_state(&today))
+                {
+                    tracing::warn!(account = account.alias.as_str(), %error, "the ledger was not projected");
                 }
-            {
-                tracing::warn!(account = account.alias.as_str(), %error, "the ledger was not projected");
+            } else {
+                let _ = history.flush_state();
             }
+            // **Each fold as of what has settled** (`bound-ledger-memory`,
+            // D3): a wallet's rows are its subaccounts', each folded on its
+            // own, so no book holds two subaccounts' fills.
+            let folds = history.folds();
             if by_wallet {
-                // A wallet's rows are its subaccounts': each folded on its
-                // own, so no book holds two subaccounts' fills.
-                let mut by_sub: BTreeMap<&str, Vec<Envelope>> = BTreeMap::new();
-                for row in rows {
-                    if let Some(sub) = row.account() {
-                        by_sub.entry(sub.as_str()).or_default().push(row.clone());
-                    }
-                }
-                for (sub, rows) in by_sub {
-                    report.accounts.insert(
-                        sub.to_string(),
-                        crate::ledger::fold::fold(&rows, &tolerances),
-                    );
-                }
+                report.accounts.extend(folds);
             } else {
                 report.accounts.insert(
                     account.alias.to_string(),
-                    crate::ledger::fold::fold(rows, &tolerances),
+                    folds
+                        .get("")
+                        .cloned()
+                        .unwrap_or_else(|| crate::ledger::fold::Folder::new(tolerances).report()),
                 );
             }
         }
@@ -1511,7 +1615,11 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
     ) -> Result<(), LedgerError> {
         let ours = self.ours();
         let kinds = self.venue.projected_kinds();
-        let history = self.histories.entry(master.alias.clone()).or_default();
+        self.configure_history(master);
+        let history = self
+            .histories
+            .get_mut(&master.alias)
+            .expect("configured above");
         history.extend(
             self.archive.root(),
             master.venue.as_str(),
@@ -2841,6 +2949,146 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_record_torn_after_a_good_pass_leaves_the_history_as_it_was() {
+        // The record is read as a stream (`bound-ledger-memory`, D6): rows
+        // already yielded when a later segment fails must not be merged.
+        let dir = tempfile::tempdir().unwrap();
+        let (run, root) = ledger(dir.path());
+        let file = StatusFile::named(&root.join("status"), "ledger-fold-hyperliquid");
+        let mut run = run.with_fold(
+            file,
+            crate::ledger::fold::Tolerances {
+                position: "0".parse().unwrap(),
+                relative: "0.00002".parse().unwrap(),
+            },
+        );
+        run.venue
+            .pages(MAIN, Kind::Fills, &[&page(&[fill(1, 1, 1000)])]);
+        run.events_all().await.unwrap();
+        run.fold_all().unwrap().unwrap();
+        let main = Account::new("main").unwrap();
+        let before = run.histories[&main].rows().to_vec();
+        let kept: std::collections::BTreeSet<_> =
+            payload_paths(&root, "fills").into_iter().collect();
+
+        // A second pass records two pages; the later one is torn on disk.
+        run.clock.advance_secs(60);
+        run.venue.pages(
+            MAIN,
+            Kind::Fills,
+            &[&page(&[fill(2, 2, 2000)]), &page(&[fill(3, 3, 3000)])],
+        );
+        run.events_all().await.unwrap();
+        let mut new: Vec<_> = payload_paths(&root, "fills")
+            .into_iter()
+            .filter(|p| !kept.contains(p))
+            .collect();
+        new.sort();
+        assert!(!new.is_empty());
+        std::fs::write(new.last().unwrap(), b"PAR1").unwrap();
+
+        let report = run.fold_all().unwrap().unwrap();
+        assert_eq!(report.unread, vec!["main".to_string()]);
+        assert_eq!(
+            run.histories[&main].rows(),
+            &before[..],
+            "nothing the stream yielded before the tear is merged"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restart_folds_the_record_to_the_report_it_had_written() {
+        // `bound-ledger-memory`, spec: *restart equivalence*. One ledger folds
+        // the record pass by pass as it is recorded; a second starts on the
+        // same record and folds it once. Settling is decided by the record's
+        // own receipts, so both fold the same rows in the same batches.
+        let dir = tempfile::tempdir().unwrap();
+        let tolerances = crate::ledger::fold::Tolerances {
+            position: "0".parse().unwrap(),
+            relative: "0.00002".parse().unwrap(),
+        };
+        let (run, root) = ledger(dir.path());
+        let file = StatusFile::named(&root.join("status"), "ledger-fold-hyperliquid");
+        let mut run = run.with_fold(file, tolerances);
+        run.boot().await.unwrap();
+        let mut live = None;
+        for pass in 1..=6u64 {
+            run.snapshot_all().await.unwrap();
+            // A fill a second before now, and one from the pass before:
+            // the venue returns its whole window each read.
+            let now_ms = run.clock.now_micros() / 1_000;
+            run.venue.pages(
+                MAIN,
+                Kind::Fills,
+                &[&page(&[
+                    fill(pass, pass, now_ms - 1_000),
+                    fill(pass + 100, pass + 100, now_ms - 301_000),
+                ])],
+            );
+            run.events_all().await.unwrap();
+            live = run.fold_all().unwrap();
+            run.clock.advance_secs(300);
+        }
+        let live = live.unwrap();
+        let main = &live.accounts["main"];
+        assert!(!main.books.is_empty(), "the passes folded fills: {live:?}");
+        assert!(
+            main.snapshot_agreements as usize + main.snapshot_differences.len() > 0,
+            "and checked snapshots against them: {live:?}"
+        );
+
+        let (restarted, _) = ledger_from(dir.path(), 1_000_000);
+        let file = StatusFile::named(&root.join("status"), "ledger-fold-restarted");
+        let mut restarted = restarted.with_fold(file, tolerances);
+        restarted.clock.set(run.clock.now_micros());
+        let again = restarted.fold_all().unwrap().unwrap();
+        assert_eq!(again.accounts, live.accounts);
+        assert_eq!(again.unread, live.unread);
+    }
+
+    #[tokio::test]
+    async fn what_the_ledger_holds_does_not_grow_with_its_records_age() {
+        // `bound-ledger-memory`, spec: *memory does not grow with the record's
+        // age*. A snapshot every half hour and an events read every pass,
+        // for three days: what the history holds after the third day is what
+        // it held after the first, while the record has tripled.
+        let dir = tempfile::tempdir().unwrap();
+        let (run, root) = ledger(dir.path());
+        let tape = dir.path().join("ledger-tape");
+        let file = StatusFile::named(&root.join("status"), "ledger-fold-hyperliquid");
+        let mut run = run
+            .with_fold(
+                file,
+                crate::ledger::fold::Tolerances {
+                    position: "0".parse().unwrap(),
+                    relative: "0.00002".parse().unwrap(),
+                },
+            )
+            .with_projection(Some(tape.clone()));
+        run.boot().await.unwrap();
+        let main = Account::new("main").unwrap();
+        let mut held_after = Vec::new();
+        for day in 1..=3 {
+            for _ in 0..48 {
+                run.snapshot_all().await.unwrap();
+                run.events_all().await.unwrap();
+                run.fold_all().unwrap();
+                run.clock.advance_secs(1_800);
+            }
+            held_after.push((day, run.histories[&main].held()));
+        }
+        let projected = crate::ledger::project::read(&tape, "hyperliquid", "main", Kind::Balances)
+            .unwrap()
+            .unwrap()
+            .num_rows();
+        assert!(projected >= 3 * 48, "every snapshot projected: {projected}");
+        assert!(
+            held_after[2].1 <= held_after[0].1 + held_after[0].1 / 10,
+            "held after one day and after three: {held_after:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn two_passes_over_one_record_write_one_report() {
         let dir = tempfile::tempdir().unwrap();
         let (run, root) = ledger(dir.path());
@@ -3117,6 +3365,7 @@ mod tests {
             events_secs: Some(300),
             fold_position_tolerance: Some(0.0),
             fold_relative_tolerance: Some(0.00002),
+            settle_secs: None,
             ledger_share: 0.25,
             fingerprint_key_var: "KEY".into(),
             account: [(
@@ -3455,16 +3704,12 @@ mod tests {
         let second = run.clock.now_micros();
         run.fold_all().unwrap();
 
-        let all = galata_segments::read_segment(&crate::ledger::project::path_of(
-            &tape,
-            "hyperliquid",
-            "main",
-            Kind::Balances,
-        ))
-        .unwrap()
-        .iter()
-        .map(|b| b.num_rows())
-        .sum::<usize>();
+        // State is appended as segments (`bound-ledger-memory`): read
+        // through the projection's reader, not one file.
+        let all = crate::ledger::project::read(&tape, "hyperliquid", "main", Kind::Balances)
+            .unwrap()
+            .unwrap()
+            .num_rows();
         assert_eq!(all, 16, "eight coins, read twice, both kept");
 
         let newest = |kind| {

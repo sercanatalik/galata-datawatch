@@ -248,17 +248,23 @@ impl Publication {
     ) -> Result<(), PublicationError> {
         self.cursor = self.read_cursor()?;
         let scope = format!("venue={}", self.venue.as_str());
-        let mut held = crate::replay::read_range(root, Some(&[scope.as_str()]), i64::MIN, i64::MAX)
-            .map_err(|e| PublicationError::Record(e.to_string()))?;
-        held.sort_by_key(|r| r.seq());
-        let through = match self.cursor {
-            Some((seq, _)) => seq,
-            None => held.last().map_or(0, |r| r.seq()),
-        };
-        let mut last = None;
-        for replayed in held.iter().filter(|r| r.seq() <= through) {
+        // **Streamed, a payload at a time** (`bound-ledger-memory`): this read
+        // used to collect the venue's whole record to sort it by position,
+        // about 170 MiB of raw answers by 2026-11-30, at every start. What it
+        // keeps is the ids and each scope's newest rows, which [`Self::take`]
+        // decides by receipt, so the order they are read in does not matter.
+        let mut last: Option<(u64, i64)> = None;
+        for replayed in
+            crate::replay::stream_range(root, Some(&[scope.as_str()]), i64::MIN, i64::MAX)
+        {
+            let replayed = replayed.map_err(|e| PublicationError::Record(e.to_string()))?;
+            if self.cursor.is_some_and(|(seq, _)| replayed.seq() > seq) {
+                continue;
+            }
             let payload = replayed.payload();
-            last = Some((replayed.seq(), payload.recv_micros));
+            if last.is_none_or(|(seq, _)| replayed.seq() > seq) {
+                last = Some((replayed.seq(), payload.recv_micros));
+            }
             let Ok(rows) = normaliser.normalise(payload) else {
                 continue;
             };
@@ -309,10 +315,15 @@ impl Publication {
                 .map(|e| e.event.clone())
                 .collect();
             let key = (stated.account.clone(), stated.kind);
-            self.book
-                .entry(key.clone())
-                .or_default()
-                .insert(stated.scope.clone(), (payload.recv_micros, held));
+            // **The newest receipt wins**, whatever order payloads come in:
+            // a start reads the record by receipt, a run by position.
+            let scopes = self.book.entry(key.clone()).or_default();
+            if scopes
+                .get(&stated.scope)
+                .is_none_or(|(at, _)| payload.recv_micros >= *at)
+            {
+                scopes.insert(stated.scope.clone(), (payload.recv_micros, held));
+            }
             if !touched.contains(&key) {
                 touched.push(key);
             }

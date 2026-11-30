@@ -280,6 +280,9 @@ pub struct LedgerParts {
     pub fold: (crate::capture::StatusFile, crate::ledger::fold::Tolerances),
     /// Where the ledger is projected, if anywhere (`ledger.tape`).
     pub projection: Option<std::path::PathBuf>,
+    /// How far behind an events read the fold takes rows (`settle_secs`), in
+    /// microseconds; `None` for the default.
+    pub settle_allowance_micros: Option<i64>,
     /// The account stream, where a broker is configured
     /// (`add-realtime-account-ledger`).
     #[cfg(feature = "capture")]
@@ -318,7 +321,8 @@ pub async fn run_ledger(
             )
             .with_status_file(parts.status)
             .with_fold(parts.fold.0, parts.fold.1)
-            .with_projection(parts.projection);
+            .with_projection(parts.projection)
+            .with_settle_allowance(parts.settle_allowance_micros);
             if let Some(bus) = parts.bus {
                 run = run.with_publication(bus);
             }
@@ -343,7 +347,8 @@ pub async fn run_ledger(
             )
             .with_status_file(parts.status)
             .with_fold(parts.fold.0, parts.fold.1)
-            .with_projection(parts.projection);
+            .with_projection(parts.projection)
+            .with_settle_allowance(parts.settle_allowance_micros);
             if let Some(bus) = parts.bus {
                 run = run.with_publication(bus);
             }

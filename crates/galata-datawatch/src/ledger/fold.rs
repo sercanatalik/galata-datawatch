@@ -2,7 +2,7 @@
 //! its fills and checked three ways** — never asserted.
 //!
 //! ```text
-//!   ledger::events::read ──▶ fills · funding · updates · snapshots, in venue time
+//!   ledger::events::History ──▶ fills · funding · updates · snapshots, as they settle
 //!        │
 //!        ├─ books per (dex, ticker)     weighted average; a flip realises fully
 //!        ├─ continuity                  each fill's startPosition vs the book
@@ -16,6 +16,14 @@
 //! zero. **The anchor is the venue's**: a book opens at its first held fill's
 //! `startPosition`, and where that is not zero the basis is *unknown* until the
 //! book is next flat, rather than invented.
+//!
+//! **Kept, not refolded** (`bound-ledger-memory`): a [`Folder`] holds one
+//! account's books and running report between passes, and takes rows as they
+//! settle, in venue time, each once. A snapshot settles once an events read
+//! received the allowance after its venue time has been taken, so the fills
+//! before it are in its books; a row that arrives behind that is folded when
+//! it comes, and said. Because settling is decided by the record's receipts,
+//! a start that reads the record again folds it to the same report.
 //!
 //! **The checks report, never judge** (legacy `reconcile`): agreement within
 //! a declared tolerance is agreement and is counted; a difference carries both
@@ -251,32 +259,117 @@ fn within(difference: Num, scale: Num, relative: Num) -> bool {
 
 /// Fold one account's rows: its fills, funding payments, ledger updates and
 /// margin/position snapshots, as `ledger::events::read` returns them.
+///
+/// The whole record at once: [`Folder`] applied to every row, then reported.
 pub fn fold(rows: &[Envelope], tolerances: &Tolerances) -> AccountFold {
-    let mut books: BTreeMap<Key, Book> = BTreeMap::new();
-    let mut out = AccountFold {
-        realised_excludes: REALISED_EXCLUDES,
-        ..AccountFold::default()
-    };
-    let mut modes: BTreeMap<String, AccountMode> = BTreeMap::new();
+    let mut folder = Folder::new(*tolerances);
+    folder.apply(rows);
+    folder.report()
+}
 
-    // Venue time order, snapshots after the fills of the same moment. A
-    // snapshot's rows share one venue time per dex, and are compared as a set.
-    let mut ordered: Vec<&Envelope> = rows.iter().collect();
-    ordered.sort_by_key(|e| {
-        let snapshot = matches!(e.event, Event::Margin(_) | Event::Position(_));
-        (
-            e.at_micros.unwrap_or(e.recv_micros),
-            snapshot,
-            e.recv_micros,
-        )
-    });
+/// The order a fold takes rows in: venue time, snapshots after the fills of
+/// the same moment, then receipt, then **a moment's margin rows before its
+/// positions**. A snapshot's rows share one venue time per dex, and are
+/// compared as a set by the margin row, which looks ahead at the positions of
+/// its moment: so the order may not rest on the order rows were handed over
+/// in (it did, until `bound-ledger-memory` folded in batches).
+pub fn fold_order(e: &Envelope) -> (i64, bool, i64, bool) {
+    let snapshot = matches!(e.event, Event::Margin(_) | Event::Position(_));
+    (
+        e.at_micros.unwrap_or(e.recv_micros),
+        snapshot,
+        e.recv_micros,
+        matches!(e.event, Event::Position(_)),
+    )
+}
 
+/// **One account's fold, kept between passes** (`bound-ledger-memory`, D3):
+/// its books, its running report and each dex's margin mode. Rows are applied
+/// as they settle ([`crate::ledger::events::History`]), each once, and a
+/// report can be taken at any time. Applying a record in consecutive batches,
+/// each in fold order and none reaching back before the last, is the same as
+/// folding it whole.
+#[derive(Debug, Clone)]
+pub struct Folder {
+    tolerances: Tolerances,
+    books: BTreeMap<Key, Book>,
+    out: AccountFold,
+    modes: BTreeMap<String, AccountMode>,
+}
+
+impl Folder {
+    /// An account with nothing folded yet.
+    pub fn new(tolerances: Tolerances) -> Folder {
+        Folder {
+            tolerances,
+            books: BTreeMap::new(),
+            out: AccountFold {
+                realised_excludes: REALISED_EXCLUDES,
+                ..AccountFold::default()
+            },
+            modes: BTreeMap::new(),
+        }
+    }
+
+    /// The tolerances it checks at.
+    pub fn tolerances(&self) -> &Tolerances {
+        &self.tolerances
+    }
+
+    /// Fold `rows`, in fold order ([`fold_order`]), into the books.
+    pub fn apply(&mut self, rows: &[Envelope]) {
+        let mut ordered: Vec<&Envelope> = rows.iter().collect();
+        ordered.sort_by_key(|e| fold_order(e));
+        let tolerances = self.tolerances;
+        let books = &mut self.books;
+        let out = &mut self.out;
+        let modes = &mut self.modes;
+        apply_ordered(books, out, modes, &ordered, &tolerances);
+    }
+
+    /// The report as of every row applied so far.
+    pub fn report(&self) -> AccountFold {
+        let mut out = self.out.clone();
+        for ((dex, ticker), book) in &self.books {
+            out.books.push(BookReport {
+                dex: dex.clone(),
+                ticker: ticker.to_string(),
+                position: book.poisoned_by.is_none().then_some(book.position),
+                basis: book.basis(),
+                realised: book.realised,
+                realised_not_held: book.realised_not_held,
+                fees: (book.fees_unrecorded == 0).then_some(book.fees),
+                funding: book.funding,
+                poisoned_by: book.poisoned_by.clone(),
+                after_poison: book.after_poison,
+            });
+        }
+        out.equity_not_held.push(
+            "no mark: the venue's snapshot carries none, and unrealised P&L without a mark is absent"
+                .to_string(),
+        );
+        for (dex, mode) in &self.modes {
+            if let Some(reason) = mode.equity_not_held() {
+                out.equity_not_held.push(format!("dex {dex:?}: {reason}"));
+            }
+        }
+        out
+    }
+}
+
+fn apply_ordered(
+    books: &mut BTreeMap<Key, Book>,
+    out: &mut AccountFold,
+    modes: &mut BTreeMap<String, AccountMode>,
+    ordered: &[&Envelope],
+    tolerances: &Tolerances,
+) {
     let mut i = 0;
     while i < ordered.len() {
         let row = ordered[i];
         match &row.event {
             Event::Fill(fill) if !is_perp(fill) => out.spot_fills += 1,
-            Event::Fill(fill) => apply(&mut books, &mut out, row, fill, tolerances),
+            Event::Fill(fill) => apply(books, out, row, fill, tolerances),
             Event::FundingPayment(p) => {
                 books
                     .entry((p.dex.clone(), p.ticker.to_string()))
@@ -314,38 +407,12 @@ pub fn fold(rows: &[Envelope], tolerances: &Tolerances) -> AccountFold {
                     }
                     j += 1;
                 }
-                check_snapshot(&books, &mut out, &dex, at, &held, tolerances);
+                check_snapshot(books, out, &dex, at, &held, tolerances);
             }
             _ => {}
         }
         i += 1;
     }
-
-    for ((dex, ticker), book) in &books {
-        out.books.push(BookReport {
-            dex: dex.clone(),
-            ticker: ticker.to_string(),
-            position: book.poisoned_by.is_none().then_some(book.position),
-            basis: book.basis(),
-            realised: book.realised,
-            realised_not_held: book.realised_not_held,
-            fees: (book.fees_unrecorded == 0).then_some(book.fees),
-            funding: book.funding,
-            poisoned_by: book.poisoned_by.clone(),
-            after_poison: book.after_poison,
-        });
-    }
-
-    out.equity_not_held.push(
-        "no mark: the venue's snapshot carries none, and unrealised P&L without a mark is absent"
-            .to_string(),
-    );
-    for (dex, mode) in &modes {
-        if let Some(reason) = mode.equity_not_held() {
-            out.equity_not_held.push(format!("dex {dex:?}: {reason}"));
-        }
-    }
-    out
 }
 
 fn apply(
@@ -891,5 +958,112 @@ mod tests {
         );
         let main = &f.cash[""];
         assert_eq!((main.usdc, main.unknown), (n("100"), 1));
+    }
+
+    /// A seeded generator, so a failure names the seed that made it.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self, below: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) % below
+        }
+    }
+
+    /// Fills, funding and snapshots over time: mostly consistent, sometimes a
+    /// wrong `startPosition` (a break) or a snapshot that disagrees.
+    fn generated(seed: u64) -> Vec<Envelope> {
+        let mut rng = Lcg(seed);
+        let mut rows = Vec::new();
+        let mut position: i64 = 0;
+        let mut id = 0;
+        for step in 0..120 {
+            let at = 1_000 + step * 10;
+            match rng.next(10) {
+                0..=4 => {
+                    id += 1;
+                    let size = rng.next(5) as i64 - 2;
+                    let size = if size == 0 { 1 } else { size };
+                    let start = if rng.next(20) == 0 {
+                        position + 1
+                    } else {
+                        position
+                    };
+                    let price = 90 + rng.next(20);
+                    rows.push(fill(
+                        id,
+                        at,
+                        &size.to_string(),
+                        &price.to_string(),
+                        &start.to_string(),
+                    ));
+                    position += size;
+                }
+                5 => rows.push(env(
+                    at,
+                    Event::FundingPayment(galata_wire::FundingPayment {
+                        dex: None,
+                        ticker: Ticker::new("BTC").unwrap(),
+                        usdc: n("-0.1"),
+                        size: Some(n(&position.to_string())),
+                        rate: Some(n("0.0001")),
+                        samples: None,
+                    }),
+                )),
+                _ => {
+                    let stated = if rng.next(10) == 0 {
+                        position + 1
+                    } else {
+                        position
+                    };
+                    let size = stated.to_string();
+                    let held: Vec<(&str, &str, &str)> = if stated == 0 {
+                        vec![]
+                    } else {
+                        vec![("BTC", size.as_str(), "100")]
+                    };
+                    rows.extend(snapshot(at, &held, AccountMode::Disabled));
+                }
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn a_fold_in_settled_batches_is_the_fold_of_the_whole() {
+        // `bound-ledger-memory`, D3: a ledger applies rows as they settle,
+        // pass by pass; the report must be the one a single fold of every row
+        // would write. Batches are consecutive in fold order and never split
+        // one moment's rows, as settling by venue time guarantees.
+        for seed in 0..200u64 {
+            let rows = generated(seed);
+            let whole = fold(&rows, &tol());
+
+            let mut ordered = rows.clone();
+            ordered.sort_by_key(fold_order);
+            let mut rng = Lcg(seed ^ 0x5eed);
+            let mut folder = Folder::new(tol());
+            let mut batch: Vec<Envelope> = Vec::new();
+            for (i, row) in ordered.iter().enumerate() {
+                batch.push(row.clone());
+                let moment_ends = ordered
+                    .get(i + 1)
+                    .is_none_or(|next| next.at_micros != row.at_micros);
+                if moment_ends && rng.next(4) == 0 {
+                    // Handed over in receipt order, not fold order: `apply`
+                    // orders its batch itself.
+                    batch.reverse();
+                    folder.apply(&batch);
+                    batch.clear();
+                }
+            }
+            folder.apply(&batch);
+            assert_eq!(folder.report(), whole, "seed {seed}");
+            // And a report taken mid-way changes nothing.
+            let _ = folder.report();
+            assert_eq!(folder.report(), whole, "seed {seed}, reported twice");
+        }
     }
 }
