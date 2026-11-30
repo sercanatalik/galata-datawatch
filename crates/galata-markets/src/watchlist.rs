@@ -652,7 +652,7 @@ pub async fn list_route(State(markets): State<Shared>) -> Response {
 /// `POST /v1/watchlist`.
 pub async fn add_route(
     State(markets): State<Shared>,
-    Extension(Client(client)): Extension<Client>,
+    Extension(Client(ref client)): Extension<Client>,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
     let now = crate::now_micros();
@@ -750,7 +750,7 @@ fn over_limit(markets: &Shared, entry: &Entry) -> Option<Refusal> {
 /// `DELETE /v1/watchlist/{venue}/{dex}/{name}`.
 pub async fn remove_route(
     State(markets): State<Shared>,
-    Extension(Client(client)): Extension<Client>,
+    Extension(Client(ref client)): Extension<Client>,
     Path((venue, dex, name)): Path<(String, String, String)>,
 ) -> Response {
     let key = galata_wire::watchlist::key(&venue, (dex != MAIN_DEX).then_some(dex.as_str()), &name);
@@ -776,7 +776,7 @@ pub async fn remove_route(
             return Refusal::Unavailable(format!("the watchlist could not be written: {e}"))
                 .into_response();
         }
-        tracing::info!(key, client, "removed from the watchlist");
+        tracing::info!(key, client = &**client, "removed from the watchlist");
     }
     Json(serde_json::json!({ "removed": held, "key": key })).into_response()
 }

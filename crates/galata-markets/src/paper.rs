@@ -53,6 +53,7 @@ use serde_json::{Value, json};
 use crate::Shared;
 use crate::access::Client;
 use crate::accounts::{self, PAPER, Refused};
+use crate::algos;
 use crate::watchlist::{self, Added, Ask};
 
 /// The venues paper orders are taken on.
@@ -98,12 +99,15 @@ pub async fn require_paper_grant(
 ) -> Response {
     let reads = request.method() == axum::http::Method::GET;
     match request.extensions().get::<Client>() {
-        Some(Client(client)) if reads && accounts::sees_paper(&markets, client) => {
+        Some(client) if reads && accounts::sees_paper(&markets, client.name()) => {
             next.run(request).await
         }
-        Some(Client(client)) if !reads && markets.paper_writers.contains(client) => {
+        Some(client) if !reads && crate::access::granted(markets.paper_writers, client) => {
             next.run(request).await
         }
+        // An algo reaches its own account's orders (`add-algo-runner`); what
+        // it may do there is checked by each route against its record.
+        Some(client) if algos::algo_of(client).is_some() => next.run(request).await,
         _ => refuse(
             StatusCode::FORBIDDEN,
             if reads {
@@ -188,7 +192,7 @@ async fn held(markets: &Shared, alias: &str) -> Result<Vec<i64>, Response> {
 }
 
 /// Publish one command and wait for the broker to store it.
-async fn publish(
+pub(crate) async fn publish(
     markets: &Shared,
     client: &str,
     alias: &str,
@@ -235,9 +239,15 @@ async fn publish(
 /// `POST /v1/paper/accounts`.
 pub async fn create_route(
     State(markets): State<Shared>,
-    Extension(Client(client)): Extension<Client>,
+    Extension(Client(ref client)): Extension<Client>,
     Json(body): Json<Value>,
 ) -> Response {
+    if client.starts_with(algos::CLIENT_PREFIX) {
+        return refuse(
+            StatusCode::FORBIDDEN,
+            "an algo may not create an account".into(),
+        );
+    }
     let alias = match text(&body, "alias", true) {
         Ok(Some(alias)) => alias,
         Ok(None) => return invalid("`alias` is missing"),
@@ -274,10 +284,16 @@ pub async fn create_route(
 /// `POST /v1/paper/accounts/{alias}/reset`.
 pub async fn reset_route(
     State(markets): State<Shared>,
-    Extension(Client(client)): Extension<Client>,
+    Extension(Client(ref client)): Extension<Client>,
     Path(alias): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
+    if client.starts_with(algos::CLIENT_PREFIX) {
+        return refuse(
+            StatusCode::FORBIDDEN,
+            "an algo may not reset an account".into(),
+        );
+    }
     if let Err(r) = token("the alias", &alias) {
         return r;
     }
@@ -486,22 +502,24 @@ pub fn rules(
 /// `POST /v1/paper/accounts/{alias}/orders`.
 pub async fn place_route(
     State(markets): State<Shared>,
-    Extension(Client(client)): Extension<Client>,
+    Extension(client): Extension<Client>,
     Path(alias): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    match place(&markets, client, &alias, &body).await {
+    match place(&markets, &client, &alias, &body).await {
         Ok(r) | Err(r) => r,
     }
 }
 
 async fn place(
     markets: &Shared,
-    client: &str,
+    who: &Client,
     alias: &str,
     body: &Value,
 ) -> Result<Response, Response> {
+    let client = who.name();
     token("the alias", alias)?;
+    let algo = algos::admitted(markets, who, alias)?;
     let order_id = text(body, "client_order_id", true)?.unwrap_or_default();
     token("client_order_id", &order_id)?;
     let venue_name = text(body, "venue", true)?.unwrap_or_default();
@@ -549,9 +567,14 @@ async fn place(
         Value::Bool(b) => *b,
         _ => return Err(invalid("`reduce_only` is true or false")),
     };
-    let strategy = text(body, "strategy", false)?.unwrap_or_else(|| venue_name.clone());
+    let named = text(body, "strategy", false)?;
+    let strategy = match &algo {
+        Some(record) => algos::strategy_of(record, named.as_deref())?,
+        None => named.unwrap_or_else(|| venue_name.clone()),
+    };
     token("the strategy", &strategy)?;
     let dex = text(body, "dex", false)?;
+    algos::within_rate(markets, who)?;
 
     held(markets, alias).await?;
     let quote = followed(markets, &venue_name, ticker.as_str(), dex).await?;
@@ -676,16 +699,48 @@ async fn open(markets: &Shared, alias: &str, order_id: &str) -> Result<(), Respo
     }
 }
 
+/// An algo's own open order, or why it may not change it: the algo checks,
+/// then the order open and placed under its strategy.
+async fn algo_owns(
+    markets: &Shared,
+    who: &Client,
+    alias: &str,
+    order_id: &str,
+) -> Result<(), Response> {
+    if let Some(record) = algos::admitted(markets, who, alias)? {
+        let order = state(markets, alias, order_id).await?.ok_or_else(|| {
+            refuse(
+                StatusCode::NOT_FOUND,
+                format!("no order {order_id} has been seen on paper/{alias}"),
+            )
+        })?;
+        algos::owns(&record, &order, order_id)?;
+    }
+    Ok(())
+}
+
 /// `GET /v1/paper/accounts/{alias}/orders/{order_id}`.
 pub async fn order_route(
     State(markets): State<Shared>,
+    Extension(who): Extension<Client>,
     Path((alias, order_id)): Path<(String, String)>,
 ) -> Response {
     if let Err(r) = token("the alias", &alias).and(token("the order id", &order_id)) {
         return r;
     }
+    let algo = match algos::admitted(&markets, &who, &alias) {
+        Ok(algo) => algo,
+        Err(r) => return r,
+    };
     match state(&markets, &alias, &order_id).await {
-        Ok(Some(order)) => Json(order).into_response(),
+        Ok(Some(order)) => {
+            if let Some(record) = algo
+                && let Err(r) = algos::owns(&record, &order, &order_id)
+            {
+                return r;
+            }
+            Json(order).into_response()
+        }
         Ok(None) => refuse(
             StatusCode::NOT_FOUND,
             format!(
@@ -700,10 +755,11 @@ pub async fn order_route(
 /// `PATCH /v1/paper/accounts/{alias}/orders/{order_id}`.
 pub async fn amend_route(
     State(markets): State<Shared>,
-    Extension(Client(client)): Extension<Client>,
+    Extension(who): Extension<Client>,
     Path((alias, order_id)): Path<(String, String)>,
     Json(body): Json<Value>,
 ) -> Response {
+    let client = who.name();
     let amended = async {
         token("the alias", &alias)?;
         token("the order id", &order_id)?;
@@ -714,6 +770,8 @@ pub async fn amend_route(
                 "an amendment changes the `price`, the `size`, or both",
             ));
         }
+        algo_owns(&markets, &who, &alias, &order_id).await?;
+        algos::within_rate(&markets, &who)?;
         open(&markets, &alias, &order_id).await?;
         let id = format!(
             "{alias}:amend:{order_id}:{}:{}",
@@ -746,12 +804,14 @@ pub async fn amend_route(
 /// `DELETE /v1/paper/accounts/{alias}/orders/{order_id}`.
 pub async fn cancel_route(
     State(markets): State<Shared>,
-    Extension(Client(client)): Extension<Client>,
+    Extension(who): Extension<Client>,
     Path((alias, order_id)): Path<(String, String)>,
 ) -> Response {
+    let client = who.name();
     let cancelled = async {
         token("the alias", &alias)?;
         token("the order id", &order_id)?;
+        algo_owns(&markets, &who, &alias, &order_id).await?;
         open(&markets, &alias, &order_id).await?;
         publish(
             &markets,
@@ -777,12 +837,29 @@ pub async fn cancel_route(
 /// `DELETE /v1/paper/accounts/{alias}/orders`.
 pub async fn cancel_all_route(
     State(markets): State<Shared>,
-    Extension(Client(client)): Extension<Client>,
+    Extension(who): Extension<Client>,
     Path(alias): Path<String>,
 ) -> Response {
+    let client = who.name();
     let cancelled = async {
         token("the alias", &alias)?;
         held(&markets, &alias).await?;
+        // An algo's "cancel all" is its own orders, each cancelled alone; an
+        // order of another strategy on the account stays open.
+        if let Some(record) = algos::admitted(&markets, &who, &alias)? {
+            let (cancelled, unacknowledged) = algos::cancel_own(&markets, client, &record).await;
+            return Ok((
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "venue": PAPER,
+                    "alias": alias,
+                    "status": "submitted",
+                    "cancelled": cancelled,
+                    "unacknowledged": unacknowledged,
+                })),
+            )
+                .into_response());
+        }
         let id = format!("{alias}:cancel_all:{}", crate::now_micros());
         publish(&markets, client, &alias, &id, Command::CancelAll).await?;
         Ok((

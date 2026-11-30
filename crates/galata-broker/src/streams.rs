@@ -17,7 +17,16 @@
 //!   KV_WATCHLIST  $KV.WATCHLIST.>    a key-value bucket              what is watched
 //!   KV_STRATEGIES $KV.STRATEGIES.>   a key-value bucket, history 64  each order's strategy override
 //!   PAPER_ORDERS  paper.orders.>     seven days, duplicates refused  paper orders; acknowledged
+//!   KV_ALGOS      $KV.ALGOS.>        a key-value bucket              each algo's record
+//!   ALGO_CHANGES  algos.changes.>    kept, no limit                  every change to a record
 //! ```
+//!
+//! **An algo's record is a bucket, its changes a log** (`add-algo-runner`,
+//! design D2): the bucket holds what an algo is now — its strategy, its paper
+//! account, whether it is enabled — and the runner and galata-markets watch
+//! it; the log keeps every change for good, because a bucket's history is
+//! capped and the registry's history must not be. galata-markets alone writes
+//! both.
 //!
 //! **Paper orders are a log of commands** (`add-paper-trading`, design D2):
 //! galata-markets alone publishes them, each with a message id, so a retried
@@ -255,6 +264,25 @@ pub const STRATEGIES_HISTORY: i64 = 64;
 /// The paper order stream's name (`add-paper-trading`).
 pub const PAPER_ORDER_STREAM: &str = "PAPER_ORDERS";
 
+/// The algo registry's bucket (`add-algo-runner`): one key per algo.
+pub const ALGOS_BUCKET: &str = "ALGOS";
+
+/// The stream behind [`ALGOS_BUCKET`].
+pub const ALGOS_STREAM: &str = "KV_ALGOS";
+
+/// How many versions of a record the bucket keeps: the record is read for
+/// what it is now, and [`ALGO_CHANGES_STREAM`] keeps every change.
+pub const ALGOS_HISTORY: i64 = 5;
+
+/// The algo registry's change log (`add-algo-runner`): every change to a
+/// record, under `algos.changes.<name>`, never expired.
+pub const ALGO_CHANGES_STREAM: &str = "ALGO_CHANGES";
+
+/// The subject one algo's changes are published under.
+pub fn algo_changes_subject(name: &str) -> String {
+    format!("algos.changes.{name}")
+}
+
 /// The streams, in the order the broker's start applies them.
 pub fn table() -> Vec<Stream> {
     vec![
@@ -329,6 +357,24 @@ pub fn table() -> Vec<Stream> {
             max_bytes: -1,
             max_messages_per_subject: -1,
             duplicate_window: PAPER_ORDERS_DEDUP,
+        },
+        Stream {
+            kind: Kind::KeyValue,
+            name: ALGOS_STREAM,
+            subjects: vec![format!("$KV.{ALGOS_BUCKET}.>")],
+            max_age: Duration::ZERO,
+            max_bytes: -1,
+            max_messages_per_subject: ALGOS_HISTORY,
+            duplicate_window: Duration::ZERO,
+        },
+        Stream {
+            kind: Kind::Log,
+            name: ALGO_CHANGES_STREAM,
+            subjects: vec!["algos.changes.>".into()],
+            max_age: Duration::ZERO,
+            max_bytes: -1,
+            max_messages_per_subject: -1,
+            duplicate_window: Duration::ZERO,
         },
     ]
 }
@@ -450,5 +496,36 @@ mod tests {
         let config = strategies.config();
         assert_eq!(config.storage, StorageType::File, "a restart keeps it");
         assert!(config.allow_rollup && config.deny_delete && config.allow_direct);
+    }
+
+    #[test]
+    fn algo_records_are_a_bucket_kept_until_removed() {
+        let algos = named("KV_ALGOS");
+        assert_eq!(algos.kind, Kind::KeyValue);
+        assert_eq!(algos.subjects, vec!["$KV.ALGOS.>"]);
+        assert_eq!(
+            algos.max_age,
+            Duration::ZERO,
+            "a record stays until deleted"
+        );
+        assert_eq!(algos.max_messages_per_subject, ALGOS_HISTORY);
+        let config = algos.config();
+        assert_eq!(config.storage, StorageType::File, "a restart keeps it");
+        assert_eq!(config.discard, DiscardPolicy::New);
+        assert!(config.allow_rollup && config.deny_delete && config.allow_direct);
+    }
+
+    #[test]
+    fn algo_changes_are_a_log_kept_for_good() {
+        let changes = named("ALGO_CHANGES");
+        assert_eq!(changes.kind, Kind::Log);
+        assert_eq!(changes.subjects, vec!["algos.changes.>"]);
+        assert_eq!(changes.max_age, Duration::ZERO, "no change is ever expired");
+        assert_eq!(changes.max_bytes, -1);
+        assert_eq!(
+            changes.max_messages_per_subject, -1,
+            "every change to one algo is kept, not its latest few"
+        );
+        assert_eq!(algo_changes_subject("a1"), "algos.changes.a1");
     }
 }

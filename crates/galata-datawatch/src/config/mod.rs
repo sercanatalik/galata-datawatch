@@ -760,6 +760,13 @@ pub struct Config {
     /// galata-paper's defaults.
     #[serde(default)]
     pub paper: Option<toml::Table>,
+    /// galata-markets' own settings, **held as written and read by
+    /// galata-markets alone** (`add-algo-runner`): an algo's order rate and
+    /// how the newest signals are kept. Accepted here so that a document
+    /// declaring it still loads for every other tool. Absent means
+    /// galata-markets' defaults.
+    #[serde(default)]
+    pub markets: Option<toml::Table>,
 }
 
 /// What a caller must answer about an adapter, so this module can refuse a
@@ -1725,6 +1732,23 @@ dexes = ["", "xyz"]
             Config::load_from_str(GOOD, origin(), &NoLedger)
                 .unwrap()
                 .risk_assets
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn every_tool_loads_a_document_with_a_markets_table_and_keeps_it_as_written() {
+        // add-algo-runner: galata-markets reads the table; every other binary
+        // reads the same composed document and must accept it.
+        let text = format!("{GOOD}\n[markets]\nalgo_orders_per_minute = 30\n");
+        let c = Config::load_from_str(&text, origin(), &NoLedger)
+            .expect("a [markets] table must not stop capture");
+        let markets = c.markets.expect("held as written");
+        assert_eq!(markets["algo_orders_per_minute"].as_integer(), Some(30));
+        assert!(
+            Config::load_from_str(GOOD, origin(), &NoLedger)
+                .unwrap()
+                .markets
                 .is_none()
         );
     }

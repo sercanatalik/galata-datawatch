@@ -1,0 +1,606 @@
+//! The runner end to end (`add-algo-runner`, tasks 6.4, 6.8 and 8.1): a real
+//! `nats-server` with the generated table, the real galata-paper, the real
+//! galata-markets served on a port, and the runner talking to both as the
+//! `algos` identity and `algo:a1`.
+//!
+//! Every name is a placeholder; prices and sizes are synthetic. galata-markets
+//! is started once per test and never restarted.
+
+#[path = "../../galata-broker/tests/support/mod.rs"]
+mod support;
+
+use std::str::FromStr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use galata_algo::{Algo, Book, Ctx, Declared, Instrument, Order, Registry, Settings};
+use galata_broker::{
+    BUS_ADMIN, BUS_ADMIN_INBOX, GALATA_ALGOS, GALATA_MARKETS, GALATA_MARKETS_INBOX, Subject,
+    streams,
+};
+use galata_datawatch::config::{ConfigError, Secret, SecretSource};
+use galata_markets::access::{Tokens, token_var};
+use galata_markets::algos::digest;
+use galata_markets::{Markets, service};
+use galata_paper::core::Config;
+use galata_wire::{Envelope, Event, Instrument as Terms, Kind, Num, Quote, Ticker, Venue};
+use serde_json::{Value, json};
+use support::{Broker, connect_with};
+
+struct Stand;
+
+impl SecretSource for Stand {
+    fn secret(&self, name: &str) -> Result<Secret, ConfigError> {
+        Ok(Secret::new(format!("stand-in-{name}")))
+    }
+}
+
+const TOKEN: &str = "algo-token-a1-0123456789abcdef0123456789abcdef";
+
+fn n(s: &str) -> Num {
+    Num::from_str(s).unwrap()
+}
+
+fn terms() -> Event {
+    Event::Instrument(Terms {
+        tick_size: n("1"),
+        lot_size: n("0.00001"),
+        min_size: n("0.00001"),
+        contract_type: "perp".into(),
+        base: "BTC".into(),
+        quote: "USDC".into(),
+        hours: "24/7".into(),
+        active: true,
+        venue_index: None,
+        ui_multiplier: None,
+        observed_at: 0,
+        strike: None,
+        expiry_micros: None,
+        right: None,
+        venue_symbol: None,
+        dex: None,
+        price_figures: Some(5),
+        min_notional: Some(n("10")),
+        max_leverage: Some(40),
+        isolated_only: None,
+    })
+}
+
+fn quote() -> Event {
+    Event::Quote(Quote {
+        bid_px: Some(n("1000")),
+        ask_px: Some(n("1001")),
+        bid_sz: Some(n("50")),
+        ask_sz: Some(n("50")),
+        bid_spread: None,
+        ask_spread: None,
+    })
+}
+
+struct Rig {
+    broker: Broker,
+    markets: String,
+    http: reqwest::Client,
+    _dir: tempfile::TempDir,
+    status: std::path::PathBuf,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+}
+
+async fn rig() -> Rig {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let broker = Broker::start();
+    let admin = connect_with(
+        &broker,
+        BUS_ADMIN,
+        async_nats::ConnectOptions::new().custom_inbox_prefix(BUS_ADMIN_INBOX),
+    )
+    .await;
+    streams::apply(&admin).await;
+    let dir = tempfile::tempdir().unwrap();
+    let status = dir.path().join("status");
+    std::fs::create_dir_all(&status).unwrap();
+    let settings = galata_paper::run::Settings {
+        broker_url: broker.url(),
+        password: support::password("paper"),
+        root: dir.path().join("paper"),
+        tape: dir.path().join("paper-tape"),
+        status: None,
+        config: Config::default(),
+        checkpoint_micros: 600_000_000,
+        projection_every: Duration::from_secs(3600),
+    };
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(galata_paper::run::run(settings, async {
+        let _ = stopped.await;
+    }));
+    let bus = connect_with(
+        &broker,
+        GALATA_MARKETS,
+        async_nats::ConnectOptions::new()
+            .custom_inbox_prefix(GALATA_MARKETS_INBOX)
+            .request_timeout(Some(Duration::from_secs(2))),
+    )
+    .await;
+    let mut markets = Markets::over(dir.path().join("tape"));
+    tokio::spawn(galata_markets::algos::follow(
+        bus.clone(),
+        markets.algos.clone(),
+    ));
+    markets.bus = Some(bus);
+    let app = service(Tokens::from_source(&Stand).unwrap(), Arc::new(markets));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let rig = Rig {
+        broker,
+        markets: format!("http://{addr}"),
+        http: reqwest::Client::new(),
+        _dir: dir,
+        status,
+        stop: Some(stop),
+    };
+    rig.publish(&["BTC"], vec![terms(), quote()]).await;
+    rig
+}
+
+impl Rig {
+    async fn publish(&self, tickers: &[&str], events: Vec<Event>) {
+        let client = connect_with(
+            &self.broker,
+            "datawatch-hyperliquid",
+            async_nats::ConnectOptions::new()
+                .custom_inbox_prefix(galata_broker::capture_inbox("hyperliquid")),
+        )
+        .await;
+        for ticker in tickers {
+            for event in &events {
+                let at = galata_markets::now_micros();
+                let e = Envelope::new(
+                    Venue::new("hyperliquid").unwrap(),
+                    Ticker::new(*ticker).unwrap(),
+                    Some(at),
+                    at,
+                    event.clone(),
+                );
+                let subject = Subject::of(&e).unwrap();
+                client
+                    .publish(
+                        subject.as_str().to_string(),
+                        galata_broker::encode(&e).unwrap().into(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        client.flush().await.unwrap();
+    }
+
+    async fn op(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> (u16, Value) {
+        let mut request = self
+            .http
+            .request(method, format!("{}{path}", self.markets))
+            .bearer_auth(format!("stand-in-{}", token_var("operator")));
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().await.unwrap();
+        let status = response.status().as_u16();
+        (status, response.json().await.unwrap_or(Value::Null))
+    }
+
+    async fn setup(&self) {
+        let (status, body) = self
+            .op(
+                reqwest::Method::POST,
+                "/v1/paper/accounts",
+                Some(json!({"alias": "p1", "cash": "100000"})),
+            )
+            .await;
+        assert_eq!(status, 201, "{body}");
+        for _ in 0..100 {
+            let (_, listed) = self.op(reqwest::Method::GET, "/v1/accounts", None).await;
+            if listed.to_string().contains("\"p1\"") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let (status, body) = self
+            .op(
+                reqwest::Method::PUT,
+                "/v1/algos/a1",
+                Some(json!({"strategy": "s1", "alias": "p1", "token_sha256": digest(TOKEN.as_bytes())})),
+            )
+            .await;
+        assert_eq!(status, 201, "{body}");
+    }
+
+    async fn switch(&self, on: bool) -> Value {
+        let verb = if on { "enable" } else { "disable" };
+        let (status, body) = self
+            .op(reqwest::Method::POST, &format!("/v1/algos/a1/{verb}"), None)
+            .await;
+        assert_eq!(status, 200, "{body}");
+        body
+    }
+
+    fn settings(&self) -> Settings {
+        Settings {
+            name: "a1".into(),
+            markets_url: self.markets.clone(),
+            token: TOKEN.into(),
+            broker_url: self.broker.url(),
+            broker_password: support::password(GALATA_ALGOS),
+            status: Some(self.status.clone()),
+        }
+    }
+
+    fn report(&self) -> Value {
+        std::fs::read_to_string(self.status.join("algo-a1.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or(Value::Null)
+    }
+
+    async fn orders_under(&self, strategy: &str) -> Vec<Value> {
+        let (_, now) = self
+            .op(reqwest::Method::GET, "/v1/accounts/paper/p1/now", None)
+            .await;
+        now["kinds"]["orders"]["rows"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| r["strategy"] == strategy)
+            .collect()
+    }
+
+    /// Each position by what it is, not when it was last published.
+    async fn positions(&self) -> Vec<(Value, Value, Value)> {
+        let (_, now) = self
+            .op(reqwest::Method::GET, "/v1/accounts/paper/p1/now", None)
+            .await;
+        now["kinds"]["positions"]["rows"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| {
+                (
+                    p["ticker"].clone(),
+                    p["size"].clone(),
+                    p["entry_price"].clone(),
+                )
+            })
+            .collect()
+    }
+
+    async fn market_consumers(&self) -> usize {
+        let admin = connect_with(
+            &self.broker,
+            BUS_ADMIN,
+            async_nats::ConnectOptions::new().custom_inbox_prefix(BUS_ADMIN_INBOX),
+        )
+        .await;
+        // The admin may read a stream's info, which counts its consumers.
+        let info: Value = serde_json::from_slice(
+            &admin
+                .request("$JS.API.STREAM.INFO.MARKETS", "".into())
+                .await
+                .unwrap()
+                .payload,
+        )
+        .unwrap();
+        info["state"]["consumer_count"].as_u64().unwrap() as usize
+    }
+}
+
+/// Wait for `ok`, for up to fifteen seconds.
+async fn until<F: std::future::Future<Output = bool>>(what: &str, mut ok: impl FnMut() -> F) {
+    for _ in 0..150 {
+        if ok().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("never: {what}");
+}
+
+/// Start a runner; its stop and its outcome.
+fn start(
+    registry: Registry,
+    settings: Settings,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<(), String>>,
+) {
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(galata_algo::run(registry, settings, async {
+        let _ = stopped.await;
+    }));
+    (stop, handle)
+}
+
+/// Records every market ticker it is handed.
+struct Watcher {
+    seen: Arc<Mutex<Vec<String>>>,
+    declare: Vec<&'static str>,
+}
+
+impl Algo for Watcher {
+    fn declare(&self) -> Declared {
+        Declared::market(
+            self.declare
+                .iter()
+                .map(|t| Instrument::new("hyperliquid", t)),
+            [Kind::Quotes],
+        )
+    }
+    fn on_start(&mut self, _ctx: &mut Ctx, _book: &Book) {}
+    fn on_market(&mut self, _ctx: &mut Ctx, envelope: &Envelope) {
+        let what = format!(
+            "{}:{}",
+            envelope.ticker().unwrap().as_str(),
+            envelope.kind().as_str()
+        );
+        self.seen.lock().unwrap().push(what);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_example_algo_receives_quotes_and_sends_no_order() {
+    let rig = rig().await;
+    rig.setup().await;
+    rig.switch(true).await;
+    let before = rig.market_consumers().await;
+    let registry =
+        Registry::new().register("a1", || Box::new(galata_algo::example::Quiet::default()));
+    let (stop, handle) = start(registry, rig.settings());
+    until("the example runs", || async {
+        rig.report()["phase"] == "running"
+    })
+    .await;
+    assert_eq!(
+        rig.market_consumers().await,
+        before + 1,
+        "one consumer of the market window"
+    );
+    rig.publish(&["BTC"], vec![quote(), quote()]).await;
+    until("quotes received", || async {
+        rig.report()["last_market_micros"].is_i64()
+    })
+    .await;
+    assert!(
+        rig.report()["last_order"].is_null(),
+        "no order sent: {}",
+        rig.report()
+    );
+    assert!(rig.orders_under("s1").await.is_empty());
+    stop.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn five_instruments_are_one_consumer_and_nothing_undeclared_is_handed() {
+    let rig = rig().await;
+    rig.setup().await;
+    rig.switch(true).await;
+    let before = rig.market_consumers().await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let watching = seen.clone();
+    let registry = Registry::new().register("a1", move || {
+        Box::new(Watcher {
+            seen: watching.clone(),
+            declare: vec!["BTC", "ETH", "SOL", "HYPE", "AVAX"],
+        })
+    });
+    let (stop, handle) = start(registry, rig.settings());
+    until("running", || async { rig.report()["phase"] == "running" }).await;
+    assert_eq!(
+        rig.market_consumers().await,
+        before + 1,
+        "five instruments, one consumer"
+    );
+    rig.publish(&["BTC", "DOGE", "SOL"], vec![quote(), terms()])
+        .await;
+    until("two quotes", || async { seen.lock().unwrap().len() >= 2 }).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut got = seen.lock().unwrap().clone();
+    got.sort();
+    assert_eq!(
+        got,
+        vec!["BTC:quotes", "SOL:quotes"],
+        "no DOGE, no instruments kind"
+    );
+    stop.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+/// Buys at the market once, then rests one limit far under it: unless its
+/// book says it has already done so.
+struct OneLimit {
+    done: bool,
+}
+
+impl Algo for OneLimit {
+    fn declare(&self) -> Declared {
+        Declared::market([Instrument::new("hyperliquid", "BTC")], [Kind::Quotes])
+    }
+    fn on_start(&mut self, _ctx: &mut Ctx, book: &Book) {
+        self.done = !book.positions().is_empty() || !book.open_orders().is_empty();
+    }
+    fn on_market(&mut self, ctx: &mut Ctx, _envelope: &Envelope) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        ctx.place(Order::market_buy("hyperliquid", "BTC", n("0.05")));
+        let mut limit = Order::limit_buy("hyperliquid", "BTC", n("0.05"), n("900"));
+        limit.strategy = Some("manual".into());
+        ctx.place(limit);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_algo_is_enabled_trades_is_disabled_and_restarts_without_placing_again() {
+    let rig = rig().await;
+    rig.setup().await;
+    let registry = || Registry::new().register("a1", || Box::new(OneLimit { done: false }));
+
+    // Created disabled: the runner starts and is handed nothing.
+    let (stop, handle) = start(registry(), rig.settings());
+    until("a report", || async { rig.report()["phase"] == "disabled" }).await;
+    rig.publish(&["BTC"], vec![quote()]).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        rig.report()["last_order"].is_null(),
+        "disabled: nothing sent"
+    );
+
+    // Enabled, with no restart: it buys, and its limit rests under `s1`,
+    // whatever strategy it asked for.
+    rig.switch(true).await;
+    until("running", || async { rig.report()["phase"] == "running" }).await;
+    rig.publish(&["BTC"], vec![quote()]).await;
+    until("the limit rests", || async {
+        rig.orders_under("s1").await.len() == 1
+    })
+    .await;
+    until("a position", || async { !rig.positions().await.is_empty() }).await;
+    let resting = rig.orders_under("s1").await;
+    let id = resting[0]["order_id"].as_str().unwrap().to_string();
+    assert!(id.starts_with("a1-"), "{id}");
+    assert!(
+        rig.orders_under("manual").await.is_empty(),
+        "never under `manual`"
+    );
+    let position = rig.positions().await;
+
+    // Disabled: the limit is cancelled by galata-markets, the position kept,
+    // and the runner keeps running, handed nothing.
+    let disabled = rig.switch(false).await;
+    assert_eq!(disabled["cancelled"], 1, "{disabled}");
+    until("cancelled", || async {
+        rig.orders_under("s1").await.is_empty()
+    })
+    .await;
+    assert_eq!(rig.positions().await, position, "the position is kept");
+    until("the runner sees it", || async {
+        rig.report()["phase"] == "disabled"
+    })
+    .await;
+    assert!(!handle.is_finished(), "a disable does not stop the runner");
+    let refused = rig
+        .http
+        .post(format!("{}/v1/paper/accounts/p1/orders", rig.markets))
+        .bearer_auth(TOKEN)
+        .json(
+            &json!({"client_order_id": "a1-x-9", "venue": "hyperliquid", "ticker": "BTC",
+                      "side": "buy", "size": "0.05", "type": "limit", "limit_price": "900"}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status().as_u16(), 403, "a further order is refused");
+
+    // Restarted and enabled: it starts from its book and places nothing again.
+    stop.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+    rig.switch(true).await;
+    let (stop, handle) = start(registry(), rig.settings());
+    until("running again", || async {
+        rig.report()["phase"] == "running"
+    })
+    .await;
+    rig.publish(&["BTC"], vec![quote(), quote()]).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        rig.orders_under("s1").await.is_empty(),
+        "nothing placed again"
+    );
+    assert_eq!(rig.positions().await, position);
+    stop.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_runner_with_no_record_or_a_refused_token_does_not_start() {
+    let rig = rig().await;
+    let registry =
+        || Registry::new().register("a1", || Box::new(galata_algo::example::Quiet::default()));
+    let (_stop, handle) = start(registry(), rig.settings());
+    let why = handle.await.unwrap().unwrap_err();
+    assert!(
+        why.contains("refused this algo's token"),
+        "no record holds its digest: {why}"
+    );
+    rig.setup().await;
+    let mut other = rig.settings();
+    other.name = "a2".into();
+    let (_stop, handle) = start(
+        Registry::new().register("a2", || Box::new(galata_algo::example::Quiet::default())),
+        other,
+    );
+    // a2 presents a1's token, which is accepted, and has no record of its own.
+    let why = handle.await.unwrap().unwrap_err();
+    assert!(why.contains("a2 has no record"), "{why}");
+}
+
+/// Fails on the first quote it is handed.
+struct Buggy;
+
+impl Algo for Buggy {
+    fn declare(&self) -> Declared {
+        Declared::market([Instrument::new("hyperliquid", "BTC")], [Kind::Quotes])
+    }
+    fn on_start(&mut self, _ctx: &mut Ctx, _book: &Book) {}
+    fn on_market(&mut self, ctx: &mut Ctx, _envelope: &Envelope) {
+        ctx.place(Order::market_buy("hyperliquid", "BTC", n("0.05")));
+        panic!("a bug in the algo");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_algo_stops_its_runner_alone_sends_nothing_and_says_so() {
+    let rig = rig().await;
+    rig.setup().await;
+    rig.switch(true).await;
+    let (_stop, handle) = start(
+        Registry::new().register("a1", || Box::new(Buggy)),
+        rig.settings(),
+    );
+    until("running", || async { rig.report()["phase"] == "running" }).await;
+    rig.publish(&["BTC"], vec![quote()]).await;
+    let why = tokio::time::timeout(Duration::from_secs(10), handle)
+        .await
+        .expect("the runner stops")
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        why.contains("on_market") && why.contains("a bug in the algo"),
+        "{why}"
+    );
+    let report = rig.report();
+    assert!(
+        report["last_failure"]["what"]
+            .as_str()
+            .unwrap()
+            .contains("a bug in the algo"),
+        "{report}"
+    );
+    assert!(report["last_failure"]["at_micros"].is_i64());
+    assert!(
+        report["last_order"].is_null(),
+        "what it asked before failing was not sent"
+    );
+    assert!(rig.positions().await.is_empty());
+    let (_, record) = rig.op(reqwest::Method::GET, "/v1/algos/a1", None).await;
+    assert_eq!(record["enabled"], true, "a failure does not disable it");
+}

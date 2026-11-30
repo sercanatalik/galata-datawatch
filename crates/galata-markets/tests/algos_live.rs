@@ -1,0 +1,823 @@
+//! `algo-registry`, the algo half of `paper-orders-api` and `algo-deployment`'s
+//! token rule, against a real `nats-server` (the broker's own harness, shared
+//! by path), with the real galata-paper executing what galata-markets accepts
+//! (`add-algo-runner`, tasks 2.2 to 4.4).
+//!
+//! ```text
+//!   operator --PUT /v1/algos/a1--> galata-markets --> ALGOS, ALGO_CHANGES
+//!   algo:a1  --POST order-------> galata-markets --> PAPER_ORDERS --> galata-paper
+//! ```
+//!
+//! Every name is a placeholder (`a1`, `s1`, `p1`); prices and sizes are
+//! synthetic. galata-markets is started once per test and never restarted:
+//! an algo is added, rotated and removed while it serves.
+
+#[path = "../../galata-broker/tests/support/mod.rs"]
+mod support;
+
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use galata_broker::{
+    BUS_ADMIN, BUS_ADMIN_INBOX, GALATA_MARKETS, GALATA_MARKETS_INBOX, Subject, streams,
+};
+use galata_datawatch::config::{ConfigError, Secret, SecretSource};
+use galata_markets::access::{Tokens, token_var};
+use galata_markets::algos::digest;
+use galata_markets::{Markets, service};
+use galata_paper::core::Config;
+use galata_paper::run::{Settings, run};
+use galata_wire::{Envelope, Event, Instrument, Num, Quote, Ticker, Venue};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use support::{Broker, connect_with};
+use tower::ServiceExt;
+
+struct Stand;
+
+impl SecretSource for Stand {
+    fn secret(&self, name: &str) -> Result<Secret, ConfigError> {
+        Ok(Secret::new(format!("stand-in-{name}")))
+    }
+}
+
+fn n(s: &str) -> Num {
+    Num::from_str(s).unwrap()
+}
+
+fn btc(event: Event) -> Envelope {
+    let at = galata_markets::now_micros();
+    Envelope::new(
+        Venue::new("hyperliquid").unwrap(),
+        Ticker::new("BTC").unwrap(),
+        Some(at),
+        at,
+        event,
+    )
+}
+
+fn instrument() -> Event {
+    Event::Instrument(Instrument {
+        tick_size: n("1"),
+        lot_size: n("0.00001"),
+        min_size: n("0.00001"),
+        contract_type: "perp".into(),
+        base: "BTC".into(),
+        quote: "USDC".into(),
+        hours: "24/7".into(),
+        active: true,
+        venue_index: None,
+        ui_multiplier: None,
+        observed_at: 0,
+        strike: None,
+        expiry_micros: None,
+        right: None,
+        venue_symbol: None,
+        dex: None,
+        price_figures: Some(5),
+        min_notional: Some(n("10")),
+        max_leverage: Some(40),
+        isolated_only: None,
+    })
+}
+
+fn quote() -> Event {
+    Event::Quote(Quote {
+        bid_px: Some(n("1000")),
+        ask_px: Some(n("1001")),
+        bid_sz: Some(n("50")),
+        ask_sz: Some(n("50")),
+        bid_spread: None,
+        ask_spread: None,
+    })
+}
+
+async fn capture(broker: &Broker, events: Vec<Event>) {
+    let client = connect_with(
+        broker,
+        "datawatch-hyperliquid",
+        async_nats::ConnectOptions::new()
+            .custom_inbox_prefix(galata_broker::capture_inbox("hyperliquid")),
+    )
+    .await;
+    for event in events {
+        let e = btc(event);
+        let subject = Subject::of(&e).unwrap();
+        client
+            .publish(
+                subject.as_str().to_string(),
+                galata_broker::encode(&e).unwrap().into(),
+            )
+            .await
+            .unwrap();
+    }
+    client.flush().await.unwrap();
+}
+
+/// Who asks: a static client by name, or an algo by the token it holds.
+#[derive(Clone, Copy)]
+enum Who<'a> {
+    Client(&'a str),
+    Token(&'a str),
+}
+
+struct Rig {
+    _broker: Broker,
+    app: Router,
+    _dir: tempfile::TempDir,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+async fn rig_with(rate: u32) -> Rig {
+    let broker = Broker::start();
+    let admin = connect_with(
+        &broker,
+        BUS_ADMIN,
+        async_nats::ConnectOptions::new().custom_inbox_prefix(BUS_ADMIN_INBOX),
+    )
+    .await;
+    streams::apply(&admin).await;
+    capture(&broker, vec![instrument(), quote()]).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let settings = Settings {
+        broker_url: broker.url(),
+        password: support::password("paper"),
+        root: dir.path().join("paper"),
+        tape: dir.path().join("paper-tape"),
+        status: None,
+        config: Config::default(),
+        checkpoint_micros: 600_000_000,
+        projection_every: Duration::from_secs(3600),
+    };
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(run(settings, async {
+        let _ = stopped.await;
+    }));
+
+    let bus = connect_with(
+        &broker,
+        GALATA_MARKETS,
+        async_nats::ConnectOptions::new()
+            .custom_inbox_prefix(GALATA_MARKETS_INBOX)
+            .request_timeout(Some(Duration::from_secs(2))),
+    )
+    .await;
+    let mut markets = Markets::over(dir.path().join("tape"));
+    markets.algo_orders_per_minute = rate;
+    tokio::spawn(galata_markets::algos::follow(
+        bus.clone(),
+        markets.algos.clone(),
+    ));
+    markets.bus = Some(bus);
+    let app = service(Tokens::from_source(&Stand).unwrap(), Arc::new(markets));
+    Rig {
+        _broker: broker,
+        app,
+        _dir: dir,
+        stop: Some(stop),
+    }
+}
+
+async fn rig() -> Rig {
+    rig_with(60).await
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+}
+
+impl Rig {
+    async fn ask(
+        &self,
+        method: &str,
+        path: &str,
+        who: Who<'_>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let bearer = match who {
+            Who::Client(client) => format!("stand-in-{}", token_var(client)),
+            Who::Token(token) => token.to_string(),
+        };
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("Authorization", format!("Bearer {bearer}"));
+        let body = match body {
+            Some(b) => {
+                request = request.header("Content-Type", "application/json");
+                Body::from(serde_json::to_vec(&b).unwrap())
+            }
+            None => Body::empty(),
+        };
+        let response = self
+            .app
+            .clone()
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        (status, value)
+    }
+
+    async fn op(&self, method: &str, path: &str, body: Option<Value>) -> (StatusCode, Value) {
+        self.ask(method, path, Who::Client("operator"), body).await
+    }
+
+    /// Ask until `ok` holds, for up to ten seconds.
+    async fn until(&self, path: &str, ok: impl Fn(StatusCode, &Value) -> bool) -> Value {
+        for _ in 0..100 {
+            let (status, body) = self.op("GET", path, None).await;
+            if ok(status, &body) {
+                return body;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let (status, body) = self.op("GET", path, None).await;
+        panic!("{path} never answered as expected: {status} {body}");
+    }
+
+    async fn account(&self, alias: &str) {
+        let (status, body) = self
+            .op(
+                "POST",
+                "/v1/paper/accounts",
+                Some(json!({"alias": alias, "cash": "100000"})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        self.until("/v1/accounts", |_, b| {
+            b["accounts"].as_array().is_some_and(|a| {
+                a.iter()
+                    .any(|x| x["venue"] == "paper" && x["alias"] == alias)
+            })
+        })
+        .await;
+    }
+
+    async fn record(
+        &self,
+        name: &str,
+        strategy: &str,
+        alias: &str,
+        token: &str,
+    ) -> (StatusCode, Value) {
+        self.op(
+            "PUT",
+            &format!("/v1/algos/{name}"),
+            Some(json!({"strategy": strategy, "alias": alias, "token_sha256": digest(token.as_bytes())})),
+        )
+        .await
+    }
+
+    async fn switch(&self, name: &str, on: bool, who: Who<'_>) -> (StatusCode, Value) {
+        let verb = if on { "enable" } else { "disable" };
+        self.ask("POST", &format!("/v1/algos/{name}/{verb}"), who, None)
+            .await
+    }
+
+    /// The account's open orders under a strategy, as its newest set says.
+    async fn open_under(&self, alias: &str, strategy: &str) -> Vec<String> {
+        let (_, now) = self
+            .op("GET", &format!("/v1/accounts/paper/{alias}/now"), None)
+            .await;
+        now["kinds"]["orders"]["rows"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r["strategy"] == strategy)
+            .filter_map(|r| r["order_id"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    async fn until_open(&self, alias: &str, strategy: &str, count: usize) {
+        for _ in 0..100 {
+            if self.open_under(alias, strategy).await.len() == count {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!(
+            "paper/{alias} never held {count} open {strategy} orders: {:?}",
+            self.open_under(alias, strategy).await
+        );
+    }
+
+    async fn positions(&self, alias: &str) -> Value {
+        let (_, now) = self
+            .op("GET", &format!("/v1/accounts/paper/{alias}/now"), None)
+            .await;
+        now["kinds"]["positions"]["rows"].clone()
+    }
+}
+
+fn order(id: &str, extra: Value) -> Value {
+    let mut body = json!({
+        "client_order_id": id,
+        "venue": "hyperliquid",
+        "ticker": "BTC",
+        "side": "buy",
+        "size": "0.05",
+        "type": "limit",
+        "limit_price": "900",
+    });
+    for (k, v) in extra.as_object().unwrap() {
+        body[k] = v.clone();
+    }
+    body
+}
+
+const A1: &str = "algo-token-a1-0123456789abcdef0123456789abcdef";
+const A2: &str = "algo-token-a2-0123456789abcdef0123456789abcdef";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_names_one_strategy_and_one_account_and_starts_disabled() {
+    let rig = rig().await;
+    rig.account("p1").await;
+    rig.account("p2").await;
+
+    // Refusals, each naming what is wrong, and no record kept.
+    let (status, body) = rig.record("a.1", "s1", "p1", A1).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("not a token"),
+        "{body}"
+    );
+    let (status, body) = rig.record("a1", "s1", "nope", A1).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("does not exist"),
+        "{body}"
+    );
+    let (status, body) = rig
+        .ask(
+            "PUT",
+            "/v1/algos/a1",
+            Who::Client("controlboard"),
+            Some(json!({"strategy": "s1", "alias": "p1", "token_sha256": digest(A1.as_bytes())})),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "controlboard creates no algo: {body}"
+    );
+
+    // Created, disabled, and its answer holds no digest.
+    let (status, body) = rig.record("a1", "s1", "p1", A1).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["enabled"], false);
+    assert!(!body.to_string().contains(&digest(A1.as_bytes())));
+    let (_, one) = rig.op("GET", "/v1/algos/a1", None).await;
+    assert_eq!(one["strategy"], "s1");
+    assert_eq!(one["alias"], "p1");
+    assert_eq!(one["enabled"], false);
+    assert!(one.get("token_sha256").is_none(), "{one}");
+
+    // A strategy, an account and a digest belong to one algo.
+    let (status, body) = rig.record("a2", "s1", "p2", A2).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("a1"),
+        "names the holder: {body}"
+    );
+    let (status, body) = rig.record("a2", "s2", "p1", A2).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("a1"), "{body}");
+    let (status, body) = rig.record("a2", "s2", "p2", A1).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (_, listed) = rig.op("GET", "/v1/algos", None).await;
+    assert_eq!(listed["algos"].as_array().unwrap().len(), 1, "{listed}");
+
+    // Its token is accepted at once, as an algo that is disabled.
+    let (status, body) = rig
+        .ask(
+            "POST",
+            "/v1/paper/accounts/p1/orders",
+            Who::Token(A1),
+            Some(order("a1-r1-1", json!({}))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("disabled"),
+        "{body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_enabled_algo_trades_its_own_account_and_strategy_alone() {
+    let rig = rig().await;
+    rig.account("p1").await;
+    rig.account("p2").await;
+    assert_eq!(
+        rig.record("a1", "s1", "p1", A1).await.0,
+        StatusCode::CREATED
+    );
+
+    // Only controlboard and the operator switch an algo; the algo cannot.
+    let (status, _) = rig.switch("a1", true, Who::Token(A1)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = rig.switch("a1", true, Who::Client("controlboard")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["changed"], true);
+    let (_, again) = rig.switch("a1", true, Who::Client("operator")).await;
+    assert_eq!(again["changed"], false, "a repeat changes nothing: {again}");
+
+    // An enabled algo's record cannot be changed.
+    let (status, body) = rig.record("a1", "s1", "p2", A1).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("disabled first"),
+        "{body}"
+    );
+
+    // Another account and another strategy are refused, and nothing placed.
+    let (status, body) = rig
+        .ask(
+            "POST",
+            "/v1/paper/accounts/p2/orders",
+            Who::Token(A1),
+            Some(order("a1-r1-1", json!({}))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = rig
+        .ask(
+            "POST",
+            "/v1/paper/accounts/p1/orders",
+            Who::Token(A1),
+            Some(order("a1-r1-2", json!({"strategy": "manual"}))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("manual"),
+        "names it: {body}"
+    );
+
+    // An omitted strategy is the algo's own.
+    let (status, body) = rig
+        .ask(
+            "POST",
+            "/v1/paper/accounts/p1/orders",
+            Who::Token(A1),
+            Some(order("a1-r1-3", json!({}))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["strategy"], "s1");
+
+    // A hand-placed order on its account is not the algo's to touch or cancel.
+    let (status, _) = rig
+        .op(
+            "POST",
+            "/v1/paper/accounts/p1/orders",
+            Some(order("m-1", json!({"strategy": "manual"}))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    rig.until_open("p1", "manual", 1).await;
+    rig.until_open("p1", "s1", 1).await;
+    for (method, body) in [
+        ("DELETE", None),
+        ("PATCH", Some(json!({"price": "901"}))),
+        ("GET", None),
+    ] {
+        let (status, answer) = rig
+            .ask(
+                method,
+                "/v1/paper/accounts/p1/orders/m-1",
+                Who::Token(A1),
+                body,
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method}: {answer}");
+    }
+    let (status, body) = rig
+        .ask(
+            "DELETE",
+            "/v1/paper/accounts/p1/orders",
+            Who::Token(A1),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["cancelled"], 1);
+    rig.until_open("p1", "s1", 0).await;
+    assert_eq!(
+        rig.open_under("p1", "manual").await,
+        vec!["m-1".to_string()],
+        "the manual order stays open"
+    );
+
+    // An algo creates and resets no account, and reads nothing else.
+    let (status, _) = rig
+        .ask(
+            "POST",
+            "/v1/paper/accounts",
+            Who::Token(A1),
+            Some(json!({"alias": "p9", "cash": "1"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = rig
+        .ask(
+            "POST",
+            "/v1/paper/accounts/p1/reset",
+            Who::Token(A1),
+            Some(json!({"cash": "1"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    for path in [
+        "/v1/accounts",
+        "/v1/accounts/paper/p1/now",
+        "/v1/algos",
+        "/v1/strategies/paper/p1",
+    ] {
+        let (status, answer) = rig.ask("GET", path, Who::Token(A1), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {answer}");
+    }
+    let (status, _) = rig
+        .ask(
+            "PUT",
+            "/v1/strategies/paper/p1/orders/m-1",
+            Who::Token(A1),
+            Some(json!({"strategy": "s1"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "no strategy writes");
+    let (status, _) = rig.ask("GET", "/v1/risk", Who::Token(A1), None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "no risk data");
+    let (status, _) = rig
+        .ask(
+            "POST",
+            "/v1/watchlist",
+            Who::Token(A1),
+            Some(json!({"venue": "hyperliquid", "ticker": "ETH"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "no watchlist writes");
+    let (status, _) = rig
+        .ask(
+            "PUT",
+            "/v1/algos/a1",
+            Who::Token(A1),
+            Some(json!({"strategy": "s9", "alias": "p1", "token_sha256": digest(b"x")})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "no registry writes");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disabling_cancels_the_algos_resting_orders_keeps_its_position_and_is_kept() {
+    let rig = rig().await;
+    rig.account("p1").await;
+    assert_eq!(
+        rig.record("a1", "s1", "p1", A1).await.0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        rig.switch("a1", true, Who::Client("controlboard")).await.0,
+        StatusCode::OK
+    );
+
+    // A position, from a market buy that fills at the ask.
+    let (status, body) = rig
+        .ask(
+            "POST",
+            "/v1/paper/accounts/p1/orders",
+            Who::Token(A1),
+            Some(order(
+                "a1-r1-1",
+                json!({"type": "market", "limit_price": null}),
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    rig.until("/v1/paper/accounts/p1/orders/a1-r1-1", |s, b| {
+        s == StatusCode::OK && b["status"] == "filled"
+    })
+    .await;
+    // Two resting limits of its own, and one hand-placed.
+    for id in ["a1-r1-2", "a1-r1-3"] {
+        let (status, body) = rig
+            .ask(
+                "POST",
+                "/v1/paper/accounts/p1/orders",
+                Who::Token(A1),
+                Some(order(id, json!({}))),
+            )
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    }
+    rig.op(
+        "POST",
+        "/v1/paper/accounts/p1/orders",
+        Some(order("m-1", json!({"strategy": "manual"}))),
+    )
+    .await;
+    rig.until_open("p1", "s1", 2).await;
+    rig.until_open("p1", "manual", 1).await;
+    let before = rig.positions("p1").await;
+    assert!(before.as_array().is_some_and(|p| !p.is_empty()), "{before}");
+
+    let (status, body) = rig.switch("a1", false, Who::Client("controlboard")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["cancelled"], 2, "{body}");
+    assert_eq!(body["enabled"], false);
+
+    rig.until_open("p1", "s1", 0).await;
+    assert_eq!(
+        rig.open_under("p1", "manual").await,
+        vec!["m-1".to_string()]
+    );
+    let after = rig.positions("p1").await;
+    assert_eq!(
+        before.as_array().unwrap().len(),
+        after.as_array().unwrap().len(),
+        "no position closed: {before} then {after}"
+    );
+    for (b, a) in before
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(after.as_array().unwrap())
+    {
+        assert_eq!(b["size"], a["size"], "the position is unchanged");
+    }
+
+    // An order a moment later is refused as disabled, and nothing published.
+    let (status, body) = rig
+        .ask(
+            "POST",
+            "/v1/paper/accounts/p1/orders",
+            Who::Token(A1),
+            Some(order("a1-r1-4", json!({}))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("disabled"));
+    let (status, _) = rig
+        .ask(
+            "DELETE",
+            "/v1/paper/accounts/p1/orders/a1-r1-2",
+            Who::Token(A1),
+            None,
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a disabled algo cancels nothing either"
+    );
+
+    // The record read straight after says disabled.
+    let (_, one) = rig.op("GET", "/v1/algos/a1", None).await;
+    assert_eq!(one["enabled"], false);
+
+    // Deleted while disabled: its token is refused from then on, with no
+    // restart, and every change stays readable.
+    let (status, body) = rig.op("DELETE", "/v1/algos/a1", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = rig
+        .ask(
+            "POST",
+            "/v1/paper/accounts/p1/orders",
+            Who::Token(A1),
+            Some(order("a1-r1-5", json!({}))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, changes) = rig.op("GET", "/v1/algos/a1/changes", None).await;
+    assert_eq!(status, StatusCode::OK, "{changes}");
+    let changes = changes["changes"].as_array().unwrap();
+    let actions: Vec<&str> = changes
+        .iter()
+        .map(|c| c["action"].as_str().unwrap())
+        .collect();
+    assert_eq!(actions, vec!["create", "enable", "disable", "delete"]);
+    assert_eq!(changes[0]["by"], "operator");
+    assert_eq!(changes[1]["by"], "controlboard");
+    assert_eq!(changes[2]["cancelled"], 2);
+    assert!(changes.iter().all(|c| c["at"].as_i64().is_some()));
+    let shown = serde_json::to_string(changes).unwrap();
+    assert!(
+        !shown.contains(&digest(A1.as_bytes())),
+        "no change carries the digest"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_is_rotated_while_galata_markets_serves() {
+    let rig = rig().await;
+    rig.account("p1").await;
+    assert_eq!(
+        rig.record("a1", "s1", "p1", A1).await.0,
+        StatusCode::CREATED
+    );
+    // Rotated while disabled: the old token is refused, the new one is a1.
+    let (status, body) = rig.record("a1", "s1", "p1", A2).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = rig
+        .ask(
+            "GET",
+            "/v1/paper/accounts/p1/orders/x-1",
+            Who::Token(A1),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "the old token");
+    let (status, body) = rig
+        .ask(
+            "GET",
+            "/v1/paper/accounts/p1/orders/x-1",
+            Who::Token(A2),
+            None,
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "the new token is a1, disabled: {body}"
+    );
+    assert!(body["error"].as_str().unwrap().contains("a1"), "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_algos_order_rate_is_limited_and_its_cancels_are_not() {
+    let rig = rig_with(2).await;
+    rig.account("p1").await;
+    rig.account("p2").await;
+    assert_eq!(
+        rig.record("a1", "s1", "p1", A1).await.0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        rig.record("a2", "s2", "p2", A2).await.0,
+        StatusCode::CREATED
+    );
+    rig.switch("a1", true, Who::Client("operator")).await;
+    rig.switch("a2", true, Who::Client("operator")).await;
+
+    for id in ["a1-r1-1", "a1-r1-2"] {
+        let (status, body) = rig
+            .ask(
+                "POST",
+                "/v1/paper/accounts/p1/orders",
+                Who::Token(A1),
+                Some(order(id, json!({}))),
+            )
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    }
+    let (status, body) = rig
+        .ask(
+            "POST",
+            "/v1/paper/accounts/p1/orders",
+            Who::Token(A1),
+            Some(order("a1-r1-3", json!({}))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().starts_with("rate_limited"),
+        "{body}"
+    );
+
+    // Cancelling while limited is accepted.
+    rig.until_open("p1", "s1", 2).await;
+    let (status, body) = rig
+        .ask(
+            "DELETE",
+            "/v1/paper/accounts/p1/orders/a1-r1-1",
+            Who::Token(A1),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    // Another algo is not slowed.
+    let (status, body) = rig
+        .ask(
+            "POST",
+            "/v1/paper/accounts/p2/orders",
+            Who::Token(A2),
+            Some(order("a2-r1-1", json!({}))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+}

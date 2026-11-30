@@ -1,0 +1,41 @@
+[package]
+name = "galata-algo"
+version.workspace = true
+description = "The algo runner: hosts one privately written algo against Galata's bus and paper venue, every order through galata-markets"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+# Not published: a private repository depends on it by this repository's git
+# tag and builds its own binary and image (add-algo-runner, design D1).
+publish = false
+
+[dependencies]
+galata-wire = { version = "0.1.0", path = "../galata-wire" }
+galata-broker = { version = "0.1.0", path = "../galata-broker" }
+# The deployment's document and the secrets handed on standard input, read as
+# every other service reads them.
+galata-datawatch = { version = "0.1.0", path = "../galata-datawatch", default-features = false }
+async-nats.workspace = true
+futures-util.workspace = true
+# galata-markets over HTTP on the tailnet. The workspace's reqwest brings no
+# crypto provider of its own; the runner installs ring's, as galata-risk does,
+# though it speaks plain HTTP.
+reqwest = { workspace = true, features = ["query"] }
+rustls.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+tokio = { workspace = true }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+axum = "0.8"
+# The runner end to end: the real galata-markets and galata-paper over a real
+# nats-server (tests/runner_live.rs).
+galata-markets = { path = "../galata-markets" }
+galata-paper = { path = "../galata-paper" }

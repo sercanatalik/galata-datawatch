@@ -56,9 +56,17 @@ print("\n".join(sorted(tomllib.loads(pathlib.Path(sys.argv[1]).read_text()).get(
 PY
 )" || { echo "mint-service-tokens: $CONFIG does not parse" >&2; exit 1; }
 
+# Each algo this machine states in var/containers.conf (add-algo-runner):
+# its name is this machine's, never the repository's.
+CONTAINERS_CONF="${GALATA_CONTAINERS_CONF:-$ROOT/var/containers.conf}"
+algos=""
+[[ -f "$CONTAINERS_CONF" ]] \
+    && algos="$(awk '$1 ~ /^algo:/ { sub(/^algo:/, "", $1); print $1 }' "$CONTAINERS_CONF")"
+
 known=(nats markets risk paper)
 for venue in $capture_venues; do known+=("capture-$venue"); done
 for venue in $ledger_venues; do known+=("ledger-$venue"); done
+for algo in $algos; do known+=("algo-$algo"); done
 for asked in ${ONLY_SERVICES[@]+"${ONLY_SERVICES[@]}"}; do
     [[ " ${known[*]} " == *" $asked "* ]] \
         || { echo "mint-service-tokens: no service $asked here (${known[*]}) — nothing minted" >&2; exit 1; }
@@ -155,6 +163,12 @@ mint markets "${markets_names[@]}"
 mint risk GALATA_BROKER_PASSWORD_RISK GALATA_MARKETS_TOKEN_RISK
 # galata-paper: its broker password (add-paper-trading).
 mint paper GALATA_BROKER_PASSWORD_PAPER
+# Each algo: the shared `algos` bus password, which may only read, and its own
+# galata-markets token (add-algo-runner), and nothing of another algo's.
+for algo in $algos; do
+    mint "algo-$algo" "$(password_var algos)" \
+        "GALATA_MARKETS_TOKEN_ALGO_$(printf '%s' "${algo//-/_}" | tr '[:lower:]' '[:upper:]')"
+done
 
 # The ledger, per venue: that venue's account addresses and the fingerprint
 # key, named by the deployment's own [ledger] tables (scripts/lib/ledger_vars.py)

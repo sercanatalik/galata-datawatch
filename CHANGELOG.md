@@ -40,6 +40,41 @@ break.
   clients granted risk data and paper reads.
 - The strategy drill-down states each factor's signed `units`.
 
+**Algos on paper** (`add-algo-runner`)
+
+- `galata-broker`: the `ALGOS` key-value bucket (`KV_ALGOS`), each algo's
+  record, and the `ALGO_CHANGES` stream (`algos.changes.>`), every change to
+  a record, kept for good. galata-markets writes both and nobody else does.
+- `galata-broker`: the `algos.` root and the `algos` identity, shared by every
+  algo runner. It reads the market and account windows and the algo records
+  through consumers of its own and publishes nothing.
+  `config/nats-authorization.conf` gains the `algos` user, so the broker's
+  start needs `GALATA_BROKER_PASSWORD_ALGOS` in the vault.
+- `galata-markets`: the algo registry, `/v1/algos` (create, change, delete,
+  enable, disable and every change kept). A record ties an algo to one
+  strategy, one paper account and its token's SHA-256, and starts disabled.
+  Disabling cancels the algo's resting orders and keeps its positions.
+- `galata-markets`: algo clients, `algo:<name>`, known by their token's digest
+  in the registry, so adding, rotating or removing an algo restarts nothing.
+  An algo may place, amend, cancel and read only its own account's orders
+  under its own strategy, while enabled, within `[markets]
+  algo_orders_per_minute` (60) placements and amendments a minute.
+- `galata-markets`: `/v1/signals/latest`, the newest computed signals for any
+  token, answered from a cache refreshed from the tape's new segments.
+- `galata-markets`: `access::Client` holds an owned name. **Breaking** for
+  code that matched on `Client(&'static str)`.
+- `galata-datawatch`: `Config` accepts a `[markets]` table, held as written
+  for galata-markets; the health judgement says when galata-markets does not
+  follow the algo records.
+- `galata-algo` (new, not published): the algo runner. A private repository
+  implements `Algo`, registers its algos and calls `galata_algo::main`.
+- Deployment: `run-service.sh algo <name>`, `install-services.sh
+  algo:<name>`, `scripts/algo-token.sh`, a read token per algo from
+  `mint-service-tokens.sh`, and a refusal of any start whose stated memory
+  limits together exceed the machine's (`reserve` counts the containers
+  outside this repository). `check-algo-names.sh` fails if a deployed algo's
+  name is in a tracked file.
+
 **Valuation in one place** (`consolidate-valuation`)
 
 - **`galata-book`** (new, not published): what a holding is a holding of (its

@@ -27,6 +27,9 @@ members = [
     # positions, shared by galata-risk, galata-markets and galata-paper
     # (`consolidate-valuation`).
     "crates/galata-book",
+    # Not published: the algo runner, a library a private repository builds
+    # its algos' binary and image from (`add-algo-runner`).
+    "crates/galata-algo",
 ]
 
 # Declared once, and taken once — every member says `license.workspace = true`.

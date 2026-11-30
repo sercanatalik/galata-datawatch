@@ -108,6 +108,9 @@ pub fn reports(markets: &crate::Markets) -> Reports {
             .is_file()
             || folder.join("service-paper.json").is_file())
         .then(|| document(folder, galata_datawatch::health::PAPER_REPORT)),
+        // How the algo records are followed, where galata-markets is on the
+        // bus (`add-algo-runner`).
+        algo_records: markets.bus.as_ref().and(markets.algos.following()),
     }
 }
 

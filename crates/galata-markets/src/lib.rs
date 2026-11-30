@@ -14,6 +14,7 @@
 
 pub mod access;
 pub mod accounts;
+pub mod algos;
 pub mod fill;
 pub mod health;
 pub mod history;
@@ -24,6 +25,7 @@ pub mod periods;
 pub mod prices;
 pub mod risk;
 pub mod rows;
+pub mod signals;
 pub mod status;
 pub mod strategies;
 pub mod watchlist;
@@ -86,6 +88,14 @@ pub struct Markets {
     /// How assets are named, from the committed `[risk_assets]`, as
     /// galata-risk names them (`consolidate-valuation`).
     pub assets: galata_book::assets::Assets,
+    /// Every algo's record, following the `ALGOS` bucket (`add-algo-runner`):
+    /// who an algo's token is, and what it may trade.
+    pub algos: algos::Registry,
+    /// How many placements and amendments one algo may make in a minute
+    /// (`[markets] algo_orders_per_minute`, design D10).
+    pub algo_orders_per_minute: u32,
+    /// The newest signals, folded from the tape (`add-algo-runner`, design D9).
+    pub signals: signals::Signals,
 }
 
 impl Markets {
@@ -112,6 +122,9 @@ impl Markets {
             paper_writers: &access::PAPER_WRITE_CLIENTS,
             strategies: strategies::Cache::default(),
             assets: galata_book::assets::Assets::default(),
+            algos: algos::Registry::default(),
+            algo_orders_per_minute: algos::ORDERS_PER_MINUTE,
+            signals: signals::Signals::default(),
         }
     }
 }
@@ -123,6 +136,67 @@ impl Markets {
 /// differently from the book's risk.
 pub fn assets_of(table: Option<&toml::Table>) -> Result<galata_book::assets::Assets, String> {
     galata_book::assets::Assets::parse(table).map_err(|e| format!("[risk_assets]: {e}"))
+}
+
+/// **galata-markets' own settings**, from the configuration's `[markets]`
+/// (`add-algo-runner`): none means every default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settings {
+    /// How many placements and amendments one algo may make in a minute
+    /// (design D10).
+    pub algo_orders_per_minute: u32,
+    /// How many days back the newest signals are looked for (design D9).
+    pub signals_lookback_days: u32,
+    /// How often the signals cache reads the tape's new segments, in seconds.
+    pub signals_refresh_secs: u64,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        Settings {
+            algo_orders_per_minute: algos::ORDERS_PER_MINUTE,
+            signals_lookback_days: 7,
+            signals_refresh_secs: 30,
+        }
+    }
+}
+
+/// **`[markets]`, parsed strictly**: an unknown key, or a value out of its
+/// bounds, is refused naming it, so galata-markets does not start with a
+/// setting it would ignore.
+pub fn settings_of(table: Option<&toml::Table>) -> Result<Settings, String> {
+    let mut settings = Settings::default();
+    let Some(table) = table else {
+        return Ok(settings);
+    };
+    let whole = |key: &str, value: &toml::Value, low: i64, high: i64| -> Result<i64, String> {
+        match value.as_integer() {
+            Some(n) if (low..=high).contains(&n) => Ok(n),
+            _ => Err(format!(
+                "[markets] {key} must be a whole number from {low} to {high}, not {value}"
+            )),
+        }
+    };
+    for (key, value) in table {
+        match key.as_str() {
+            "algo_orders_per_minute" => {
+                settings.algo_orders_per_minute = whole(key, value, 1, 6_000)? as u32;
+            }
+            "signals_lookback_days" => {
+                settings.signals_lookback_days = whole(key, value, 1, 90)? as u32;
+            }
+            "signals_refresh_secs" => {
+                settings.signals_refresh_secs = whole(key, value, 1, 3_600)? as u64;
+            }
+            other => {
+                return Err(format!(
+                    "[markets] {other} is not a setting galata-markets reads; it reads \
+                     algo_orders_per_minute, signals_lookback_days and signals_refresh_secs"
+                ));
+            }
+        }
+    }
+    Ok(settings)
 }
 
 /// **The one clock read** of the service: now, in micros since the epoch.
@@ -149,10 +223,12 @@ pub fn routes_granting(markets: Shared, grant: access::AccountGrant) -> Router {
     let watchlist = watchlist::routes(markets.clone(), access::WatchlistGrant::default());
     let paper = paper::routes(markets.clone());
     let strategies = strategies::routes(markets.clone(), grant);
+    let algos = algos::routes(markets.clone(), grant);
     Router::new()
         .route("/v1/tape/{kind}", get(history::tape))
         .route("/v1/candles", get(periods::candles))
         .route("/v1/prices", get(prices::prices_route))
+        .route("/v1/signals/latest", get(signals::latest_route))
         .route("/v1/live", get(live::live))
         .route("/v1/venues", get(metadata::venues_route))
         .route("/v1/instruments", get(metadata::instruments_route))
@@ -166,6 +242,7 @@ pub fn routes_granting(markets: Shared, grant: access::AccountGrant) -> Router {
         .merge(watchlist)
         .merge(paper)
         .merge(strategies)
+        .merge(algos)
 }
 
 /// **The service as it is served**: `/health` and `/v1/health` open, every
@@ -173,6 +250,7 @@ pub fn routes_granting(markets: Shared, grant: access::AccountGrant) -> Router {
 /// `market-data-access` lets answer without one (`add-service-health-monitoring`,
 /// design D9).
 pub fn service(tokens: access::Tokens, markets: Shared) -> Router {
+    let tokens = tokens.with_algos(markets.algos.clone());
     app(tokens, routes(markets.clone())).merge(
         Router::new()
             .route("/v1/health", get(health::health_route))
@@ -203,7 +281,11 @@ mod tests {
     fn probe() -> Router {
         Router::new().route(
             "/v1/probe",
-            get(|axum::Extension(client): axum::Extension<access::Client>| async move { client.0 }),
+            get(
+                |axum::Extension(client): axum::Extension<access::Client>| async move {
+                    client.0.to_string()
+                },
+            ),
         )
     }
 
@@ -267,6 +349,164 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_static_clients_are_served_alike_with_and_without_algos() {
+        // add-algo-runner, algo-deployment: an algo is added with no change to
+        // galata-markets' start, and the static clients see no difference.
+        let ask_as = |markets: Shared, token: &'static str| async move {
+            let app = service(access::tests::stand_in(), markets).merge(Router::new());
+            let response = app
+                .oneshot(
+                    Request::get("/v1/venues")
+                        .header("Authorization", format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            response.status()
+        };
+        let root = tempfile::tempdir().unwrap();
+        let without = Arc::new(Markets::over(root.path().to_path_buf()));
+        let with = Markets::over(root.path().to_path_buf());
+        with.algos.take(
+            "a1",
+            Some(algos::Record {
+                strategy: "s1".into(),
+                alias: "p1".into(),
+                token_sha256: algos::digest(b"algo-token-a1"),
+                enabled: false,
+                changed_by: "operator".into(),
+                changed_at: 0,
+            }),
+        );
+        let with = Arc::new(with);
+        for token in ["stand-in-token-for-operator", "stand-in-token-for-watcher"] {
+            assert_eq!(ask_as(without.clone(), token).await, StatusCode::OK);
+            assert_eq!(ask_as(with.clone(), token).await, StatusCode::OK);
+        }
+        assert_eq!(
+            ask_as(without.clone(), "algo-token-a1").await,
+            StatusCode::UNAUTHORIZED,
+            "no record, no algo"
+        );
+        assert_eq!(
+            ask_as(with.clone(), "algo-token-a1").await,
+            StatusCode::OK,
+            "its record makes the token algo:a1, with no restart"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_newest_signals_are_answered_from_memory_to_any_token() {
+        use signals::tests::{Given, commit};
+        const DAY: i64 = 86_400_000_000;
+        let root = tempfile::tempdir().unwrap();
+        let now = now_micros();
+        let pair = |value: f64, asof: i64| Given {
+            signal: "varcov",
+            horizon: "1d",
+            measure: "correlation",
+            ticker_i: "BTC",
+            ticker_j: Some("ETH"),
+            value: Some(value),
+            absent: None,
+            asof,
+        };
+        commit(
+            root.path(),
+            now - 7_200_000_000,
+            "r1",
+            &[pair(0.5, now - DAY)],
+        );
+        commit(
+            root.path(),
+            now - 3_600_000_000,
+            "r2",
+            &[pair(0.6, now - DAY)],
+        );
+        commit(
+            root.path(),
+            now - 3_600_000_000 + 1,
+            "r3",
+            &[Given {
+                signal: "realvol",
+                horizon: "1d",
+                measure: "forecast",
+                ticker_i: "SOL",
+                ticker_j: None,
+                value: None,
+                absent: Some("too_few_bars"),
+                asof: now - DAY,
+            }],
+        );
+        let markets = Markets::over(root.path().to_path_buf());
+        markets.signals.refresh(root.path(), 7, now);
+        markets.algos.take(
+            "a1",
+            Some(algos::Record {
+                strategy: "s1".into(),
+                alias: "p1".into(),
+                token_sha256: algos::digest(b"algo-token-a1"),
+                enabled: false,
+                changed_by: "operator".into(),
+                changed_at: 0,
+            }),
+        );
+        let markets = Arc::new(markets);
+        let ask = |path: &'static str, token: Option<&'static str>| {
+            let markets = markets.clone();
+            async move {
+                let app = service(access::tests::stand_in(), markets);
+                let mut request = Request::get(path);
+                if let Some(token) = token {
+                    request = request.header("Authorization", format!("Bearer {token}"));
+                }
+                let response = app
+                    .oneshot(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let bytes = response.into_body().collect().await.unwrap().to_bytes();
+                (
+                    status,
+                    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default(),
+                )
+            }
+        };
+        let read = markets.signals.files_read();
+        let (status, body) = ask(
+            "/v1/signals/latest?signal=varcov&horizon=1d",
+            Some("algo-token-a1"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "an algo reads signals: {body}");
+        assert_eq!(body["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(body["rows"][0]["value"], 0.6, "the later computation");
+        assert_eq!(body["rows"][0]["run_id"], "r2");
+        let (status, body) = ask(
+            "/v1/signals/latest?signal=realvol&horizon=1d&ticker=SOL",
+            Some("stand-in-token-for-watcher"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["rows"][0]["value"], serde_json::Value::Null);
+        assert_eq!(body["rows"][0]["absent"], "too_few_bars");
+        let (status, body) = ask(
+            "/v1/signals/latest?signal=nosuch&horizon=1d",
+            Some("stand-in-token-for-operator"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(
+            body["error"].as_str().unwrap().contains("nosuch 1d"),
+            "{body}"
+        );
+        let (status, _) = ask("/v1/signals/latest?signal=varcov&horizon=1d", None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(markets.signals.files_read(), read, "no answer read a file");
+    }
+
+    #[tokio::test]
     async fn health_needs_no_token() {
         assert_eq!(
             ask("/health", None).await,
@@ -285,6 +525,34 @@ mod tests {
         assert_eq!(
             assets_of(None).unwrap(),
             galata_book::assets::Assets::default()
+        );
+    }
+
+    #[test]
+    fn the_markets_settings_default_and_are_read_strictly() {
+        assert_eq!(settings_of(None).unwrap(), Settings::default());
+        assert_eq!(Settings::default().algo_orders_per_minute, 60);
+        assert_eq!(Settings::default().signals_lookback_days, 7);
+        assert_eq!(Settings::default().signals_refresh_secs, 30);
+        let table: toml::Table = toml::from_str(
+            "algo_orders_per_minute = 30\nsignals_lookback_days = 3\nsignals_refresh_secs = 10",
+        )
+        .unwrap();
+        let read = settings_of(Some(&table)).unwrap();
+        assert_eq!(read.algo_orders_per_minute, 30);
+        assert_eq!(read.signals_lookback_days, 3);
+        assert_eq!(read.signals_refresh_secs, 10);
+        let unknown: toml::Table = toml::from_str("algo_orders = 30").unwrap();
+        assert!(
+            settings_of(Some(&unknown))
+                .unwrap_err()
+                .contains("algo_orders")
+        );
+        let zero: toml::Table = toml::from_str("algo_orders_per_minute = 0").unwrap();
+        assert!(
+            settings_of(Some(&zero))
+                .unwrap_err()
+                .contains("whole number")
         );
     }
 

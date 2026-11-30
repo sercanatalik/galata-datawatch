@@ -55,7 +55,7 @@ pub async fn require_risk_grant(
     next: Next,
 ) -> Response {
     match request.extensions().get::<Client>() {
-        Some(Client(client)) if grant.0.contains(client) => next.run(request).await,
+        Some(client) if granted(grant.0, client) => next.run(request).await,
         _ => (
             StatusCode::FORBIDDEN,
             "this client is not granted risk data\n",
@@ -107,7 +107,7 @@ pub async fn require_watchlist_grant(
     next: Next,
 ) -> Response {
     match request.extensions().get::<Client>() {
-        Some(Client(client)) if grant.0.contains(client) => next.run(request).await,
+        Some(client) if granted(grant.0, client) => next.run(request).await,
         _ => (
             StatusCode::FORBIDDEN,
             axum::Json(serde_json::json!({
@@ -148,7 +148,7 @@ pub async fn require_account_grant(
     next: Next,
 ) -> Response {
     match request.extensions().get::<Client>() {
-        Some(Client(client)) if grant.0.contains(client) => next.run(request).await,
+        Some(client) if granted(grant.0, client) => next.run(request).await,
         _ => not_granted(),
     }
 }
@@ -161,18 +161,40 @@ pub fn token_var(client: &str) -> String {
     )
 }
 
-/// The client a request was served to, for the handlers that log or count by
-/// it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Client(pub &'static str);
+/// Whether a grant list names this client.
+pub fn granted(list: &[&str], client: &Client) -> bool {
+    list.iter().any(|named| *named == client.name())
+}
 
-/// Every client's token.
+/// The client a request was served to, for the handlers that log or count by
+/// it: one of [`CLIENTS`], or an algo as `algo:<name>` (`add-algo-runner`),
+/// whose name is known only once the registry holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Client(pub Arc<str>);
+
+impl Client {
+    /// A client by its name.
+    pub fn named(name: &str) -> Client {
+        Client(Arc::from(name))
+    }
+
+    /// Its name, as a grant list or a record names it.
+    pub fn name(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Every client's token, and the algo registry an algo's token is looked up
+/// in (`add-algo-runner`, design D4).
 #[derive(Clone)]
-pub struct Tokens(Arc<Vec<(&'static str, Secret)>>);
+pub struct Tokens {
+    clients: Arc<Vec<(&'static str, Secret)>>,
+    algos: Option<crate::algos::Registry>,
+}
 
 impl std::fmt::Debug for Tokens {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let clients: Vec<&str> = self.0.iter().map(|(client, _)| *client).collect();
+        let clients: Vec<&str> = self.clients.iter().map(|(client, _)| *client).collect();
         f.debug_tuple("Tokens").field(&clients).finish()
     }
 }
@@ -186,7 +208,28 @@ impl Tokens {
         for client in CLIENTS {
             tokens.push((client, source.secret(&token_var(client))?));
         }
-        Ok(Tokens(Arc::new(tokens)))
+        Ok(Tokens {
+            clients: Arc::new(tokens),
+            algos: None,
+        })
+    }
+
+    /// **And every algo the registry holds**: a token that is no static
+    /// client's is hashed and looked up there, as the registry stands at the
+    /// request. Nothing about galata-markets' start changes with it.
+    pub fn with_algos(mut self, algos: crate::algos::Registry) -> Tokens {
+        self.algos = Some(algos);
+        self
+    }
+
+    /// The client a presented token names: a static client's, else an algo's
+    /// as `algo:<name>`.
+    pub fn named(&self, presented: &[u8]) -> Option<Client> {
+        if let Some(client) = self.client_of(presented) {
+            return Some(Client::named(client));
+        }
+        let name = self.algos.as_ref()?.algo_of_token(presented)?;
+        Some(Client::named(&crate::algos::client_name(&name)))
     }
 
     /// The client a presented token was issued to.
@@ -196,7 +239,7 @@ impl Tokens {
     /// takes says nothing about how close a guess came.
     pub fn client_of(&self, presented: &[u8]) -> Option<&'static str> {
         let mut found = None;
-        for (client, token) in self.0.iter() {
+        for (client, token) in self.clients.iter() {
             if same(presented, token.expose().as_bytes()) {
                 found = Some(*client);
             }
@@ -235,9 +278,9 @@ pub async fn require_token(
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "));
-    match presented.and_then(|token| tokens.client_of(token.as_bytes())) {
+    match presented.and_then(|token| tokens.named(token.as_bytes())) {
         Some(client) => {
-            request.extensions_mut().insert(Client(client));
+            request.extensions_mut().insert(client);
             next.run(request).await
         }
         None => refused(),

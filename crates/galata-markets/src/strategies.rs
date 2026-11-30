@@ -161,7 +161,9 @@ pub fn routes(markets: Shared, grant: AccountGrant) -> Router {
 /// nothing is stored.
 pub async fn require_strategy_grant(request: Request, next: Next) -> Response {
     match request.extensions().get::<Client>() {
-        Some(Client(client)) if STRATEGY_CLIENTS.contains(client) => next.run(request).await,
+        Some(client) if crate::access::granted(&STRATEGY_CLIENTS, client) => {
+            next.run(request).await
+        }
         _ => refuse(
             StatusCode::FORBIDDEN,
             "this client is not granted strategy writes".into(),
@@ -1490,7 +1492,7 @@ fn merge(mut into: Value, more: Value) -> Value {
 /// `GET /v1/strategies/{venue}/{alias}`: every strategy with its totals.
 pub async fn list_route(
     State(markets): State<Shared>,
-    Extension(Client(client)): Extension<Client>,
+    Extension(Client(ref client)): Extension<Client>,
     Path((venue, alias)): Path<(String, String)>,
     Query(q): Query<ReadQuery>,
 ) -> Response {
@@ -1566,7 +1568,7 @@ pub async fn list_route(
 /// `GET /v1/strategies/{venue}/{alias}/{strategy}`: its instruments.
 pub async fn strategy_route(
     State(markets): State<Shared>,
-    Extension(Client(client)): Extension<Client>,
+    Extension(Client(ref client)): Extension<Client>,
     Path((venue, alias, strategy)): Path<(String, String, String)>,
     Query(q): Query<ReadQuery>,
 ) -> Response {
@@ -1644,7 +1646,7 @@ pub struct FillsQuery {
 /// id `opening:<ticker>`.
 pub async fn fills_route(
     State(markets): State<Shared>,
-    Extension(Client(client)): Extension<Client>,
+    Extension(Client(ref client)): Extension<Client>,
     Path((venue, alias, strategy)): Path<(String, String, String)>,
     Query(q): Query<FillsQuery>,
 ) -> Response {
@@ -1736,7 +1738,7 @@ fn conflict(e: String) -> Response {
 /// `PUT /v1/strategies/{venue}/{alias}/orders/{order_id}`.
 pub async fn move_route(
     State(markets): State<Shared>,
-    Extension(Client(client)): Extension<Client>,
+    Extension(Client(ref client)): Extension<Client>,
     Path((venue, alias, order_id)): Path<(String, String, String)>,
     Json(body): Json<MoveBody>,
 ) -> Response {
@@ -1774,7 +1776,7 @@ pub async fn move_route(
 /// `DELETE /v1/strategies/{venue}/{alias}/orders/{order_id}`.
 pub async fn clear_route(
     State(markets): State<Shared>,
-    Extension(Client(client)): Extension<Client>,
+    Extension(Client(ref client)): Extension<Client>,
     Path((venue, alias, order_id)): Path<(String, String, String)>,
 ) -> Response {
     let answer = async {
@@ -1819,7 +1821,7 @@ pub async fn clear_route(
 /// order need carry it yet.
 pub async fn client_id_route(
     State(markets): State<Shared>,
-    Extension(Client(client)): Extension<Client>,
+    Extension(Client(ref client)): Extension<Client>,
     Path((venue, alias, cid)): Path<(String, String, String)>,
     Json(body): Json<MoveBody>,
 ) -> Response {
@@ -1856,7 +1858,7 @@ pub async fn client_id_route(
 /// `DELETE /v1/strategies/{venue}/{alias}/client-ids/{client_id}`.
 pub async fn clear_client_id_route(
     State(markets): State<Shared>,
-    Extension(Client(client)): Extension<Client>,
+    Extension(Client(ref client)): Extension<Client>,
     Path((venue, alias, cid)): Path<(String, String, String)>,
 ) -> Response {
     let answer = async {
@@ -1900,7 +1902,7 @@ fn opening_of(f: &Folded, venue: &str, alias: &str, ticker: &str) -> Result<Stri
 /// holding moved to one strategy.
 pub async fn move_opening_route(
     State(markets): State<Shared>,
-    Extension(Client(client)): Extension<Client>,
+    Extension(Client(ref client)): Extension<Client>,
     Path((venue, alias, ticker)): Path<(String, String, String)>,
     Json(body): Json<MoveBody>,
 ) -> Response {
@@ -1933,7 +1935,7 @@ pub async fn move_opening_route(
 /// `opening`.
 pub async fn clear_opening_route(
     State(markets): State<Shared>,
-    Extension(Client(client)): Extension<Client>,
+    Extension(Client(ref client)): Extension<Client>,
     Path((venue, alias, ticker)): Path<(String, String, String)>,
 ) -> Response {
     let answer = async {
@@ -2008,7 +2010,7 @@ async fn move_all(markets: &Shared, client: &str, moving: Vec<Moving>, to: &str)
 /// any is moved.
 pub async fn move_many_route(
     State(markets): State<Shared>,
-    Extension(Client(client)): Extension<Client>,
+    Extension(Client(ref client)): Extension<Client>,
     Path((venue, alias)): Path<(String, String)>,
     Json(body): Json<MoveManyBody>,
 ) -> Response {
@@ -2051,7 +2053,7 @@ pub struct RenameBody {
 /// holding whose strategy is `from` now, by default included, moved to `to`.
 pub async fn rename_route(
     State(markets): State<Shared>,
-    Extension(Client(client)): Extension<Client>,
+    Extension(Client(ref client)): Extension<Client>,
     Path((venue, alias)): Path<(String, String)>,
     Json(body): Json<RenameBody>,
 ) -> Response {
@@ -2117,7 +2119,7 @@ async fn changes(store: &kv::Store, key: String) -> Vec<Value> {
 /// change of the order's label, in order.
 pub async fn history_route(
     State(markets): State<Shared>,
-    Extension(Client(client)): Extension<Client>,
+    Extension(Client(ref client)): Extension<Client>,
     Path((venue, alias, order_id)): Path<(String, String, String)>,
 ) -> Response {
     let answer = async {
@@ -2135,7 +2137,7 @@ pub async fn history_route(
 /// `GET /v1/strategies/{venue}/{alias}/openings/{ticker}/history`.
 pub async fn opening_history_route(
     State(markets): State<Shared>,
-    Extension(Client(client)): Extension<Client>,
+    Extension(Client(ref client)): Extension<Client>,
     Path((venue, alias, ticker)): Path<(String, String, String)>,
 ) -> Response {
     let answer = async {

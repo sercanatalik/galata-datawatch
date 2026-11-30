@@ -91,7 +91,23 @@ pub struct Reports {
     pub snapshot_secs: u64,
     /// The ledger's events cadence, in seconds, where it declares one.
     pub events_secs: Option<u64>,
+    /// Whether galata-markets follows the algo records, where it is on the bus
+    /// (`add-algo-runner`): an algo's token and switch are read from them.
+    pub algo_records: Option<AlgoRecords>,
 }
+
+/// How galata-markets follows the algo records (`add-algo-runner`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AlgoRecords {
+    /// Whether it has read the records through and follows their changes.
+    pub following: bool,
+    /// Since when that has been so.
+    pub since_micros: i64,
+}
+
+/// How long galata-markets may go without following the algo records before
+/// it is said: a start reads them within moments.
+pub const ALGO_RECORDS_ALLOWANCE_SECS: i64 = 30;
 
 /// One ledger venue's reports.
 #[derive(Debug, Clone, Default)]
@@ -721,6 +737,26 @@ fn paper(document: Option<&serde_json::Value>, now: i64) -> Judged {
     judged
 }
 
+/// galata-markets, by how it follows the algo records: an algo's token is
+/// refused and its switch unread while it does not.
+fn algo_records(records: AlgoRecords, now: i64) -> Judged {
+    let mut judged = Judged::at(None);
+    if !records.following && now - records.since_micros > ALGO_RECORDS_ALLOWANCE_SECS * SECOND {
+        judged.say(
+            State::Warning,
+            "markets/algo-records".into(),
+            "algo-records",
+            format!(
+                "galata-markets has not followed the algo records since {}",
+                time_of(records.since_micros)
+            ),
+            format!("followed within {ALGO_RECORDS_ALLOWANCE_SECS} s of a start"),
+            Some(records.since_micros),
+        );
+    }
+    judged
+}
+
 /// Judge the deployment at `now_micros`.
 pub fn judge(reports: &Reports, now_micros: i64) -> Judgement {
     let now = now_micros;
@@ -741,6 +777,9 @@ pub fn judge(reports: &Reports, now_micros: i64) -> Judgement {
     judged.insert("record".into(), record(reports.record.as_ref(), now));
     if let Some(report) = &reports.paper {
         judged.insert("paper".into(), paper(report.as_ref(), now));
+    }
+    if let Some(records) = reports.algo_records {
+        judged.insert("markets".into(), algo_records(records, now));
     }
     for document in &reports.starts {
         starts(document, now, &mut judged);
@@ -823,6 +862,7 @@ mod tests {
             snapshot_secs: 300,
             events_secs: Some(300),
             paper: None,
+            algo_records: None,
         }
     }
 
@@ -1414,6 +1454,40 @@ mod tests {
         assert_eq!(service(&judged, "ledger:derive-xyz").state, State::Warning);
         let as_json = serde_json::to_value(&judged).unwrap();
         assert_eq!(as_json["state"], "down");
+    }
+
+    #[test]
+    fn galata_markets_is_said_when_it_does_not_follow_the_algo_records() {
+        let mut reports = Reports {
+            algo_records: Some(AlgoRecords {
+                following: true,
+                since_micros: T - 3_600 * S,
+            }),
+            ..Reports::default()
+        };
+        let markets = |j: &Judgement| j.services.iter().find(|s| s.service == "markets").cloned();
+        assert_eq!(markets(&judge(&reports, T)).unwrap().state, State::Well);
+        reports.algo_records = Some(AlgoRecords {
+            following: false,
+            since_micros: T - 10 * S,
+        });
+        assert_eq!(
+            markets(&judge(&reports, T)).unwrap().state,
+            State::Well,
+            "a start reading them is given its allowance"
+        );
+        reports.algo_records = Some(AlgoRecords {
+            following: false,
+            since_micros: T - 120 * S,
+        });
+        let judged = markets(&judge(&reports, T)).unwrap();
+        assert_eq!(judged.state, State::Warning);
+        assert_eq!(judged.findings[0].id, "markets/algo-records");
+        reports.algo_records = None;
+        assert!(
+            markets(&judge(&reports, T)).is_none(),
+            "off the bus, nothing to say"
+        );
     }
 
     #[test]

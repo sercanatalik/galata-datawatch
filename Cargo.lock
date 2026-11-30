@@ -1418,6 +1418,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "galata-algo"
+version = "0.1.0"
+dependencies = [
+ "async-nats",
+ "axum",
+ "futures-util",
+ "galata-broker",
+ "galata-datawatch",
+ "galata-markets",
+ "galata-paper",
+ "galata-wire",
+ "reqwest",
+ "rust_decimal",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "toml 1.1.6+spec-1.1.0",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "galata-book"
 version = "0.1.0"
 dependencies = [
@@ -1517,11 +1542,13 @@ dependencies = [
  "galata-datawatch",
  "galata-paper",
  "galata-quant 0.5.0",
+ "galata-segments",
  "galata-wire",
  "http-body-util",
  "rust_decimal",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.20",
  "time",
@@ -3105,6 +3132,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",

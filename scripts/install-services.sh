@@ -62,6 +62,7 @@ label_of() {
     case "$1" in
         capture:*) echo "com.galata.capture.${1#capture:}" ;;
         ledger:*) echo "com.galata.ledger.${1#ledger:}" ;;
+        algo:*) echo "com.galata.algo.${1#algo:}" ;;
         *) echo "com.galata.$1" ;;
     esac
 }
@@ -104,6 +105,7 @@ twins_of() {
         markets) bins="galata-markets" ;;
         risk) bins="galata-risk" ;;
         paper) bins="galata-paper" ;;
+        algo:*) bins="galata-algos"; want="${spec#algo:}" ;;
     esac
     local owned
     owned=" $(owned_by_launchd "$spec" | tr '\n' ' ') "
@@ -189,11 +191,12 @@ vet_programs() {  # the programs a service's start would exec
         nats|flows|markets|risk|paper) said="$("$ROOT/scripts/run-service.sh" --check "$spec" 2>/dev/null)" ;;
         capture:*) said="$("$ROOT/scripts/run-service.sh" --check capture "${spec#capture:}" 2>/dev/null)" ;;
         ledger:*) said="$("$ROOT/scripts/run-service.sh" --check ledger "${spec#ledger:}" 2>/dev/null)" ;;
+        algo:*) said="$("$ROOT/scripts/run-service.sh" --check algo "${spec#algo:}" 2>/dev/null)" ;;
     esac
     if [[ "$said" == ready:* ]]; then set -- $said; echo "$2"; fi
     case "$spec" in
         # The two a secret-holding start runs before the service itself.
-        nats|markets|risk|paper|capture:*|ledger:*)
+        nats|markets|risk|paper|capture:*|ledger:*|algo:*)
             echo "$ROOT/target/release/galata-token-expiry"
             echo "$VAULT_BIN/gv" ;;
     esac
@@ -208,7 +211,7 @@ if [[ "${1:-}" == --status ]]; then
     printf '%-34s %-10s %s\n' LABEL "PID/EXIT" MANAGED
     launchctl list | awk '$3 ~ /^com\.galata\./ {print $1, $2, $3}' | sort -k3 | while read -r pid status label; do
         case "$label" in
-            com.galata.nats|com.galata.flows|com.galata.markets|com.galata.risk|com.galata.paper|com.galata.capture.*|com.galata.ledger.*) managed=yes ;;
+            com.galata.nats|com.galata.flows|com.galata.markets|com.galata.risk|com.galata.paper|com.galata.capture.*|com.galata.ledger.*|com.galata.algo.*) managed=yes ;;
             com.galata.vault) managed="NO — the vault is no longer a service here; --uninstall vault removes it" ;;
             *) managed="NO — not rendered by this installer" ;;
         esac
@@ -226,6 +229,7 @@ if [[ "${1:-}" == --status ]]; then
         case "$label" in
             com.galata.capture.*) args=(capture "${label#com.galata.capture.}") ;;
             com.galata.ledger.*) args=(ledger "${label#com.galata.ledger.}") ;;
+            com.galata.algo.*) args=(algo "${label#com.galata.algo.}") ;;
             com.galata.nats|com.galata.flows|com.galata.markets|com.galata.risk|com.galata.paper) args=("${label#com.galata.}") ;;
             *) continue ;;
         esac
@@ -244,12 +248,13 @@ if [[ "${1:-}" == --status ]]; then
     printf '%-34s %s\n' TWIN "PID  COMMAND"
     twin_count=0
     managed_specs=(nats flows markets risk paper)
-    for plist in "$AGENTS"/com.galata.capture.*.plist "$AGENTS"/com.galata.ledger.*.plist; do
+    for plist in "$AGENTS"/com.galata.capture.*.plist "$AGENTS"/com.galata.ledger.*.plist "$AGENTS"/com.galata.algo.*.plist; do
         [[ -f "$plist" ]] || continue
         l="$(basename "$plist" .plist)"
         case "$l" in
             com.galata.capture.*) managed_specs+=("capture:${l#com.galata.capture.}") ;;
             com.galata.ledger.*) managed_specs+=("ledger:${l#com.galata.ledger.}") ;;
+            com.galata.algo.*) managed_specs+=("algo:${l#com.galata.algo.}") ;;
         esac
     done
     for spec in "${managed_specs[@]}"; do
@@ -272,7 +277,9 @@ if [[ "${1:-}" == --status ]]; then
     printf '%-26s %-12s %-26s %-18s %s\n' CONTAINER STATE IMAGE TREE LIMITS
     conf="$(containers_conf)"
     specs=""
-    [[ -f "$conf" ]] && specs="$(awk '!/^[[:space:]]*(#|$)/ {print $1}' "$conf")"
+    # Every service line; `reserve` is the memory of containers outside this
+    # repository, which starts nothing here.
+    [[ -f "$conf" ]] && specs="$(awk '!/^[[:space:]]*(#|$)/ && $1 != "reserve" {print $1}' "$conf")"
     for spec in "${managed_specs[@]}"; do
         [[ -f "$AGENTS/$(label_of "$spec").plist" ]] || continue
         grep -qxF -- "$spec" <<< "$specs" || specs="${specs:+$specs$'\n'}$spec"
@@ -301,9 +308,16 @@ if [[ "${1:-}" == --status ]]; then
             elif now="$(image_digest "$ctool" "$image")" && [[ -n "$digest" && -n "$now" && "${digest#sha256:}" != "${now#sha256:}" ]]; then
                 tree="STALE — started before the last build of $image; restart it"
             fi
-            printf '%-26s %-12s %-26s %-18s %s\n' "$name" "$state" "$image" "$tree" "$limits"
+            printf '%-26s %-12s %-26s %-18s %s\n' "$name" "$state" "$image" "${tree:-unlabelled}" "$limits"
         done <<< "$specs"
     fi
+    # What they may hold together, against the machine (add-algo-runner,
+    # design D12): a start that would exceed its memory is refused.
+    read -r stated_cpus stated_bytes <<< "$(stated_totals)"
+    host_bytes="$(host_memory_bytes 2>/dev/null || echo 0)"
+    printf '%-26s %s CPUs, %s MiB stated; this machine has %s cores and %s MiB\n' TOTAL \
+        "$stated_cpus" "$(( stated_bytes / 1024 / 1024 ))" \
+        "$(/usr/sbin/sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo '?')" "$(( host_bytes / 1024 / 1024 ))"
 
     # The service tokens: a lapsed one is a service that cannot restart, and
     # nothing else says so before the day (warn-before-the-tokens-lapse). The
@@ -377,7 +391,9 @@ for spec in "${services[@]}"; do
                    [[ "$arg" =~ ^[a-z0-9-]+$ ]] || refuse "venue must be a token, got '$arg'" ;;
         ledger:*) service=ledger; arg="${spec#ledger:}"; label="com.galata.ledger.$arg"
                   [[ "$arg" =~ ^[a-z0-9-]+$ ]] || refuse "venue must be a token, got '$arg'" ;;
-        *) refuse "unknown service '$spec' (nats, capture:<venue>, ledger:<venue>, flows, markets, risk, paper)" ;;
+        algo:*) service=algo; arg="${spec#algo:}"; label="com.galata.algo.$arg"
+                [[ "$arg" =~ ^[A-Za-z0-9_-]{1,40}$ ]] || refuse "an algo's name is a token of at most 40, got '$arg'" ;;
+        *) refuse "unknown service '$spec' (nats, capture:<venue>, ledger:<venue>, flows, markets, risk, paper, algo:<name>)" ;;
     esac
     plist="$AGENTS/$label.plist"
 
@@ -392,15 +408,18 @@ for spec in "${services[@]}"; do
         # In a container of its own: its image, and a line stating its
         # limits. Installing one without either would load an agent that is
         # refused at every attempt.
-        nats|capture|ledger|flows|markets|risk|paper)
+        nats|capture|ledger|flows|markets|risk|paper|algo)
             said="$(container_limits "$spec" 2>&1)" || refuse "$said"
+            said="$(limits_fit 2>&1)" || refuse "$said"
             ctool="$(container_tool 2>&1)" || refuse "$ctool"
-            said="$(container_image "$ctool" "$(service_image "$spec")" 2>&1)" || refuse "$said" ;;
+            image="$(service_image "$spec")"
+            [[ -n "$image" ]] || refuse "no image is named for algos: set GALATA_ALGOS_IMAGE, or write it in var/algos.image"
+            said="$(container_image "$ctool" "$image" 2>&1)" || refuse "$said" ;;
     esac
 
     # The four that hold a secret read it through their own vault token.
     # (Not `;;&` in the case above: macOS's bash is 3.2.)
-    if [[ "$service" == capture || "$service" == ledger || "$service" == nats || "$service" == markets || "$service" == risk || "$service" == paper ]]; then
+    if [[ "$service" == capture || "$service" == ledger || "$service" == nats || "$service" == markets || "$service" == risk || "$service" == paper || "$service" == algo ]]; then
         [[ -x "$ROOT/target/release/galata-token-expiry" ]] \
             || refuse "no galata-token-expiry — cargo build --release -p galata-datawatch-vault first"
         said="$(gv_tool 2>&1)" || refuse "$said"

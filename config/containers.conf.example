@@ -48,6 +48,17 @@
 # With galata-vault's container (1G) and galata-watcher's two (1G each), the
 # deployment's containers may hold 20.75G together, and 32.5G while
 # scripts/build-images.sh's builder (12G) is up.
+#   algo:<name>
+#           one algo, run by galata-algo's runner (add-algo-runner), from an
+#           image its own repository builds. Measured 2026-11-30
+#           (design/measured.md, "One algo's container"): the runner uses
+#           21 MiB of a 256M limit; the VM around it costs the host about
+#           140 MiB settled, up to 470 MiB as it boots. The names are this
+#           machine's: the repository names none.
+#   reserve the memory of the containers outside this repository, counted
+#           toward the total and starting nothing: a start whose stated
+#           memory, every line here together, exceeds this machine's is
+#           refused. Its CPUs are written `-`.
 #
 # service              cpus  memory
 flows                  4     12G
@@ -58,3 +69,8 @@ risk                   1     256M
 paper                  1     512M
 ledger:hyperliquid     1     512M
 ledger:derive-xyz      1     512M
+# The vault's container (1G), the watcher's two (1G each) and the image
+# builder while it runs (12G).
+reserve                -     15G
+# One line per algo, by its name:
+#algo:<name>           1     256M

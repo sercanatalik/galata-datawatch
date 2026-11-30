@@ -70,8 +70,75 @@ service_image() {
         # galata-markets (add-risk-controls), as capture and the ledger share one.
         # galata-paper too (add-paper-trading).
         markets|risk|paper) printf '%s' "${GALATA_MARKETS_IMAGE:-galata-markets:latest}" ;;
+        # An algo's image is built in a private repository and named on this
+        # machine alone (add-algo-runner, design D5): GALATA_ALGOS_IMAGE, or
+        # the one line of var/algos.image. **No default**, so a deployment
+        # that names none can never start an algo by accident.
+        algo:*) printf '%s' "${GALATA_ALGOS_IMAGE:-$(algos_image_file)}" ;;
         *) printf '%s' "${GALATA_DATAWATCH_IMAGE:-galata-datawatch:latest}" ;;
     esac
+}
+
+# algos_image_file: the image var/algos.image names, or nothing.
+algos_image_file() {
+    local file="${GALATA_ALGOS_IMAGE_FILE:-$ROOT/var/algos.image}"
+    [[ -f "$file" ]] || return 0
+    awk '!/^[[:space:]]*(#|$)/ { print $1; exit }' "$file"
+}
+
+# memory_bytes <limit>: a stated memory limit (512M, 2G) in bytes.
+memory_bytes() {
+    local n="${1%[MG]}"
+    case "$1" in
+        *G) printf '%s' $(( n * 1024 * 1024 * 1024 )) ;;
+        *M) printf '%s' $(( n * 1024 * 1024 )) ;;
+        *) return 1 ;;
+    esac
+}
+
+# host_memory_bytes: this machine's physical memory. GALATA_HOST_MEMORY_BYTES
+# stands in for it, for a test.
+host_memory_bytes() {
+    if [[ -n "${GALATA_HOST_MEMORY_BYTES:-}" ]]; then printf '%s' "$GALATA_HOST_MEMORY_BYTES"; return; fi
+    if [[ "$(uname)" == Darwin ]]; then
+        /usr/sbin/sysctl -n hw.memsize
+    else
+        awk '$1 == "MemTotal:" { print $2 * 1024; exit }' /proc/meminfo
+    fi
+}
+
+# stated_totals: "<cpus> <memory bytes>" over every line of
+# var/containers.conf, its `reserve` line included: what the deployment's
+# containers may hold together (add-algo-runner, design D12). A line it cannot
+# read counts nothing; container_limits refuses that service by name.
+stated_totals() {
+    local conf
+    conf="$(containers_conf)"
+    [[ -f "$conf" ]] || { printf '0 0'; return; }
+    local cpus=0 bytes=0 spec c m b
+    while read -r spec c m _; do
+        [[ -n "$spec" && "$spec" != \#* ]] || continue
+        [[ "$c" =~ ^[0-9]+$ ]] && cpus=$(( cpus + c ))
+        if b="$(memory_bytes "$m" 2>/dev/null)" && [[ "$m" =~ ^[1-9][0-9]*[MG]$ ]]; then
+            bytes=$(( bytes + b ))
+        fi
+    done < "$conf"
+    printf '%s %s' "$cpus" "$bytes"
+}
+
+# limits_fit: refuse, naming the stated total and the host's memory, when the
+# memory limits var/containers.conf states add up to more than this machine
+# has. Apple's `container` accepts every limit however many there are, and
+# memory beyond the host's ends in swapping, not a refusal.
+limits_fit() {
+    local totals cpus bytes host
+    totals="$(stated_totals)"
+    read -r cpus bytes <<< "$totals"
+    host="$(host_memory_bytes)" || { echo "this machine's memory could not be read" >&2; return 1; }
+    if (( bytes > host )); then
+        echo "the memory limits $(containers_conf) states add up to $(( bytes / 1024 / 1024 )) MiB, more than this machine's $(( host / 1024 / 1024 )) MiB — lower a limit, or remove a service's line" >&2
+        return 1
+    fi
 }
 
 # container_state <tool> <name>: "<state>\t<image>\t<image digest>" for the
@@ -192,6 +259,7 @@ container_name() {
     case "$1" in
         capture:*) printf 'galata-capture-%s' "${1#capture:}" ;;
         ledger:*) printf 'galata-ledger-%s' "${1#ledger:}" ;;
+        algo:*) printf 'galata-algo-%s' "${1#algo:}" ;;
         *) printf 'galata-%s' "$1" ;;
     esac
 }

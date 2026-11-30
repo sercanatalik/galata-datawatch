@@ -1237,6 +1237,80 @@ That is 0.05 BTC bought at 1,001 under `trend`, marked at the 1,000/1,001
 mid, from galata-markets' own test (`tests/strategies_live.rs`); the figures
 are synthetic.
 
+### Algos
+
+An algo is a strategy written as code and run by the algo runner
+(`galata-algo`, `add-algo-runner`), each in a container of its own. Its
+logic lives outside this repository. galata-markets keeps **one record per
+algo**: the strategy it places under, the paper account it trades on, the
+SHA-256 of its token, and whether it is enabled.
+
+```text
+GET    /v1/algos                                   every record             account grant
+GET    /v1/algos/{name}                            one record               account grant
+GET    /v1/algos/{name}/changes                    every change, in order   account grant
+PUT    /v1/algos/{name}  {strategy, alias, token_sha256}   create or change   operator, while disabled
+DELETE /v1/algos/{name}                                                       operator, while disabled
+POST   /v1/algos/{name}/enable                                                controlboard, operator
+POST   /v1/algos/{name}/disable   -> {cancelled, unacknowledged}              controlboard, operator
+```
+
+- **A record starts disabled.** A strategy, a paper account and a token's
+  digest each belong to one algo (409, naming the holder); the account must
+  exist (422). A name is a token of at most 40 characters.
+- **An algo's token is known by its digest alone.** `scripts/algo-token.sh
+  <name>` puts a new token in the vault as `GALATA_MARKETS_TOKEN_ALGO_<NAME>`
+  and prints only its SHA-256, which the record is given. The token is
+  accepted as `algo:<name>` from the moment the record holds its digest, and
+  refused from the moment it does not: **adding, rotating or removing an algo
+  never restarts galata-markets**, nor changes its secrets.
+- **An algo trades its own account under its own strategy, while enabled.**
+  It may place, amend, cancel and read only its account's orders placed under
+  its strategy; an omitted `strategy` is its own, and another is refused
+  (403). Its "cancel every open order" cancels its own alone. It creates and
+  resets no account, writes no strategy override or record, and reads no
+  account, risk or registry route.
+- **Disabling stops it and keeps its book**: the flag is written first, so an
+  order racing it is refused, then every open order on its account under its
+  strategy is cancelled, in the same request; no position is closed and no
+  order placed. Every order, amendment and cancellation from a disabled algo
+  is refused (403).
+- **Its rate is limited**: `[markets] algo_orders_per_minute` placements and
+  amendments in a rolling minute, 60 by default; one more is refused as
+  `rate_limited` (429). Cancels are never counted, and one algo never slows
+  another.
+- **Every change is kept** on the broker's `ALGO_CHANGES` stream, never
+  expired, with the record before and after it, the client that made it, its
+  time, and on a disable how many orders it cancelled. No answer and no change
+  carries the digest. The records themselves are the `ALGOS` bucket; only
+  galata-markets writes either.
+
+### Signals
+
+The newest computed signals, for any client with a token (`signal-access`,
+`add-algo-runner`): the tape's `kind=signals` rows, never connecting to the
+bus or reading the tape itself.
+
+```text
+GET    /v1/signals/latest?signal=varcov&horizon=1d[&measure=correlation][&ticker=BTC]
+```
+
+```sh
+curl -s -H "Authorization: Bearer $TOKEN" \
+  "http://<tailnet>:8780/v1/signals/latest?signal=realvol&horizon=1d&ticker=SOL"
+```
+
+- **One row per measure and instrument or pair**: the greatest `asof`, then,
+  for a close computed more than once, the latest `computed_micros`. Each row
+  gives `value`, or `null` and `absent` saying why, with `asof_micros`,
+  `computed_micros`, `model` and `run_id`. A signal and horizon with no row in
+  the lookback is 404, naming them.
+- **Answered from memory.** galata-markets folds the lookback
+  (`[markets] signals_lookback_days`, 7) once at its start, then every
+  `signals_refresh_secs` (30) reads only the segments computed since, by their
+  names. A newly committed run is answered within one refresh; a poll reads no
+  file, however many clients poll.
+
 ## Operations
 
 ### Configuration and secrets
@@ -1556,6 +1630,7 @@ scripts/install-services.sh --status                     # CONTAINER: state, ima
 | `flows` | `galata-flows` | the archive, the tape, the status folder (the record judge's report) and a volume of its own | nowhere |
 | `markets` | `galata-markets` | the archive, the tape, the status folder and the ledger's projection, **read-only**; never the ledger's record | this Mac's tailnet name, port 8780 |
 | `risk` | `galata-markets` (it builds `galata-risk`) | the composed configuration only; the book is read from galata-markets | none |
+| `algo:<name>` | named on this Mac alone (`GALATA_ALGOS_IMAGE`, or `var/algos.image`); built in the algo's own repository | the composed configuration and the status folder, for its report; nothing of the record | none |
 
 - **The limits are stated, never defaulted.** A container given none gets
   4 CPUs and 1 GiB whatever it runs. A service's line states both, and a
@@ -1595,6 +1670,30 @@ scripts/install-services.sh --status                     # CONTAINER: state, ima
   refuses uncommitted work, labels each image with `git describe`, and
   gives the builder 8 CPUs and 12 GB: at its default 2 GB the linker is
   killed.
+- **An algo is a service of its own** (`add-algo-runner`). Each `algo:<name>`
+  line in `var/containers.conf` is one algo, run by `galata-algo`'s runner
+  from an image its own repository builds; this repository names no algo,
+  and `scripts/check-algo-names.sh` fails if a name the machine states is in
+  a tracked file. Adding one never touches galata-markets:
+
+  ```sh
+  scripts/algo-token.sh <name>                    # its token into the vault; prints only its SHA-256
+  # create its paper account, then, as the operator:
+  #   PUT /v1/algos/<name> {"strategy": ..., "alias": ..., "token_sha256": ...}
+  echo 'algo:<name>    1     256M' >> var/containers.conf
+  scripts/mint-service-tokens.sh algo-<name>      # its read token: the algos password and its own token
+  scripts/install-services.sh algo:<name>         # it starts disabled; enable it from the desk
+  ```
+
+  Its image carries the private binary as `galata-algos` and this
+  repository's `deploy/container/with-secrets`. It is handed the one `algos`
+  bus password, which may only read, and its own galata-markets token.
+- **The stated limits must fit this Mac.** Every `container` is a VM of its
+  own, and `container` accepts limits beyond the machine, which then swaps. A
+  start whose stated memory, every line of `var/containers.conf` together,
+  exceeds this Mac's is refused, naming both. Containers outside this
+  repository (galata-vault, galata-watcher, the image builder) are counted by
+  a `reserve` line, which starts nothing. `--status` shows the totals.
 - **A check starts nothing.** `scripts/check-container-launch.sh` holds the
   rules above against the launcher's own text and the lines it would start.
 

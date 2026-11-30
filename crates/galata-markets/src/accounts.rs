@@ -682,7 +682,7 @@ async fn epoch_window(markets: &Shared, alias: &str, window: Window) -> Result<W
 /// `GET /v1/accounts/{venue}/{alias}/{kind}?from&to`.
 pub async fn history_route(
     State(markets): State<Shared>,
-    Extension(Client(client)): Extension<Client>,
+    Extension(Client(ref client)): Extension<Client>,
     UrlPath((venue, alias, kind)): UrlPath<(String, String, String)>,
     Query(window): Query<Window>,
 ) -> Response {
@@ -816,7 +816,7 @@ pub(crate) async fn now(markets: &Shared, venue: &str, alias: &str) -> Result<Va
 /// `GET /v1/accounts/{venue}/{alias}/now`.
 pub async fn now_route(
     State(markets): State<Shared>,
-    Extension(Client(client)): Extension<Client>,
+    Extension(Client(ref client)): Extension<Client>,
     UrlPath((venue, alias)): UrlPath<(String, String)>,
 ) -> Response {
     if let Err(refused) = hidden(&markets, client, &venue, &alias) {
@@ -971,7 +971,7 @@ pub fn listing(projected: Held, streamed: Held, stream_reached: bool, names: &Na
 /// marked as not paper.
 pub async fn list_route(
     State(markets): State<Shared>,
-    Extension(Client(client)): Extension<Client>,
+    Extension(Client(ref client)): Extension<Client>,
 ) -> Response {
     let paper = sees_paper(&markets, client);
     let mut projected = Held::new();
@@ -1215,7 +1215,7 @@ async fn pump(
 /// `GET /v1/accounts/live`.
 pub async fn live_route(
     State(markets): State<Shared>,
-    Extension(Client(client)): Extension<Client>,
+    Extension(Client(ref client)): Extension<Client>,
     headers: HeaderMap,
     Query(query): Query<LiveQuery>,
 ) -> Response {

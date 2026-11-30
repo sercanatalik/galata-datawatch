@@ -42,13 +42,18 @@ use std::fmt::Write as _;
 ///
 /// `paper.` arrived with paper trading (`add-paper-trading`): galata-markets
 /// publishes each accepted paper order there, and galata-paper reads them.
-pub const ROOTS: [&str; 6] = [
+///
+/// `algos.` arrived with the algo registry (`add-algo-runner`): galata-markets
+/// publishes every change to an algo's record under `algos.changes.<name>`,
+/// and nobody else publishes under it.
+pub const ROOTS: [&str; 7] = [
     "markets.",
     "status.",
     "accounts.",
     "risk.",
     "listings.",
     "paper.",
+    "algos.",
 ];
 
 /// One identity's authority.
@@ -210,6 +215,8 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
         crate::streams::WATCHLIST_STREAM,
         crate::streams::PAPER_ORDER_STREAM,
         crate::streams::STRATEGIES_STREAM,
+        crate::streams::ALGOS_STREAM,
+        crate::streams::ALGO_CHANGES_STREAM,
     ] {
         markets.push(format!("$JS.API.STREAM.INFO.{stream}"));
         // An unnamed consumer — an ordered replay — is created on the stream's
@@ -254,12 +261,67 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
     ));
     markets.push(format!("$JS.FC.{}.>", crate::streams::STRATEGIES_STREAM));
     markets.push(format!("$KV.{}.>", crate::streams::STRATEGIES_BUCKET));
+    // **Algo records and their changes, its fourth write** (`add-algo-runner`,
+    // design D2): a put or delete of one algo's key, a key read directly,
+    // never the bucket's purge; and each change appended under
+    // `algos.changes.<name>`. Nobody else writes either.
+    markets.push(format!(
+        "$JS.API.DIRECT.GET.{}.>",
+        crate::streams::ALGOS_STREAM
+    ));
+    markets.push(format!("$JS.FC.{}.>", crate::streams::ALGOS_STREAM));
+    markets.push(format!("$KV.{}.>", crate::streams::ALGOS_BUCKET));
+    markets.push("algos.changes.>".into());
     grants.push(Grant {
         identity: GALATA_MARKETS.into(),
         publish: markets,
         subscribe: vec![format!("{GALATA_MARKETS_INBOX}.>")],
     });
+    // **Every algo runner, one shared identity that only reads**
+    // (`add-algo-runner`, design D6). It consumes the market window, the
+    // account window and the algo records through ordered consumers of its
+    // own, reads an account's newest set of each kind and a record directly,
+    // and hears only its own inbox. **It publishes nothing to any root**: an
+    // algo's orders go through galata-markets over HTTP, never onto
+    // `paper.orders.`, and its record is written by galata-markets alone.
+    // One identity for all algos, so no algo's name is in this file.
+    grants.push(Grant {
+        identity: GALATA_ALGOS.into(),
+        publish: algos_reads(),
+        subscribe: vec![format!("{GALATA_ALGOS_INBOX}.>")],
+    });
     Grants(grants)
+}
+
+/// What an algo runner may ask of the broker: consumers of its own on the
+/// market, account and algo-record streams, the record watch's flow control, an
+/// account's newest message per subject, and a record read directly. No
+/// data subject, no write and no stream administration.
+fn algos_reads() -> Vec<String> {
+    let mut reads = Vec::new();
+    for stream in [
+        crate::streams::MARKET_STREAM,
+        crate::streams::ACCOUNT_STREAM,
+        crate::streams::ALGOS_STREAM,
+    ] {
+        reads.push(format!("$JS.API.STREAM.INFO.{stream}"));
+        reads.push(format!("$JS.API.CONSUMER.CREATE.{stream}"));
+        for verb in ["CREATE", "DELETE", "INFO", "MSG.NEXT"] {
+            reads.push(format!("$JS.API.CONSUMER.{verb}.{stream}.>"));
+        }
+    }
+    // The record watch is a push consumer, whose deliveries ask for flow
+    // control; the market and account consumers are pulled and ask none.
+    reads.push(format!("$JS.FC.{}.>", crate::streams::ALGOS_STREAM));
+    reads.push(format!(
+        "$JS.API.STREAM.MSG.GET.{}",
+        crate::streams::ACCOUNT_STREAM
+    ));
+    reads.push(format!(
+        "$JS.API.DIRECT.GET.{}.>",
+        crate::streams::ALGOS_STREAM
+    ));
+    reads
 }
 
 /// Every key of the watchlist bucket: the subjects a put or delete is
@@ -307,6 +369,13 @@ pub fn ledger_inbox(venue: &str) -> String {
 
 /// The identity galata-markets reads the bus as.
 pub const GALATA_MARKETS: &str = "markets";
+
+/// The one identity every algo runner reads the bus as (`add-algo-runner`).
+pub const GALATA_ALGOS: &str = "algos";
+
+/// The inbox prefix [`GALATA_ALGOS`] connects with, and the only one it may
+/// hear on.
+pub const GALATA_ALGOS_INBOX: &str = "_INBOX_ALGOS";
 
 /// galata-risk's identity (`add-risk-controls`): the one publisher of `risk.>`.
 pub const GALATA_RISK: &str = "risk";
@@ -634,6 +703,10 @@ mod tests {
                     || subject == "$JS.API.DIRECT.GET.KV_STRATEGIES.>"
                     || subject == "$JS.FC.KV_STRATEGIES.>"
                     || subject == "$KV.STRATEGIES.>"
+                    || subject == "$JS.API.DIRECT.GET.KV_ALGOS.>"
+                    || subject == "$JS.FC.KV_ALGOS.>"
+                    || subject == "$KV.ALGOS.>"
+                    || subject == "algos.changes.>"
                     || gets.contains(subject),
                 "it administers no stream and publishes no data: {subject}"
             );
@@ -745,6 +818,7 @@ mod tests {
             if grant.identity == BUS_ADMIN
                 || grant.identity == GALATA_MARKETS
                 || grant.identity == GALATA_PAPER
+                || grant.identity == GALATA_ALGOS
                 || grant.identity.starts_with("datawatch-")
             {
                 continue;
@@ -793,6 +867,46 @@ mod tests {
             let places = grant.publish.iter().any(|s| s.starts_with("paper."));
             assert_eq!(
                 places,
+                grant.identity == GALATA_MARKETS,
+                "{}",
+                grant.identity
+            );
+        }
+    }
+
+    #[test]
+    fn algo_runners_read_their_three_streams_and_publish_nothing() {
+        let grants = table(&["hyperliquid"], &["hyperliquid"]);
+        let algos = grants.iter().find(|g| g.identity == GALATA_ALGOS).unwrap();
+        for subject in &algos.publish {
+            assert!(
+                subject.starts_with("$JS.API.") || subject.starts_with("$JS.FC."),
+                "no data subject and no write: {subject}"
+            );
+            assert!(
+                subject.contains(".MARKETS")
+                    || subject.contains(".ACCOUNTS")
+                    || subject.contains(".KV_ALGOS"),
+                "only its three streams: {subject}"
+            );
+            for forbidden in ["STREAM.CREATE", "STREAM.UPDATE", "STREAM.DELETE", "PURGE"] {
+                assert!(!subject.contains(forbidden), "{subject}");
+            }
+        }
+        assert!(!algos.publish.iter().any(|s| s.starts_with("paper.")));
+        assert!(!algos.publish.iter().any(|s| s.starts_with("$KV.")));
+        assert_eq!(algos.subscribe, vec![format!("{GALATA_ALGOS_INBOX}.>")]);
+    }
+
+    #[test]
+    fn only_galata_markets_writes_algo_records_and_their_changes() {
+        for grant in table(&["hyperliquid", "derive-xyz"], &["hyperliquid"]).iter() {
+            let writes = grant
+                .publish
+                .iter()
+                .any(|s| s.starts_with("$KV.ALGOS") || s.starts_with("algos.") || s == "$KV.>");
+            assert_eq!(
+                writes,
                 grant.identity == GALATA_MARKETS,
                 "{}",
                 grant.identity

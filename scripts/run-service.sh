@@ -8,6 +8,7 @@
 #   run-service.sh ledger <venue>
 #   run-service.sh flows
 #   run-service.sh markets
+#   run-service.sh algo <name>                   one algo (add-algo-runner)
 #   run-service.sh --check <service> [<venue>]   every precondition, then `ready`;
 #                                                starts nothing
 #
@@ -248,6 +249,9 @@ in_container() {
     said="$(container_running "$tool" 2>&1)" || refuse "$said"
     said="$(container_image "$tool" "$image" 2>&1)" || refuse "$said"
     limits="$(container_limits "$spec" 2>&1)" || refuse "$limits"
+    # Every stated limit together must fit the machine (add-algo-runner,
+    # design D12): `container` would accept them all and swap.
+    said="$(limits_fit 2>&1)" || refuse "$said"
     read -r cpus memory <<< "$limits"
     name="$(container_name "$spec")"
     # A container left by a crash, or by a client that lost its connection,
@@ -341,7 +345,7 @@ service="${1:-}"
 # The name a start is recorded under: the service as var/containers.conf
 # names it, `capture:<venue>` and `ledger:<venue>` with their venue.
 case "$service" in
-    capture|ledger) RECORD_AS="$service${2:+:$2}" ;;
+    capture|ledger|algo) RECORD_AS="$service${2:+:$2}" ;;
     ?*) RECORD_AS="$service" ;;
 esac
 case "$service" in
@@ -533,7 +537,35 @@ case "$service" in
             /bin/bash "$ROOT/scripts/lib/hand-secrets.sh" "$secret" -- \
             "${CONTAINER_RUN[@]}" with-secrets "$secret" -- galata-paper
         ;;
+    algo)
+        # One algo (add-algo-runner, design D5), from an image built in a
+        # private repository and named on this machine alone. The
+        # configuration read-only, for the bus's address; the status folder,
+        # for its report; nothing of the record. Its two secrets on standard
+        # input: the one `algos` bus password every algo shares, which may
+        # only read, and its own galata-markets token. galata-markets is
+        # reached on the tailnet as every client reaches it; its own start is
+        # not touched by any algo's.
+        name="${2:-}"
+        [[ "$name" =~ ^[A-Za-z0-9_-]{1,40}$ ]] \
+            || refuse "usage: run-service.sh algo <name>, a name of letters, digits, '-' and '_', at most 40"
+        image="$(service_image "algo:$name")"
+        [[ -n "$image" ]] \
+            || refuse "no image is named for algos: set GALATA_ALGOS_IMAGE, or write the image's name in var/algos.image — an algo's image is built in its own repository"
+        use_config
+        root_mounts paths.status
+        config_mount "$(container_name "algo:$name")"
+        token_var="GALATA_MARKETS_TOKEN_ALGO_$(printf '%s' "${name//-/_}" | tr '[:lower:]' '[:upper:]')"
+        secrets=("$(password_var algos)" "$token_var")
+        only=(--only "${secrets[0]}" --only "${secrets[1]}")
+        tailnet="$(tailnet_address 2>&1)" || refuse "$tailnet"
+        in_container "algo:$name" "$image" -i "${ROOT_MOUNTS[@]}" "${CONFIG_MOUNT[@]}"
+        from_vault "algo-$name" "${only[@]}" -- \
+            /bin/bash "$ROOT/scripts/lib/hand-secrets.sh" "${secrets[@]}" -- \
+            "${CONTAINER_RUN[@]}" with-secrets "${secrets[@]}" -- \
+            galata-algos --algo "$name" --markets "http://$tailnet:$MARKETS_PORT"
+        ;;
     *)
-        refuse "usage: run-service.sh [--check] nats | capture <venue> | ledger <venue> | flows | markets | risk | paper"
+        refuse "usage: run-service.sh [--check] nats | capture <venue> | ledger <venue> | flows | markets | risk | paper | algo <name>"
         ;;
 esac

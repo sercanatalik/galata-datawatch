@@ -122,6 +122,18 @@ async fn serve(listen: &str) -> Result<(), String> {
     markets.paper_tape = Some(std::path::PathBuf::from(paper_tape)).filter(|p| p.is_dir());
     // How assets are named, as galata-risk names them (consolidate-valuation).
     markets.assets = galata_markets::assets_of(config.risk_assets.as_ref())?;
+    // Its own settings (add-algo-runner): an algo's order rate, and how the
+    // newest signals are kept.
+    let settings = galata_markets::settings_of(config.markets.as_ref())?;
+    markets.algo_orders_per_minute = settings.algo_orders_per_minute;
+    // The newest signals, folded from the tape off the request path: the
+    // whole lookback now, then what is new every refresh (design D9).
+    tokio::spawn(galata_markets::signals::follow(
+        markets.signals.clone(),
+        markets.tape.clone(),
+        settings.signals_lookback_days,
+        std::time::Duration::from_secs(settings.signals_refresh_secs),
+    ));
 
     // The bus, asked for in the background: a broker that is away delays the
     // live stream, never the rest.
@@ -143,6 +155,13 @@ async fn serve(listen: &str) -> Result<(), String> {
             tokio::spawn(galata_markets::watchlist::follow_listings(
                 client.clone(),
                 markets.listings.clone(),
+            ));
+            // Every algo's record (add-algo-runner, design D4): who an algo's
+            // token is and what it may trade, followed from the bucket, so an
+            // algo is added with no restart here.
+            tokio::spawn(galata_markets::algos::follow(
+                client.clone(),
+                markets.algos.clone(),
             ));
             markets.bus = Some(client);
         }

@@ -440,6 +440,19 @@ prove "check-session-key-script (the key is shown as it is stored)" \
       'if ! "$bin" | "$gv" set "$name" --env "$env" >/dev/null; then' \
       'if ! "$bin" | tee /dev/stderr | "$gv" set "$name" --env "$env" >/dev/null; then'
 
+# A deployed algo's name in a tracked file (add-algo-runner).
+prove "check-algo-names (an algo the deployment states is named in the repository)" \
+    "$ROOT/scripts/check-algo-names.sh" \
+    "$ROOT/config/containers.conf.example" \
+    own
+
+# An algo's token shown on the way to the vault (add-algo-runner).
+prove "check-algo-token-script (the token is shown as it is stored)" \
+      ./scripts/check-algo-token-script.sh \
+      scripts/algo-token.sh replace \
+      'if ! printf '"'"'%s'"'"' "$token" | "$gv" set "$var" --env "$env" >/dev/null; then' \
+      'if ! printf '"'"'%s'"'"' "$token" | tee /dev/stderr | "$gv" set "$var" --env "$env" >/dev/null; then'
+
 # The floor that keeps an older gv, which reads through the owner key, away
 # from a service's token.
 prove "check-service-secrets (the version floor is lowered)" \

@@ -437,3 +437,19 @@ aliases = { UBTC = "BTC", UETH = "ETH", USOL = "SOL" }
 #   # The volatility shock the options' vega loss is stated at, in points.
 #   # 5 when not set.
 #   vega_shock_points = 5
+
+# --- galata-markets' own settings (add-algo-runner) ------------------------
+#
+# Every key is optional, and galata-markets alone reads the table; a key it
+# does not know refuses its start, naming it. Absent, the defaults below
+# hold, so the table is not declared here: an image built before it was
+# accepted would refuse a document that declares it.
+#
+#   [markets]
+#   # How many orders and amendments one algo may send in a rolling minute;
+#   # one more is refused as rate_limited. Cancels are never counted.
+#   algo_orders_per_minute = 60
+#   # How many days back the newest signals are looked for, and how often the
+#   # cache reads the tape's new signal segments, in seconds.
+#   signals_lookback_days = 7
+#   signals_refresh_secs = 30

@@ -79,7 +79,7 @@ pub async fn now_route(State(markets): State<Shared>) -> Response {
 /// `GET /v1/risk/paper/{alias}`: as `/v1/risk`, for one paper account.
 pub async fn paper_route(
     State(markets): State<Shared>,
-    Extension(Client(client)): Extension<Client>,
+    Extension(Client(ref client)): Extension<Client>,
     Path(alias): Path<String>,
 ) -> Response {
     let named = !alias.is_empty()

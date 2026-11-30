@@ -6654,3 +6654,34 @@ The fold report on the same record matches the old ledger's:
 The 378 checks missing are the last ten minutes of snapshots, which wait for
 the next events read before they are checked (the settling allowance, twice
 `events_secs`).
+
+## One algo's container, an hour on the deployment — 2026-11-30
+
+`add-algo-runner`, task 7.5. The example algo (`galata-algo`'s `quiet`
+example: one instrument's quotes, no order) ran as one algo's service on this
+Mac mini (64 GiB, 18 cores), from `galata-algos-trial:measure` built at
+`d0b8151`, against the live broker and galata-markets, enabled, under the
+`algo:<name>` launch line, at `--cpus 1 --memory 256M`. Apple `container`
+1.7.1. Sixty samples a minute apart, 05:02 to 06:03 UTC: the guest's figures
+from `container stats`, and the host's resident memory and CPU of the VM's
+process (`com.apple.Virtualization.VirtualMachine`), the container's runtime
+(`container-runtime-linux`) and the `container run` client.
+
+| | measured |
+|---|---|
+| the runner, inside the VM | 20.6 to 21.4 MiB; 0.13% of a CPU over the hour |
+| the VM's process, on the host | 415 MiB as it booted, then a median of 85 MiB (45 to 415); CPU 0.3% median, 5% at most |
+| the runtime | 18 to 38 MiB |
+| the `container run` client | 11 to 17 MiB |
+
+- **The VM, not the runner, is an algo's cost on the host**: about 140 MiB
+  once it settles, and close to 470 MiB for the first minute, as the VM's
+  pages are touched at boot and then given back. Ten algos settle near
+  1.4 GiB and could briefly ask 4.7 GiB if all started together.
+- **256M is the limit stated for an algo** (`config/containers.conf.example`):
+  the runner uses 21 MiB of it, so the limit is headroom for an algo's own
+  state, not for the runner. It bounds the guest; the host's figure above is
+  outside it, and is what the `reserve` arithmetic should carry if algos
+  multiply (design D12).
+- **No failure and no order in the hour**: its report stayed `running`, with
+  market data received to the last sample.

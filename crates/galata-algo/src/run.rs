@@ -1,0 +1,407 @@
+//! **One runner, hosting one algo**: its inputs into the core, one at a
+//! time, and the core's sends out through galata-markets.
+//!
+//! ```text
+//!   record watch --+
+//!   market   ------+                     +--> galata-markets (orders)
+//!   account  ------+--> one channel --> Core
+//!   signals  ------+                     +--> the report
+//!   timer    ------+
+//! ```
+//!
+//! **A runner refuses to start** without its record, with a token
+//! galata-markets refuses, or with a name no algo is registered under.
+//! **A failing algo stops its runner alone**: nothing more is sent, the
+//! failure is in the report, and the process exits so that its service
+//! manager starts it again, with a new run.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use async_nats::jetstream;
+use tokio::sync::mpsc;
+
+use crate::algo::{Algo, Intent};
+use crate::core::{Core, Input, Out, Phase};
+use crate::ids::Ids;
+use crate::markets::{Answer, Markets};
+use crate::report::{LastFailure, LastOrder, Writer};
+
+/// How often signals are asked for when the algo does not say.
+pub const SIGNAL_EVERY: Duration = Duration::from_secs(60);
+
+type Make = Box<dyn Fn() -> Box<dyn Algo> + Send + Sync>;
+
+/// **The algos a binary can run**, by name: the private repository's own.
+#[derive(Default)]
+pub struct Registry {
+    algos: BTreeMap<String, Make>,
+}
+
+impl Registry {
+    /// An empty registry.
+    pub fn new() -> Registry {
+        Registry::default()
+    }
+
+    /// Register an algo under `name`, made fresh by `make` for each run.
+    pub fn register(
+        mut self,
+        name: &str,
+        make: impl Fn() -> Box<dyn Algo> + Send + Sync + 'static,
+    ) -> Registry {
+        self.algos.insert(name.to_string(), Box::new(make));
+        self
+    }
+
+    /// The names registered.
+    pub fn names(&self) -> Vec<String> {
+        self.algos.keys().cloned().collect()
+    }
+
+    fn make(&self, name: &str) -> Option<Box<dyn Algo>> {
+        self.algos.get(name).map(|make| make())
+    }
+}
+
+/// **What one runner is told.**
+#[derive(Debug, Clone)]
+pub struct Settings {
+    /// The algo it hosts.
+    pub name: String,
+    /// galata-markets' address.
+    pub markets_url: String,
+    /// The algo's galata-markets token.
+    pub token: String,
+    /// The bus's address.
+    pub broker_url: String,
+    /// The `algos` identity's password.
+    pub broker_password: String,
+    /// The status folder, where its report goes; `None` writes none.
+    pub status: Option<PathBuf>,
+}
+
+/// The variable an algo's token is handed in: `GALATA_MARKETS_TOKEN_ALGO_<NAME>`.
+pub fn token_var(name: &str) -> String {
+    format!(
+        "GALATA_MARKETS_TOKEN_ALGO_{}",
+        name.replace('-', "_").to_uppercase()
+    )
+}
+
+/// **The private binary's `main`**: `galata-algos --algo <name> --markets <url>`,
+/// the bus's address and the status folder from the deployment's document,
+/// the token and the bus password from the secrets handed on standard input.
+pub fn main(registry: Registry) -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let settings = match settings_from_env() {
+        Ok(settings) => settings,
+        Err(why) => {
+            eprintln!("galata-algo: {why}");
+            return ExitCode::from(2);
+        }
+    };
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("galata-algo: no runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(run(registry, settings, stopped())) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(why) => {
+            eprintln!("galata-algo: {why}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn arg(args: &[String], flag: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == flag)
+        .and_then(|k| args.get(k + 1).cloned())
+}
+
+fn settings_from_env() -> Result<Settings, String> {
+    use galata_datawatch::config::{ConfigSource, EnvSecrets, FileSource, SecretSource};
+    let args: Vec<String> = std::env::args().collect();
+    let usage =
+        "usage: galata-algos --algo <name> --markets <url> [--broker <url>] [--status <dir>]";
+    let name = arg(&args, "--algo").ok_or(usage)?;
+    let markets_url = arg(&args, "--markets").ok_or(usage)?;
+    let doc: Option<toml::Table> = FileSource::from_env("config/datawatch.toml")
+        .and_then(|f| f.read())
+        .ok()
+        .and_then(|(text, _)| toml::from_str(&text).ok());
+    let from_doc = |table: &str, key: &str| {
+        doc.as_ref()
+            .and_then(|d| d.get(table))
+            .and_then(|t| t.get(key))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    };
+    let broker_url = arg(&args, "--broker")
+        .or_else(|| from_doc("broker", "url"))
+        .ok_or("no --broker, and the deployment's document declares no [broker] url")?;
+    let status = arg(&args, "--status")
+        .or_else(|| from_doc("paths", "status"))
+        .map(PathBuf::from);
+    let secret = |name: &str| {
+        EnvSecrets
+            .secret(name)
+            .map(|s| s.expose().to_string())
+            .map_err(|e| e.to_string())
+    };
+    Ok(Settings {
+        token: secret(&token_var(&name))?,
+        broker_password: secret(&galata_broker::password_var(galata_broker::GALATA_ALGOS))?,
+        name,
+        markets_url,
+        broker_url,
+        status,
+    })
+}
+
+/// SIGTERM, as the service manager stops it, or SIGINT.
+async fn stopped() {
+    let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    else {
+        let _ = tokio::signal::ctrl_c().await;
+        return;
+    };
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
+}
+
+fn now_micros() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_micros()).unwrap_or(i64::MAX))
+}
+
+fn phase_name(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Disabled => "disabled",
+        Phase::Starting => "starting",
+        Phase::Running => "running",
+    }
+}
+
+/// **Run one algo until `stop`**, or until it fails.
+pub async fn run(
+    registry: Registry,
+    settings: Settings,
+    stop: impl std::future::Future<Output = ()>,
+) -> Result<(), String> {
+    let name = settings.name.clone();
+    crate::ids::check(&name).map_err(|e| e.to_string())?;
+    let algo = registry.make(&name).ok_or_else(|| {
+        format!(
+            "no algo {name} is registered in this binary; it has {:?}",
+            registry.names()
+        )
+    })?;
+    let markets = Markets::new(&settings.markets_url, &settings.token)?;
+    markets.check_token().await?;
+    let bus = crate::bus::connect(&settings.broker_url, &settings.broker_password).await?;
+    let js = jetstream::new(bus);
+    let record = crate::bus::record(&js, &name)
+        .await?
+        .ok_or_else(|| format!("{name} has no record: the operator creates it first"))?;
+    let alias = record.alias.clone();
+
+    let ids = Ids::new(&name, now_micros()).map_err(|e| e.to_string())?;
+    let mut core = Core::new(algo, ids);
+    let declared = core.declared().clone();
+    let mut report = Writer::new(settings.status.as_deref(), &name, core.run());
+    tracing::info!(
+        algo = name,
+        run = core.run(),
+        "started; disabled until its record says enabled"
+    );
+
+    let (tx, mut rx) = mpsc::channel::<Input>(4096);
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(crate::bus::watch_record(
+        js.clone(),
+        name.clone(),
+        tx.clone(),
+    ));
+    {
+        let (js, tx, filters) = (js.clone(), tx.clone(), declared.market_filters());
+        tasks.spawn(async move {
+            if let Err(error) = crate::bus::market(js, filters, tx).await {
+                tracing::error!(%error, "the market window is not being read");
+            }
+        });
+    }
+    {
+        let (js, tx, alias) = (js.clone(), tx.clone(), alias.clone());
+        tasks.spawn(async move {
+            if let Err(error) = crate::bus::account(js, alias, tx).await {
+                tracing::error!(%error, "the account window is not being read");
+            }
+        });
+    }
+    if !declared.signals.is_empty() {
+        let (markets, tx, asks) = (markets.clone(), tx.clone(), declared.signals.clone());
+        let every = declared.signal_every.unwrap_or(SIGNAL_EVERY);
+        tasks.spawn(async move {
+            let mut tick = tokio::time::interval(every);
+            loop {
+                tick.tick().await;
+                for ask in &asks {
+                    match markets.signals(ask).await {
+                        Ok(rows) => {
+                            for row in rows {
+                                if tx.send(Input::Signal(row)).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, signal = ask.signal, "signals not read")
+                        }
+                    }
+                }
+            }
+        });
+    }
+    if let Some(every) = declared.timer {
+        let tx = tx.clone();
+        tasks.spawn(async move {
+            let mut tick = tokio::time::interval(every);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                if tx.send(Input::Timer).await.is_err() {
+                    return;
+                }
+            }
+        });
+    }
+    drop(tx);
+
+    let mut queue: VecDeque<Input> = VecDeque::new();
+    let mut flush = tokio::time::interval(crate::report::EVERY);
+    tokio::pin!(stop);
+    let outcome = loop {
+        let input = match queue.pop_front() {
+            Some(input) => input,
+            None => tokio::select! {
+                _ = &mut stop => break Ok(()),
+                _ = flush.tick() => {
+                    let _ = report.flush(now_micros(), false);
+                    continue;
+                }
+                input = rx.recv() => match input {
+                    Some(input) => input,
+                    None => break Err("every input of the runner ended".to_string()),
+                },
+            },
+        };
+        let now = now_micros();
+        if let Input::Record(Some(record)) = &input
+            && record.alias != alias
+        {
+            break Err(format!(
+                "the record of {name} moved to paper/{}: restarting to follow it",
+                record.alias
+            ));
+        }
+        if let Input::Market(_) = &input {
+            report.update(|r| r.last_market_micros = Some(now));
+        }
+        let outs = match core.handle(input, now) {
+            Ok(outs) => outs,
+            Err(failure) => {
+                report.update(|r| {
+                    r.last_failure = Some(LastFailure {
+                        at_micros: now,
+                        what: failure.to_string(),
+                    })
+                });
+                break Err(failure.to_string());
+            }
+        };
+        report.update(|r| {
+            r.enabled = core.record().is_some_and(|rec| rec.enabled);
+            r.phase = phase_name(core.phase()).into();
+        });
+        for out in outs {
+            match out {
+                Out::ReadBook => match crate::bus::book(&js, &alias).await {
+                    Ok(book) => queue.push_back(Input::Book(book)),
+                    Err(error) => break_book(&mut report, now, &error),
+                },
+                Out::Send {
+                    alias,
+                    strategy,
+                    intent,
+                } => {
+                    let id = match &intent {
+                        Intent::Place {
+                            client_order_id, ..
+                        }
+                        | Intent::Amend {
+                            client_order_id, ..
+                        }
+                        | Intent::Cancel { client_order_id } => client_order_id.clone(),
+                        Intent::CancelAll => "cancel_all".to_string(),
+                    };
+                    let status = match markets.send(&alias, &strategy, &intent).await {
+                        Ok(Answer::Accepted { duplicate: false }) => "accepted".to_string(),
+                        Ok(Answer::Accepted { duplicate: true }) => "repeat".to_string(),
+                        Ok(Answer::Refused { reason, .. }) => {
+                            queue.push_back(Input::Refused {
+                                client_order_id: id.clone(),
+                                reason,
+                            });
+                            "refused".to_string()
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, id, "galata-markets did not answer");
+                            queue.push_back(Input::Refused {
+                                client_order_id: id.clone(),
+                                reason: error,
+                            });
+                            "unanswered".to_string()
+                        }
+                    };
+                    report.update(|r| {
+                        r.last_order = Some(LastOrder {
+                            client_order_id: id,
+                            status,
+                        })
+                    });
+                }
+            }
+        }
+        let _ = report.flush(now, false);
+    };
+    tasks.abort_all();
+    let failed = outcome.is_err();
+    let _ = report.flush(now_micros(), failed);
+    outcome
+}
+
+fn break_book(report: &mut Writer, now: i64, error: &str) {
+    tracing::error!(%error, "the account's book could not be read; the algo is not started");
+    report.update(|r| {
+        r.last_failure = Some(LastFailure {
+            at_micros: now,
+            what: format!("its book could not be read: {error}"),
+        })
+    });
+}

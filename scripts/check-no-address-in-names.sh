@@ -66,6 +66,7 @@ allowed() {
         galata-markets/src/access.rs)                         ;; # a client's token, compared with what a request presents
         galata-risk/src/main.rs)                              ;; # galata-risk's bus password and markets token, to the connections (add-risk-controls)
         galata-paper/src/main.rs)                             ;; # galata-paper's bus password, to the connection (add-paper-trading)
+        galata-algo/src/run.rs)                               ;; # an algo's bus password and markets token, to the connections (add-algo-runner)
         galata-datawatch-vault/src/lib.rs)                    ;; # the vault's answer, into the loader
         *) return 1 ;;
     esac

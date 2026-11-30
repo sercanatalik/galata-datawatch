@@ -53,6 +53,11 @@ source "$ROOT/scripts/lib/vault-tools.sh"
 
 stubs="$(mktemp -d)"
 trap 'rm -rf "$stubs"' EXIT
+# The host's memory is stated, not read: the launcher refuses limits beyond
+# the machine it runs on, and the machine this check runs on — CI, or a small
+# container — is not the deployment's. Each case that is about the host sets
+# its own.
+export GALATA_HOST_MEMORY_BYTES=$(( 64 * 1024 * 1024 * 1024 ))
 
 # said <words> -- <function> [args]: the function refuses, and its reason
 # holds the words. A refusal that names the wrong thing sends an operator to
@@ -79,7 +84,7 @@ exit 0
 STUB
     chmod 755 "$1/container"
 }
-images="galata-datawatch:latest galata-nats:latest galata-flows:latest galata-markets:latest"
+images="galata-datawatch:latest galata-nats:latest galata-flows:latest galata-markets:latest galata-algos-placeholder:latest"
 container_stub "$stubs/up" 0 "$images"
 container_stub "$stubs/down" 1 "$images"
 
@@ -133,6 +138,21 @@ GALATA_CONTAINERS_CONF="$stubs/absent.conf" refuses_with "no CPU or memory limit
 [[ "$(container_name ledger:hyperliquid)" == galata-ledger-hyperliquid ]] \
     || say "ledger:hyperliquid's container is not named galata-ledger-hyperliquid"
 [[ "$(container_name nats)" == galata-nats ]] || say "the broker's container is not named galata-nats"
+[[ "$(container_name algo:a1)" == galata-algo-a1 ]] || say "algo:a1's container is not named galata-algo-a1"
+# An algo's image has no default: a deployment that names none never starts one.
+[[ -z "$(GALATA_ALGOS_IMAGE= GALATA_ALGOS_IMAGE_FILE="$stubs/absent.image" service_image algo:a1)" ]] \
+    || say "an algo's image has a default: a deployment that names none could start one"
+
+# **The stated limits fit the host** (add-algo-runner, design D12): every
+# line's memory, the reserve for containers outside this repository included.
+fit_conf="$stubs/fit.conf"
+printf 'markets    2   2G\nreserve    -   3G\nalgo:a1    1   256M\n' > "$fit_conf"
+fits() { GALATA_CONTAINERS_CONF="$fit_conf" GALATA_HOST_MEMORY_BYTES="$1" limits_fit; }
+[[ "$(GALATA_CONTAINERS_CONF="$fit_conf" stated_totals)" == "3 $(( (2048 + 3072 + 256) * 1024 * 1024 ))" ]] \
+    || say "the stated totals are not 3 CPUs and 5.25 GiB: $(GALATA_CONTAINERS_CONF="$fit_conf" stated_totals)"
+fits $(( 64 * 1024 * 1024 * 1024 )) 2>/dev/null || say "limits that fit the host are refused"
+refuses_with "add up to 5376 MiB, more than this machine's 5120 MiB" fits $(( 5 * 1024 * 1024 * 1024 )) \
+    || say "limits beyond the host, the reserve counted, are not refused naming the total and the host's memory"
 
 # The tailnet: Tailscale's command line, stubbed in each state it can be in.
 tailscale_stub() {  # tailscale_stub <dir> <BackendState> <address, or empty>
@@ -505,6 +525,61 @@ else
     [[ "$line" == *"/var/archive"* || "$line" == *"/var/tape"* || "$line" == *"/var/ledger"* ]] \
         && say "galata-risk is given a root of the record: it reads galata-markets alone"
 fi
+
+# An algo (add-algo-runner, design D5): from an image named on this machine
+# alone, the shared `algos` bus password and its own galata-markets token over
+# standard input, the status folder for its report, and nothing of the
+# record; told galata-markets' tailnet address, and publishing nothing.
+cp "$scratch/var/tokens/capture-hyperliquid.gvt" "$scratch/var/tokens/algo-a1.gvt"
+chmod 600 "$scratch/var/tokens/algo-a1.gvt"
+printf 'algo:a1    1     256M\n' > "$scratch/containers.conf"
+algo_would_start() {  # algo_would_start <image file>
+    GALATA_VAULT_BIN="$scratch/vault-bin" GALATA_CONTAINER_BIN="$stubs/up/container" \
+    GALATA_CONTAINERS_CONF="$scratch/containers.conf" GALATA_TAILSCALE_BIN="$stubs/ts-up/tailscale" \
+    GALATA_ALGOS_IMAGE= GALATA_ALGOS_IMAGE_FILE="$1" \
+        /bin/bash "$scratch/scripts/run-service.sh" --check algo a1 2>&1
+}
+printf 'galata-algos-placeholder:latest\n' > "$stubs/algos.image"
+line="$(algo_would_start "$stubs/algos.image" || true)"
+algo_secrets="GALATA_BROKER_PASSWORD_ALGOS GALATA_MARKETS_TOKEN_ALGO_A1"
+if [[ "$line" != ready:* ]]; then
+    say "an algo, listed in containers.conf with its image named, does not check as ready: $line"
+else
+    has() { [[ "$line" == *"$1"* ]] || say "the algo's container line lacks '$1': $2"; }
+    has " run --rm --name galata-algo-a1 --cpus 1 --memory 256M " "it runs under its own name with the limits its line states"
+    has "hand-secrets.sh $algo_secrets -- " "the bus password and its own token are handed over standard input, by name"
+    has " galata-algos-placeholder:latest with-secrets $algo_secrets -- galata-algos --algo a1 --markets http://100.64.0.7:8780" \
+        "its image's entrypoint receives the names, then runs it, told where galata-markets answers"
+    has " -v $scratch/var/status:/app/var/status " "it is given the status folder, where its report goes"
+    [[ "$line" == *"--publish"* ]] && say "an algo's container publishes a port: nothing is to reach it"
+    [[ "$line" == *"/var/archive"* || "$line" == *"/var/tape"* || "$line" == *"/var/ledger"* || "$line" == *"/var/paper"* ]] \
+        && say "an algo is given a root of the record: it reads the bus and galata-markets alone"
+    [[ "$line" =~ -e\ +\"?GALATA_(BROKER_PASSWORD|MARKETS_TOKEN) ]] && say "one of the algo's secrets is passed with -e"
+fi
+line="$(algo_would_start "$stubs/absent.image" || true)"
+[[ "$line" == *"REFUSED"*"GALATA_ALGOS_IMAGE"* ]] \
+    || say "an algo with no image named is not refused naming the setting: $line"
+
+# **Adding an algo leaves galata-markets alone** (algo-deployment): its
+# launch line and the secrets handed to it are the same with an algo stated
+# as without.
+markets_line() {
+    GALATA_VAULT_BIN="$scratch/vault-bin" GALATA_CONTAINER_BIN="$stubs/up/container" \
+    GALATA_CONTAINERS_CONF="$scratch/containers.conf" GALATA_TAILSCALE_BIN="$stubs/ts-up/tailscale" \
+        /bin/bash "$scratch/scripts/run-service.sh" --check markets 2>&1 \
+        | sed -E 's|/galata-config\.[A-Za-z0-9]+|/galata-config.X|g'
+}
+printf 'markets    2     2G\n' > "$scratch/containers.conf"
+without="$(markets_line || true)"
+printf 'markets    2     2G\nalgo:a1    1     256M\nalgo:a2    1     256M\n' > "$scratch/containers.conf"
+with="$(markets_line || true)"
+[[ "$without" == ready:* && "$without" == "$with" ]] \
+    || say "galata-markets' launch line changes when an algo is stated: $without / $with"
+[[ "$with" == *ALGO* ]] && say "galata-markets is handed an algo's secret: $with"
+# And the launcher refuses a start that would not fit, whichever service.
+line="$(GALATA_HOST_MEMORY_BYTES=$(( 2 * 1024 * 1024 * 1024 )) markets_line || true)"
+[[ "$line" == *"REFUSED"*"more than this machine's 2048 MiB"* ]] \
+    || say "a start whose stated limits exceed the host is not refused by the launcher: $line"
 
 # --- 4. the build context --------------------------------------------------
 if [[ -f "$ROOT/.dockerignore" ]]; then

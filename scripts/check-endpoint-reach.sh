@@ -133,6 +133,10 @@ EXPOSE_ALLOWED = {
     # galata-paper: its bus password, to the connection (`main.rs`). Added
     # 2026-11-29 with `add-paper-trading`.
     "crates/galata-paper/src/main.rs",
+    # The algo runner: the `algos` bus password, to the connection, and its
+    # algo's galata-markets token, to the requests it makes (`Secret::expose`).
+    # Added with `add-algo-runner`.
+    "crates/galata-algo/src/run.rs",
     # Where a vault's bytes become a `Secret`, which is the same job
     # `config/source.rs` does for the environment. Added 2026-09-23 with
     # `VaultSecrets`.

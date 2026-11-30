@@ -81,6 +81,22 @@ required() {
     done < <(markets_secrets)
     # galata-risk presents its own (add-risk-controls).
     printf 'risk\tGALATA_MARKETS_TOKEN_RISK\n'
+    # Each algo this machine states (add-algo-runner): the shared `algos` bus
+    # password and its own galata-markets token. **Never in the template**,
+    # which is committed: an algo's name is this machine's, in
+    # var/containers.conf, and the public repository names none.
+    if [[ "$MODE" != template ]]; then
+        local conf algo token
+        conf="${GALATA_CONTAINERS_CONF:-$ROOT/var/containers.conf}"
+        if [[ -f "$conf" ]]; then
+            while read -r algo; do
+                [[ -n "$algo" ]] || continue
+                token="GALATA_MARKETS_TOKEN_ALGO_$(printf '%s' "${algo//-/_}" | tr '[:lower:]' '[:upper:]')"
+                printf 'algo:%s\t%s\n' "$algo" "$(password_var algos)"
+                printf 'algo:%s\t%s\n' "$algo" "$token"
+            done < <(awk '$1 ~ /^algo:/ { sub(/^algo:/, "", $1); print $1 }' "$conf")
+        fi
+    fi
     while read -r venue; do
         [[ -n "$venue" ]] || continue
         if names="$(python3 "$ROOT/scripts/lib/ledger_vars.py" "$CONFIG" "$venue" 2>/dev/null)"; then
