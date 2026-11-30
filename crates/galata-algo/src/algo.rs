@@ -15,15 +15,15 @@ use serde::Deserialize;
 /// callback returns. Nothing here can reach the bus or a venue.
 ///
 /// ```
-/// use galata_algo::{Algo, Book, Ctx, Declared, Instrument, Order};
+/// use galata_algo::{Algo, Book, Ctx, Declared, Order, Scope};
 /// use galata_wire::{Envelope, Event, Kind};
 ///
-/// /// Buys 0.01 BTC once, the first time it sees an ask.
+/// /// Buys 0.01 of its scope's first instrument once, at the first ask.
 /// struct Once { done: bool }
 ///
 /// impl Algo for Once {
-///     fn declare(&self) -> Declared {
-///         Declared::market([Instrument::new("hyperliquid", "BTC")], [Kind::Quotes])
+///     fn declare(&self, scope: &Scope) -> Declared {
+///         Declared::market(scope.instruments(), [Kind::Quotes])
 ///     }
 ///     fn on_start(&mut self, _ctx: &mut Ctx, book: &Book) {
 ///         // A restart starts with what the account already holds.
@@ -32,17 +32,23 @@ use serde::Deserialize;
 ///     fn on_market(&mut self, ctx: &mut Ctx, envelope: &Envelope) {
 ///         if let Event::Quote(q) = &envelope.event
 ///             && let Some(ask) = q.ask_px
+///             && let (Some(venue), Some(ticker)) = (envelope.venue(), envelope.ticker())
 ///             && !self.done
 ///         {
-///             ctx.place(Order::limit_buy("hyperliquid", "BTC", "0.01".parse().unwrap(), ask));
+///             let size = "0.01".parse().unwrap();
+///             ctx.place(Order::limit_buy(venue.as_str(), ticker.as_str(), size, ask));
 ///             self.done = true;
 ///         }
 ///     }
 /// }
 /// ```
 pub trait Algo: Send {
-    /// What it wants handed to it. Asked once, at the runner's start.
-    fn declare(&self) -> Declared;
+    /// What it wants handed to it, given its **scope**: the instruments its
+    /// record lets it trade (`add-algo-scope`). Typically the scope's
+    /// instruments and the kinds it wants of them; it may add instruments of
+    /// its own, which it reads and may not trade. Asked once, at the
+    /// runner's start; a change of scope restarts the runner.
+    fn declare(&self, scope: &Scope) -> Declared;
 
     /// Started, or started again after being enabled, with its account as it
     /// stands: its positions, open orders, balances and margin.
@@ -82,6 +88,64 @@ impl Instrument {
             venue: venue.into(),
             ticker: ticker.into(),
         }
+    }
+}
+
+/// **An algo's scope**: the instruments its record lets it trade, possibly
+/// none, possibly across venues. galata-markets refuses an order outside it,
+/// and the runner refuses one before sending it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(from = "Vec<ScopeEntry>")]
+pub struct Scope {
+    instruments: Vec<Instrument>,
+}
+
+/// A scope entry as the record holds it; the dex is galata-markets' alone.
+#[derive(Deserialize)]
+struct ScopeEntry {
+    venue: String,
+    ticker: String,
+}
+
+impl From<Vec<ScopeEntry>> for Scope {
+    fn from(entries: Vec<ScopeEntry>) -> Scope {
+        Scope::new(
+            entries
+                .into_iter()
+                .map(|e| Instrument::new(&e.venue, &e.ticker)),
+        )
+    }
+}
+
+impl Scope {
+    /// A scope of these instruments, each once.
+    pub fn new(instruments: impl IntoIterator<Item = Instrument>) -> Scope {
+        let mut instruments: Vec<Instrument> = instruments.into_iter().collect();
+        instruments.sort();
+        instruments.dedup();
+        Scope { instruments }
+    }
+
+    /// Its instruments.
+    pub fn instruments(&self) -> Vec<Instrument> {
+        self.instruments.clone()
+    }
+
+    /// Whether it lets the algo trade this instrument.
+    pub fn contains(&self, venue: &str, ticker: &str) -> bool {
+        self.instruments
+            .iter()
+            .any(|i| i.venue == venue && i.ticker == ticker)
+    }
+
+    /// Whether it holds this ticker on any venue.
+    pub fn has_ticker(&self, ticker: &str) -> bool {
+        self.instruments.iter().any(|i| i.ticker == ticker)
+    }
+
+    /// Whether it is empty: the algo may trade nothing.
+    pub fn is_empty(&self) -> bool {
+        self.instruments.is_empty()
     }
 }
 

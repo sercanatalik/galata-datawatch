@@ -74,6 +74,36 @@ pub const ORDERS_PER_MINUTE: u32 = 60;
 
 const MINUTE_MICROS: i64 = 60_000_000;
 
+/// **One instrument an algo may trade** (`add-algo-scope`, design D2): the
+/// venue and galata's ticker a paper order names, and the dex where the venue
+/// has more than one. The dex only tells the watchlist where to list it; an
+/// order is matched on venue and ticker, as paper trading names instruments.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ScopeEntry {
+    /// The venue.
+    pub venue: String,
+    /// galata's ticker.
+    pub ticker: String,
+    /// The dex, where the venue has more than one and it is not the main.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dex: Option<String>,
+}
+
+impl ScopeEntry {
+    /// `<venue>:<ticker>`, as a refusal names it.
+    pub fn label(&self) -> String {
+        format!("{}:{}", self.venue, self.ticker)
+    }
+}
+
+/// A scope as it is stored: sorted, each entry once, so equal scopes compare
+/// equal.
+pub fn normalised(mut scope: Vec<ScopeEntry>) -> Vec<ScopeEntry> {
+    scope.sort();
+    scope.dedup();
+    scope
+}
+
 /// One algo's record, as the bucket holds it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
@@ -83,6 +113,10 @@ pub struct Record {
     pub alias: String,
     /// The SHA-256 of its galata-markets token, lowercase hex.
     pub token_sha256: String,
+    /// The instruments it may trade, possibly none. A record kept before
+    /// scopes existed reads as having none.
+    #[serde(default)]
+    pub scope: Vec<ScopeEntry>,
     /// Whether it may trade.
     pub enabled: bool,
     /// The client that made the last change.
@@ -98,6 +132,7 @@ impl Record {
             "name": name,
             "strategy": self.strategy,
             "alias": self.alias,
+            "scope": self.scope,
             "enabled": self.enabled,
             "changed_by": self.changed_by,
             "changed_at": self.changed_at,
@@ -347,6 +382,33 @@ fn token(field: &str, value: &str) -> Result<(), Response> {
 }
 
 /// An algo's name: a token of at most [`NAME_MAX`].
+/// **A scope as a record may hold it** (design D2): each entry on a venue
+/// that takes paper orders, with a ticker paper trading takes and a dex that
+/// is a token; sorted, each once. The first entry that is not refuses it,
+/// naming the entry.
+pub fn scope_ok(scope: Vec<ScopeEntry>) -> Result<Vec<ScopeEntry>, Response> {
+    for entry in &scope {
+        if !crate::paper::VENUES.contains(&entry.venue.as_str()) {
+            return Err(invalid(format!(
+                "the scope's {} is on a venue that takes no paper orders; paper orders are taken \
+                 on {}",
+                entry.label(),
+                crate::paper::VENUES.join(", ")
+            )));
+        }
+        if galata_wire::Ticker::new(entry.ticker.clone()).is_err() {
+            return Err(invalid(format!(
+                "the scope's {} names a ticker paper trading does not take",
+                entry.label()
+            )));
+        }
+        if let Some(dex) = &entry.dex {
+            token("the scope's dex", dex)?;
+        }
+    }
+    Ok(normalised(scope))
+}
+
 fn name_ok(name: &str) -> Result<(), Response> {
     token("the name", name)?;
     if name.len() > NAME_MAX {
@@ -572,6 +634,9 @@ pub struct PutBody {
     pub alias: String,
     /// The SHA-256 of the algo's token, lowercase hex.
     pub token_sha256: String,
+    /// The instruments it may trade; none where absent.
+    #[serde(default)]
+    pub scope: Vec<ScopeEntry>,
 }
 
 /// `PUT /v1/algos/{name}`: create a record, disabled, or change a disabled
@@ -599,6 +664,7 @@ async fn put(
     name_ok(name)?;
     token("the strategy", &body.strategy)?;
     token("the alias", &body.alias)?;
+    let scope = scope_ok(body.scope)?;
     let digest = body.token_sha256.to_ascii_lowercase();
     if digest.len() != 64 || !digest.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(invalid(
@@ -643,11 +709,31 @@ async fn put(
             format!("paper/{} does not exist: create it first", body.alias),
         ));
     }
+    // Each instrument of its scope followed before the record is kept
+    // (design D3): one the watchlist refuses refuses the change.
+    for entry in &scope {
+        if crate::paper::follow(
+            markets,
+            &entry.venue,
+            &entry.ticker,
+            entry.dex.clone(),
+            client.name(),
+        )
+        .await?
+        {
+            tracing::info!(
+                algo = name,
+                instrument = entry.label(),
+                "its scope added it to the watchlist"
+            );
+        }
+    }
     let at = crate::now_micros();
     let record = Record {
         strategy: body.strategy,
         alias: body.alias,
         token_sha256: digest,
+        scope,
         enabled: false,
         changed_by: client.name().to_string(),
         changed_at: at,
@@ -858,6 +944,37 @@ pub fn strategy_of(record: &Record, named: Option<&str>) -> Result<String, Respo
     }
 }
 
+/// **An algo's placement on an instrument of its scope**, or the refusal
+/// `out_of_scope` naming it (`add-algo-scope`, design D4). An empty scope
+/// refuses every one.
+pub fn in_scope(record: &Record, name: &str, venue: &str, ticker: &str) -> Result<(), Response> {
+    if record
+        .scope
+        .iter()
+        .any(|e| e.venue == venue && e.ticker == ticker)
+    {
+        return Ok(());
+    }
+    Err(refuse(
+        StatusCode::FORBIDDEN,
+        format!("out_of_scope: {venue}:{ticker} is not in algo {name}'s scope"),
+    ))
+}
+
+/// **An algo's amendment on an instrument of its scope**, by ticker alone
+/// (design D4): a paper order's rows keep its ticker and not its venue. An
+/// amendment cannot move an order, its placement was checked whole, and a
+/// scope changes only while the algo is disabled, which cancels what rests.
+pub fn ticker_in_scope(record: &Record, name: &str, ticker: &str) -> Result<(), Response> {
+    if record.scope.iter().any(|e| e.ticker == ticker) {
+        return Ok(());
+    }
+    Err(refuse(
+        StatusCode::FORBIDDEN,
+        format!("out_of_scope: {ticker} is not in algo {name}'s scope"),
+    ))
+}
+
 /// **Count one placement or amendment** of an algo against its rate, or
 /// refuse it as `rate_limited` (design D10). Cancels are never counted.
 pub fn within_rate(markets: &crate::Markets, client: &Client) -> Result<(), Response> {
@@ -957,10 +1074,93 @@ mod tests {
             strategy: strategy.into(),
             alias: alias.into(),
             token_sha256: digest(token.as_bytes()),
+            scope: Vec::new(),
             enabled: false,
             changed_by: "operator".into(),
             changed_at: 0,
         }
+    }
+
+    #[test]
+    fn a_record_without_a_scope_reads_as_empty_and_its_view_lists_one() {
+        let old = json!({
+            "strategy": "s1", "alias": "p1", "token_sha256": digest(b"t"),
+            "enabled": false, "changed_by": "operator", "changed_at": 0,
+        });
+        let read: Record = serde_json::from_value(old).unwrap();
+        assert!(read.scope.is_empty());
+        let mut scoped = record("s1", "p1", "t");
+        scoped.scope = normalised(vec![
+            ScopeEntry {
+                venue: "hyperliquid".into(),
+                ticker: "HYPE".into(),
+                dex: None,
+            },
+            ScopeEntry {
+                venue: "derive-xyz".into(),
+                ticker: "HYPE-20261225-40-C".into(),
+                dex: None,
+            },
+            ScopeEntry {
+                venue: "hyperliquid".into(),
+                ticker: "HYPE".into(),
+                dex: None,
+            },
+        ]);
+        assert_eq!(scoped.scope.len(), 2, "a repeated entry is kept once");
+        let view = scoped.view("a1");
+        assert_eq!(
+            view["scope"][1],
+            json!({"venue": "hyperliquid", "ticker": "HYPE"})
+        );
+        assert_eq!(view["scope"][0]["venue"], "derive-xyz");
+        assert!(view.get("token_sha256").is_none());
+    }
+
+    fn entry(venue: &str, ticker: &str) -> ScopeEntry {
+        ScopeEntry {
+            venue: venue.into(),
+            ticker: ticker.into(),
+            dex: None,
+        }
+    }
+
+    #[test]
+    fn a_scope_is_refused_by_its_first_bad_entry_and_may_be_empty() {
+        assert_eq!(scope_ok(Vec::new()).unwrap(), Vec::new());
+        let refused =
+            scope_ok(vec![entry("hyperliquid", "HYPE"), entry("nowhere", "HYPE")]).unwrap_err();
+        assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let refused = scope_ok(vec![entry("hyperliquid", "PURR/USDC")]).unwrap_err();
+        assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let mut with_dex = entry("hyperliquid", "CL");
+        with_dex.dex = Some("x.y".into());
+        assert!(scope_ok(vec![with_dex]).is_err(), "a dex is a token");
+        let kept = scope_ok(vec![
+            entry("hyperliquid", "HYPE"),
+            entry("derive-xyz", "HYPE-20261225-40-C"),
+            entry("hyperliquid", "HYPE"),
+        ])
+        .unwrap();
+        assert_eq!(kept.len(), 2);
+    }
+
+    #[test]
+    fn an_order_is_in_scope_by_venue_and_ticker_and_an_empty_scope_takes_none() {
+        let mut r = record("s1", "p1", "t");
+        assert_eq!(
+            in_scope(&r, "a1", "hyperliquid", "HYPE")
+                .unwrap_err()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        r.scope = vec![entry("hyperliquid", "HYPE")];
+        assert!(in_scope(&r, "a1", "hyperliquid", "HYPE").is_ok());
+        assert!(in_scope(&r, "a1", "hyperliquid", "BTC").is_err());
+        assert!(
+            in_scope(&r, "a1", "derive-xyz", "HYPE").is_err(),
+            "the venue counts"
+        );
     }
 
     #[test]

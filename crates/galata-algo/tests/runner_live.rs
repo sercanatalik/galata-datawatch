@@ -13,7 +13,7 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use galata_algo::{Algo, Book, Ctx, Declared, Instrument, Order, Registry, Settings};
+use galata_algo::{Algo, Book, Ctx, Declared, Instrument, Order, Registry, Scope, Settings};
 use galata_broker::{
     BUS_ADMIN, BUS_ADMIN_INBOX, GALATA_ALGOS, GALATA_MARKETS, GALATA_MARKETS_INBOX, Subject,
     streams,
@@ -153,18 +153,23 @@ async fn rig() -> Rig {
 
 impl Rig {
     async fn publish(&self, tickers: &[&str], events: Vec<Event>) {
+        self.publish_on("hyperliquid", tickers, events).await
+    }
+
+    /// Publish as `venue`'s capture does.
+    async fn publish_on(&self, venue: &str, tickers: &[&str], events: Vec<Event>) {
         let client = connect_with(
             &self.broker,
-            "datawatch-hyperliquid",
+            &format!("datawatch-{venue}"),
             async_nats::ConnectOptions::new()
-                .custom_inbox_prefix(galata_broker::capture_inbox("hyperliquid")),
+                .custom_inbox_prefix(galata_broker::capture_inbox(venue)),
         )
         .await;
         for ticker in tickers {
             for event in &events {
                 let at = galata_markets::now_micros();
                 let e = Envelope::new(
-                    Venue::new("hyperliquid").unwrap(),
+                    Venue::new(venue).unwrap(),
                     Ticker::new(*ticker).unwrap(),
                     Some(at),
                     at,
@@ -197,6 +202,12 @@ impl Rig {
     }
 
     async fn setup(&self) {
+        self.setup_in(json!([{"venue": "hyperliquid", "ticker": "BTC"}]))
+            .await
+    }
+
+    /// Its account, and its record with this scope.
+    async fn setup_in(&self, scope: Value) {
         let (status, body) = self
             .op(
                 reqwest::Method::POST,
@@ -216,7 +227,12 @@ impl Rig {
             .op(
                 reqwest::Method::PUT,
                 "/v1/algos/a1",
-                Some(json!({"strategy": "s1", "alias": "p1", "token_sha256": digest(TOKEN.as_bytes())})),
+                Some(json!({
+                    "strategy": "s1",
+                    "alias": "p1",
+                    "token_sha256": digest(TOKEN.as_bytes()),
+                    "scope": scope,
+                })),
             )
             .await;
         assert_eq!(status, 201, "{body}");
@@ -335,18 +351,24 @@ struct Watcher {
 }
 
 impl Algo for Watcher {
-    fn declare(&self) -> Declared {
+    fn declare(&self, scope: &Scope) -> Declared {
         Declared::market(
-            self.declare
-                .iter()
-                .map(|t| Instrument::new("hyperliquid", t)),
+            scope.instruments().into_iter().chain(
+                self.declare
+                    .iter()
+                    .map(|t| Instrument::new("hyperliquid", t)),
+            ),
             [Kind::Quotes],
         )
     }
     fn on_start(&mut self, _ctx: &mut Ctx, _book: &Book) {}
     fn on_market(&mut self, _ctx: &mut Ctx, envelope: &Envelope) {
         let what = format!(
-            "{}:{}",
+            "{}{}:{}",
+            match envelope.venue().unwrap().as_str() {
+                "hyperliquid" => String::new(),
+                other => format!("{other}/"),
+            },
             envelope.ticker().unwrap().as_str(),
             envelope.kind().as_str()
         );
@@ -355,9 +377,11 @@ impl Algo for Watcher {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_example_algo_receives_quotes_and_sends_no_order() {
+async fn the_example_algo_receives_its_scopes_quotes_and_sends_no_order() {
     let rig = rig().await;
-    rig.setup().await;
+    rig.publish(&["HYPE"], vec![terms(), quote()]).await;
+    rig.setup_in(json!([{"venue": "hyperliquid", "ticker": "HYPE"}]))
+        .await;
     rig.switch(true).await;
     let before = rig.market_consumers().await;
     let registry =
@@ -372,8 +396,16 @@ async fn the_example_algo_receives_quotes_and_sends_no_order() {
         before + 1,
         "one consumer of the market window"
     );
+    // BTC is not in its scope: nothing is handed.
     rig.publish(&["BTC"], vec![quote(), quote()]).await;
-    until("quotes received", || async {
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        rig.report()["last_market_micros"].is_null(),
+        "no BTC quote: {}",
+        rig.report()
+    );
+    rig.publish(&["HYPE"], vec![quote(), quote()]).await;
+    until("HYPE quotes received", || async {
         rig.report()["last_market_micros"].is_i64()
     })
     .await;
@@ -430,7 +462,7 @@ struct OneLimit {
 }
 
 impl Algo for OneLimit {
-    fn declare(&self) -> Declared {
+    fn declare(&self, _scope: &Scope) -> Declared {
         Declared::market([Instrument::new("hyperliquid", "BTC")], [Kind::Quotes])
     }
     fn on_start(&mut self, _ctx: &mut Ctx, book: &Book) {
@@ -557,7 +589,7 @@ async fn a_runner_with_no_record_or_a_refused_token_does_not_start() {
 struct Buggy;
 
 impl Algo for Buggy {
-    fn declare(&self) -> Declared {
+    fn declare(&self, _scope: &Scope) -> Declared {
         Declared::market([Instrument::new("hyperliquid", "BTC")], [Kind::Quotes])
     }
     fn on_start(&mut self, _ctx: &mut Ctx, _book: &Book) {}
@@ -603,4 +635,111 @@ async fn a_failing_algo_stops_its_runner_alone_sends_nothing_and_says_so() {
     assert!(rig.positions().await.is_empty());
     let (_, record) = rig.op(reqwest::Method::GET, "/v1/algos/a1", None).await;
     assert_eq!(record["enabled"], true, "a failure does not disable it");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scope_across_two_venues_is_handed_from_both() {
+    let rig = rig().await;
+    let option = "HYPE-20261225-40-C";
+    rig.publish(&["HYPE"], vec![terms(), quote()]).await;
+    rig.publish_on("derive-xyz", &[option], vec![terms(), quote()])
+        .await;
+    rig.setup_in(json!([
+        {"venue": "hyperliquid", "ticker": "HYPE"},
+        {"venue": "derive-xyz", "ticker": option},
+    ]))
+    .await;
+    rig.switch(true).await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let watching = seen.clone();
+    let registry = Registry::new().register("a1", move || {
+        Box::new(Watcher {
+            seen: watching.clone(),
+            declare: Vec::new(),
+        })
+    });
+    let (stop, handle) = start(registry, rig.settings());
+    until("running", || async { rig.report()["phase"] == "running" }).await;
+    rig.publish(&["HYPE", "BTC"], vec![quote()]).await;
+    rig.publish_on("derive-xyz", &[option], vec![quote()]).await;
+    until("both venues", || async { seen.lock().unwrap().len() >= 2 }).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut got = seen.lock().unwrap().clone();
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            "HYPE:quotes".to_string(),
+            format!("derive-xyz/{option}:quotes")
+        ],
+        "its scope on both venues, and no BTC"
+    );
+    stop.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+/// Places on BTC, which it reads besides a HYPE scope, on its first quote.
+struct Stray {
+    done: bool,
+}
+
+impl Algo for Stray {
+    fn declare(&self, scope: &Scope) -> Declared {
+        Declared::market(
+            scope
+                .instruments()
+                .into_iter()
+                .chain([Instrument::new("hyperliquid", "BTC")]),
+            [Kind::Quotes],
+        )
+    }
+    fn on_start(&mut self, _ctx: &mut Ctx, _book: &Book) {}
+    fn on_market(&mut self, ctx: &mut Ctx, _envelope: &Envelope) {
+        if !self.done {
+            self.done = true;
+            ctx.place(Order::limit_buy("hyperliquid", "BTC", n("0.05"), n("900")));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_order_outside_the_scope_is_not_sent_and_a_scope_change_restarts_the_runner() {
+    let rig = rig().await;
+    rig.publish(&["HYPE"], vec![terms(), quote()]).await;
+    rig.setup_in(json!([{"venue": "hyperliquid", "ticker": "HYPE"}]))
+        .await;
+    rig.switch(true).await;
+    let (_stop, handle) = start(
+        Registry::new().register("a1", || Box::new(Stray { done: false })),
+        rig.settings(),
+    );
+    until("running", || async { rig.report()["phase"] == "running" }).await;
+    rig.publish(&["BTC"], vec![quote()]).await;
+    until("refused", || async {
+        rig.report()["last_order"]["status"] == "refused"
+    })
+    .await;
+    assert!(rig.orders_under("s1").await.is_empty(), "nothing sent");
+
+    // A new scope, made while disabled: the runner exits to follow it.
+    rig.switch(false).await;
+    let (status, body) = rig
+        .op(
+            reqwest::Method::PUT,
+            "/v1/algos/a1",
+            Some(json!({
+                "strategy": "s1",
+                "alias": "p1",
+                "token_sha256": digest(TOKEN.as_bytes()),
+                "scope": [{"venue": "hyperliquid", "ticker": "BTC"}],
+            })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let why = tokio::time::timeout(Duration::from_secs(10), handle)
+        .await
+        .expect("the runner exits")
+        .unwrap()
+        .unwrap_err();
+    assert!(why.contains("scope of a1 changed"), "{why}");
 }

@@ -26,6 +26,24 @@ break.
 
 ### Added
 
+**An algo's scope** (`add-algo-scope`)
+
+- An algo's record carries a `scope`: the instruments it may trade, each a
+  venue and galata's ticker (with the dex where the venue has several),
+  across venues and possibly empty. `PUT /v1/algos/{name}` validates it and
+  adds each entry nobody follows to the shared watchlist; one the watchlist
+  refuses refuses the change. A record without a scope reads as empty.
+- galata-markets refuses an algo's placement outside its scope as
+  `out_of_scope` (403), before its rate is counted, and an amendment whose
+  order's ticker is in no scope entry; cancels are never refused for scope.
+  The paper order state answer gains `ticker` and `dex`.
+- **`galata_algo::Algo::declare` takes the algo's `Scope`** (breaking for
+  algo code): the algo declares the kinds it wants of its scope's
+  instruments, and may read others besides. The runner refuses an
+  out-of-scope order before sending it, handing the refusal to `on_refused`,
+  and restarts when its record's scope changes. The example algo reads its
+  scope's quotes.
+
 **Each strategy's risk** (`add-strategy-risk`)
 
 - galata-risk states each strategy's VaR alone and its share of the book's

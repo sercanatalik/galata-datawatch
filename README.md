@@ -1242,14 +1242,15 @@ are synthetic.
 An algo is a strategy written as code and run by the algo runner
 (`galata-algo`, `add-algo-runner`), each in a container of its own. Its
 logic lives outside this repository. galata-markets keeps **one record per
-algo**: the strategy it places under, the paper account it trades on, the
-SHA-256 of its token, and whether it is enabled.
+algo**: the strategy it places under, the paper account it trades on, its
+scope (the instruments it may trade), the SHA-256 of its token, and whether
+it is enabled.
 
 ```text
 GET    /v1/algos                                   every record             account grant
 GET    /v1/algos/{name}                            one record               account grant
 GET    /v1/algos/{name}/changes                    every change, in order   account grant
-PUT    /v1/algos/{name}  {strategy, alias, token_sha256}   create or change   operator, while disabled
+PUT    /v1/algos/{name}  {strategy, alias, token_sha256, scope}   create or change   operator, while disabled
 DELETE /v1/algos/{name}                                                       operator, while disabled
 POST   /v1/algos/{name}/enable                                                controlboard, operator
 POST   /v1/algos/{name}/disable   -> {cancelled, unacknowledged}              controlboard, operator
@@ -1258,6 +1259,16 @@ POST   /v1/algos/{name}/disable   -> {cancelled, unacknowledged}              co
 - **A record starts disabled.** A strategy, a paper account and a token's
   digest each belong to one algo (409, naming the holder); the account must
   exist (422). A name is a token of at most 40 characters.
+- **An algo's scope is the instruments it may trade** (`add-algo-scope`):
+  `"scope": [{"venue": "hyperliquid", "ticker": "HYPE"}, ...]`, each a venue
+  that takes paper orders and galata's ticker, with `"dex"` where the venue
+  has several; across venues, and possibly empty (absent is empty). An entry
+  on another venue or with a ticker paper trading does not take is refused
+  (422, naming it). Each entry nobody follows is added to the shared
+  watchlist by the change, as a paper order's instrument is; one the
+  watchlist refuses refuses the change. A narrowed scope removes nothing from
+  the watchlist. The runner hands the scope to the algo, which reads its
+  market data and may read others besides, and trades only within it.
 - **An algo's token is known by its digest alone.** `scripts/algo-token.sh
   <name>` puts a new token in the vault as `GALATA_MARKETS_TOKEN_ALGO_<NAME>`
   and prints only its SHA-256, which the record is given. The token is
@@ -1267,7 +1278,11 @@ POST   /v1/algos/{name}/disable   -> {cancelled, unacknowledged}              co
 - **An algo trades its own account under its own strategy, while enabled.**
   It may place, amend, cancel and read only its account's orders placed under
   its strategy; an omitted `strategy` is its own, and another is refused
-  (403). Its "cancel every open order" cancels its own alone. It creates and
+  (403). A placement on an instrument outside its scope is refused as
+  `out_of_scope` (403, naming `<venue>:<ticker>`), before its rate is
+  counted, and an amendment of an order whose ticker is in no scope entry
+  likewise (an order's state keeps its ticker, not its venue); a cancel is
+  never refused for scope, so an empty scope can place nothing. Its "cancel every open order" cancels its own alone. It creates and
   resets no account, writes no strategy override or record, and reads no
   account, risk or registry route.
 - **Disabling stops it and keeps its book**: the flag is written first, so an

@@ -49,10 +49,11 @@ galata-wire = { git = "https://github.com/sercanatalik/galata-datawatch", tag = 
 Its binary registers its algos and hands over to the runner:
 
 ```no_run
-use galata_algo::{Algo, Book, Ctx, Declared, Instrument, Order, Registry, SignalAsk};
+use galata_algo::{Algo, Book, Ctx, Declared, Order, Registry, Scope, SignalAsk};
 use galata_wire::{Envelope, Event, Kind};
 
-/// Buys a little BTC under the bid whenever the 1d correlation is low.
+/// Buys a little of its scope's instrument under the bid whenever the 1d
+/// correlation is low.
 #[derive(Default)]
 struct Placeholder {
     low: bool,
@@ -60,8 +61,8 @@ struct Placeholder {
 }
 
 impl Algo for Placeholder {
-    fn declare(&self) -> Declared {
-        Declared::market([Instrument::new("hyperliquid", "BTC")], [Kind::Quotes])
+    fn declare(&self, scope: &Scope) -> Declared {
+        Declared::market(scope.instruments(), [Kind::Quotes])
             .with_signals([SignalAsk::new("varcov", "1d")])
     }
     fn on_start(&mut self, _ctx: &mut Ctx, book: &Book) {
@@ -73,11 +74,13 @@ impl Algo for Placeholder {
     fn on_market(&mut self, ctx: &mut Ctx, envelope: &Envelope) {
         if let Event::Quote(q) = &envelope.event
             && let Some(bid) = q.bid_px
+            && let (Some(venue), Some(ticker)) = (envelope.venue(), envelope.ticker())
             && self.low
             && self.resting.is_none()
         {
             let size = "0.001".parse().unwrap();
-            self.resting = Some(ctx.place(Order::limit_buy("hyperliquid", "BTC", size, bid)));
+            let order = Order::limit_buy(venue.as_str(), ticker.as_str(), size, bid);
+            self.resting = Some(ctx.place(order));
         }
     }
 }

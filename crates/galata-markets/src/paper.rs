@@ -412,6 +412,34 @@ pub fn ask_for(venue: &str, ticker: &str, dex: Option<String>) -> Result<Ask, St
     })
 }
 
+/// **Make sure an instrument is followed**, without waiting for a quote: an
+/// algo's scope entry (`add-algo-scope`, design D3). One quoted now is left
+/// alone; any other is added to the watchlist by `by`, as an order's would be.
+/// `true` where it was added.
+pub(crate) async fn follow(
+    markets: &Shared,
+    venue: &str,
+    ticker: &str,
+    dex: Option<String>,
+    by: &str,
+) -> Result<bool, Response> {
+    if flowing_quote(markets, venue, ticker).await.is_some() {
+        return Ok(false);
+    }
+    if venue == "rh-crypto" {
+        return Err(invalid(format!(
+            "no_market_data: rh-crypto {ticker} is not quoted on the bus; its capture follows \
+             only the instruments its configuration pins"
+        )));
+    }
+    let ask = ask_for(venue, ticker, dex).map_err(invalid)?;
+    match watchlist::add(markets, &ask, by, crate::now_micros()).await {
+        Ok(Added::New(_)) => Ok(true),
+        Ok(Added::Already(_)) => Ok(false),
+        Err(refusal) => Err(refusal.into_response()),
+    }
+}
+
 /// **Make sure the instrument is followed** and quoted now: an instrument
 /// nobody watches is added to the watchlist, and its first quote waited for,
 /// at most [`FIRST_QUOTE`]. The quote, or why there is none.
@@ -574,6 +602,9 @@ async fn place(
     };
     token("the strategy", &strategy)?;
     let dex = text(body, "dex", false)?;
+    if let (Some(record), Some(name)) = (&algo, algos::algo_of(who)) {
+        algos::in_scope(record, name, &venue_name, ticker.as_str())?;
+    }
     algos::within_rate(markets, who)?;
 
     held(markets, alias).await?;
@@ -668,6 +699,8 @@ async fn state(markets: &Shared, alias: &str, order_id: &str) -> Result<Option<V
         "venue": PAPER,
         "alias": alias,
         "order_id": order_id,
+        "ticker": last.get("market"),
+        "dex": last.get("dex"),
         "status": last.get("status"),
         "reason": last.get("reason"),
         "strategy": last.get("strategy"),
@@ -700,13 +733,14 @@ async fn open(markets: &Shared, alias: &str, order_id: &str) -> Result<(), Respo
 }
 
 /// An algo's own open order, or why it may not change it: the algo checks,
-/// then the order open and placed under its strategy.
+/// then the order open and placed under its strategy. The algo's record and
+/// the order where the client is an algo.
 async fn algo_owns(
     markets: &Shared,
     who: &Client,
     alias: &str,
     order_id: &str,
-) -> Result<(), Response> {
+) -> Result<Option<(algos::Record, Value)>, Response> {
     if let Some(record) = algos::admitted(markets, who, alias)? {
         let order = state(markets, alias, order_id).await?.ok_or_else(|| {
             refuse(
@@ -715,8 +749,9 @@ async fn algo_owns(
             )
         })?;
         algos::owns(&record, &order, order_id)?;
+        return Ok(Some((record, order)));
     }
-    Ok(())
+    Ok(None)
 }
 
 /// `GET /v1/paper/accounts/{alias}/orders/{order_id}`.
@@ -770,7 +805,13 @@ pub async fn amend_route(
                 "an amendment changes the `price`, the `size`, or both",
             ));
         }
-        algo_owns(&markets, &who, &alias, &order_id).await?;
+        if let (Some((record, order)), Some(name)) = (
+            algo_owns(&markets, &who, &alias, &order_id).await?,
+            algos::algo_of(&who),
+        ) {
+            let ticker = order["ticker"].as_str().unwrap_or_default();
+            algos::ticker_in_scope(&record, name, ticker)?;
+        }
         algos::within_rate(&markets, &who)?;
         open(&markets, &alias, &order_id).await?;
         let id = format!(

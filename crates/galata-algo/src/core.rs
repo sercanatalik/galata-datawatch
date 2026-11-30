@@ -14,13 +14,13 @@
 //! **A callback that panics is a failure**: nothing it asked for is sent, and
 //! the runner stops so that its service manager starts it again.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use galata_wire::Envelope;
 use serde::Deserialize;
 
-use crate::algo::{Algo, Book, Ctx, Declared, Intent, SignalRow};
+use crate::algo::{Algo, Book, Ctx, Declared, Intent, Scope, SignalRow};
 use crate::ids::Ids;
 
 /// An algo's record, as much of it as the runner reads: never the digest.
@@ -30,6 +30,9 @@ pub struct Record {
     pub strategy: String,
     /// Its paper account.
     pub alias: String,
+    /// The instruments it may trade; none where the record names none.
+    #[serde(default)]
+    pub scope: Scope,
     /// Whether it may trade.
     pub enabled: bool,
 }
@@ -63,6 +66,14 @@ pub enum Input {
 pub enum Out {
     /// Read the account's book and hand it back as [`Input::Book`].
     ReadBook,
+    /// Hand this refusal back as [`Input::Refused`], sending nothing: an
+    /// order or amendment outside the algo's scope.
+    Refuse {
+        /// The order's client id.
+        client_order_id: String,
+        /// Why.
+        reason: String,
+    },
     /// Send this, on this account, under this strategy.
     Send {
         /// The account.
@@ -95,10 +106,19 @@ pub struct Failure {
     pub message: String,
 }
 
+/// How many orders' instruments the core remembers, to check an amendment
+/// against the scope; the oldest is forgotten first.
+const REMEMBERED: usize = 4096;
+
 /// **The core of one runner.**
 pub struct Core {
     algo: Box<dyn Algo>,
     declared: Declared,
+    scope: Scope,
+    /// Each order's instrument, by client id, as placed in this run (venue
+    /// and ticker) or found resting at a start (ticker alone).
+    placed: HashMap<String, (Option<String>, String)>,
+    placed_order: VecDeque<String>,
     ids: Ids,
     record: Option<Record>,
     phase: Phase,
@@ -117,18 +137,26 @@ impl std::fmt::Debug for Core {
 }
 
 impl Core {
-    /// An algo, its run's ids, and its record as read at the start: disabled
-    /// until the record says otherwise.
-    pub fn new(algo: Box<dyn Algo>, ids: Ids) -> Core {
-        let declared = algo.declare();
+    /// An algo, its run's ids, and its scope as its record gave it at the
+    /// start: disabled until the record says otherwise.
+    pub fn new(algo: Box<dyn Algo>, ids: Ids, scope: Scope) -> Core {
+        let declared = algo.declare(&scope);
         Core {
             algo,
             declared,
+            scope,
+            placed: HashMap::new(),
+            placed_order: VecDeque::new(),
             ids,
             record: None,
             phase: Phase::Disabled,
             handed: BTreeMap::new(),
         }
+    }
+
+    /// Its scope, as at the start.
+    pub fn scope(&self) -> &Scope {
+        &self.scope
     }
 
     /// What the algo declared.
@@ -176,6 +204,11 @@ impl Core {
                     return Ok(Vec::new());
                 }
                 self.phase = Phase::Running;
+                for order in book.open_orders() {
+                    if let Some(id) = &order.client_id {
+                        self.remember(id, None, &order.market);
+                    }
+                }
                 self.call("on_start", now_micros, |algo, ctx| {
                     algo.on_start(ctx, &book)
                 })
@@ -244,18 +277,89 @@ impl Core {
                 .or_else(|| panic.downcast_ref::<String>().cloned())
                 .unwrap_or_else(|| "a panic with no message".into()),
         })?;
-        let Some(record) = &self.record else {
+        let Some(record) = self.record.clone() else {
             return Ok(Vec::new());
         };
-        Ok(ctx
-            .intents
-            .into_iter()
-            .map(|intent| Out::Send {
+        let mut outs = Vec::new();
+        for intent in ctx.intents {
+            if let Some(reason) = self.out_of_scope(&intent) {
+                let client_order_id = match &intent {
+                    Intent::Place {
+                        client_order_id, ..
+                    }
+                    | Intent::Amend {
+                        client_order_id, ..
+                    } => client_order_id.clone(),
+                    _ => unreachable!("only a placement or amendment is out of scope"),
+                };
+                outs.push(Out::Refuse {
+                    client_order_id,
+                    reason,
+                });
+                continue;
+            }
+            if let Intent::Place {
+                client_order_id,
+                order,
+            } = &intent
+            {
+                let (venue, ticker) = (
+                    order.instrument.venue.clone(),
+                    order.instrument.ticker.clone(),
+                );
+                self.remember(client_order_id, Some(venue), &ticker);
+            }
+            outs.push(Out::Send {
                 alias: record.alias.clone(),
                 strategy: record.strategy.clone(),
                 intent,
-            })
-            .collect())
+            });
+        }
+        Ok(outs)
+    }
+
+    /// **Why an intent is outside the scope**, where it is (design D6): a
+    /// placement by venue and ticker; an amendment by its order's, where the
+    /// core knows it, by ticker alone for one found resting at a start, and
+    /// left to galata-markets for one it never saw. A cancel never is.
+    fn out_of_scope(&self, intent: &Intent) -> Option<String> {
+        let refusal =
+            |what: String| Some(format!("out_of_scope: {what} is not in the algo's scope"));
+        match intent {
+            Intent::Place { order, .. } => {
+                let i = &order.instrument;
+                (!self.scope.contains(&i.venue, &i.ticker))
+                    .then(|| format!("{}:{}", i.venue, i.ticker))
+                    .and_then(refusal)
+            }
+            Intent::Amend {
+                client_order_id, ..
+            } => match self.placed.get(client_order_id) {
+                Some((Some(venue), ticker)) if !self.scope.contains(venue, ticker) => {
+                    refusal(format!("{venue}:{ticker}"))
+                }
+                Some((None, ticker)) if !self.scope.has_ticker(ticker) => refusal(ticker.clone()),
+                _ => None,
+            },
+            Intent::Cancel { .. } | Intent::CancelAll => None,
+        }
+    }
+
+    /// Remember an order's instrument, forgetting the oldest past
+    /// [`REMEMBERED`].
+    fn remember(&mut self, id: &str, venue: Option<String>, ticker: &str) {
+        if self
+            .placed
+            .insert(id.to_string(), (venue, ticker.to_string()))
+            .is_none()
+        {
+            self.placed_order.push_back(id.to_string());
+            if self.placed_order.len() > REMEMBERED
+                && let Some(oldest) = self.placed_order.pop_front()
+            {
+                self.placed.remove(&oldest);
+            }
+        }
     }
 }
 
@@ -284,7 +388,7 @@ mod tests {
     }
 
     impl Algo for Probe {
-        fn declare(&self) -> Declared {
+        fn declare(&self, _scope: &Scope) -> Declared {
             Declared::market([Instrument::new("hyperliquid", "BTC")], [Kind::Quotes])
         }
         fn on_start(&mut self, _ctx: &mut Ctx, book: &Book) {
@@ -344,11 +448,24 @@ mod tests {
         Record {
             strategy: "s1".into(),
             alias: "p1".into(),
+            scope: btc(),
             enabled,
         }
     }
 
+    fn btc() -> Scope {
+        Scope::new([Instrument::new("hyperliquid", "BTC")])
+    }
+
     fn core(strategy: Option<&str>, panic_on_quote: bool) -> (Core, Arc<Mutex<Seen>>) {
+        core_in(strategy, panic_on_quote, btc())
+    }
+
+    fn core_in(
+        strategy: Option<&str>,
+        panic_on_quote: bool,
+        scope: Scope,
+    ) -> (Core, Arc<Mutex<Seen>>) {
         let seen = Arc::new(Mutex::new(Seen::default()));
         let probe = Probe {
             seen: seen.clone(),
@@ -356,7 +473,7 @@ mod tests {
             panic_on_quote,
         };
         let ids = Ids::new("a1", 1_795_900_000_000_000).unwrap();
-        (Core::new(Box::new(probe), ids), seen)
+        (Core::new(Box::new(probe), ids, scope), seen)
     }
 
     fn signal(asof: i64) -> SignalRow {
@@ -445,6 +562,58 @@ mod tests {
         assert!(
             seen.lock().unwrap().market.is_empty(),
             "ETH, Derive's BTC and a mark"
+        );
+    }
+
+    #[test]
+    fn an_order_outside_the_scope_is_refused_and_not_sent() {
+        // Scope HYPE; the probe reads BTC besides and places on BTC.
+        let hype = Scope::new([Instrument::new("hyperliquid", "HYPE")]);
+        let (mut core, _) = core_in(None, false, hype);
+        core.handle(Input::Record(Some(record(true))), 0).unwrap();
+        core.handle(Input::Book(Book::default()), 0).unwrap();
+        let out = core
+            .handle(Input::Market(quote("hyperliquid", "BTC")), 0)
+            .unwrap();
+        let [Out::Refuse { reason, .. }] = &out[..] else {
+            panic!("refused, nothing sent: {out:?}");
+        };
+        assert!(
+            reason.contains("out_of_scope") && reason.contains("hyperliquid:BTC"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn an_amendment_is_checked_by_its_orders_instrument() {
+        let (mut core, _) = core_in(
+            None,
+            false,
+            Scope::new([Instrument::new("hyperliquid", "HYPE")]),
+        );
+        core.remember("placed-btc", Some("hyperliquid".into()), "BTC");
+        core.remember("placed-hype", Some("hyperliquid".into()), "HYPE");
+        core.remember("resting-hype", None, "HYPE");
+        let amend = |id: &str| Intent::Amend {
+            client_order_id: id.into(),
+            price: Some(n("1")),
+            size: None,
+        };
+        assert!(core.out_of_scope(&amend("placed-btc")).is_some());
+        assert!(core.out_of_scope(&amend("placed-hype")).is_none());
+        assert!(
+            core.out_of_scope(&amend("resting-hype")).is_none(),
+            "by ticker alone"
+        );
+        assert!(
+            core.out_of_scope(&amend("never-seen")).is_none(),
+            "galata-markets decides"
+        );
+        assert!(
+            core.out_of_scope(&Intent::Cancel {
+                client_order_id: "placed-btc".into()
+            })
+            .is_none()
         );
     }
 

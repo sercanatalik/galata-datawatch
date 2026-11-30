@@ -28,9 +28,11 @@ use galata_broker::{
 use galata_datawatch::config::{ConfigError, Secret, SecretSource};
 use galata_markets::access::{Tokens, token_var};
 use galata_markets::algos::digest;
+use galata_markets::watchlist::Listings;
 use galata_markets::{Markets, service};
 use galata_paper::core::Config;
 use galata_paper::run::{Settings, run};
+use galata_wire::watchlist::{Contract, Listed, Listing};
 use galata_wire::{Envelope, Event, Instrument, Num, Quote, Ticker, Venue};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -96,6 +98,44 @@ fn quote() -> Event {
     })
 }
 
+fn perp(ticker: &str) -> Listed {
+    Listed {
+        name: ticker.into(),
+        ticker: ticker.into(),
+        contract: Contract::Perpetual,
+        active: true,
+    }
+}
+
+/// Hyperliquid's main listing, as its capture publishes it: BTC, which is
+/// quoted, and SOL, which is listed and followed by nobody.
+async fn list(broker: &Broker) {
+    let client = connect_with(
+        broker,
+        "datawatch-hyperliquid",
+        async_nats::ConnectOptions::new()
+            .custom_inbox_prefix(galata_broker::capture_inbox("hyperliquid")),
+    )
+    .await;
+    let listing = Listing {
+        venue: "hyperliquid".into(),
+        part: "main".into(),
+        dex: None,
+        read_at_micros: galata_markets::now_micros(),
+        refresh_secs: 300,
+        instruments: vec![perp("BTC"), perp("SOL")],
+    };
+    async_nats::jetstream::new(client)
+        .publish(
+            "listings.hyperliquid.main",
+            serde_json::to_vec(&listing).unwrap().into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .expect("stored");
+}
+
 async fn capture(broker: &Broker, events: Vec<Event>) {
     let client = connect_with(
         broker,
@@ -127,6 +167,8 @@ enum Who<'a> {
 
 struct Rig {
     _broker: Broker,
+    /// Connected as galata-markets, the one writer of the records.
+    writer: async_nats::Client,
     app: Router,
     _dir: tempfile::TempDir,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
@@ -142,6 +184,7 @@ async fn rig_with(rate: u32) -> Rig {
     .await;
     streams::apply(&admin).await;
     capture(&broker, vec![instrument(), quote()]).await;
+    list(&broker).await;
 
     let dir = tempfile::tempdir().unwrap();
     let settings = Settings {
@@ -169,14 +212,27 @@ async fn rig_with(rate: u32) -> Rig {
     .await;
     let mut markets = Markets::over(dir.path().join("tape"));
     markets.algo_orders_per_minute = rate;
+    markets.listings = Listings::default();
+    tokio::spawn(galata_markets::watchlist::follow_listings(
+        bus.clone(),
+        markets.listings.clone(),
+    ));
+    for _ in 0..100 {
+        if markets.listings.of("hyperliquid").contains_key("main") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     tokio::spawn(galata_markets::algos::follow(
         bus.clone(),
         markets.algos.clone(),
     ));
+    let writer = bus.clone();
     markets.bus = Some(bus);
     let app = service(Tokens::from_source(&Stand).unwrap(), Arc::new(markets));
     Rig {
         _broker: broker,
+        writer,
         app,
         _dir: dir,
         stop: Some(stop),
@@ -273,10 +329,34 @@ impl Rig {
         alias: &str,
         token: &str,
     ) -> (StatusCode, Value) {
+        self.record_in(
+            name,
+            strategy,
+            alias,
+            token,
+            json!([{"venue": "hyperliquid", "ticker": "BTC"}]),
+        )
+        .await
+    }
+
+    /// A record with this scope.
+    async fn record_in(
+        &self,
+        name: &str,
+        strategy: &str,
+        alias: &str,
+        token: &str,
+        scope: Value,
+    ) -> (StatusCode, Value) {
         self.op(
             "PUT",
             &format!("/v1/algos/{name}"),
-            Some(json!({"strategy": strategy, "alias": alias, "token_sha256": digest(token.as_bytes())})),
+            Some(json!({
+                "strategy": strategy,
+                "alias": alias,
+                "token_sha256": digest(token.as_bytes()),
+                "scope": scope,
+            })),
         )
         .await
     }
@@ -820,4 +900,177 @@ async fn an_algos_order_rate_is_limited_and_its_cancels_are_not() {
         )
         .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scope_is_kept_and_its_instruments_followed_and_an_unlisted_one_refused() {
+    let rig = rig().await;
+    rig.account("p1").await;
+    rig.account("p2").await;
+
+    // SOL is listed and followed by nobody: the scope adds it.
+    let (status, body) = rig
+        .record_in(
+            "a1",
+            "s1",
+            "p1",
+            A1,
+            json!([{"venue": "hyperliquid", "ticker": "SOL"}]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(
+        body["scope"],
+        json!([{"venue": "hyperliquid", "ticker": "SOL"}])
+    );
+    rig.until("/v1/watchlist", |_, b| b.to_string().contains("\"SOL\""))
+        .await;
+
+    // An instrument the venue does not list refuses the change, and no
+    // record is kept.
+    let (status, body) = rig
+        .record_in(
+            "a2",
+            "s2",
+            "p2",
+            A2,
+            json!([{"venue": "hyperliquid", "ticker": "NOPE"}]),
+        )
+        .await;
+    assert!(status.is_client_error(), "{status} {body}");
+    assert!(body["error"].as_str().unwrap().contains("NOPE"), "{body}");
+    assert_eq!(
+        rig.op("GET", "/v1/algos/a2", None).await.0,
+        StatusCode::NOT_FOUND
+    );
+
+    // A venue that takes no paper orders is refused, naming the entry.
+    let (status, body) = rig
+        .record_in(
+            "a2",
+            "s2",
+            "p2",
+            A2,
+            json!([{"venue": "nowhere", "ticker": "HYPE"}]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("nowhere:HYPE"),
+        "{body}"
+    );
+
+    // No scope is an empty one.
+    let (status, body) = rig
+        .op(
+            "PUT",
+            "/v1/algos/a2",
+            Some(json!({"strategy": "s2", "alias": "p2", "token_sha256": digest(A2.as_bytes())})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["scope"], json!([]));
+
+    // A change of scope is kept with what it was and what it became.
+    let (status, _) = rig.record("a1", "s1", "p1", A1).await;
+    assert_eq!(status, StatusCode::OK);
+    let changes = rig
+        .until("/v1/algos/a1/changes", |_, b| {
+            b["changes"].as_array().is_some_and(|c| c.len() == 2)
+        })
+        .await;
+    let change = &changes["changes"][1];
+    assert_eq!(change["before"]["scope"][0]["ticker"], "SOL", "{change}");
+    assert_eq!(change["after"]["scope"][0]["ticker"], "BTC", "{change}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_order_outside_the_scope_is_refused_uncounted_and_a_resting_one_still_cancels() {
+    // One placement a minute: a refused one must not spend it.
+    let rig = rig_with(1).await;
+    rig.account("p1").await;
+    assert_eq!(
+        rig.record("a1", "s1", "p1", A1).await.0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        rig.switch("a1", true, Who::Client("operator")).await.0,
+        StatusCode::OK
+    );
+
+    let (status, body) = rig
+        .ask(
+            "POST",
+            "/v1/paper/accounts/p1/orders",
+            Who::Token(A1),
+            Some(order("a1-r1-1", json!({"ticker": "ETH"}))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let error = body["error"].as_str().unwrap();
+    assert!(
+        error.contains("out_of_scope") && error.contains("hyperliquid:ETH"),
+        "{body}"
+    );
+
+    let (status, body) = rig
+        .ask(
+            "POST",
+            "/v1/paper/accounts/p1/orders",
+            Who::Token(A1),
+            Some(order("a1-r1-2", json!({}))),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "the refusal spent no rate: {body}"
+    );
+    rig.until_open("p1", "s1", 1).await;
+    assert!(
+        rig.open_under("p1", "s1")
+            .await
+            .contains(&"a1-r1-2".to_string())
+    );
+
+    // Its scope narrowed under it, as no route allows while enabled: the
+    // resting BTC order may no longer be amended, and may still be cancelled.
+    let kv = async_nats::jetstream::new(rig.writer.clone())
+        .get_key_value("ALGOS")
+        .await
+        .unwrap();
+    let record = json!({
+        "strategy": "s1", "alias": "p1", "token_sha256": digest(A1.as_bytes()),
+        "scope": [{"venue": "hyperliquid", "ticker": "SOL"}],
+        "enabled": true, "changed_by": "operator", "changed_at": 1,
+    });
+    kv.put("a1", serde_json::to_vec(&record).unwrap().into())
+        .await
+        .unwrap();
+    rig.until("/v1/algos/a1", |_, b| b["scope"][0]["ticker"] == "SOL")
+        .await;
+
+    let (status, body) = rig
+        .ask(
+            "PATCH",
+            "/v1/paper/accounts/p1/orders/a1-r1-2",
+            Who::Token(A1),
+            Some(json!({"price": "901"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("out_of_scope"),
+        "{body}"
+    );
+    let (status, body) = rig
+        .ask(
+            "DELETE",
+            "/v1/paper/accounts/p1/orders/a1-r1-2",
+            Who::Token(A1),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    rig.until_open("p1", "s1", 0).await;
 }
