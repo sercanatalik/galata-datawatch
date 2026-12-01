@@ -57,3 +57,13 @@ def a_missing_calculator_names_its_sync(tools, config, tmp_path, monkeypatch):
 
 def the_signal_flow_holds_the_record():
     assert derive_the_signals.options["resources"] == {"galata-record": 1}
+
+
+def the_calculators_are_given_the_reference_store(tools, config):
+    from flows.reference import REFERENCE
+
+    tools.exits("galata-signals", 3)
+    derive_the_signals(str(config))
+    calls = tools.calls("galata-signals")
+    assert calls and all(c["env"]["GALATA_REFERENCE"] == str(REFERENCE.resolve()) for c in calls)
+    assert all("GALATA_CONTACT" not in c["env"] for c in calls)

@@ -142,7 +142,9 @@ def job_env(config: Path) -> dict[str, str]:
     return {"GALATA_CONFIG": str(config), "PATH": PATH, "RUST_LOG": RUST_LOG, "NO_COLOR": NO_COLOR}
 
 
-def run(tool: str, args: list[str], config: Path = CONFIG, paths: dict[str, Path] | None = None) -> str:
+def run(
+    tool: str, args: list[str], config: Path = CONFIG, paths: dict[str, Path] | None = None, env: dict[str, str] | None = None
+) -> str:
     """Run one tool to completion and return what it said.
 
     Raises a :class:`Refused` chosen by the tool's table. The configuration
@@ -150,7 +152,9 @@ def run(tool: str, args: list[str], config: Path = CONFIG, paths: dict[str, Path
     thing whatever directory the scheduler started in. ``paths`` adds named
     locations to the built environment (``GALATA_REFERENCE`` for
     ``galata-fetch``), each made absolute; a path is not a credential, and
-    nothing is inherited.
+    nothing is inherited. ``env`` adds named values that are not paths, given
+    to this one tool alone (``GALATA_CONTACT`` for ``galata-fetch``, from the
+    operator's untracked file): never a credential, which comes from the vault.
     """
     table = TABLES[tool]
     config = Path(config).resolve()
@@ -159,7 +163,7 @@ def run(tool: str, args: list[str], config: Path = CONFIG, paths: dict[str, Path
     finished = subprocess.run(
         [str(binary(tool)), *args],
         cwd=str(REPO),
-        env=job_env(config) | {name: str(Path(path).resolve()) for name, path in (paths or {}).items()},
+        env=job_env(config) | {name: str(Path(path).resolve()) for name, path in (paths or {}).items()} | dict(env or {}),
         capture_output=True,
         text=True,
     )

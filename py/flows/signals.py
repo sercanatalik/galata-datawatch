@@ -24,6 +24,7 @@ from __future__ import annotations
 from cereyan import Cron, flow, task
 
 from . import _runner
+from .reference import REFERENCE
 
 SCHEDULE = Cron("15,45 * * * *", timezone="UTC")
 
@@ -40,7 +41,11 @@ DECLARED = _runner.REPO / "py" / "signals" / "signals.toml"
 
 @task(retries=0)
 def compute(config: str, signal: str, var: str, out: str) -> str:
-    return _runner.run("galata-signals", [signal, "--var", var, "--out", out, "--config", str(DECLARED)], config)
+    # galata-research's reference store, which `update-the-reference` keeps: `jump_risk` fits on its Binance
+    # history and reads its event calendar. A path, not a credential.
+    return _runner.run(
+        "galata-signals", [signal, "--var", var, "--out", out, "--config", str(DECLARED)], config, paths={"GALATA_REFERENCE": REFERENCE}
+    )
 
 
 @task(retries=0)
