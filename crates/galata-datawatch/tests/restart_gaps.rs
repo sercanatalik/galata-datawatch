@@ -275,6 +275,7 @@ async fn one_run(
     root: &std::path::Path,
     url: &'static str,
     watched: &[&str],
+    late: bool,
     for_how_long: Duration,
 ) -> (usize, Vec<(String, galata_wire::Gap)>) {
     let sink = Arc::new(RecordingSink::default());
@@ -291,15 +292,28 @@ async fn one_run(
         config_hash: "test".into(),
     });
     let declared_gaps = capture.report_restart_gap();
-    let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     capture.follow_watchlist(rx, rebuild(url), Vec::new());
     let page = Watchwood::at(url).classify(b"listing", capture.now());
     capture.take(page).expect("the listing page");
-    capture.watchlist_at_start(Change::Snapshot(watched.iter().map(|t| entry(t)).collect()));
+    let snapshot = Change::Snapshot(watched.iter().map(|t| entry(t)).collect());
+    // At the start, as `boot` does when the watch answers at once; or `late`,
+    // a second into the run, as on 2026-12-01 when it answered 16 s after the
+    // start and the pairs joined through a handover.
+    let late_snapshot = if late {
+        Some(snapshot)
+    } else {
+        capture.watchlist_at_start(snapshot);
+        None
+    };
 
     let shutdown = tokio_util::sync::CancellationToken::new();
     let stop = shutdown.clone();
     let (ran, ()) = tokio::join!(capture.run(shutdown), async move {
+        if let Some(snapshot) = late_snapshot {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            tx.send(snapshot).expect("the watch");
+        }
         tokio::time::sleep(for_how_long).await;
         stop.cancel();
     });
@@ -363,7 +377,8 @@ async fn a_watchlist_only_venues_restart_is_a_gap_for_what_it_followed() {
     let root = tempfile::tempdir().expect("a scratch root");
 
     // The first run: BTC from the watchlist, recorded, then stopped cleanly.
-    let (first_declared, _) = one_run(root.path(), url, &["BTC"], Duration::from_secs(3)).await;
+    let (first_declared, _) =
+        one_run(root.path(), url, &["BTC"], false, Duration::from_secs(3)).await;
     assert_eq!(
         first_declared, 0,
         "a first-ever start publishes no restart gap"
@@ -375,8 +390,14 @@ async fn a_watchlist_only_venues_restart_is_a_gap_for_what_it_followed() {
 
     // Down for a second; ETH is added to the watchlist meanwhile.
     tokio::time::sleep(Duration::from_secs(1)).await;
-    let (second_declared, emitted) =
-        one_run(root.path(), url, &["BTC", "ETH"], Duration::from_secs(3)).await;
+    let (second_declared, emitted) = one_run(
+        root.path(),
+        url,
+        &["BTC", "ETH"],
+        false,
+        Duration::from_secs(3),
+    )
+    .await;
     assert_eq!(
         second_declared, 0,
         "no instrument is declared: the start has none to gap"
@@ -405,5 +426,41 @@ async fn a_watchlist_only_venues_restart_is_a_gap_for_what_it_followed() {
             && g.cause == GapCause::Downtime
             && g.series == Series::Quotes),
         "and it was published as well as recorded: {emitted:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_watchlist_read_after_the_start_leaves_no_unmarked_time_before_the_handover() {
+    // The shape of 2026-12-01 22:09: the watchlist answered after the start,
+    // so the pairs joined through a handover. The restart gap ran to the
+    // start; the time from the start to the handover's subscription must be a
+    // gap too, not coverage the takeover claimed.
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a local port");
+    let port = listener.local_addr().expect("bound").port();
+    let url: &'static str = Box::leak(format!("ws://127.0.0.1:{port}").into_boxed_str());
+    tokio::spawn(serve(listener));
+    let root = tempfile::tempdir().expect("a scratch root");
+
+    one_run(root.path(), url, &["BTC"], false, Duration::from_secs(3)).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    one_run(root.path(), url, &["BTC"], true, Duration::from_secs(6)).await;
+
+    let mut btc: Vec<_> = recorded_gaps(root.path())
+        .into_iter()
+        .filter(|g| g.0 == "BTC")
+        .collect();
+    btc.sort_by_key(|g| g.2);
+    assert!(btc.len() >= 2, "the restart gap and its tail: {btc:?}");
+    let (restart, tail) = (&btc[0], &btc[1]);
+    assert_eq!(restart.1, GapCause::Downtime.as_str());
+    assert_eq!(
+        tail.2, restart.3,
+        "the tail starts where the restart gap ends: {btc:?}"
+    );
+    assert!(
+        tail.3 - tail.2 >= 1_000_000,
+        "the tail runs to the handover's subscription, a second or more after the start: {btc:?}"
     );
 }

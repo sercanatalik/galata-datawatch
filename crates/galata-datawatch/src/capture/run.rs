@@ -1370,7 +1370,16 @@ impl Capture {
     /// A handover from a connection that showed it was alive after its
     /// replacement was subscribed. Coverage was continuous, so **no gap is
     /// published, because none occurred**, and the replacement is the session.
-    fn handed_over(&mut self, now_micros: i64) {
+    fn handed_over(&mut self, subscribed_at_micros: i64, now_micros: i64) {
+        // **A pair the replacement was the first to ask closes its gap here**
+        // (record-restart-gaps-for-watched-pairs): a watched pair after a
+        // restart joins the set through this handover, its restart gap still
+        // open, and the replacement's subscription is where the stream was
+        // asked for it again. Before the takeover stamps every pair covered,
+        // or the time from the start to the subscription would read as covered.
+        // A pair the replaced connection carried has no open gap: nothing.
+        let declared = self.wiring.declared.clone();
+        self.asked_again(&declared, subscribed_at_micros);
         self.coverage.handover_completed(now_micros);
         self.replacement_took_over(now_micros);
     }
@@ -1703,9 +1712,14 @@ impl Capture {
                     // after that — or its venue does not answer keepalives,
                     // and nothing more can be asked.
                     Some(Act::CloseReplaced) => {
+                        let subscribed = self
+                            .session
+                            .as_ref()
+                            .and_then(|session| session.replacement_subscribed_at())
+                            .unwrap_or(now);
                         if let Some(opened) = replacement.take() {
                             source = opened;
-                            self.handed_over(now);
+                            self.handed_over(subscribed, now);
                             tracing::info!(endpoint = label, "handed over");
                         }
                     }
@@ -3013,7 +3027,7 @@ mod tests {
                         .unwrap()
                         .replacement_subscribed(now);
                 }
-                Some(Act::CloseReplaced) => f.capture.handed_over(now),
+                Some(Act::CloseReplaced) => f.capture.handed_over(now, now),
                 Some(Act::Wait) => {}
                 other => return other,
             }
@@ -5174,16 +5188,72 @@ mod tests {
             (last_durable, start)
         );
 
-        // The subscription closes it with the tail, as a declared pair's.
+        // The watchlist joins through a handover: the replacement subscribes,
+        // then takes over. Its subscription closes the gap with the tail, as a
+        // declared pair's is closed — and the takeover claims nothing before it.
+        let now = f.clock.now_micros();
+        assert_eq!(
+            f.capture.session.as_ref().unwrap().act(now),
+            Act::OpenReplacement
+        );
+        f.clock.advance_secs(1);
         let subscribed = f.clock.now_micros();
-        let declared = f.capture.wiring.declared.clone();
-        f.capture.asked_again(&declared, subscribed);
+        f.capture
+            .session
+            .as_mut()
+            .unwrap()
+            .replacement_subscribed(subscribed);
+        f.clock.advance_secs(1);
+        f.capture.handed_over(subscribed, f.clock.now_micros());
         let gaps = sol_gaps(&f);
         assert_eq!(gaps.len(), 2, "{gaps:?}");
         assert_eq!(
-            (gaps[1].from_micros, gaps[1].to_micros),
-            (start, subscribed)
+            (gaps[1].from_micros, gaps[1].to_micros, gaps[1].cause),
+            (start, subscribed, GapCause::Downtime)
         );
+    }
+
+    #[test]
+    fn a_live_handover_claims_no_coverage_for_a_pair_it_was_the_first_to_ask() {
+        // Measured 2026-12-01 22:09: derive-xyz's four watched pairs had their
+        // downtime gaps to the start, and the 16 s to the handover's
+        // subscription read as covered, because the takeover stamped them.
+        use galata_wire::watchlist::Change;
+        let (mut f, tx) = following();
+        f.capture.report_restart_gap();
+        tx.send(Change::Snapshot(vec![entry("SOL")])).unwrap();
+        settle_watchlist(&mut f);
+        quote_and_flush(&mut f, &["BTC", "ETH", "SOL"]);
+        f.capture.shutdown().unwrap();
+        f.clock.advance_secs(2);
+        let tx = restarted_following(&mut f);
+        let start = f.clock.now_micros();
+        f.clock.advance_secs(15);
+        tx.send(Change::Snapshot(vec![entry("SOL")])).unwrap();
+        settle_watchlist(&mut f);
+        let subscribed = f.clock.now_micros();
+        f.capture
+            .session
+            .as_mut()
+            .unwrap()
+            .replacement_subscribed(subscribed);
+        f.capture.handed_over(subscribed, subscribed + SEC);
+        let tails: Vec<Gap> = sol_gaps(&f)
+            .into_iter()
+            .filter(|g| g.from_micros == start)
+            .collect();
+        assert_eq!(
+            tails.len(),
+            1,
+            "the time from the start to the subscription is a gap, not coverage"
+        );
+        assert_eq!(tails[0].to_micros, subscribed);
+        // BTC and ETH, carried by the replaced connection, have no tail from it.
+        let carried = gaps_emitted(&f)
+            .iter()
+            .filter(|g| g.from_micros == subscribed)
+            .count();
+        assert_eq!(carried, 0);
     }
 
     #[test]
