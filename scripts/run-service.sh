@@ -469,7 +469,9 @@ case "$service" in
         use_config
         root_mounts paths.archive paths.tape paths.status
         lane_mounts=("${ROOT_MOUNTS[@]}")
-        reference="$(cd "$ROOT/.." && pwd)/galata-research/var/reference"
+        # GALATA_REFERENCE names another store on the host (the launch guard's
+        # scratch one); unset, it is the sibling checkout's, as natively.
+        reference="${GALATA_REFERENCE:-$(cd "$ROOT/.." && pwd)/galata-research/var/reference}"
         [[ -d "$reference" ]] || refuse "no reference store at $reference, which derive-the-signals and update-the-reference need — seed it once with galata-fetch in galata-research"
         lane_mounts+=(-v "$reference:/galata-research/var/reference")
         tape_line="$(python3 "$ROOT/scripts/lib/config_roots.py" "$GALATA_CONFIG" "$ROOT" paths.tape)" \
