@@ -26,7 +26,8 @@ pub use schema::{
 use std::path::{Path, PathBuf};
 
 use galata_segments::{
-    Codec, Cursor, PRUNE_COLUMN, SegmentError, last_durable, write_segment_labelled,
+    Codec, Cursor, PRUNE_COLUMN, SegmentError, last_durable, list_segments, read_segment_range,
+    write_segment_labelled,
 };
 use galata_wire::{GapCause, Origin};
 
@@ -524,6 +525,74 @@ impl Archive {
             .join(format!("venue={venue}"))
             .join(format!("kind={kind}"));
         last_durable(&path).map(|(_, position)| position as i64)
+    }
+
+    /// The venue symbols this handle's scope holds records of, in one kind,
+    /// received in the day up to `until_micros`.
+    ///
+    /// **What the record held before a restart** (record-restart-gaps-for-
+    /// watched-pairs, D2): a pair the watchlist brings back after a start gets
+    /// a restart gap only if the record was capturing it, and the record is
+    /// the one place that can say so — not the previous process's memory, nor
+    /// the status file a kill leaves stale. A day, because a pair silent for
+    /// longer had its loss recorded already by whatever stopped it, and a
+    /// quiet pair's silence is never a gap.
+    ///
+    /// Reads `until`'s UTC day and the one before, skips each segment whose
+    /// name says it holds no receipt in the window, and decodes only the row
+    /// groups that do.
+    pub fn held_symbols(
+        &self,
+        kind: &str,
+        until_micros: i64,
+    ) -> std::collections::BTreeSet<String> {
+        use arrow::array::{Array, StringArray};
+
+        const DAY_MICROS: i64 = 86_400_000_000;
+        let from = until_micros - DAY_MICROS;
+        let mut held = std::collections::BTreeSet::new();
+        let kind_dir = self.scope_path().join(format!("kind={kind}"));
+        let mut days = vec![date_of(from), date_of(until_micros)];
+        days.dedup();
+        for day in days {
+            for (cursor, path) in list_segments(&kind_dir.join(format!("date={day}"))) {
+                let Cursor::Time {
+                    first_micros,
+                    last_micros,
+                    ..
+                } = cursor
+                else {
+                    continue;
+                };
+                if last_micros < from || first_micros > until_micros {
+                    continue;
+                }
+                // A segment that will not read is the layout check's to report;
+                // here it only holds no symbol.
+                let Ok(batches) = read_segment_range(&path, from, until_micros + 1) else {
+                    continue;
+                };
+                for batch in &batches {
+                    let (Some(symbols), Some(recv)) = (
+                        batch
+                            .column_by_name("symbol")
+                            .and_then(|c| c.as_any().downcast_ref::<StringArray>()),
+                        batch
+                            .column_by_name(PRUNE_COLUMN)
+                            .and_then(|c| c.as_any().downcast_ref::<arrow::array::Int64Array>()),
+                    ) else {
+                        continue;
+                    };
+                    for i in 0..batch.num_rows() {
+                        let at = recv.value(i);
+                        if !symbols.is_null(i) && at >= from && at <= until_micros {
+                            held.insert(symbols.value(i).to_string());
+                        }
+                    }
+                }
+            }
+        }
+        held
     }
 
     /// Record that this process stopped having flushed everything it held.
