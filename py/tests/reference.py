@@ -103,3 +103,33 @@ def the_contact_file_is_untracked():
 
     probe = subprocess.run(["git", "check-ignore", "-q", "var/reference.local.toml"], cwd=_runner.REPO)
     assert probe.returncode == 0
+
+
+
+def the_contact_is_read_beside_the_configuration(tmp_path, monkeypatch):
+    monkeypatch.setattr(reference, "CONTACT_FILE", None)
+    local, committed = tmp_path / "var", tmp_path / "config"
+    for folder, who in ((local, "a@example.org"), (committed, "b@example.org")):
+        folder.mkdir()
+        (folder / "datawatch.toml").write_text("")
+        (folder / "reference.local.toml").write_text(f'contact = "{who}"\n')
+    assert reference.contact_file(local / "datawatch.toml") == (local / "reference.local.toml").resolve()
+    assert reference.contact(local / "datawatch.toml") == "a@example.org"
+    assert reference.contact(committed / "datawatch.toml") == "b@example.org"
+
+
+def the_container_reads_the_copied_configuration_folder(tmp_path, monkeypatch):
+    monkeypatch.setattr(reference, "CONTACT_FILE", None)
+    app_config = tmp_path / "app" / "config"
+    app_config.mkdir(parents=True)
+    (app_config / "datawatch.toml").write_text("")
+    assert reference.contact(app_config / "datawatch.toml") is None  # no file copied: no contact
+    (app_config / "reference.local.toml").write_text('contact = "ops@example.org"\n')
+    assert reference.contact(app_config / "datawatch.toml") == "ops@example.org"
+
+
+def the_contact_files_are_untracked_in_both_places():
+    import subprocess
+
+    for path in ("var/reference.local.toml", "config/reference.local.toml"):
+        assert subprocess.run(["git", "check-ignore", "-q", path], cwd=_runner.REPO).returncode == 0, path

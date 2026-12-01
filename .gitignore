@@ -20,3 +20,7 @@
 /py/.venv/
 /py/signals/.venv/
 __pycache__/
+
+# The operator's bls.gov contact, beside a committed configuration when no
+# local one is deployed (py/flows/reference.py); var/ is ignored already.
+/config/reference.local.toml
