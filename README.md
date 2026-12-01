@@ -1414,7 +1414,7 @@ whose flows only call the release binaries as subprocesses.
 | `judge-the-record` | `galata-watch`, which writes its report to `var/status/watch.json` | hourly at :05 |
 | `rebuild-one-day` | `galata-tape-rebuild --replace <venue> <date>` | on demand, for backfills |
 | `derive-the-covariance` | `galata-quant-signals varcov`: the EWMA covariance, computed and committed in Rust | :15 and :45 |
-| `derive-the-signals` | `galata-signals varcov`, `carry`, `jumps`, `liquidity`, `basis`, `flow`, `moments`, `cascade`, `leadlag`, `activity`, `backtest` and `realvol`, each then `galata-signals-commit` when it wrote rows | :15 and :45 |
+| `derive-the-signals` | `galata-signals varcov`, `carry`, `jumps`, `liquidity`, `basis`, `flow`, `moments`, `cascade`, `leadlag`, `activity`, `backtest`, `realvol` and `jump_risk`, each then `galata-signals-commit` when it wrote rows | :15 and :45 |
 
 **The record's judge reports where its report can be read.** On every run,
 `galata-watch` writes `watch.json` to the status folder:
@@ -1464,6 +1464,18 @@ cd py && CEREYAN_HOME=~/.cereyan-galata uv run cereyan serve . --no-open
   rate as a nowcast. It says when settlements have stopped.
   `galata-signals jumps` flags each instrument's 5m jumps (Lee–Mykland) and
   states the last day's jump share (Huang–Tauchen) and jump intensity.
+  `galata-signals jump_risk` forecasts, for BTC and ETH, the probability of a
+  jump in each of the next 72 hours (`h` = 1..72): `p_jump_clock` from the
+  clock alone (New York's release slots, the US cash open and close, Globex's
+  weekly open and close, 00:00/08:00/16:00 UTC) and `p_jump` with the sourced
+  CPI, jobs and FOMC releases. Each row's `params` names the hour's events, so
+  the 72 hours read as a calendar of no-trade zones. It is galata-research's
+  registered forecast (`planning/preregistered/jump-risk.md`), declared only
+  as its verdict allowed: no size, no state term, no xyz perp. The target is a
+  jump on Binance's 5m bars; the level runs about 25% high on BTC. Fitted
+  monthly from galata-research's reference store, which the signals job is
+  given; with the event calendar older than 7 days, `p_jump` is absent and
+  says so.
   `galata-signals liquidity` measures each hour's time-weighted quoted spread
   and touch depth, the effective spread and 5 s impact, and Amihud.
   `galata-signals basis` measures each hour's premium over the oracle

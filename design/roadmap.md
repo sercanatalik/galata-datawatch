@@ -922,6 +922,15 @@ daily level (Scaillet et al. 2020), and finds a 1% rule permissive. Read the
 counts as flags, not as jump days; FDR is the alternative when that matters.
 GOLD's 24-hour figures are absent: 121 traded 5m bars a day, under 259.
 
+**Jump risk — 2026-12-01** (`add-jump-risk-signal`). `galata-signals
+jump_risk`, at each new 5m close, for BTC and ETH and each of the next 72
+hours: `p_jump_clock` (model K) and `p_jump` (model E), galata-research's
+registered jump hazard (`forecast-jump-risk`), declared as its verdict allowed.
+C1 and C2 held on both (Holm p < 1e-11); C3 and the sizes did not; the xyz perps
+were not decidable. On a copy of the record its highest BTC hour was the
+jobs report of 2026-12-04 (0.30 against the clock's 0.17), its median 0.06. The
+level runs about 25% high on BTC: a trailing intercept is a registration to come.
+
 **Liquidity — 2026-09-28** (`derive-the-liquidity`). `galata-signals
 liquidity`, per closed hour and instrument:
 - the time-weighted quoted spread and touch depth (median and 10th
