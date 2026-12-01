@@ -579,6 +579,28 @@ reported the window it had not been covering. Rebuilt:
 from when the loss was noticed, which is what keeps the interval from
 understating itself by exactly the buffer that was outstanding.
 
+### A restart of a watchlist-only venue left no gap (2026-12-01)
+
+Every service was restarted at 20:14 UTC. Hyperliquid's capture, whose
+instruments are pinned, published its restart gaps at the start
+(`published the window this process was not covering gaps=9`). `derive-xyz`
+pins nothing and follows the watchlist; at the start its set was empty, so it
+published none. Its four pairs were silent from 20:14:04 to 20:14:24.4 — the
+stop, the start at 20:14:06, and the watchlist's subscription at 20:14:22:
+
+| pair | quotes 19:30–20:40 | silence |
+|---|---|---|
+| ETH-PERP | 3,153 | 20 s, to 20:14:24.361 |
+| ETH-20270129-1600-P | 3,152 | 20 s, to 20:14:24.424 |
+| ETH-20270129-1900-C | 3,150 | 20 s, to 20:14:24.527 |
+| ETH (index) | 1,063 | 21 s, to 20:14:25.613 |
+
+The archive's `kind=gaps` held nothing for it, and the record's judge found
+nothing at 21:05: it checks structure and age, not each pair's continuity.
+Quotes cannot be fetched afterwards, so the hole is the record's for good. Fixed
+by `record-restart-gaps-for-watched-pairs`: the restart window is kept, and the
+watchlist's first read gaps each watched pair the record held in the day before.
+
 ### What `Origin` was doing wrong
 
 ```rust
