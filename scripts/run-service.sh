@@ -302,15 +302,27 @@ root_mounts_readonly() {
 # token. Taken at each start, as a native service reads the file at each
 # start; whole, never merged.
 #
-#   config_mount <name>     sets CONFIG_MOUNT, and GALATA_CONFIG's path inside
+#   config_mount <name> [--reference-contact]
+#                           sets CONFIG_MOUNT, and GALATA_CONFIG's path inside
+#
+# With --reference-contact (the jobs lane alone), the operator's bls.gov
+# contact, `reference.local.toml` beside the configuration, is copied beside
+# it, where update-the-reference reads it (containerise-the-signals-lane D4);
+# a copy left from an earlier start is removed when the operator's is gone.
 CONFIG_MOUNT=()
 CONFIG_INSIDE=/app/config/datawatch.toml
 config_mount() {
-    local dir="$ROOT/var/run/$1"
+    local dir="$ROOT/var/run/$1" contact
+    contact="$(dirname "$GALATA_CONFIG")/reference.local.toml"
     if (( ! CHECK )); then
         mkdir -p "$dir" || refuse "could not make $dir"
         chmod 700 "$dir"
         cp "$GALATA_CONFIG" "$dir/datawatch.toml" || refuse "could not copy $GALATA_CONFIG into $dir"
+        rm -f "$dir/reference.local.toml"
+        if [[ "${2:-}" == --reference-contact && -f "$contact" ]]; then
+            cp "$contact" "$dir/reference.local.toml" || refuse "could not copy $contact into $dir"
+            chmod 600 "$dir/reference.local.toml"
+        fi
     fi
     CONFIG_MOUNT=(--mount "type=bind,source=$dir,target=/app/config,readonly"
                   -e "GALATA_CONFIG=$CONFIG_INSIDE" -e NO_COLOR=1)
@@ -444,15 +456,33 @@ case "$service" in
         # it answers inside the container only
         # (`container exec galata-flows cereyan runs ls`).
         #
-        # Six flows, not eight: the image leaves out the two that need
-        # galata-research (deploy/container/Containerfile.flows), so they do
-        # not run while it is set aside. Its run store is /data/cereyan-3 on
-        # this volume; /data/cereyan beside it is the 2.x store, kept for a
-        # rollback (upgrade-datawatch-cereyan-3-4).
+        # Eight flows (containerise-the-signals-lane): the signals lane, too,
+        # with two more folders, read-write. galata-research's reference
+        # store, which update-the-reference refreshes and jump_risk fits on,
+        # at the path py/flows/reference.py computes from /app; refused when
+        # absent, since an empty store would be refetched from 2020 by hand.
+        # And the signals' state beside the tape (jump_risk's monthly fits),
+        # made when absent: a first deployment has none. The operator's bls.gov
+        # contact arrives beside the configuration, in its copied folder. Its
+        # run store is /data/cereyan-3 on this volume; /data/cereyan beside it
+        # is the 2.x store, kept for a rollback (upgrade-datawatch-cereyan-3-4).
         use_config
         root_mounts paths.archive paths.tape paths.status
-        config_mount "$(container_name flows)"
-        in_container flows "$FLOWS_IMAGE" "${ROOT_MOUNTS[@]}" "${CONFIG_MOUNT[@]}" -v "$FLOWS_STATE:/data"
+        lane_mounts=("${ROOT_MOUNTS[@]}")
+        reference="$(cd "$ROOT/.." && pwd)/galata-research/var/reference"
+        [[ -d "$reference" ]] || refuse "no reference store at $reference, which derive-the-signals and update-the-reference need — seed it once with galata-fetch in galata-research"
+        lane_mounts+=(-v "$reference:/galata-research/var/reference")
+        tape_line="$(python3 "$ROOT/scripts/lib/config_roots.py" "$GALATA_CONFIG" "$ROOT" paths.tape)" \
+            || refuse "$GALATA_CONFIG does not say where paths.tape is"
+        state_host="$(dirname "${tape_line%%$'\t'*}")/signals-state"
+        state_inside="$(dirname "${tape_line#*$'\t'}")/signals-state"
+        if [[ ! -d "$state_host" ]]; then
+            (( CHECK )) && echo "would make $state_host, the signals' state" \
+                        || { mkdir -p "$state_host" || refuse "could not make $state_host"; }
+        fi
+        (( CHECK )) && [[ ! -d "$state_host" ]] || lane_mounts+=(-v "$state_host:$state_inside")
+        config_mount "$(container_name flows)" --reference-contact
+        in_container flows "$FLOWS_IMAGE" "${lane_mounts[@]}" "${CONFIG_MOUNT[@]}" -v "$FLOWS_STATE:/data"
         if (( ! CHECK )); then own_volume "$FLOWS_STATE" "$FLOWS_IMAGE"; fi
         start "${CONTAINER_RUN[@]}"
         ;;
