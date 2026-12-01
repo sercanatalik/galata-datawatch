@@ -319,37 +319,48 @@ pub async fn run(
     }
     // Each declared instrument's terms, as galata-markets states them now
     // (`add-algo-instrument-terms`, design D2): the market window only carries the
-    // ones capture publishes from here on. Read all at once, each retried until
-    // read (`retry-algo-terms`): a slow or failed answer delays that
-    // instrument's terms, never the start or another instrument's.
-    for instrument in declared.instruments.clone() {
+    // ones capture publishes from here on. Read in the background, one at a
+    // time (galata-markets answers this slowly, and reads at once time out
+    // together), and those not read are read again until they are
+    // (`retry-algo-terms`): a slow answer never holds the start up.
+    {
         let (markets, tx) = (markets.clone(), tx.clone());
+        let mut left = declared.instruments.clone();
         tasks.spawn(async move {
             let mut wait = TERMS_RETRY_FIRST;
-            loop {
-                let why = match markets.terms(&instrument.venue, &instrument.ticker).await {
-                    Ok(Some(terms)) => {
-                        tracing::info!(
-                            venue = instrument.venue,
-                            ticker = instrument.ticker,
-                            step = %terms.lot_size,
-                            "terms read"
-                        );
-                        let _ = tx.send(Input::Terms(instrument, terms)).await;
-                        return;
-                    }
-                    Ok(None) => "galata-markets states no terms".to_string(),
-                    Err(error) => error,
-                };
-                tracing::warn!(
-                    venue = instrument.venue,
-                    ticker = instrument.ticker,
-                    error = why,
-                    retry_in_s = wait.as_secs(),
-                    "terms not read; tried again, or they come with capture's next"
-                );
-                tokio::time::sleep(wait).await;
-                wait = (wait * 2).min(TERMS_RETRY_MAX);
+            while !left.is_empty() {
+                let mut missed = Vec::new();
+                for instrument in left {
+                    let why = match markets.terms(&instrument.venue, &instrument.ticker).await {
+                        Ok(Some(terms)) => {
+                            tracing::info!(
+                                venue = instrument.venue,
+                                ticker = instrument.ticker,
+                                step = %terms.lot_size,
+                                "terms read"
+                            );
+                            if tx.send(Input::Terms(instrument, terms)).await.is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                        Ok(None) => "galata-markets states no terms".to_string(),
+                        Err(error) => error,
+                    };
+                    tracing::warn!(
+                        venue = instrument.venue,
+                        ticker = instrument.ticker,
+                        error = why,
+                        retry_in_s = wait.as_secs(),
+                        "terms not read; read again, or they come with capture's next"
+                    );
+                    missed.push(instrument);
+                }
+                left = missed;
+                if !left.is_empty() {
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(TERMS_RETRY_MAX);
+                }
             }
         });
     }

@@ -445,9 +445,9 @@ break.
 The runner read each declared instrument's terms once, one after another,
 before handing anything to the algo; an instrument whose read failed or timed
 out had none until capture next published them, which can be hours. It now
-reads them all at once in the background and reads a failed one again after
-15 s, doubling to 5 minutes, until galata-markets answers. A slow answer no
-longer delays the start or another instrument's terms.
+reads them in the background, one at a time with 60 s each, and reads a
+failed one again after 15 s, doubling to 5 minutes, until galata-markets
+answers. A slow answer no longer delays the start.
 
 - **Paper reads and writes are granted apart** (`add-strategy-risk`):
   `controlboard`, `operator` and `risk` read paper accounts; only

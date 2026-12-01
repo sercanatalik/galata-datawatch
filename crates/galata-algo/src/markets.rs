@@ -19,6 +19,10 @@ pub const TRIES: u32 = 3;
 /// How long one request may take.
 const TIMEOUT: Duration = Duration::from_secs(20);
 
+/// How long an instrument's terms may take: galata-markets reads them from
+/// its tape, which for a busy instrument takes longer than [`TIMEOUT`].
+const TERMS_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// What galata-markets answered a send.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Answer {
@@ -215,6 +219,7 @@ impl Markets {
                 reqwest::Method::GET,
                 &format!("/v1/instruments/{venue}/{ticker}"),
             )
+            .timeout(TERMS_TIMEOUT)
             .send()
             .await
             .map_err(|e| e.to_string())?;
