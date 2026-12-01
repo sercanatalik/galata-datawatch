@@ -165,6 +165,23 @@ impl Client {
         Ok(meta_page(bytes, now_micros))
     }
 
+    /// Every spot pair with its context, **as the venue's bytes**
+    /// (`summary-algo-windows-usd-trades`): what the spot listing is made
+    /// from. A reply that is not one is refused here, before anything is
+    /// archived as one. Weighs 20.
+    pub async fn spot_meta_and_ctxs(&self, now_micros: i64) -> Result<Payload, FetchError> {
+        let bytes = self
+            .post(&serde_json::json!({ "type": wire::SPOT_META_AND_CTXS }))
+            .await?;
+        serde_json::from_slice::<wire::SpotMetaAndCtxs>(&bytes).map_err(|e| {
+            FetchError::Universe {
+                venue: VENUE,
+                detail: e.to_string(),
+            }
+        })?;
+        Ok(super::spot_page(bytes, now_micros))
+    }
+
     /// One account's perp state on one dex, raw. `dex` is empty for the main one.
     ///
     /// **The address is exposed here and nowhere else**: into the request

@@ -372,6 +372,14 @@ pub trait Adapter: Normalise {
         None
     }
 
+    /// **The venue's spot pairs, from one answer** that lists them all
+    /// (`summary-algo-windows-usd-trades`): published apart from its
+    /// listings, under [`galata_wire::watchlist::SPOT_PAIRS_PART`]. `None` by
+    /// default, and for a payload that is not such an answer. Pure.
+    fn spot_listing(&self, _payload: &Payload) -> Option<galata_wire::watchlist::SpotListing> {
+        None
+    }
+
     /// **What the venue lists, from every page of one read**, where a part's
     /// listing spans pages. `None` for pages that are not all of one part.
     ///

@@ -121,6 +121,15 @@ pub fn meta_page(bytes: Vec<u8>, recv_micros: i64) -> Payload {
     }
 }
 
+/// A `spotMetaAndAssetCtxs` answer, as a payload: recorded beside the dexes'
+/// `meta`, naming no one symbol.
+pub fn spot_page(bytes: Vec<u8>, recv_micros: i64) -> Payload {
+    Payload {
+        channel: wire::SPOT_META_AND_CTXS.to_string(),
+        ..meta_page(bytes, recv_micros)
+    }
+}
+
 /// The coins a `meta` answer lists, for the universe check.
 pub fn listed(bytes: &[u8]) -> Result<Vec<String>, NormaliseError> {
     let meta: wire::Meta =
@@ -530,6 +539,52 @@ impl Adapter for Hyperliquid {
             read_at_micros: payload.recv_micros,
             refresh_secs: u64::try_from(REFERENCE_INTERVAL_MICROS / 1_000_000).unwrap_or(300),
             instruments,
+        })
+    }
+
+    /// **Every spot pair as a spot listing** (`summary-algo-windows-usd-trades`):
+    /// its name, its base and quote tokens by name, and its mark as printed.
+    /// A pair naming a token the answer does not is left out; one with no
+    /// context, or a context with no mark, is listed with its mark absent.
+    /// The venue marks no pair delisted, so every pair listed is active.
+    fn spot_listing(&self, payload: &Payload) -> Option<galata_wire::watchlist::SpotListing> {
+        use galata_wire::watchlist::{SpotListing, SpotPair};
+        if payload.channel != wire::SPOT_META_AND_CTXS {
+            return None;
+        }
+        let wire::SpotMetaAndCtxs(meta, ctxs) = serde_json::from_slice(&payload.payload).ok()?;
+        let token = |i: u32| {
+            meta.tokens
+                .iter()
+                .find(|t| t.index == i)
+                .map(|t| t.name.clone())
+        };
+        let mark = |name: &str| {
+            ctxs.iter()
+                .find(|c| c.coin == name)
+                .and_then(|c| c.mark_px.clone())
+        };
+        let pairs: Vec<SpotPair> = meta
+            .universe
+            .iter()
+            .filter_map(|pair| {
+                let [base, quote] = pair.tokens[..] else {
+                    return None;
+                };
+                Some(SpotPair {
+                    name: pair.name.clone(),
+                    base: token(base)?,
+                    quote: token(quote)?,
+                    active: true,
+                    mark: mark(&pair.name),
+                })
+            })
+            .collect();
+        (!pairs.is_empty()).then(|| SpotListing {
+            venue: VENUE.to_string(),
+            read_at_micros: payload.recv_micros,
+            refresh_secs: u64::try_from(REFERENCE_INTERVAL_MICROS / 1_000_000).unwrap_or(300),
+            pairs,
         })
     }
 
@@ -952,6 +1007,69 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    /// A recorded `spotMetaAndAssetCtxs` reply, 2026-12-01, cut to two pairs,
+    /// their three tokens, their contexts and one context of a pair not kept.
+    #[test]
+    fn the_spot_answer_is_a_spot_listing_named_by_token_with_each_pairs_mark() {
+        let adapter = deployed();
+        let page = spot_page(fixture("spot_meta_and_asset_ctxs.json"), 7);
+        let listing = adapter.spot_listing(&page).expect("a spot listing");
+        assert_eq!(
+            (
+                listing.venue.as_str(),
+                listing.read_at_micros,
+                listing.refresh_secs
+            ),
+            ("hyperliquid", 7, 300)
+        );
+        let pair = |name: &str| {
+            listing
+                .pairs
+                .iter()
+                .find(|p| p.name == name)
+                .unwrap_or_else(|| panic!("{name} listed"))
+        };
+        let hype = pair("@107");
+        assert_eq!(
+            (
+                hype.base.as_str(),
+                hype.quote.as_str(),
+                hype.active,
+                hype.mark.as_deref()
+            ),
+            ("HYPE", "USDC", true, Some("68.816"))
+        );
+        assert_eq!(pair("PURR/USDC").base, "PURR");
+        assert_eq!(
+            listing.pairs.len(),
+            2,
+            "a context of a pair not listed lists nothing"
+        );
+        // It is nothing to normalise, and no perpetual listing.
+        assert_eq!(adapter.normalise(&page).unwrap(), Vec::new());
+        assert!(adapter.listing(&page).is_none());
+        assert!(
+            adapter
+                .spot_listing(&meta_page(fixture("meta_main.json"), 7))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_spot_pair_without_a_mark_is_listed_with_none() {
+        let mut answer: serde_json::Value =
+            serde_json::from_slice(&fixture("spot_meta_and_asset_ctxs.json")).unwrap();
+        for ctx in answer[1].as_array_mut().unwrap() {
+            ctx.as_object_mut().unwrap().remove("markPx");
+        }
+        let page = spot_page(serde_json::to_vec(&answer).unwrap(), 7);
+        let listing = deployed().spot_listing(&page).unwrap();
+        assert!(
+            listing.pairs.iter().all(|p| p.mark.is_none()),
+            "{listing:?}"
+        );
     }
 
     #[test]

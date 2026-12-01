@@ -507,6 +507,7 @@ impl Capture {
         // Read before the one path takes the bytes; published after it, so
         // the record holds the answer a listing was made from.
         let listing = self.wiring.adapter.listing(&payload);
+        let spot = self.wiring.adapter.spot_listing(&payload);
 
         let result = ingest(
             &mut self.archive,
@@ -517,6 +518,9 @@ impl Capture {
 
         if let Some(listing) = listing {
             self.publish_listing(listing, recv_micros);
+        }
+        if let Some(spot) = spot {
+            self.publish_spot_listing(&spot);
         }
 
         // A sink that is down is ONE log line on the edge, not one per
@@ -725,6 +729,21 @@ impl Capture {
             });
         }
         Ok(())
+    }
+
+    /// Publish the venue's spot pairs (`summary-algo-windows-usd-trades`):
+    /// apart from its listings, as no watchlist entry is checked against
+    /// them. A refusal is counted by the sink; the next refresh publishes
+    /// them again, and the broker keeps the last until then.
+    fn publish_spot_listing(&mut self, spot: &galata_wire::watchlist::SpotListing) {
+        if let Ok(json) = serde_json::to_vec(spot) {
+            let venue = self.wiring.adapter.venue().clone();
+            let _ = self.wiring.sink.emit_listing(
+                &venue,
+                galata_wire::watchlist::SPOT_PAIRS_PART,
+                &json,
+            );
+        }
     }
 
     /// Publish a listing, and keep it as what watchlist entries are checked
@@ -4745,6 +4764,97 @@ mod tests {
             serde_json::from_slice(&listings[0].1).unwrap();
         assert_eq!(listing.read_at_micros, 1_000 * SEC);
         assert!(listing.instruments.len() > 2);
+        f.capture.shutdown().unwrap();
+    }
+
+    fn spot_answer() -> Vec<u8> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/hyperliquid/spot_meta_and_asset_ctxs.json");
+        std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    }
+
+    #[test]
+    fn a_spot_answer_is_archived_and_published_as_the_spot_listing() {
+        // `summary-algo-windows-usd-trades`: apart from the dexes' listings.
+        let mut f = fixture(1_000 * SEC);
+        let page = crate::adapters::hyperliquid::spot_page(spot_answer(), f.clock.now_micros());
+        f.capture.take(page).unwrap();
+        let listings = f.sink.listings();
+        assert_eq!(listings.len(), 1);
+        assert_eq!(listings[0].0, galata_wire::watchlist::SPOT_PAIRS_PART);
+        let spot: galata_wire::watchlist::SpotListing =
+            serde_json::from_slice(&listings[0].1).unwrap();
+        assert_eq!(spot.read_at_micros, 1_000 * SEC);
+        assert!(
+            spot.pairs
+                .iter()
+                .any(|p| p.name == "@107" && p.base == "HYPE")
+        );
+        assert!(
+            f.sink.emitted().is_empty(),
+            "no event: nothing captured is in it"
+        );
+        f.capture.shutdown().unwrap();
+
+        let record = crate::replay::read_all(&f._root.path().join("archive")).unwrap();
+        let archived = record
+            .iter()
+            .filter(|r| r.payload().channel == "spotMetaAndAssetCtxs")
+            .count();
+        assert_eq!(archived, 1, "the answer itself is in the record");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_spot_read_publishes_no_spot_listing_and_capture_goes_on() {
+        // A subscriber of its own: a callsite first hit on a thread with
+        // none is cached as unwanted everywhere, and another test counting
+        // the same line would then read none.
+        let lines = Lines::default();
+        let _logging = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(lines.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        let mut f = fixture(1_000 * SEC);
+        let every = crate::adapters::hyperliquid::REFERENCE_INTERVAL_MICROS;
+        let clock = f.clock.clone();
+        // The dex's universe answers; the spot read does not.
+        f.capture.refresh_reference_with(every, move |_dexes| {
+            let now = clock.now_micros();
+            async move {
+                vec![
+                    Ok(crate::adapters::hyperliquid::meta_page(meta_main(), now)),
+                    Err(FetchFailure::from("the venue did not answer".to_string())),
+                ]
+            }
+        });
+        f.clock.advance(every);
+        f.capture.reference_step(f.clock.now_micros()).unwrap();
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        f.capture.reference_step(f.clock.now_micros()).unwrap();
+        f.capture.take_frame(&bbo("BTC", 1_000_000)).unwrap();
+        let parts: Vec<String> = f
+            .sink
+            .listings()
+            .into_iter()
+            .map(|(part, _)| part)
+            .collect();
+        assert_eq!(parts, ["main"], "no spot listing, never an empty one");
+        assert_eq!(
+            lines.count("reference data could not be read"),
+            1,
+            "said once"
+        );
+        assert!(
+            f.sink
+                .emitted()
+                .iter()
+                .any(|e| matches!(e.event, Event::Quote(_))),
+            "capture goes on"
+        );
         f.capture.shutdown().unwrap();
     }
 

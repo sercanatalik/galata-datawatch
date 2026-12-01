@@ -109,6 +109,9 @@ pub fn normalise(
             let meta: Meta = typed(data)?;
             Ok(instruments(venue, symbols, raw, &meta))
         }
+        // The spot universe and its marks: no instrument capture follows, so
+        // no event. What it says is published as the spot listing.
+        super::wire::SPOT_META_AND_CTXS => Ok(Vec::new()),
         other => Err(NormaliseError::UnknownChannel(other.to_string())),
     }
 }

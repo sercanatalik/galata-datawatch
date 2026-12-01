@@ -876,8 +876,10 @@ impl ReferenceSource {
     pub fn for_config(config: &AdapterConfig) -> Result<Option<ReferenceSource>, ResolveError> {
         match config {
             // One `meta` request per captured dex, each the reference data of
-            // every captured coin on it. Two at most here: no pacing needed
-            // within the venue's weight budget.
+            // every captured coin on it, then one `spotMetaAndAssetCtxs`
+            // for the spot listing (`summary-algo-windows-usd-trades`).
+            // Three or four at most: no pacing needed within the venue's
+            // weight budget.
             #[cfg(feature = "hyperliquid")]
             AdapterConfig::Hyperliquid(c) => {
                 use crate::venue::Construct;
@@ -892,6 +894,12 @@ impl ReferenceSource {
                                     crate::capture::FetchFailure::from(e.to_string())
                                 }));
                             }
+                            answers.push(
+                                client
+                                    .spot_meta_and_ctxs(now())
+                                    .await
+                                    .map_err(|e| crate::capture::FetchFailure::from(e.to_string())),
+                            );
                             answers
                         })
                     }),

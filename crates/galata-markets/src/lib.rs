@@ -26,6 +26,7 @@ pub mod prices;
 pub mod risk;
 pub mod rows;
 pub mod signals;
+pub mod spot;
 pub mod status;
 pub mod strategies;
 pub mod watchlist;
@@ -232,6 +233,7 @@ pub fn routes_granting(markets: Shared, grant: access::AccountGrant) -> Router {
         .route("/v1/live", get(live::live))
         .route("/v1/venues", get(metadata::venues_route))
         .route("/v1/instruments", get(metadata::instruments_route))
+        .route("/v1/spot-pairs/{venue}", get(spot::spot_pairs_route))
         .route(
             "/v1/instruments/{venue}/{ticker}",
             get(metadata::instrument_route),

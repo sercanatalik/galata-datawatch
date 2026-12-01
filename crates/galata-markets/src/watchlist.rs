@@ -34,7 +34,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get};
 use axum::{Extension, Json, Router};
 use futures_util::StreamExt;
-use galata_wire::watchlist::{Contract, Entry, Listing, MAIN_DEX, OptionTerms, Right};
+use galata_wire::watchlist::{Contract, Entry, Listing, MAIN_DEX, OptionTerms, Right, SpotListing};
 use serde::{Deserialize, Serialize};
 
 use crate::Shared;
@@ -48,9 +48,13 @@ pub const OPTIONS_VENUE: &str = "derive-xyz";
 
 // ---- what the venues list -------------------------------------------------
 
-/// Every venue's latest listing of each part, followed from the bus.
+/// Every venue's latest listing of each part, and its latest spot pairs
+/// (`summary-algo-windows-usd-trades`), followed from the bus.
 #[derive(Debug, Clone, Default)]
-pub struct Listings(Arc<RwLock<BTreeMap<(String, String), Listing>>>);
+pub struct Listings(
+    Arc<RwLock<BTreeMap<(String, String), Listing>>>,
+    Arc<RwLock<BTreeMap<String, SpotListing>>>,
+);
 
 impl Listings {
     /// Take a listing, where it is newer than the one held for its part.
@@ -64,6 +68,33 @@ impl Listings {
                 held.insert(key, listing);
             }
         }
+    }
+
+    /// Take one message of the LISTINGS stream: a listing, or a venue's spot
+    /// pairs, which never parse as a listing since they name no part.
+    /// Anything else is not one, and is passed over.
+    pub fn take_message(&self, payload: &[u8]) {
+        if let Ok(listing) = serde_json::from_slice::<Listing>(payload) {
+            self.take(listing);
+        } else if let Ok(spot) = serde_json::from_slice::<SpotListing>(payload) {
+            self.take_spot(spot);
+        }
+    }
+
+    /// Take a venue's spot pairs, where newer than those held for it.
+    pub fn take_spot(&self, spot: SpotListing) {
+        if let Ok(mut held) = self.1.write()
+            && held
+                .get(&spot.venue)
+                .is_none_or(|seen| seen.read_at_micros <= spot.read_at_micros)
+        {
+            held.insert(spot.venue.clone(), spot);
+        }
+    }
+
+    /// A venue's latest spot pairs, if any were published.
+    pub fn spot_of(&self, venue: &str) -> Option<SpotListing> {
+        self.1.read().ok()?.get(venue).cloned()
     }
 
     /// One venue's listings, by part.
@@ -117,9 +148,7 @@ async fn consume(js: &jetstream::Context, listings: &Listings) -> Result<(), Str
         .map_err(|e| e.to_string())?;
     while let Some(message) = messages.next().await {
         let message = message.map_err(|e| e.to_string())?;
-        if let Ok(listing) = serde_json::from_slice::<Listing>(&message.payload) {
-            listings.take(listing);
-        }
+        listings.take_message(&message.payload);
     }
     Ok(())
 }

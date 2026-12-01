@@ -5,7 +5,13 @@
 //! ```text
 //!   $KV.WATCHLIST.<venue>.<dex>.<name>   one entry, written by galata-markets
 //!   listings.<venue>.<part>              what a venue lists, by its capture
+//!   listings.<venue>.spot-pairs          its spot pairs, by its capture
 //! ```
+//!
+//! A venue's spot pairs are a [`SpotListing`], not a [`Listing`]
+//! (`summary-algo-windows-usd-trades`): a reader of listings that predates
+//! them cannot parse one as a listing, so never takes a pair for a
+//! perpetual.
 //!
 //! `<dex>` is `main` for a venue's main dex and for a venue with no dexes.
 //! `<name>` is the venue's own name for the instrument. Every venue's names
@@ -129,6 +135,40 @@ impl Listing {
     }
 }
 
+/// The listing part a venue's spot pairs are published under. Not a dex's
+/// name: a dex's is letters and digits only.
+pub const SPOT_PAIRS_PART: &str = "spot-pairs";
+
+/// One spot pair a venue lists.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpotPair {
+    /// The venue's own name: `@107`, `PURR/USDC`.
+    pub name: String,
+    /// The base token's name: `HYPE`.
+    pub base: String,
+    /// The quote token's name: `USDC`.
+    pub quote: String,
+    /// Whether the venue lists it as active.
+    pub active: bool,
+    /// Its mark, as the venue printed it; absent where the venue states none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<String>,
+}
+
+/// Every spot pair a venue lists, with its mark, as its capture last read
+/// them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpotListing {
+    /// The venue.
+    pub venue: String,
+    /// When the venue was read, in microseconds since the epoch.
+    pub read_at_micros: i64,
+    /// How often it is read again, in seconds.
+    pub refresh_secs: u64,
+    /// Every pair listed.
+    pub pairs: Vec<SpotPair>,
+}
+
 /// One watchlist entry: the value stored under its [`key`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
@@ -226,6 +266,52 @@ pub fn derive_option_name(
         strike.replace('.', "_"),
         right.letter()
     ))
+}
+
+#[cfg(test)]
+mod spot_tests {
+    use super::*;
+
+    fn spot() -> SpotListing {
+        SpotListing {
+            venue: "hyperliquid".into(),
+            read_at_micros: 7,
+            refresh_secs: 300,
+            pairs: vec![
+                SpotPair {
+                    name: "@107".into(),
+                    base: "HYPE".into(),
+                    quote: "USDC".into(),
+                    active: true,
+                    mark: Some("69.512".into()),
+                },
+                SpotPair {
+                    name: "@9".into(),
+                    base: "ABC".into(),
+                    quote: "USDC".into(),
+                    active: true,
+                    mark: None,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn a_spot_listing_reads_back_as_written_and_a_pair_without_a_mark_states_none() {
+        let json = serde_json::to_string(&spot()).unwrap();
+        assert!(json.contains(r#""mark":"69.512""#), "{json}");
+        assert!(
+            !json.contains("null"),
+            "an absent mark is left out, never zero: {json}"
+        );
+        assert_eq!(serde_json::from_str::<SpotListing>(&json).unwrap(), spot());
+    }
+
+    #[test]
+    fn a_spot_listing_is_never_taken_for_a_listing() {
+        let json = serde_json::to_vec(&spot()).unwrap();
+        assert!(serde_json::from_slice::<Listing>(&json).is_err());
+    }
 }
 
 #[cfg(test)]

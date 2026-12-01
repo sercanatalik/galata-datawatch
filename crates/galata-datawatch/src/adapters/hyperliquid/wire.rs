@@ -303,6 +303,60 @@ pub struct Meta {
     pub collateral_token: Option<u32>,
 }
 
+/// The request type that reads every spot pair with its context, and the
+/// channel its answer is recorded under (`summary-algo-windows-usd-trades`).
+pub const SPOT_META_AND_CTXS: &str = "spotMetaAndAssetCtxs";
+
+/// A `spotMetaAndAssetCtxs` answer: the spot universe, then each pair's
+/// context. **The contexts are matched by their `coin`**, not their
+/// position: the venue returns more contexts than pairs (measured
+/// 2026-12-01: 1,199 for 359 pairs).
+#[derive(Debug, Deserialize)]
+pub struct SpotMetaAndCtxs(
+    /// The spot universe.
+    pub SpotMeta,
+    /// Each pair's context.
+    pub Vec<SpotCtx>,
+);
+
+/// The spot universe: every pair, and the tokens they name by index.
+#[derive(Debug, Deserialize)]
+pub struct SpotMeta {
+    /// Every pair.
+    pub universe: Vec<SpotPairMeta>,
+    /// Every token a pair names.
+    pub tokens: Vec<SpotToken>,
+}
+
+/// One spot pair: its name (`@107`, `PURR/USDC`) and its base and quote
+/// tokens, by index.
+#[derive(Debug, Deserialize)]
+pub struct SpotPairMeta {
+    /// The venue's name for the pair.
+    pub name: String,
+    /// Its base token's index, then its quote token's.
+    pub tokens: Vec<u32>,
+}
+
+/// One spot token, by its index.
+#[derive(Debug, Deserialize)]
+pub struct SpotToken {
+    /// Its name: `HYPE`.
+    pub name: String,
+    /// Its index, as a pair names it.
+    pub index: u32,
+}
+
+/// One spot pair's context: its mark, as the venue printed it.
+#[derive(Debug, Deserialize)]
+pub struct SpotCtx {
+    /// The pair's name.
+    pub coin: String,
+    /// Its mark, as printed.
+    #[serde(default, rename = "markPx")]
+    pub mark_px: Option<String>,
+}
+
 /// One coin of a dex's universe, as `meta` states it.
 #[derive(Debug, Deserialize)]
 pub struct AssetMeta {

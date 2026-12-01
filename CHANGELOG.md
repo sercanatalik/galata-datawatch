@@ -26,6 +26,22 @@ break.
 
 ### Added
 
+**Hyperliquid's spot pairs, named and marked** (`summary-algo-windows-usd-trades`)
+
+- Hyperliquid's capture reads `spotMetaAndAssetCtxs` with each dex's `meta`,
+  at its start and every five minutes, archives it as any reference answer,
+  and publishes the venue's spot pairs on `listings.hyperliquid.spot-pairs`:
+  each pair's venue name (`@107`), its base and quote tokens by name, active,
+  and its mark as printed. A failed read publishes nothing, so the broker
+  keeps the last.
+- `galata_wire::watchlist` gains `SpotListing`, `SpotPair` and
+  `SPOT_PAIRS_PART`. A spot listing never parses as a `Listing`, so a reader
+  of listings that predates it passes it over. `Adapter::spot_listing` is new,
+  `None` by default.
+- galata-markets serves `GET /v1/spot-pairs/{venue}`, behind a client's token,
+  from the latest spot listing on the bus, with when the venue was read; 404
+  naming the venue where none has been published.
+
 **The watcher reads paper accounts** (`add-algo-trade-alerts`)
 
 - `watcher` joins the clients granted paper reads, so galata-watcher can
