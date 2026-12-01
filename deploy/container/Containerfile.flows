@@ -11,13 +11,16 @@
 # /app/target/release and /app/config are where a checkout has them, and the
 # runner is not taught that it is in a container.
 #
-# **Six flows, not eight.** `derive-the-signals` and `update-the-reference`
-# are left out, with the signals environment they need; the EWMA covariance
-# is computed by `derive-the-covariance` in Rust instead (add-galata-quant).
-# That environment pins galata-research by an absolute path on one machine.
-# A flow that is not in the image is not registered, so it is neither
-# scheduled nor startable: registration is the exposure boundary
-# (py/flows/__init__.py). Both stay in the tree, untouched.
+# **Eight flows** (containerise-the-signals-lane). `derive-the-signals` and
+# `update-the-reference` run here with py/signals' environment, which pins
+# galata-research by commit. galata-research is private, so it is not fetched:
+# build-images.sh bundles that commit from the local checkout into build/, the
+# `signals` stage below clones it where py/signals' lock looks for it, and the
+# image keeps only the installed package (no history, no bundle, no token).
+# The EWMA covariance stays `derive-the-covariance`'s, in Rust (add-galata-quant):
+# derive-the-signals runs neither `varcov` nor `backtest`. A flow that is not in
+# the image is not registered, so it is neither scheduled nor startable:
+# registration is the exposure boundary (py/flows/__init__.py).
 #
 # **No secret, as natively.** The lane holds no credential and is handed
 # none; this image has no `with-secrets`, because nothing is handed over.
@@ -46,6 +49,32 @@ RUN cargo build --release --locked -p galata-datawatch --bins -p galata-signals 
        target/release/galata-derive target/release/galata-signals-commit \
        target/release/galata-quant-signals /out/
 
+# **py/signals' environment**, at the path the runtime has it, on the runtime's
+# own Python, so the venv's interpreter link holds when it is copied across.
+# galata-research's models extra builds galata-quant's Python bindings with
+# maturin, which needs a C toolchain and Rust; neither reaches the runtime.
+FROM python:3.12-slim-bookworm AS signals
+COPY --from=ghcr.io/astral-sh/uv:0.13.8 /uv /usr/local/bin/uv
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates curl git \
+ && rm -rf /var/lib/apt/lists/* \
+ && curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.98.1
+ENV PATH=/root/.cargo/bin:$PATH \
+    UV_PYTHON_DOWNLOADS=never \
+    UV_PYTHON=/usr/local/bin/python3.12
+ARG RESEARCH_PATH
+ARG RESEARCH_COMMIT
+# The pinned commit, from the bundle, where the lock names it; refused if absent.
+COPY build/galata-research.bundle /tmp/galata-research.bundle
+RUN test -n "$RESEARCH_PATH" && test -n "$RESEARCH_COMMIT" \
+ && git init -q "$RESEARCH_PATH" \
+ && git -C "$RESEARCH_PATH" fetch -q /tmp/galata-research.bundle 'refs/galata-build/*:refs/galata-build/*' \
+ && git -C "$RESEARCH_PATH" -c advice.detachedHead=false checkout -q "$RESEARCH_COMMIT"
+WORKDIR /app/py/signals
+COPY py/signals/pyproject.toml py/signals/uv.lock ./
+COPY py/signals/_src ./_src
+RUN uv sync --frozen --no-dev --no-editable \
+ && .venv/bin/python -c 'import json, importlib.metadata as m; c = json.loads(m.distribution("galata-research").read_text("direct_url.json"))["vcs_info"]["commit_id"]; import os; assert c == os.environ["RESEARCH_COMMIT"], c; print("galata-research", c)'
+
 FROM python:3.12-slim-bookworm
 COPY --from=ghcr.io/astral-sh/uv:0.13.8 /uv /usr/local/bin/uv
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
@@ -64,10 +93,14 @@ RUN uv sync --frozen --no-dev
 # who reaches the lane can start.
 COPY py/flows/__init__.py py/flows/_runner.py py/flows/compact.py \
      py/flows/project.py py/flows/rebuild.py py/flows/retain.py \
-     py/flows/watch.py py/flows/covariance.py ./flows/
-# The declared horizons derive-the-covariance reads; py/signals' environment
-# is not here.
+     py/flows/watch.py py/flows/covariance.py py/flows/signals.py \
+     py/flows/reference.py ./flows/
+# The declared horizons and models, which derive-the-covariance and
+# derive-the-signals read; and py/signals' environment, where _runner finds
+# galata-signals and galata-fetch. Only the environment: not galata-research's
+# source, history or bundle.
 COPY py/signals/signals.toml ./signals/signals.toml
+COPY --from=signals --chown=galata /app/py/signals/.venv ./signals/.venv
 COPY --from=build /out/ /app/target/release/
 
 ARG SOURCE_TREE=unknown
