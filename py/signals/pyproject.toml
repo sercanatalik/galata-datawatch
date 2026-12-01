@@ -41,7 +41,7 @@ build-backend = "hatchling.build"
 packages = ["_src/galata_signals"]
 
 [tool.uv.sources]
-galata-research = { git = "file:///Users/sercan/codebase/trading-works/galata-research", rev = "d871721" }
+galata-research = { git = "file:///Users/sercan/codebase/trading-works/galata-research", rev = "11cd689" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

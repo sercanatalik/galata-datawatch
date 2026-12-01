@@ -13,12 +13,19 @@ missed run is caught up by the next, and a day asked before the venue
 published it is asked again. 07:30 is after Binance publishes the previous
 UTC day, and clear of the lane's :05, :15, :20, :40 and :45.
 
-**No contact is passed.** bls.gov is asked only with ``GALATA_CONTACT``,
-which this job never receives, so the BLS events already held are kept and
-not refreshed.
+**The contact comes from the operator's own file.** bls.gov is asked only
+with ``GALATA_CONTACT``. When ``var/reference.local.toml`` (untracked: ``/var``
+is ignored) sets ``contact``, this job passes it to ``galata-fetch`` alone, so
+BLS's calendars (its archives and its schedule of the year ahead) refresh
+daily; without it the BLS events already held are kept and not refreshed. The
+contact is the operator's address, sent in bls.gov's User-Agent: no line of
+the tool's output that holds it is returned or raised, and no file here holds
+it (`add-jump-risk-signal`, design D7).
 """
 
 from __future__ import annotations
+
+import tomllib
 
 from cereyan import Cron, flow, task
 
@@ -31,13 +38,39 @@ SCHEDULE = Cron("30 7 * * *", timezone="UTC", start_deadline=3600)
 
 # galata-research's store: the sibling checkout, as py/signals' pin names it.
 REFERENCE = _runner.REPO.parent / "galata-research" / "var" / "reference"
+# The operator's contact for bls.gov: an untracked file, never the deployment configuration (capture refuses
+# an unknown table there) and never the vault (it is not a credential).
+CONTACT_FILE = _runner.REPO / "var" / "reference.local.toml"
+
+
+def contact() -> str | None:
+    """`contact` from the operator's file, or None when the file or the key is absent."""
+    if not CONTACT_FILE.is_file():
+        return None
+    with CONTACT_FILE.open("rb") as fh:
+        value = tomllib.load(fh).get("contact")
+    return value.strip() or None if isinstance(value, str) else None
+
+
+def _without(text: str, secret: str | None) -> str:
+    """`text` less every line holding `secret`."""
+    if not secret:
+        return text
+    return "\n".join(line for line in text.splitlines() if secret not in line)
 
 
 @task(retries=0)
 def fetch(config: str) -> str:
     if not REFERENCE.is_dir():
         raise _runner.Broken(f"no reference store at {REFERENCE}: seed it once with galata-fetch in galata-research")
-    return _runner.run("galata-fetch", ["update"], config, paths={"GALATA_REFERENCE": REFERENCE})
+    who = contact()
+    try:
+        said = _runner.run(
+            "galata-fetch", ["update"], config, paths={"GALATA_REFERENCE": REFERENCE}, env={"GALATA_CONTACT": who} if who else None
+        )
+    except _runner.Refused as refusal:
+        raise type(refusal)(_without(str(refusal), who)) from None
+    return _without(said, who)
 
 
 @flow(name="update-the-reference", schedule=SCHEDULE, max_concurrent=1, on_overlap="skip")

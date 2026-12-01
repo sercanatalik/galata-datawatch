@@ -13,7 +13,7 @@ def no_commit_follows_nothing_new(tools, config):
     tools.exits("galata-signals", 3)
     tools.exits("galata-signals-commit", 0)
     said = derive_the_signals(str(config))
-    assert all(said[s].startswith("nothing to do") for s in ("varcov", "carry", "jumps", "liquidity", "basis", "flow", "moments", "cascade", "leadlag", "activity", "backtest", "realvol"))
+    assert all(said[s].startswith("nothing to do") for s in ("varcov", "carry", "jumps", "liquidity", "basis", "flow", "moments", "cascade", "leadlag", "activity", "backtest", "realvol", "jump_risk"))
     assert tools.calls("galata-signals-commit") == []
 
 
@@ -21,12 +21,12 @@ def a_written_file_is_committed(tools, config):
     tools.exits("galata-signals", 0)
     tools.exits("galata-signals-commit", 0)
     said = derive_the_signals(str(config))
-    assert set(said) == {s + c for s in ("varcov", "carry", "jumps", "liquidity", "basis", "flow", "moments", "cascade", "leadlag", "activity", "backtest", "realvol") for c in ("", " commit")}
+    assert set(said) == {s + c for s in ("varcov", "carry", "jumps", "liquidity", "basis", "flow", "moments", "cascade", "leadlag", "activity", "backtest", "realvol", "jump_risk") for c in ("", " commit")}
     calls = tools.calls("galata-signals")
     first = calls[0]
     commits = tools.calls("galata-signals-commit")
-    assert [c["argv"][0] for c in calls] == ["varcov", "carry", "jumps", "liquidity", "basis", "flow", "moments", "cascade", "leadlag", "activity", "backtest", "realvol"]
-    assert [c["argv"][0] for c in commits] == [str(signals.STAGING / f"{s}.arrow") for s in ("varcov", "carry", "jumps", "liquidity", "basis", "flow", "moments", "cascade", "leadlag", "activity", "backtest", "realvol")]
+    assert [c["argv"][0] for c in calls] == ["varcov", "carry", "jumps", "liquidity", "basis", "flow", "moments", "cascade", "leadlag", "activity", "backtest", "realvol", "jump_risk"]
+    assert [c["argv"][0] for c in commits] == [str(signals.STAGING / f"{s}.arrow") for s in ("varcov", "carry", "jumps", "liquidity", "basis", "flow", "moments", "cascade", "leadlag", "activity", "backtest", "realvol", "jump_risk")]
     assert first["argv"][first["argv"].index("--out") + 1] == str(signals.HANDOFF)
     assert first["argv"][-1] == str(signals.DECLARED)
     commit = commits[0]
@@ -46,7 +46,7 @@ def a_broken_varcov_does_not_cost_the_carry(tools, config):
     tools.exits("galata-signals-commit", 0)
     with pytest.raises(_runner.Broken, match="varcov: galata-signals exited 1"):
         derive_the_signals(str(config))
-    assert [c["argv"][0] for c in tools.calls("galata-signals-commit")] == [str(signals.STAGING / f"{s}.arrow") for s in ("carry", "jumps", "liquidity", "basis", "flow", "moments", "cascade", "leadlag", "activity", "backtest", "realvol")]
+    assert [c["argv"][0] for c in tools.calls("galata-signals-commit")] == [str(signals.STAGING / f"{s}.arrow") for s in ("carry", "jumps", "liquidity", "basis", "flow", "moments", "cascade", "leadlag", "activity", "backtest", "realvol", "jump_risk")]
 
 
 def a_missing_calculator_names_its_sync(tools, config, tmp_path, monkeypatch):
@@ -57,3 +57,13 @@ def a_missing_calculator_names_its_sync(tools, config, tmp_path, monkeypatch):
 
 def the_signal_flow_holds_the_record():
     assert derive_the_signals.options["resources"] == {"galata-record": 1}
+
+
+def the_calculators_are_given_the_reference_store(tools, config):
+    from flows.reference import REFERENCE
+
+    tools.exits("galata-signals", 3)
+    derive_the_signals(str(config))
+    calls = tools.calls("galata-signals")
+    assert calls and all(c["env"]["GALATA_REFERENCE"] == str(REFERENCE.resolve()) for c in calls)
+    assert all("GALATA_CONTACT" not in c["env"] for c in calls)

@@ -30,6 +30,7 @@ codes="$here/{tool}.codes"
 code=$(head -n 1 "$codes")
 if [ "$(wc -l < "$codes")" -gt 1 ]; then tail -n +2 "$codes" > "$codes.next" && mv "$codes.next" "$codes"; fi
 echo "{tool} said its piece"
+if [ -f "$here/{tool}.said" ]; then cat "$here/{tool}.said"; fi
 exit "$code"
 """
 
@@ -40,7 +41,13 @@ class Tools:
     def __init__(self, release: Path):
         self.release = release
 
-    def exits(self, tool: str, *codes: int) -> None:
+    def exits(self, tool: str, *codes: int, output: str | None = None) -> None:
+        """The tool exits with `codes` in turn, printing `output` after its usual line when given."""
+        said = self.release / f"{tool}.said"
+        if output is not None:
+            said.write_text(output + "\n")
+        elif said.exists():
+            said.unlink()
         script = self.release / tool
         script.write_text(STAND_IN.format(tool=tool))
         script.chmod(script.stat().st_mode | stat.S_IXUSR)

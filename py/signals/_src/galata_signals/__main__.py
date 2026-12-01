@@ -32,7 +32,7 @@ def code() -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="galata-signals")
-    parser.add_argument("signal", choices=["varcov", "carry", "jumps", "liquidity", "basis", "flow", "moments", "cascade", "leadlag", "activity", "backtest", "realvol"])
+    parser.add_argument("signal", choices=["varcov", "carry", "jumps", "jump_risk", "liquidity", "basis", "flow", "moments", "cascade", "leadlag", "activity", "backtest", "realvol"])
     parser.add_argument("--var", required=True, type=Path, help="the record's root, holding tape/")
     parser.add_argument("--out", required=True, type=Path, help="the Arrow IPC file to hand to galata-signals-commit")
     parser.add_argument("--config", type=Path, default=HERE / "signals.toml")
@@ -51,7 +51,7 @@ def main(argv: list[str] | None = None) -> int:
     os.environ["GALATA_VAR"] = str(args.var.resolve())
     from . import frontier, schema, varcov
 
-    from . import activity, backtest, basis, carry, cascade, flow, jumps, leadlag, liquidity, moments, realvol
+    from . import activity, backtest, basis, carry, cascade, flow, jump_risk, jumps, leadlag, liquidity, moments, realvol
 
     try:
         with args.config.open("rb") as fh:
@@ -62,6 +62,11 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("declares no [varcov.*] horizon")
         elif args.signal in ("carry", "basis", "cascade", "moments"):
             declared = carry.Declared.declared(document.get("carry", {}))
+        elif args.signal == "jump_risk":
+            table = document.get("jump_risk", {}).get("1h")
+            if table is None:
+                raise ValueError("declares no [jump_risk.1h]")
+            risk = jump_risk.Declared.declared(table)
     except (OSError, ValueError, TypeError, tomllib.TOMLDecodeError) as error:
         print(f"{args.config}: {error}", file=sys.stderr)
         return BAD_ARGUMENT
@@ -76,7 +81,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.redo and asof is None:
         print("--redo repairs one period: name it with --asof", file=sys.stderr)
         return BAD_ARGUMENT
-    if asof is not None and args.signal in ("varcov", "jumps"):
+    if asof is not None and args.signal in ("varcov", "jumps", "jump_risk"):
         print(f"{args.signal} follows its bars' closes and takes no --asof", file=sys.stderr)
         return BAD_ARGUMENT
     run = varcov.Run(computed_micros=varcov.micros(now), code=code(), signal=args.signal, asof=varcov.micros(asof) if asof else None, redo=args.redo)
@@ -89,6 +94,8 @@ def main(argv: list[str] | None = None) -> int:
                 carry.compute(declared, tape, run)
             elif args.signal == "jumps":
                 jumps.compute(tape, run)
+            elif args.signal == "jump_risk":
+                jump_risk.compute(risk, tape, run)
             elif args.signal == "basis":
                 basis.compute(declared, tape, run)
             elif args.signal == "flow":

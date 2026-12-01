@@ -2,12 +2,16 @@
 //! design D9).
 //!
 //! ```text
-//!   GET /v1/signals/latest?signal=&horizon=[&measure=][&ticker=]
+//!   GET /v1/signals/latest?signal=&horizon=[&measure=][&ticker=][&h=]
 //! ```
 //!
 //! The tape's signals (`kind=signals/date=*/t-<computed>_…`) are folded into a
-//! cache of the newest row per signal, horizon, measure and instrument or
-//! pair: the greatest `asof`, then the greatest `computed`. The cache reads
+//! cache of the newest row per signal, horizon, measure, instrument or pair,
+//! and step ahead `h`: the greatest `asof`, then the greatest `computed`. A
+//! forecast over several steps (`jump_risk` writes h = 1..72) answers one row
+//! per step; `h=` asks for one. Each row carries its `params`, parsed. A
+//! signal that stops writing some `h` leaves its last rows answerable until
+//! they leave the lookback (`add-jump-risk-signal`, design D8). The cache reads
 //! the whole lookback once, then on each refresh only the segments computed
 //! after the newest it has folded, which their names say without opening
 //! them. **A request never touches disk**, so polling costs the same for one
@@ -67,13 +71,17 @@ pub struct Row {
     pub after_gap: bool,
     /// The run that computed it.
     pub run_id: String,
+    /// What drove it, as the calculator wrote it: parsed JSON, or the text
+    /// itself where it does not parse.
+    pub params: serde_json::Value,
 }
 
-type Key = (String, String, Option<String>);
+/// `(measure, ticker_i, ticker_j, h)`.
+type Key = (String, String, Option<String>, i64);
 
 #[derive(Debug, Default)]
 struct Held {
-    /// `(signal, horizon)` → `(measure, ticker_i, ticker_j)` → the newest row.
+    /// `(signal, horizon)` → `(measure, ticker_i, ticker_j, h)` → the newest row.
     latest: BTreeMap<(String, String), BTreeMap<Key, Row>>,
     /// The newest computed time folded, from the segments' names.
     folded_through: Option<i64>,
@@ -145,6 +153,7 @@ impl Signals {
                     row.measure.clone(),
                     row.ticker_i.clone(),
                     row.ticker_j.clone(),
+                    row.h,
                 );
                 let newer = by.get(&key).is_none_or(|kept| {
                     (row.asof_micros, row.computed_micros)
@@ -160,14 +169,15 @@ impl Signals {
         read
     }
 
-    /// The newest rows of one signal and horizon, optionally of one measure
-    /// or one instrument; `None` where it has none.
+    /// The newest rows of one signal and horizon, optionally of one measure,
+    /// one instrument or one step ahead; `None` where it has none.
     pub fn latest(
         &self,
         signal: &str,
         horizon: &str,
         measure: Option<&str>,
         ticker: Option<&str>,
+        h: Option<i64>,
     ) -> Option<Vec<Row>> {
         let held = self.held();
         let by = held
@@ -176,6 +186,7 @@ impl Signals {
         Some(
             by.values()
                 .filter(|r| measure.is_none_or(|m| r.measure == m))
+                .filter(|r| h.is_none_or(|h| r.h == h))
                 .filter(|r| {
                     ticker.is_none_or(|t| r.ticker_i == t || r.ticker_j.as_deref() == Some(t))
                 })
@@ -222,6 +233,7 @@ fn rows_of(batch: &RecordBatch) -> Vec<Row> {
         Some(model),
         Some(after_gap),
         Some(run_id),
+        Some(params),
     ) = (
         text("signal"),
         text("horizon"),
@@ -238,6 +250,7 @@ fn rows_of(batch: &RecordBatch) -> Vec<Row> {
         text("model"),
         boolean("after_gap"),
         text("run_id"),
+        text("params"),
     )
     else {
         return Vec::new();
@@ -261,8 +274,18 @@ fn rows_of(batch: &RecordBatch) -> Vec<Row> {
             model: model.value(i).to_string(),
             after_gap: after_gap.value(i),
             run_id: run_id.value(i).to_string(),
+            params: parsed(&params, i),
         })
         .collect()
+}
+
+/// A row's `params` as JSON: null where it is null, the text where it does not parse.
+fn parsed(params: &StringArray, i: usize) -> serde_json::Value {
+    if params.is_null(i) {
+        return serde_json::Value::Null;
+    }
+    let text = params.value(i);
+    serde_json::from_str(text).unwrap_or_else(|_| serde_json::Value::String(text.to_string()))
 }
 
 /// **Refresh the cache for good**: the whole lookback at once, then every
@@ -288,6 +311,8 @@ pub struct Ask {
     pub measure: Option<String>,
     /// One instrument only, alone or in a pair.
     pub ticker: Option<String>,
+    /// One step ahead only: `1` for the next hour of a 1h forecast.
+    pub h: Option<i64>,
 }
 
 /// `GET /v1/signals/latest`, from the cache alone.
@@ -297,6 +322,7 @@ pub async fn latest_route(State(markets): State<Shared>, Query(ask): Query<Ask>)
         &ask.horizon,
         ask.measure.as_deref(),
         ask.ticker.as_deref(),
+        ask.h,
     ) {
         Some(rows) => Json(json!({
             "signal": ask.signal,
@@ -336,6 +362,19 @@ pub(crate) mod tests {
 
     /// Commit one run's rows to the tape, as `galata-signals-commit` does.
     pub(crate) fn commit(tape: &Path, computed: i64, run: &str, given: &[Given]) {
+        let ones = vec![1; given.len()];
+        commit_with(tape, computed, run, given, &ones, &|_| "{}".into());
+    }
+
+    /// `commit` with each row's `h` and `params` stated.
+    pub(crate) fn commit_with(
+        tape: &Path,
+        computed: i64,
+        run: &str,
+        given: &[Given],
+        hs: &[i64],
+        params: &dyn Fn(usize) -> String,
+    ) {
         let n = given.len();
         let s = |f: &dyn Fn(&Given) -> String| -> ArrayRef {
             Arc::new(StringArray::from(given.iter().map(f).collect::<Vec<_>>()))
@@ -348,7 +387,7 @@ pub(crate) mod tests {
             Arc::new(StringArray::from(
                 given.iter().map(|g| g.ticker_j).collect::<Vec<_>>(),
             )),
-            Arc::new(Int64Array::from(vec![1; n])),
+            Arc::new(Int64Array::from(hs.to_vec())),
             Arc::new(Float64Array::from(
                 given.iter().map(|g| g.value).collect::<Vec<_>>(),
             )),
@@ -362,14 +401,15 @@ pub(crate) mod tests {
             Arc::new(Int64Array::from(
                 given
                     .iter()
-                    .map(|g| g.asof + DAY_MICROS)
+                    .zip(hs)
+                    .map(|(g, h)| g.asof + h * DAY_MICROS)
                     .collect::<Vec<_>>(),
             )),
             Arc::new(Int64Array::from(vec![computed; n])),
             Arc::new(Int64Array::from(vec![None::<i64>; n])),
             Arc::new(Int64Array::from(vec![None::<i64>; n])),
             s(&|_| "ewma".into()),
-            s(&|_| "{}".into()),
+            Arc::new(StringArray::from((0..n).map(params).collect::<Vec<_>>())),
             Arc::new(BooleanArray::from(vec![true; n])),
             Arc::new(BooleanArray::from(vec![false; n])),
             s(&|_| "test".into()),
@@ -419,7 +459,7 @@ pub(crate) mod tests {
             &[varcov(NOW - DAY_MICROS, Some(0.7), None)],
         );
         signals.refresh(tape.path(), 7, NOW);
-        let rows = signals.latest("varcov", "1d", None, None).unwrap();
+        let rows = signals.latest("varcov", "1d", None, None, None).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].value, Some(0.7), "the later computation");
         assert_eq!(rows[0].run_id, "r3");
@@ -439,7 +479,7 @@ pub(crate) mod tests {
         assert_eq!(signals.refresh(tape.path(), 7, NOW), 1);
         assert_eq!(signals.files_read(), 1);
         for _ in 0..10 {
-            assert!(signals.latest("varcov", "1d", None, None).is_some());
+            assert!(signals.latest("varcov", "1d", None, None, None).is_some());
         }
         assert_eq!(signals.refresh(tape.path(), 7, NOW), 0, "nothing new");
         assert_eq!(
@@ -450,7 +490,7 @@ pub(crate) mod tests {
         commit(tape.path(), NOW - H, "r2", &[varcov(NOW, Some(0.9), None)]);
         assert_eq!(signals.refresh(tape.path(), 7, NOW), 1, "the new run alone");
         assert_eq!(
-            signals.latest("varcov", "1d", None, None).unwrap()[0].value,
+            signals.latest("varcov", "1d", None, None, None).unwrap()[0].value,
             Some(0.9)
         );
     }
@@ -487,24 +527,26 @@ pub(crate) mod tests {
             ],
         );
         signals.refresh(tape.path(), 7, NOW);
-        let sol = signals.latest("realvol", "1d", None, Some("SOL")).unwrap();
+        let sol = signals
+            .latest("realvol", "1d", None, Some("SOL"), None)
+            .unwrap();
         assert_eq!(sol.len(), 1);
         assert_eq!(sol[0].value, None);
         assert_eq!(sol[0].absent.as_deref(), Some("too_few_bars"));
         assert_eq!(
             signals
-                .latest("realvol", "1d", Some("forecast"), None)
+                .latest("realvol", "1d", Some("forecast"), None, None)
                 .unwrap()
                 .len(),
             2
         );
         assert!(
             signals
-                .latest("realvol", "1d", Some("other"), None)
+                .latest("realvol", "1d", Some("other"), None, None)
                 .unwrap()
                 .is_empty()
         );
-        assert!(signals.latest("nosuch", "1d", None, None).is_none());
+        assert!(signals.latest("nosuch", "1d", None, None, None).is_none());
     }
 
     #[test]
@@ -518,7 +560,92 @@ pub(crate) mod tests {
             &[varcov(NOW - 20 * DAY_MICROS, Some(0.1), None)],
         );
         signals.refresh(tape.path(), 7, NOW);
-        assert!(signals.latest("varcov", "1d", None, None).is_none());
+        assert!(signals.latest("varcov", "1d", None, None, None).is_none());
         assert_eq!(signals.files_read(), 0);
+    }
+
+    fn jump(ticker: &'static str, measure: &'static str, asof: i64, value: f64) -> Given<'static> {
+        Given {
+            signal: "jump_risk",
+            horizon: "1h",
+            measure,
+            ticker_i: ticker,
+            ticker_j: None,
+            value: Some(value),
+            absent: None,
+            asof,
+        }
+    }
+
+    #[test]
+    fn a_forecast_over_several_hours_answers_one_row_per_h_with_its_params() {
+        let tape = tempfile::tempdir().unwrap();
+        let signals = Signals::default();
+        let rows = [
+            jump("BTC", "p_jump_clock", NOW - H, 0.05),
+            jump("BTC", "p_jump_clock", NOW - H, 0.07),
+            jump("BTC", "p_jump_clock", NOW - H, 0.11),
+        ];
+        commit_with(tape.path(), NOW - H / 2, "r1", &rows, &[1, 2, 3], &|i| {
+            if i == 2 {
+                r#"{"events":["ny_0830"],"model":"K"}"#.into()
+            } else {
+                "not json".into()
+            }
+        });
+        signals.refresh(tape.path(), 7, NOW);
+        let all = signals
+            .latest("jump_risk", "1h", Some("p_jump_clock"), None, None)
+            .unwrap();
+        assert_eq!(
+            all.iter().map(|r| r.h).collect::<Vec<_>>(),
+            vec![1, 2, 3],
+            "one row per h"
+        );
+        assert_eq!(all[2].params["events"][0], "ny_0830");
+        assert_eq!(
+            all[0].params,
+            serde_json::Value::String("not json".into()),
+            "kept as text"
+        );
+        let next = signals
+            .latest("jump_risk", "1h", None, None, Some(1))
+            .unwrap();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].value, Some(0.05));
+    }
+
+    #[test]
+    fn a_recomputed_row_at_the_same_h_answers_the_later() {
+        let tape = tempfile::tempdir().unwrap();
+        let signals = Signals::default();
+        let asof = NOW - H;
+        commit_with(
+            tape.path(),
+            NOW - 40 * 60_000_000,
+            "r1",
+            &[
+                jump("BTC", "p_jump", asof, 0.05),
+                jump("BTC", "p_jump", asof, 0.06),
+            ],
+            &[1, 2],
+            &|_| "{}".into(),
+        );
+        commit_with(
+            tape.path(),
+            NOW - 10 * 60_000_000,
+            "r2",
+            &[jump("BTC", "p_jump", asof, 0.08)],
+            &[2],
+            &|_| "{}".into(),
+        );
+        signals.refresh(tape.path(), 7, NOW);
+        let rows = signals.latest("jump_risk", "1h", None, None, None).unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.h, r.value, r.run_id.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(1, Some(0.05), "r1"), (2, Some(0.08), "r2")]
+        );
     }
 }
