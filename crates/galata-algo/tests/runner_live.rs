@@ -827,3 +827,42 @@ async fn an_algo_reads_the_terms_galata_markets_states_and_newer_ones_replace_th
     stop.send(()).unwrap();
     handle.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn terms_galata_markets_does_not_have_at_the_start_are_read_again_until_it_does() {
+    let rig = rig().await;
+    rig.publish(&["HYPE"], vec![quote()]).await;
+    rig.setup_in(json!([{"venue": "hyperliquid", "ticker": "HYPE"}]))
+        .await;
+    rig.switch(true).await;
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let reading = steps.clone();
+    let registry = Registry::new().register("a1", move || {
+        Box::new(StepReader {
+            steps: reading.clone(),
+        })
+    });
+    let (stop, handle) = start(registry, rig.settings());
+    until("running", || async { rig.report()["phase"] == "running" }).await;
+    rig.publish(&["HYPE"], vec![quote()]).await;
+    until("a quote", || async { !steps.lock().unwrap().is_empty() }).await;
+    assert_eq!(steps.lock().unwrap()[0], None, "no terms yet, and it runs");
+
+    // galata-markets learns them; the runner's next read hands them over,
+    // with no instrument message on the window.
+    rig.state_terms("HYPE", "0.01");
+    let deadline = std::time::Instant::now() + galata_algo::run::TERMS_RETRY_FIRST * 3;
+    loop {
+        rig.publish(&["HYPE"], vec![quote()]).await;
+        if steps.lock().unwrap().last() == Some(&Some(n("0.01"))) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the terms were not read again"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    stop.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}

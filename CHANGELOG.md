@@ -441,6 +441,14 @@ break.
 
 ### Changed
 
+**An algo's instrument terms are read again until read** (`retry-algo-terms`).
+The runner read each declared instrument's terms once, one after another,
+before handing anything to the algo; an instrument whose read failed or timed
+out had none until capture next published them, which can be hours. It now
+reads them all at once in the background and reads a failed one again after
+15 s, doubling to 5 minutes, until galata-markets answers. A slow answer no
+longer delays the start or another instrument's terms.
+
 - **Paper reads and writes are granted apart** (`add-strategy-risk`):
   `controlboard`, `operator` and `risk` read paper accounts; only
   `controlboard` and `operator` write. galata-risk now sees paper accounts in

@@ -26,8 +26,10 @@ public; the algos are not, and this repository names none of them.
 - **Its instruments' terms**, readable in any callback as
   `ctx.terms(venue, ticker)`: the size step (`lot_size`), minimum size,
   minimum notional and tick of each instrument it declares, read from
-  galata-markets at the runner's start and replaced by each newer instrument
-  message the market window carries; `None` until known. An algo sizes its
+  galata-markets at the runner's start, all at once and without holding the
+  start up, each read again (15 s, doubling to 5 min) until galata-markets
+  answers, and replaced by each newer instrument message the market window
+  carries; `None` until known. An algo sizes its
   orders by them, as galata-markets checks them.
 - **Its orders go through galata-markets alone**, each under its record's
   strategy and on its record's paper account whatever it asks, with a client
