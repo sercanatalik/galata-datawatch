@@ -1,9 +1,36 @@
+# Processors and warm engines (upgrade-datawatch-cereyan-3-4).
+#
+# **max_engines** is how many runs execute at once, at most the CPU count (4 in
+# the container). Since cereyan 3.0 the server starts with one unless told
+# otherwise; under 2.x this lane had one per CPU. One is not enough here: a
+# history rebuild that fails as broken waits 30, 120 and 600 s between attempts
+# *inside its engine*, holding its processor (and galata-record) throughout.
+# With one processor the record's judge and the retention report would wait
+# behind it. So: one processor for a writer, plus one for each scheduled flow
+# that holds no record (the judge, the retention report, the reference). The
+# writers still run one at a time, because galata-record has one unit.
+#
+# **warm_engines** is how many engine processes are kept ready. Each flow
+# module needs one of its own, and `cereyan check --strict` (scripts/check-all.sh)
+# reads the whole tree, eight modules, not the six the image copies. Fewer warm
+# engines than modules and engines are stopped and started to make room for
+# each other. py/tests/pool.py holds both numbers.
+#
+# cereyan before 3.4 never reaped the engines it told to exit: in the watcher
+# lane's container they piled up as zombies until nothing could start
+# (2026-11-30). That is why the floor in pyproject.toml is 3.4.3.
+[server]
+max_engines = 4
+warm_engines = 8
+
 # One writer of the record at a time.
 #
 # `galata-compact` rewrites archive segments that `galata-tape-rebuild` reads,
-# and only the compactor takes a lock. The three flows that write hold one
-# unit each of this resource, so a projection that finds a compaction still
-# running waits as AwaitingResource rather than listing a file that is about
-# to be renamed away. cereyan resources are machine-wide, hence the prefix.
+# and only the compactor takes a lock. Every flow that writes the archive or
+# the tape (compaction, projection, the history rebuild, the covariance and the
+# signals) holds one unit of this resource, so a projection that finds a
+# compaction still running waits as AwaitingResource rather than listing a file
+# that is about to be renamed away. cereyan resources are machine-wide, hence
+# the prefix.
 [resources]
 galata-record = 1

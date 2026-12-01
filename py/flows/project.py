@@ -35,7 +35,10 @@ from . import _runner
 # actually orders a run behind an overrunning compaction; the gap only makes
 # waiting the unusual case. An hourly run costs seconds: 7.72 s for the whole
 # window at 12:02 UTC, today uncompacted (design/measured.md).
-SCHEDULE = Cron("40 * * * *", timezone="UTC")
+# Skipped if not started 30 minutes after its slot (the record held, or no
+# engine), rather than left to queue: the next hour's run replaces the same
+# window, so it is the retry.
+SCHEDULE = Cron("40 * * * *", timezone="UTC", start_deadline=1800)
 
 # Two consecutive missed nights still self-heal, and a late arrival for
 # yesterday is picked up on each of the next two nights. The cost is measured

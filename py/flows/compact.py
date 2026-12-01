@@ -22,7 +22,10 @@ from . import _runner
 # per kind by midnight, and every reader of today listed them
 # (``compact-closed-hours``). Clear of the projection at :40 and the judge at
 # :05; the ``galata-record`` resource and the binary's hold order the rest.
-SCHEDULE = Cron("20 * * * *", timezone="UTC")
+# Skipped if not started 30 minutes after its slot (the record held, or no
+# engine), rather than left to queue: the next hour's run folds every closed
+# partition, so it is the retry.
+SCHEDULE = Cron("20 * * * *", timezone="UTC", start_deadline=1800)
 
 
 @task(retries=0)

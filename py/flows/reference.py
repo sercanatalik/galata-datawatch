@@ -24,7 +24,10 @@ from cereyan import Cron, flow, task
 
 from . import _runner
 
-SCHEDULE = Cron("30 7 * * *", timezone="UTC")
+# Skipped if not started an hour after its slot (no engine or processor
+# free), rather than left to queue: the next day's run reads the manifest and
+# catches up.
+SCHEDULE = Cron("30 7 * * *", timezone="UTC", start_deadline=3600)
 
 # galata-research's store: the sibling checkout, as py/signals' pin names it.
 REFERENCE = _runner.REPO.parent / "galata-research" / "var" / "reference"

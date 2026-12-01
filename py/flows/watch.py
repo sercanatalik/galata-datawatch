@@ -17,7 +17,9 @@ from cereyan import Cron, flow, task
 from . import _runner
 
 # :05 past the hour, clear of the nightly jobs' :10 and :40.
-SCHEDULE = Cron("5 * * * *", timezone="UTC")
+# Skipped if not started 30 minutes after its slot (no engine or processor
+# free), rather than left to queue: the next hour's run is its retry.
+SCHEDULE = Cron("5 * * * *", timezone="UTC", start_deadline=1800)
 
 
 @task(retries=0)

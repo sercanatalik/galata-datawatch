@@ -76,7 +76,13 @@ LABEL org.galata.source-tree=$SOURCE_TREE
 # Its own home, as natively (a shared one imports other projects' flows), in
 # the volume the launcher gives it. The interface listens inside the
 # container only: it can start any registered flow, so it is never published.
-ENV CEREYAN_HOME=/data/cereyan \
+#
+# `cereyan-3`, not `cereyan`: cereyan 3 migrates a 2.x store in place, and 2.x
+# cannot read it afterwards. `/data/cereyan` is the 2.3.1 store, left unread so
+# the previous image still starts with its history. Remove it once 3.4 has run
+# for a week (upgrade-datawatch-cereyan-3-4). Deleting either changes nothing a
+# flow does next (py/flows/__init__.py, invariant 1).
+ENV CEREYAN_HOME=/data/cereyan-3 \
     CEREYAN_NO_BROWSER=1 \
     NO_COLOR=1 \
     PATH=/app/py/.venv/bin:$PATH

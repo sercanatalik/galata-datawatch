@@ -444,9 +444,11 @@ case "$service" in
         # it answers inside the container only
         # (`container exec galata-flows cereyan runs ls`).
         #
-        # Five flows, not seven: the image leaves out the two that need
+        # Six flows, not eight: the image leaves out the two that need
         # galata-research (deploy/container/Containerfile.flows), so they do
-        # not run while it is set aside.
+        # not run while it is set aside. Its run store is /data/cereyan-3 on
+        # this volume; /data/cereyan beside it is the 2.x store, kept for a
+        # rollback (upgrade-datawatch-cereyan-3-4).
         use_config
         root_mounts paths.archive paths.tape paths.status
         config_mount "$(container_name flows)"

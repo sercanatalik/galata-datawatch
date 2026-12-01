@@ -19,7 +19,9 @@ from cereyan import Cron, flow, task
 from . import _runner
 
 # Sundays 01:30 UTC, after the nightly compaction and projection have settled.
-SCHEDULE = Cron("30 1 * * 0", timezone="UTC")
+# Skipped if not started an hour after its slot (no engine or processor free),
+# rather than left to queue: next week's report is its retry.
+SCHEDULE = Cron("30 1 * * 0", timezone="UTC", start_deadline=3600)
 
 
 @task(retries=0)

@@ -39,6 +39,15 @@ def a_broken_history_rebuild_is_retried(tools, config):
 
 
 def no_scheduled_flow_retries():
-    from flows import compact, project, retain, watch
-    for task in (compact.compact, project.project_venue, retain.report, watch.judge):
+    from flows import compact, covariance, project, reference, retain, signals, watch
+    for task in (
+        compact.compact,
+        project.project_venue,
+        retain.report,
+        watch.judge,
+        covariance.compute_and_commit,
+        signals.compute,
+        signals.commit_signals,
+        reference.fetch,
+    ):
         assert task.retries == 0, task

@@ -23,7 +23,9 @@ from cereyan import Cron, flow, task
 
 from . import _runner
 
-SCHEDULE = Cron("15,45 * * * *", timezone="UTC")
+# Skipped if not started 15 minutes after its slot (the record held, or no
+# engine), rather than left to queue: the next run catches up the newest bar.
+SCHEDULE = Cron("15,45 * * * *", timezone="UTC", start_deadline=900)
 # The declared horizons: the committed file both calculators read.
 DECLARED = _runner.REPO / "py" / "signals" / "signals.toml"
 

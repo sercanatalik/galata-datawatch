@@ -468,6 +468,29 @@ instrument list, `/v1/instruments?venue=`, which answers in milliseconds, not
 the one instrument's route, which also works out what the tape holds and could
 take tens of seconds.
 
+- **The lane runs on cereyan 3.4.3** (`upgrade-datawatch-cereyan-3-4`). The
+  pin moves from `>=2.3.1,<3` to `>=3.4.3,<4`. 2.3.1 never reaped the engines
+  it told to exit, so each stayed a zombie child of `cereyan serve` and the
+  count grew without limit. With it:
+  - `py/cereyan.toml` sets `[server] max_engines = 4` and `warm_engines = 8`.
+    Since 3.0 a server starts with one processor, and a history rebuild
+    waiting out a retry holds its processor, so one processor would leave the
+    record's judge waiting behind it for up to about 12.5 minutes. The writers
+    still run one at a time, because `galata-record` has one unit.
+    `py/tests/pool.py` holds both numbers.
+  - Every scheduled flow declares a `start_deadline`: 30 minutes for the
+    hourly flows, 15 for the half-hourly ones and an hour for the daily and
+    weekly ones. A run that cannot start in time (no engine, or the record
+    held) is skipped rather than queued, and the next slot is its retry.
+    `py/tests/deadlines.py` holds that each deadline is shorter than its
+    schedule's period.
+  - **The run store starts empty.** The flows image's `CEREYAN_HOME` moves to
+    `/data/cereyan-3`. The 2.x store at `/data/cereyan` is left unread, so
+    the previous image can still be started with its history. Remove it once
+    3.4 has run for a week.
+  - Nothing the flows rely on moved. The lane's tests passed on 3.4.3
+    unchanged; the retry test now also covers the covariance, signals and
+    reference tasks.
 - **Paper reads and writes are granted apart** (`add-strategy-risk`):
   `controlboard`, `operator` and `risk` read paper accounts; only
   `controlboard` and `operator` write. galata-risk now sees paper accounts in
