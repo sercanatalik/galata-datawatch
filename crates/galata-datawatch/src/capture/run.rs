@@ -5247,6 +5247,52 @@ mod tests {
     }
 
     #[test]
+    fn an_unread_watchlist_writes_the_restart_gaps_when_it_is_first_read() {
+        // The bus down at the start: the watch is lost, capture follows the
+        // declared set, and the watched pairs' restart gaps wait for the read.
+        use galata_wire::watchlist::Change;
+        let (mut f, tx) = following();
+        f.capture.report_restart_gap();
+        tx.send(Change::Snapshot(vec![entry("SOL")])).unwrap();
+        settle_watchlist(&mut f);
+        quote_and_flush(&mut f, &["BTC", "ETH", "SOL"]);
+        f.capture.shutdown().unwrap();
+        let last_durable = f.capture.archive.last_durable().unwrap();
+
+        f.clock.advance_secs(2);
+        let tx = restarted_following(&mut f);
+        let start = f.clock.now_micros();
+        tx.send(Change::Lost("the broker is not answering".into()))
+            .unwrap();
+        settle_watchlist(&mut f);
+        assert_eq!(
+            tickers_declared(&f),
+            ["BTC", "ETH"],
+            "the declared set alone"
+        );
+        assert!(sol_gaps(&f).is_empty());
+
+        f.clock.advance_secs(6 * 60);
+        tx.send(Change::Snapshot(vec![entry("SOL")])).unwrap();
+        settle_watchlist(&mut f);
+        let gaps = sol_gaps(&f);
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert_eq!(
+            (gaps[0].from_micros, gaps[0].to_micros, gaps[0].cause),
+            (last_durable, start, GapCause::Downtime)
+        );
+        let subscribed = f.clock.now_micros();
+        let declared = f.capture.wiring.declared.clone();
+        f.capture.asked_again(&declared, subscribed);
+        let gaps = sol_gaps(&f);
+        assert_eq!(
+            (gaps[1].from_micros, gaps[1].to_micros),
+            (start, subscribed),
+            "the tail runs to the late subscription"
+        );
+    }
+
+    #[test]
     fn a_declared_venue_restart_is_as_before() {
         let mut f = fixture(1_000 * SEC);
         f.capture.report_restart_gap();
