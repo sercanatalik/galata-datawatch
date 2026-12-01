@@ -53,6 +53,9 @@ RUN cargo build --release --locked -p galata-datawatch --bins -p galata-signals 
 # own Python, so the venv's interpreter link holds when it is copied across.
 # galata-research's models extra builds galata-quant's Python bindings with
 # maturin, which needs a C toolchain and Rust; neither reaches the runtime.
+# Measured 2026-12-01 (container 1.7.1, 8 CPUs, 12 GB, cold cache): the whole
+# image in 119 s, and the runtime holds galata-research at the pinned commit,
+# no bundle and no galata-research history.
 # uv once, as a stage of its own: two stages each copying from the image pull
 # it at once, and Apple's builder (container 1.7.1) fails the second with
 # "failed to copy: unsupported offset" (measured 2026-12-01).
