@@ -1,12 +1,17 @@
 """Derive the market-data signals. Every 30 minutes, at :15 and :45.
 
 **Two tools, and no figure here** (design/roadmap.md, Tier 16). Each
-calculator — ``galata-signals varcov``, ``carry``, ``jumps``, ``liquidity`` and the rest, ``jump_risk`` last, in that order
+calculator — ``galata-signals carry``, ``jumps``, ``liquidity`` and the rest, ``jump_risk`` last, in that order
 (``py/signals``) — reads the tape through galata-research and writes one run's
 rows as an Arrow IPC file; the commit,
 ``galata-signals-commit``, checks them against the dataset's schema and writes
 them to the tape. The arithmetic is galata-research's and the tape's contract
 is Rust's; this only gives them a cadence.
+
+**Not the covariance.** ``varcov``'s EWMA horizons have one writer,
+``derive-the-covariance`` (``galata-quant-signals``, ``covariance-signals``),
+so ``varcov`` is not run here, nor ``backtest``, which reads ``varcov``'s
+horizons from Python (``containerise-the-signals-lane``, design D2).
 
 **The tape is the cursor.** The calculator computes only the horizons whose
 bar has closed since the newest stored figure, and says ``nothing to do``
@@ -33,9 +38,8 @@ SCHEDULE = Cron("15,45 * * * *", timezone="UTC", start_deadline=900)
 # The calculators, in order, each with its own hand-off inside the record's
 # root. A commit removes its hand-off; a commit that failed leaves it, and that
 # calculator's next run writes over it.
-CALCULATORS = ("varcov", "carry", "jumps", "liquidity", "basis", "flow", "moments", "cascade", "leadlag", "activity", "backtest", "realvol", "jump_risk")
+CALCULATORS = ("carry", "jumps", "liquidity", "basis", "flow", "moments", "cascade", "leadlag", "activity", "realvol", "jump_risk")
 STAGING = _runner.REPO / "var" / "signals-staging"
-HANDOFF = STAGING / "varcov.arrow"
 # The declared horizons, models and baselines: a committed file, named here
 # rather than found by the calculator relative to wherever it is installed.
 DECLARED = _runner.REPO / "py" / "signals" / "signals.toml"
