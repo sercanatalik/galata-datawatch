@@ -164,6 +164,13 @@ pub struct Capture {
     listed: BTreeMap<String, galata_wire::watchlist::Listing>,
     /// The shared watchlist, where this capture follows one.
     watching: Option<Watching>,
+    /// **The restart window, kept for the watched pairs**
+    /// (record-restart-gaps-for-watched-pairs, D1): `(from, to, cause)` as
+    /// [`Archive::restart_window`] gave it at the start. The declared pairs'
+    /// gaps are published at once; a watched pair joins the set only when the
+    /// watchlist is read, so its gap waits until then. Taken by the first
+    /// [`Capture::apply_set`]; `None` on a first-ever start.
+    pending_restart: Option<(i64, i64, GapCause)>,
 }
 
 /// Build the adapter and its subscriptions for a set of instruments: the
@@ -430,6 +437,7 @@ impl Capture {
             lister: None,
             listed: BTreeMap::new(),
             watching: None,
+            pending_restart: None,
         }
     }
 
@@ -461,8 +469,51 @@ impl Capture {
         for (ticker, gap) in gaps {
             self.emit_gap(&ticker, gap);
         }
+        self.pending_restart = Some((from, to, cause));
         self.archive.clear_clean_shutdown();
         published
+    }
+
+    /// **The restart's gap for the watched pairs**, on the first read of the
+    /// watchlist after a start (record-restart-gaps-for-watched-pairs).
+    ///
+    /// Each pair the watchlist added that the record held in the day before
+    /// the restart window's start is marked covered to there, and gapped to
+    /// the start with the window's cause — exactly as a declared pair was at
+    /// the start — and left open, so its subscription closes it with the tail.
+    /// A pair the record did not hold (added while capture was down) starts at
+    /// its add, with no gap. Later reads publish nothing: the window is taken.
+    fn report_watched_restart_gap(&mut self, declared: &[Subscription], added: &[Ticker]) {
+        let Some((from, to, cause)) = self.pending_restart.take() else {
+            return;
+        };
+        let mut held: BTreeMap<Series, std::collections::BTreeSet<String>> = BTreeMap::new();
+        let mut pairs: Vec<(Ticker, Series)> = Vec::new();
+        for subscription in declared.iter().filter(|s| added.contains(&s.ticker)) {
+            let Some(symbol) = self.wiring.adapter.venue_symbol(&subscription.ticker) else {
+                continue;
+            };
+            let symbols = held.entry(subscription.series).or_insert_with(|| {
+                self.archive
+                    .held_symbols(subscription.series.as_str(), from)
+            });
+            if symbols.contains(&symbol) {
+                pairs.push((subscription.ticker.clone(), subscription.series));
+            }
+        }
+        for (ticker, series) in &pairs {
+            self.coverage.known(ticker, *series, from);
+        }
+        let gaps = self.coverage.gaps_for(&pairs, to, cause);
+        if !gaps.is_empty() {
+            tracing::info!(
+                gaps = gaps.len(),
+                "published the window this process was not covering for the watched instruments"
+            );
+        }
+        for (ticker, gap) in gaps {
+            self.emit_gap(&ticker, gap);
+        }
     }
 
     fn establish_coverage(&mut self, at_micros: i64) {
@@ -899,7 +950,8 @@ impl Capture {
         let added: Vec<Ticker> = after.difference(&before).cloned().collect();
         self.wiring.adapter = adapter;
         self.wiring.declared = declared.clone();
-        self.held.redeclare(declared);
+        self.held.redeclare(declared.clone());
+        self.report_watched_restart_gap(&declared, &added);
         tracing::info!(
             added = added.len(),
             removed = before.difference(&after).count(),
@@ -5039,6 +5091,174 @@ mod tests {
             .iter()
             .map(|s| s.ticker.as_str().to_string())
             .collect()
+    }
+
+    // ---- the watched pairs' restart gaps (record-restart-gaps-for-watched-pairs) ----
+
+    /// The fixture, started again on the same record: its restart gap
+    /// reported, and following the watchlist again, its listing read and a
+    /// connection open, as `boot` does.
+    fn restarted_following(
+        f: &mut Fixture,
+    ) -> tokio::sync::mpsc::UnboundedSender<galata_wire::watchlist::Change> {
+        f.capture = restarted(f);
+        f.capture.report_restart_gap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        f.capture.follow_watchlist(rx, hl_rebuild(), pinned());
+        let page = crate::adapters::hyperliquid::meta_page(meta_main(), f.clock.now_micros());
+        f.capture.take(page).unwrap();
+        f.capture.open_session(f.clock.now_micros());
+        tx
+    }
+
+    /// Quotes for every followed coin, then the record flushed.
+    fn quote_and_flush(f: &mut Fixture, coins: &[&str]) -> i64 {
+        let at = f.clock.now_micros();
+        for coin in coins {
+            f.capture.take_frame(&bbo(coin, at / 1_000)).unwrap();
+        }
+        f.clock.advance_secs(3);
+        f.capture.flush_if_due(f.clock.now_micros()).unwrap();
+        at
+    }
+
+    fn sol_gaps(f: &Fixture) -> Vec<Gap> {
+        f.sink
+            .emitted()
+            .into_iter()
+            .filter(|e| e.ticker().is_some_and(|t| t.as_str() == "SOL"))
+            .filter_map(|e| match e.event {
+                Event::Gap(g) => Some(g),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_watched_pair_the_record_held_gets_the_restart_gap_a_declared_one_gets() {
+        use galata_wire::watchlist::Change;
+        let (mut f, tx) = following();
+        f.capture.report_restart_gap();
+        tx.send(Change::Snapshot(vec![entry("SOL")])).unwrap();
+        settle_watchlist(&mut f);
+        quote_and_flush(&mut f, &["BTC", "ETH", "SOL"]);
+        f.capture.shutdown().unwrap();
+        let last_durable = f.capture.archive.last_durable().unwrap();
+
+        f.clock.advance_secs(2);
+        let tx = restarted_following(&mut f);
+        let start = f.clock.now_micros();
+        assert!(
+            sol_gaps(&f).is_empty(),
+            "SOL is not followed until the watchlist is read"
+        );
+        let declared_gaps = gaps_emitted(&f).len();
+        assert!(
+            declared_gaps >= 2,
+            "BTC and ETH are gapped at the start, as before"
+        );
+
+        f.clock.advance_secs(16);
+        tx.send(Change::Snapshot(vec![entry("SOL")])).unwrap();
+        settle_watchlist(&mut f);
+        let gaps = sol_gaps(&f);
+        assert_eq!(
+            gaps.len(),
+            1,
+            "SOL's quotes, the one series the record held: {gaps:?}"
+        );
+        assert_eq!(gaps[0].series, Series::Quotes);
+        assert_eq!(gaps[0].cause, GapCause::Downtime);
+        assert_eq!(
+            (gaps[0].from_micros, gaps[0].to_micros),
+            (last_durable, start)
+        );
+
+        // The subscription closes it with the tail, as a declared pair's.
+        let subscribed = f.clock.now_micros();
+        let declared = f.capture.wiring.declared.clone();
+        f.capture.asked_again(&declared, subscribed);
+        let gaps = sol_gaps(&f);
+        assert_eq!(gaps.len(), 2, "{gaps:?}");
+        assert_eq!(
+            (gaps[1].from_micros, gaps[1].to_micros),
+            (start, subscribed)
+        );
+    }
+
+    #[test]
+    fn a_killed_capture_gives_its_watched_pairs_crash_unflushed() {
+        use galata_wire::watchlist::Change;
+        let (mut f, tx) = following();
+        f.capture.report_restart_gap();
+        tx.send(Change::Snapshot(vec![entry("SOL")])).unwrap();
+        settle_watchlist(&mut f);
+        quote_and_flush(&mut f, &["BTC", "ETH", "SOL"]);
+        // No shutdown: killed.
+        f.clock.advance_secs(2);
+        let tx = restarted_following(&mut f);
+        tx.send(Change::Snapshot(vec![entry("SOL")])).unwrap();
+        settle_watchlist(&mut f);
+        let gaps = sol_gaps(&f);
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert_eq!(gaps[0].cause, GapCause::CrashUnflushed);
+    }
+
+    #[test]
+    fn a_pair_added_while_capture_was_down_starts_at_its_add() {
+        use galata_wire::watchlist::Change;
+        let (mut f, _tx) = following();
+        f.capture.report_restart_gap();
+        quote_and_flush(&mut f, &["BTC", "ETH"]);
+        f.capture.shutdown().unwrap();
+
+        f.clock.advance_secs(60);
+        let tx = restarted_following(&mut f);
+        tx.send(Change::Snapshot(vec![entry("SOL")])).unwrap();
+        settle_watchlist(&mut f);
+        assert_eq!(tickers_declared(&f), ["BTC", "ETH", "SOL"]);
+        assert!(sol_gaps(&f).is_empty(), "the record never held SOL: no gap");
+    }
+
+    #[test]
+    fn only_the_first_read_after_a_start_publishes_restart_gaps() {
+        use galata_wire::watchlist::Change;
+        let (mut f, tx) = following();
+        f.capture.report_restart_gap();
+        tx.send(Change::Snapshot(vec![entry("SOL"), entry("BNB")]))
+            .unwrap();
+        settle_watchlist(&mut f);
+        quote_and_flush(&mut f, &["BTC", "ETH", "SOL", "BNB"]);
+        f.capture.shutdown().unwrap();
+
+        f.clock.advance_secs(2);
+        let tx = restarted_following(&mut f);
+        tx.send(Change::Snapshot(vec![entry("SOL")])).unwrap();
+        settle_watchlist(&mut f);
+        let after_first = gaps_emitted(&f).len();
+        tx.send(Change::Snapshot(vec![entry("SOL"), entry("BNB")]))
+            .unwrap();
+        settle_watchlist(&mut f);
+        assert_eq!(
+            gaps_emitted(&f).len(),
+            after_first,
+            "BNB, added back on a later read, is followed from its add with no restart gap"
+        );
+    }
+
+    #[test]
+    fn a_declared_venue_restart_is_as_before() {
+        let mut f = fixture(1_000 * SEC);
+        f.capture.report_restart_gap();
+        quote_and_flush(&mut f, &["BTC", "ETH"]);
+        f.capture.shutdown().unwrap();
+        f.clock.advance_secs(2);
+        f.capture = restarted(&f);
+        assert_eq!(f.capture.report_restart_gap(), 2, "one per declared pair");
+        assert!(
+            f.capture.pending_restart.is_some(),
+            "kept for the watched pairs"
+        );
     }
 
     #[test]
