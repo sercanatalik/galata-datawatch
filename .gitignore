@@ -20,3 +20,11 @@
 /py/.venv/
 /py/signals/.venv/
 __pycache__/
+
+# The operator's bls.gov contact, beside a committed configuration when no
+# local one is deployed (py/flows/reference.py); var/ is ignored already.
+/config/reference.local.toml
+
+# What build-images.sh hands an image build and removes after it: the commit of
+# galata-research py/signals pins, as a git bundle (containerise-the-signals-lane D1).
+/build/

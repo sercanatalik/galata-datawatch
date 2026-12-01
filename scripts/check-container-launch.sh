@@ -416,9 +416,46 @@ line="$(broker_would_start "$stubs/ts-up/tailscale" || true)"
 [[ "$line" == *"127.0.0.1"* ]] && say "the broker, with no line in containers.conf, would start on loopback: $line"
 
 # The jobs lane: the archive and the tape, a volume of its own, and nothing
-# handed over, because it holds no secret.
+# handed over, because it holds no secret. With the signals lane
+# (containerise-the-signals-lane): galata-research's reference store and the
+# signals' state, read-write, and the operator's bls.gov contact beside the
+# copied configuration, in the lane's folder alone.
 mkdir -p "$scratch/var/tape"
 printf 'flows    2     2G\n' > "$scratch/containers.conf"
+export GALATA_REFERENCE="$scratch/reference"
+line="$(GALATA_CONTAINER_BIN="$stubs/up/container" GALATA_CONTAINERS_CONF="$scratch/containers.conf" \
+        /bin/bash "$scratch/scripts/run-service.sh" --check flows 2>&1 || true)"
+[[ "$line" == *"REFUSED"*"no reference store at $scratch/reference"* ]] \
+    || say "the jobs lane, with no reference store, is not refused by the store's name: $line"
+mkdir -p "$scratch/reference"
+line="$(GALATA_CONTAINER_BIN="$stubs/up/container" GALATA_CONTAINERS_CONF="$scratch/containers.conf" \
+        /bin/bash "$scratch/scripts/run-service.sh" --check flows 2>&1 || true)"
+[[ -d "$scratch/var/signals-state" ]] && say "a check of the jobs lane made the signals' state: a check makes nothing"
+[[ "$line" == *"would make $scratch/var/signals-state"* ]] \
+    || say "a check of the jobs lane does not say it would make the signals' state: $line"
+# A start, under the stub tool (its \`run\` exits 0): it makes the signals'
+# state, and copies the operator's contact beside the lane's configuration and
+# beside no other service's.
+# A start composes the deployment's configuration into var/: kept aside and
+# put back after, so the checks below see the root as they expect it.
+composed="$scratch/var/datawatch.local.toml"
+[[ -f "$composed" ]] && cp "$composed" "$scratch/composed.keep"
+printf 'contact = "ops@example.org"\n' > "$scratch/var/reference.local.toml"
+GALATA_CONTAINER_BIN="$stubs/up/container" GALATA_CONTAINERS_CONF="$scratch/containers.conf" \
+    /bin/bash "$scratch/scripts/run-service.sh" flows >/dev/null 2>&1 || true
+[[ -d "$scratch/var/signals-state" ]] || say "a start of the jobs lane did not make the signals' state"
+[[ -f "$scratch/var/run/galata-flows/reference.local.toml" ]] \
+    || say "a start of the jobs lane did not copy the operator's contact beside its configuration"
+for other in "$scratch"/var/run/*/; do
+    [[ "$other" == */galata-flows/ ]] && continue
+    [[ -e "$other/reference.local.toml" ]] && say "the operator's contact reached another service's folder: $other"
+done
+rm -f "$scratch/var/reference.local.toml"
+GALATA_CONTAINER_BIN="$stubs/up/container" GALATA_CONTAINERS_CONF="$scratch/containers.conf" \
+    /bin/bash "$scratch/scripts/run-service.sh" flows >/dev/null 2>&1 || true
+[[ -e "$scratch/var/run/galata-flows/reference.local.toml" ]] \
+    && say "the operator's contact, removed, stayed in the jobs lane's folder"
+if [[ -f "$scratch/composed.keep" ]]; then mv "$scratch/composed.keep" "$composed"; else rm -f "$composed"; fi
 line="$(GALATA_CONTAINER_BIN="$stubs/up/container" GALATA_CONTAINERS_CONF="$scratch/containers.conf" \
         /bin/bash "$scratch/scripts/run-service.sh" --check flows 2>&1 || true)"
 if [[ "$line" != ready:* ]]; then
@@ -437,6 +474,9 @@ else
     has " -v $scratch/var/status:/app/var/status " "it is given the status folder, where the record's judge writes its report"
     [[ "$line" == *"/var/ledger"* ]] \
         && say "the lane's container is given the ledger's record, which is not its own root"
+    has " -v $scratch/reference:/galata-research/var/reference " "it is given galata-research's reference store, which update-the-reference refreshes"
+    has " -v $scratch/var/signals-state:/app/var/signals-state " "it is given the signals' state, where jump_risk keeps its fits"
+    [[ "$line" == *"/var/tokens"* ]] && say "the lane's container is given the service tokens: it holds no credential"
 fi
 : > "$scratch/containers.conf"
 line="$(GALATA_CONTAINER_BIN="$stubs/up/container" GALATA_CONTAINERS_CONF="$scratch/containers.conf" \
@@ -444,6 +484,7 @@ line="$(GALATA_CONTAINER_BIN="$stubs/up/container" GALATA_CONTAINERS_CONF="$scra
 [[ "$line" == *"REFUSED"*"no CPU or memory limit for flows"* ]] \
     || say "the jobs lane, with no line in containers.conf, is not refused by its name and the missing limit: $line"
 [[ "$line" == *"cereyan serve"* ]] && say "the jobs lane, with no line in containers.conf, would serve natively: $line"
+unset GALATA_REFERENCE
 
 # galata-markets (add-galata-markets): the archive and the tape READ-ONLY,
 # which it serves and must not be able to change; its port on the tailnet

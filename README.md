@@ -1414,7 +1414,7 @@ whose flows only call the release binaries as subprocesses.
 | `judge-the-record` | `galata-watch`, which writes its report to `var/status/watch.json` | hourly at :05 |
 | `rebuild-one-day` | `galata-tape-rebuild --replace <venue> <date>` | on demand, for backfills |
 | `derive-the-covariance` | `galata-quant-signals varcov`: the EWMA covariance, computed and committed in Rust | :15 and :45 |
-| `derive-the-signals` | `galata-signals varcov`, `carry`, `jumps`, `liquidity`, `basis`, `flow`, `moments`, `cascade`, `leadlag`, `activity`, `backtest`, `realvol` and `jump_risk`, each then `galata-signals-commit` when it wrote rows | :15 and :45 |
+| `derive-the-signals` | `galata-signals carry`, `jumps`, `liquidity`, `basis`, `flow`, `moments`, `cascade`, `leadlag`, `activity`, `realvol` and `jump_risk`, each then `galata-signals-commit` when it wrote rows; not `varcov`, whose writer is `derive-the-covariance`, nor `backtest`, which reads `varcov`'s horizons | :15 and :45 |
 
 **The record's judge reports where its report can be read.** On every run,
 `galata-watch` writes `watch.json` to the status folder:
@@ -1444,7 +1444,7 @@ cd py && CEREYAN_HOME=~/.cereyan-galata uv run cereyan serve . --no-open
   wrote them (held to it on the record, `design/measured.md`). galata-quant is
   the one implementation of proven arithmetic: galata-research's
   `gr.models.corr` calls the same code through its Python bindings. It is the
-  flow the lane's image registers while `derive-the-signals` is set aside; the
+  covariance's one writer: `derive-the-signals` runs no `varcov`. The
   fitted horizons (5m, 1h, 4h) follow in galata-quant's next slice. A
   horizon may declare its `instruments` (30m covers seven liquid markets);
   a close where one of them has no return is written absent, naming it.
@@ -1662,7 +1662,7 @@ scripts/install-services.sh --status                     # CONTAINER: state, ima
 | `capture:<venue>` | `galata-datawatch` | the archive and the status folder | nowhere |
 | `ledger:<venue>` | `galata-datawatch` | its record, its projection and the status folder | nowhere |
 | `nats` | `galata-nats` | its server configuration, the generated authorization file and a volume of its own | this Mac's tailnet name, port 4222 |
-| `flows` | `galata-flows` | the archive, the tape, the status folder (the record judge's report) and a volume of its own | nowhere |
+| `flows` | `galata-flows` | the archive, the tape, the status folder (the record judge's report), galata-research's reference store and the signals' state (`var/signals-state`), and a volume of its own; the operator's bls.gov contact beside its copied configuration | nowhere |
 | `markets` | `galata-markets` | the archive, the tape, the status folder and the ledger's projection, **read-only**; never the ledger's record | this Mac's tailnet name, port 8780 |
 | `risk` | `galata-markets` (it builds `galata-risk`) | the composed configuration only; the book is read from galata-markets | none |
 | `algo:<name>` | named on this Mac alone (`GALATA_ALGOS_IMAGE`, or `var/algos.image`); built in the algo's own repository | the composed configuration and the status folder, for its report; nothing of the record | none |
@@ -1697,9 +1697,15 @@ scripts/install-services.sh --status                     # CONTAINER: state, ima
 - **A container is given its own roots**, where `[paths]` and `[ledger]` put
   them, and a copy of the configuration taken at each start. A root that
   does not exist is refused, never created.
-- **The lane runs five flows in a container, not seven.** Deriving the
-  signals and refreshing the reference data need galata-research, and are
-  left out of the image. They stop running when the lane moves.
+- **The lane runs every flow in its container, the signals lane among them**
+  (`containerise-the-signals-lane`). `derive-the-signals` and
+  `update-the-reference` need galata-research, which is private and pinned
+  by commit in `py/signals`: `build-images.sh flows` bundles that commit from
+  the local checkout (refused if the checkout lacks it), the image installs
+  it where the lock looks, and keeps only the installed package. The
+  reference store and `var/signals-state` are mounted read-write, so a
+  restart loses neither; `reference.local.toml`, beside the deployment's
+  configuration, is copied beside the lane's copy of it and nowhere else.
   `container exec galata-flows cereyan runs ls` looks at the lane.
 - **Images are built from a tree someone can name.** `build-images.sh`
   refuses uncommitted work, labels each image with `git describe`, and

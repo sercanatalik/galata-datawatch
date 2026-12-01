@@ -149,6 +149,18 @@ prove "check-container-launch (galata-markets mounts the record writable)" \
 
 # galata-markets given the ledger's record beside its projection: the
 # venues' answers in it hold addresses (add-markets-accounts, design D7).
+prove "check-container-launch (the jobs lane mounts the service tokens)" \
+    "$ROOT/scripts/check-container-launch.sh" \
+    "$ROOT/scripts/run-service.sh" \
+    replace '        lane_mounts+=(-v "$reference:/galata-research/var/reference")' \
+    '        lane_mounts+=(-v "$reference:/galata-research/var/reference" -v "$ROOT/var/tokens:/app/var/tokens")'
+
+prove "check-container-launch (the jobs lane loses the reference store)" \
+    "$ROOT/scripts/check-container-launch.sh" \
+    "$ROOT/scripts/run-service.sh" \
+    replace '        lane_mounts+=(-v "$reference:/galata-research/var/reference")' \
+    ''
+
 prove "check-container-launch (galata-markets mounts the ledger's record)" \
     "$ROOT/scripts/check-container-launch.sh" \
     "$ROOT/scripts/run-service.sh" \

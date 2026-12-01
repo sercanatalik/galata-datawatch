@@ -53,6 +53,38 @@ if [[ -n "$(git status --porcelain 2>/dev/null)" ]]; then
     tree="$tree-dirty"
 fi
 
+# **galata-research enters the flows image at the commit py/signals pins**
+# (containerise-the-signals-lane D1). It is private, so it is not fetched: the
+# commit is bundled from the local checkout the pin names, into build/, which
+# git ignores (the tree stays clean for its label) and the build context keeps.
+# The image's build stage clones it where the lock looks, and keeps only the
+# installed package. A pin this checkout does not hold is refused here.
+research_bundle() {
+    local pin path rev full ref
+    pin="$(python3 - "$ROOT/py/signals/pyproject.toml" <<'PY'
+import sys, tomllib
+source = tomllib.load(open(sys.argv[1], "rb"))["tool"]["uv"]["sources"]["galata-research"]
+url = source["git"]
+if not url.startswith("file://"):
+    sys.exit(f"py/signals pins galata-research at {url}, not a local checkout")
+print(url[len("file://"):], source["rev"], sep="\t")
+PY
+)" || refuse "cannot read py/signals' galata-research pin: $pin"
+    path="${pin%%$'\t'*}"; rev="${pin#*$'\t'}"
+    full="$(git -C "$path" rev-parse --verify --quiet "$rev^{commit}" 2>/dev/null)" \
+        || refuse "py/signals pins galata-research $rev, and $path does not hold that commit"
+    mkdir -p "$ROOT/build"
+    ref="refs/galata-build/pin-$$"
+    git -C "$path" update-ref "$ref" "$full" || refuse "could not name $full in $path"
+    if ! git -C "$path" bundle create "$ROOT/build/galata-research.bundle" "$ref" >/dev/null 2>&1; then
+        git -C "$path" update-ref -d "$ref"
+        refuse "could not bundle galata-research $full"
+    fi
+    git -C "$path" update-ref -d "$ref"
+    RESEARCH_ARGS=(--build-arg "RESEARCH_PATH=$path" --build-arg "RESEARCH_COMMIT=$full")
+    echo "galata-research $full from $path, bundled"
+}
+
 cpus="${GALATA_BUILDER_CPUS:-8}"
 memory="${GALATA_BUILDER_MEMORY:-12G}"
 
@@ -65,10 +97,14 @@ for image in "${images[@]}"; do
         *) refuse "unknown image '$image' (datawatch, nats, flows, markets)" ;;
     esac
     [[ -f "$file" ]] || refuse "no $file"
+    RESEARCH_ARGS=()
+    [[ "$image" == flows ]] && research_bundle
     echo "building galata-$image:latest from $tree"
+    built=0
     "$tool" build -t "galata-$image:latest" -f "$file" \
-        --build-arg "SOURCE_TREE=$tree" --cpus "$cpus" --memory "$memory" . \
-        || refuse "galata-$image did not build"
+        --build-arg "SOURCE_TREE=$tree" "${RESEARCH_ARGS[@]+"${RESEARCH_ARGS[@]}"}" --cpus "$cpus" --memory "$memory" . && built=1
+    rm -f "$ROOT/build/galata-research.bundle"
+    (( built )) || refuse "galata-$image did not build"
     # Read back, not assumed: the label is what --status will report.
     labelled="$(image_source_tree "$tool" "galata-$image:latest" 2>&1)" \
         || refuse "galata-$image:latest was built and carries no source tree: $labelled"

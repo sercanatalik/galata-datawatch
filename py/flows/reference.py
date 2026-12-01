@@ -14,8 +14,10 @@ published it is asked again. 07:30 is after Binance publishes the previous
 UTC day, and clear of the lane's :05, :15, :20, :40 and :45.
 
 **The contact comes from the operator's own file.** bls.gov is asked only
-with ``GALATA_CONTACT``. When ``var/reference.local.toml`` (untracked: ``/var``
-is ignored) sets ``contact``, this job passes it to ``galata-fetch`` alone, so
+with ``GALATA_CONTACT``. When ``reference.local.toml`` beside the configuration
+the job is given (``var/`` natively, the copied configuration folder in the
+container; untracked either way) sets ``contact``, this job passes it to
+``galata-fetch`` alone, so
 BLS's calendars (its archives and its schedule of the year ahead) refresh
 daily; without it the BLS events already held are kept and not refreshed. The
 contact is the operator's address, sent in bls.gov's User-Agent: no line of
@@ -26,6 +28,7 @@ it (`add-jump-risk-signal`, design D7).
 from __future__ import annotations
 
 import tomllib
+from pathlib import Path
 
 from cereyan import Cron, flow, task
 
@@ -39,15 +42,24 @@ SCHEDULE = Cron("30 7 * * *", timezone="UTC", start_deadline=3600)
 # galata-research's store: the sibling checkout, as py/signals' pin names it.
 REFERENCE = _runner.REPO.parent / "galata-research" / "var" / "reference"
 # The operator's contact for bls.gov: an untracked file, never the deployment configuration (capture refuses
-# an unknown table there) and never the vault (it is not a credential).
-CONTACT_FILE = _runner.REPO / "var" / "reference.local.toml"
+# an unknown table there) and never the vault (it is not a credential). It is `reference.local.toml` beside the
+# configuration the job is given: `var/` natively, `/app/config/` in the jobs lane's container, which copies it
+# there with the configuration (containerise-the-signals-lane D4). Set only by a test.
+CONTACT_FILE: Path | None = None
+CONTACT_NAME = "reference.local.toml"
 
 
-def contact() -> str | None:
+def contact_file(config: str | Path) -> Path:
+    """Where the operator's contact is read: `reference.local.toml` beside `config`."""
+    return CONTACT_FILE if CONTACT_FILE is not None else Path(config).resolve().parent / CONTACT_NAME
+
+
+def contact(config: str | Path = _runner.CONFIG) -> str | None:
     """`contact` from the operator's file, or None when the file or the key is absent."""
-    if not CONTACT_FILE.is_file():
+    path = contact_file(config)
+    if not path.is_file():
         return None
-    with CONTACT_FILE.open("rb") as fh:
+    with path.open("rb") as fh:
         value = tomllib.load(fh).get("contact")
     return value.strip() or None if isinstance(value, str) else None
 
@@ -63,7 +75,7 @@ def _without(text: str, secret: str | None) -> str:
 def fetch(config: str) -> str:
     if not REFERENCE.is_dir():
         raise _runner.Broken(f"no reference store at {REFERENCE}: seed it once with galata-fetch in galata-research")
-    who = contact()
+    who = contact(config)
     try:
         said = _runner.run(
             "galata-fetch", ["update"], config, paths={"GALATA_REFERENCE": REFERENCE}, env={"GALATA_CONTACT": who} if who else None

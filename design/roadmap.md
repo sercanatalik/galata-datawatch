@@ -922,6 +922,16 @@ daily level (Scaillet et al. 2020), and finds a 1% rule permissive. Read the
 counts as flags, not as jump days; FDR is the alternative when that matters.
 GOLD's 24-hour figures are absent: 121 traded 5m bars a day, under 259.
 
+**The signals lane back in its container — 2026-12-01**
+(`containerise-the-signals-lane`). `derive-the-signals` and
+`update-the-reference` run in `galata-flows` again, after five days set aside
+(`containerise-host-services`, P14). galata-research, private and pinned by
+commit, enters the image from a git bundle of that commit, taken from the local
+checkout, with no secret; the image keeps only the installed package. The
+signals lane runs every calculator but `varcov` and `backtest`: the covariance's
+one writer stays `derive-the-covariance`. The reference store and the signals'
+state are mounted read-write.
+
 **Jump risk — 2026-12-01** (`add-jump-risk-signal`). `galata-signals
 jump_risk`, at each new 5m close, for BTC and ETH and each of the next 72
 hours: `p_jump_clock` (model K) and `p_jump` (model E), galata-research's
