@@ -209,35 +209,46 @@ impl Markets {
     /// step, minimums and tick, as galata-markets last read them from the
     /// venue's reference data. `None` where it knows the instrument but no
     /// terms, or not the instrument at all.
+    ///
+    /// Read from the venue's list, `/v1/instruments?venue=`, not the one
+    /// instrument's route: that route also works out what the tape holds for
+    /// the instrument, which can take tens of seconds and is not needed here.
     pub async fn terms(
         &self,
         venue: &str,
         ticker: &str,
     ) -> Result<Option<galata_wire::Instrument>, String> {
         let response = self
-            .request(
-                reqwest::Method::GET,
-                &format!("/v1/instruments/{venue}/{ticker}"),
-            )
+            .request(reqwest::Method::GET, "/v1/instruments")
+            .query(&[("venue", venue)])
             .timeout(TERMS_TIMEOUT)
             .send()
             .await
             .map_err(|e| e.to_string())?;
-        match response.status() {
-            StatusCode::NOT_FOUND => Ok(None),
-            status if status.is_success() => {
-                let body: Value = response.json().await.map_err(|e| e.to_string())?;
-                if body["reference"].is_null() {
-                    return Ok(None);
-                }
-                serde_json::from_value(body["reference"].clone())
-                    .map(Some)
-                    .map_err(|e| format!("{venue} {ticker}'s terms could not be read: {e}"))
-            }
-            status => Err(format!(
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!(
                 "galata-markets answered {status} for {venue} {ticker}'s terms"
-            )),
+            ));
         }
+        let body: Value = response.json().await.map_err(|e| e.to_string())?;
+        let Some(listed) = body.as_array() else {
+            return Err(format!(
+                "galata-markets listed {venue}'s instruments as no list"
+            ));
+        };
+        let Some(found) = listed
+            .iter()
+            .find(|i| i["venue"] == venue && i["ticker"] == ticker)
+        else {
+            return Ok(None);
+        };
+        if found["reference"].is_null() {
+            return Ok(None);
+        }
+        serde_json::from_value(found["reference"].clone())
+            .map(Some)
+            .map_err(|e| format!("{venue} {ticker}'s terms could not be read: {e}"))
     }
 }
 
@@ -277,6 +288,7 @@ pub fn order_body(client_order_id: &str, order: &Order, strategy: &str) -> Value
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use std::str::FromStr;
     use std::sync::{Arc, Mutex};
 
@@ -346,31 +358,34 @@ mod tests {
         assert_eq!(seen.lock().unwrap().ids, vec!["a1-x-1", "a1-x-1"]);
     }
 
-    /// A stand-in galata-markets stating HYPE's terms, knowing BTC with
-    /// none, and no other instrument.
+    /// A stand-in galata-markets listing HYPE with terms and BTC with none,
+    /// and another venue's HYPE, which is not asked for.
     #[tokio::test]
     async fn an_instruments_terms_are_read_and_an_unknown_one_has_none() {
-        use axum::extract::Path;
+        use axum::extract::Query;
         use axum::routing::get;
-        async fn one(Path((venue, ticker)): Path<(String, String)>) -> (Http, axum::Json<Value>) {
-            match ticker.as_str() {
-                "HYPE" => (
-                    Http::OK,
-                    axum::Json(json!({"venue": venue, "ticker": ticker, "reference": {
-                        "tick_size": "0.0001", "lot_size": "0.01", "min_size": "0.01",
-                        "contract_type": "perp", "base": "HYPE", "quote": "USDC",
-                        "hours": "continuous", "active": true, "observed_at": 1,
-                        "min_notional": "10"
-                    }})),
-                ),
-                "BTC" => (
-                    Http::OK,
-                    axum::Json(json!({"venue": venue, "ticker": ticker, "reference": null})),
-                ),
-                _ => (Http::NOT_FOUND, axum::Json(Value::Null)),
-            }
+        async fn list(Query(q): Query<HashMap<String, String>>) -> axum::Json<Value> {
+            let hype = |venue: &str, lot: &str| {
+                json!({"venue": venue, "ticker": "HYPE", "datasets": [], "reference": {
+                    "tick_size": "0.0001", "lot_size": lot, "min_size": "0.01",
+                    "contract_type": "perp", "base": "HYPE", "quote": "USDC",
+                    "hours": "continuous", "active": true, "observed_at": 1,
+                    "min_notional": "10"
+                }})
+            };
+            let all = vec![
+                hype("hyperliquid", "0.01"),
+                json!({"venue": "hyperliquid", "ticker": "BTC", "datasets": [], "reference": null}),
+                hype("elsewhere", "5"),
+            ];
+            let venue = q.get("venue").cloned();
+            axum::Json(Value::Array(
+                all.into_iter()
+                    .filter(|i| venue.as_deref().is_none_or(|v| i["venue"] == v))
+                    .collect(),
+            ))
         }
-        let app = Router::new().route("/v1/instruments/{venue}/{ticker}", get(one));
+        let app = Router::new().route("/v1/instruments", get(list));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });

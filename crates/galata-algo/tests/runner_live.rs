@@ -153,7 +153,7 @@ async fn rig() -> Rig {
 
 impl Rig {
     /// Put an instrument's terms on galata-markets' tape, as capture records
-    /// them: galata-markets answers `/v1/instruments/{venue}/{ticker}` from it.
+    /// them: galata-markets lists it on `/v1/instruments` from it.
     fn state_terms(&self, ticker: &str, lot: &str) {
         let at = galata_markets::now_micros();
         let mut terms = match terms() {

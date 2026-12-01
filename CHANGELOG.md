@@ -447,7 +447,10 @@ before handing anything to the algo; an instrument whose read failed or timed
 out had none until capture next published them, which can be hours. It now
 reads them in the background, one at a time with 60 s each, and reads a
 failed one again after 15 s, doubling to 5 minutes, until galata-markets
-answers. A slow answer no longer delays the start.
+answers. A slow answer no longer delays the start. Terms come from the venue's
+instrument list, `/v1/instruments?venue=`, which answers in milliseconds, not
+the one instrument's route, which also works out what the tape holds and could
+take tens of seconds.
 
 - **Paper reads and writes are granted apart** (`add-strategy-risk`):
   `controlboard`, `operator` and `risk` read paper accounts; only
