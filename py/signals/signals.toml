@@ -83,3 +83,22 @@ lam = 0.94
 # it (setFundingMultipliers); re-derive, and date the change here.
 baseline = { main = 0.0000125, xyz = 0.00000625 }
 dex = { xyz = ["CL", "GOLD", "XYZ100"] }
+
+[jump_risk.1h]
+# Registered: galata-research planning/preregistered/jump-risk.md, run 2026-12-01 on
+# Binance BTC and ETH, 2022-01 to 2026-11 out of sample (43,080 hours each).
+# C1 (K < B0) and C2 (E < K) hold on both (Holm p < 1e-11): p_jump_clock is
+# model K, p_jump is model E. C3 (F < E) fails on both: no state term. S (the
+# q90 size) fails on ETH (Kupiec p 0.0001): no size measure. The xyz perps were
+# not decidable on the record: no xyz instrument.
+# The target is a jump as judged on Binance's 5m bars; the transfer to
+# Hyperliquid's own was not decidable. K's level runs ~25% high on BTC and ~11%
+# on ETH (the expanding fit does not follow 2024-25's fall); no trailing
+# intercept is registered, so none is applied.
+# model = "F" and sizes = true are refused: declaring them is a new verdict.
+instruments = ["BTC", "ETH"]
+model = "E"
+sourced = true
+sizes = false
+hours = 72
+calendar_days = 7

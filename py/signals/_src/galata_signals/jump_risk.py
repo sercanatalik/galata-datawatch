@@ -30,6 +30,13 @@ galata-research's reason, and `p_jump_clock` still has its value.
 
 A signal that stops writing some `h` (H lowered) leaves its old rows answerable
 in galata-markets until they leave the lookback.
+
+Timed on 2026-12-01 against a copy of the record and the real reference store
+(Binance BTC and ETH 1m from 2020): 23 s for a run that refits both instruments
+for the month (flag and fit on about 7 years each), 2.8 s from the stored fits.
+That run's 288 rows were accepted by `galata-signals-commit`; its highest BTC
+hour was Friday 2026-12-04 13:30 UTC, the jobs report (p_jump 0.30 against the
+clock's 0.17), its median about 0.06.
 """
 
 from __future__ import annotations
