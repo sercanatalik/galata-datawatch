@@ -176,6 +176,15 @@ the same nothing. What tells them apart is the venue's keepalive:
   if it shows nothing within the reply time, its silence is a `session_lost` gap
   up to the replacement's subscription, not coverage.
 - **A venue that declares no reply time** has nothing inferred from its silence.
+- **A restart is a gap for every pair the set held**, from the last durable
+  receipt to the start, with the cause `downtime` after a clean stop and
+  `crash_unflushed` after a kill, then to each pair's subscription. A pinned
+  pair's is published at the start. A watched pair joins the set when the
+  watchlist is read, so its gap is published then, for each pair the record
+  held in the day before the restart; one added while capture was down starts
+  at its add, with no gap (`record-restart-gaps-for-watched-pairs`). Until
+  2026-12-01 only pinned pairs had one: a restart of `derive-xyz`, which pins
+  nothing, left its four pairs' 20 s unmarked.
 
 Normalised events are published on NATS as `markets.<venue>.<ticker>.<kind>`,
 and each capture reports its own health on `status.<venue>`. The two roots are

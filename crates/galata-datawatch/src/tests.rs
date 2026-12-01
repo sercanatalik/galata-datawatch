@@ -733,3 +733,57 @@ fn a_read_only_record_replays_into_the_events_capture_produced() {
     assert_eq!(live.len(), 3);
     assert_eq!(replayed.emitted().iter().map(key).collect::<Vec<_>>(), live);
 }
+
+// ---- what the record held before a restart (record-restart-gaps-for-watched-pairs) ----
+
+fn quoted(root: &std::path::Path, venue: &str, symbol: &str, at: i64) {
+    let mut archive = Archive::open(root).scoped_to(venue);
+    let sink = RecordingSink::default();
+    let mut p = payload(Origin::Fetched, at, b"{}");
+    p.address = PayloadAddress::Venue(venue.into());
+    p.symbol = Some(symbol.into());
+    ingest(&mut archive, &Witness::default(), &sink, p).unwrap();
+}
+
+#[test]
+fn the_record_holds_what_it_received_in_the_day_before() {
+    const HOUR: i64 = 3_600_000_000;
+    let root = tempfile::tempdir().unwrap();
+    let until = DAY * 3 + 6 * HOUR;
+    quoted(root.path(), "derive-xyz", "ETH-PERP", until - HOUR);
+    quoted(root.path(), "derive-xyz", "ETH", until - 30 * HOUR); // older than a day
+    quoted(root.path(), "derive-xyz", "BTC-PERP", until + HOUR); // after it
+    quoted(root.path(), "hyperliquid", "SOL", until - HOUR); // another venue's
+    let archive = Archive::open(root.path()).scoped_to("derive-xyz");
+    let held = archive.held_symbols("quotes", until);
+    assert_eq!(
+        held.into_iter().collect::<Vec<_>>(),
+        vec!["ETH-PERP".to_string()]
+    );
+    assert!(
+        archive.held_symbols("trades", until).is_empty(),
+        "another kind holds nothing"
+    );
+}
+
+#[test]
+fn an_empty_record_holds_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    assert!(
+        Archive::open(root.path())
+            .scoped_to("derive-xyz")
+            .held_symbols("quotes", DAY)
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_receipt_before_midnight_is_held_from_the_next_day() {
+    const HOUR: i64 = 3_600_000_000;
+    let root = tempfile::tempdir().unwrap();
+    quoted(root.path(), "derive-xyz", "ETH-PERP", DAY * 3 - HOUR); // 23:00 the day before
+    let held = Archive::open(root.path())
+        .scoped_to("derive-xyz")
+        .held_symbols("quotes", DAY * 3 + HOUR);
+    assert!(held.contains("ETH-PERP"));
+}
