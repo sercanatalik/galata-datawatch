@@ -1,0 +1,407 @@
+//! **`[exec.<venue>]`, parsed strictly** (`execution-gateway`, task 6.1).
+//!
+//! ```toml
+//! # the machine's overlay only: never committed
+//! [exec.hyperliquid]
+//! network = "mainnet"            # or "testnet"
+//! allow_mainnet = true           # mainnet needs it said
+//! master = "main"                # the ledger's declared master alias
+//! accounts = ["main_s1"]         # the sub-accounts algos trade; never the master
+//! agent_key_var = "GALATA_EXEC_HL_AGENT_KEY"
+//! agent_key_warn_days = 14
+//! exec_share = 0.25              # with the ledger's and capture's, at most 1
+//! guard_key_var = "GALATA_EXEC_GUARD_HL_AGENT_KEY"
+//! heartbeat_stale_secs = 20      # the guard cancels past this
+//! action_cap_share = 0.9         # new orders stop at this share of the venue's daily cap
+//! ```
+//!
+//! Every variable named here holds a secret; the table holds only names.
+
+use std::collections::BTreeMap;
+
+use galata_datawatch::config::Config;
+use serde::Deserialize;
+
+/// The network an execution venue is traded on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Network {
+    /// The venue's main network: real money.
+    Mainnet,
+    /// Its test network.
+    Testnet,
+}
+
+/// One venue's execution settings, as written.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecVenue {
+    /// Which network.
+    pub network: Network,
+    /// Mainnet trading switched on: required on mainnet.
+    #[serde(default)]
+    pub allow_mainnet: bool,
+    /// The ledger's declared master alias whose API wallet signs.
+    pub master: String,
+    /// The sub-accounts algos trade, by the ledger's aliases.
+    pub accounts: Vec<String>,
+    /// The variable holding galata-exec's API wallet key.
+    pub agent_key_var: String,
+    /// Days before the API wallet expires from which the status warns.
+    #[serde(default = "warn_days")]
+    pub agent_key_warn_days: u32,
+    /// galata-exec's share of the venue's request budget.
+    pub exec_share: f64,
+    /// The variable holding the guard's own API wallet key.
+    pub guard_key_var: String,
+    /// How old galata-exec's heartbeat may be before the guard cancels.
+    #[serde(default = "stale_secs")]
+    pub heartbeat_stale_secs: u64,
+    /// The share of the venue's daily action cap from which new orders are
+    /// refused.
+    #[serde(default = "cap_share")]
+    pub action_cap_share: f64,
+}
+
+fn warn_days() -> u32 {
+    14
+}
+
+fn stale_secs() -> u64 {
+    20
+}
+
+fn cap_share() -> f64 {
+    0.9
+}
+
+/// The venues galata-exec trades today.
+pub const VENUES: [&str; 1] = ["hyperliquid"];
+
+/// Why `[exec]` was refused.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum ExecConfigError {
+    /// No `[exec]` at all, or none for the venue asked.
+    #[error("[exec.{0}] is not declared: galata-exec trades nothing there")]
+    Absent(String),
+    /// Not the shape above.
+    #[error("[exec.{venue}]: {detail}")]
+    Shape {
+        /// Which venue.
+        venue: String,
+        /// What is wrong.
+        detail: String,
+    },
+    /// A venue galata-exec cannot trade.
+    #[error("[exec.{0}]: galata-exec trades {VENUES:?} alone")]
+    UnknownVenue(String),
+    /// Mainnet without the switch.
+    #[error("[exec.{0}] names mainnet and does not set allow_mainnet = true")]
+    MainnetNotAllowed(String),
+    /// The master is not the ledger's.
+    #[error(
+        "[exec.{venue}] master `{master}` is not a [ledger.account] on {venue}: galata-exec \
+         resolves its sub-accounts through the ledger's bindings"
+    )]
+    MasterNotLedgers {
+        /// Which venue.
+        venue: String,
+        /// The master named.
+        master: String,
+    },
+    /// An account that is the master itself.
+    #[error(
+        "[exec.{venue}] accounts names `{alias}`, the master: galata-exec trades sub-accounts alone"
+    )]
+    TheMaster {
+        /// Which venue.
+        venue: String,
+        /// The alias.
+        alias: String,
+    },
+    /// An account that is not one of the master's sub-account aliases.
+    #[error(
+        "[exec.{venue}] accounts names `{alias}`, which is not a sub-account alias of `{master}` \
+         (`{master}_s<n>`)"
+    )]
+    NotASub {
+        /// Which venue.
+        venue: String,
+        /// The alias.
+        alias: String,
+        /// The master.
+        master: String,
+    },
+    /// The shares of one venue's budget above the whole.
+    #[error(
+        "capture.walk_share {walk}, ledger.ledger_share {ledger} and exec.{venue}.exec_share \
+         {exec} sum to {sum}, more than the venue's whole budget"
+    )]
+    Shares {
+        /// Which venue.
+        venue: String,
+        /// Capture's.
+        walk: f64,
+        /// The ledger's.
+        ledger: f64,
+        /// galata-exec's.
+        exec: f64,
+        /// Their sum.
+        sum: f64,
+    },
+    /// A value out of its bounds.
+    #[error("[exec.{venue}] {field} = {value} is outside {bounds}")]
+    Bounds {
+        /// Which venue.
+        venue: String,
+        /// Which field.
+        field: &'static str,
+        /// As written.
+        value: String,
+        /// What is allowed.
+        bounds: &'static str,
+    },
+}
+
+impl ExecVenue {
+    /// **`[exec.<venue>]` from the deployment's document**, checked against
+    /// itself and against the ledger and capture it shares the venue with.
+    pub fn from_config(config: &Config, venue: &str) -> Result<ExecVenue, ExecConfigError> {
+        let table = config
+            .exec
+            .as_ref()
+            .and_then(|t| t.get(venue))
+            .ok_or_else(|| ExecConfigError::Absent(venue.to_string()))?;
+        let exec: ExecVenue =
+            table
+                .clone()
+                .try_into()
+                .map_err(|e: toml::de::Error| ExecConfigError::Shape {
+                    venue: venue.to_string(),
+                    detail: e.message().to_string(),
+                })?;
+        exec.check(venue, config)?;
+        Ok(exec)
+    }
+
+    fn check(&self, venue: &str, config: &Config) -> Result<(), ExecConfigError> {
+        let v = || venue.to_string();
+        if !VENUES.contains(&venue) {
+            return Err(ExecConfigError::UnknownVenue(v()));
+        }
+        if self.network == Network::Mainnet && !self.allow_mainnet {
+            return Err(ExecConfigError::MainnetNotAllowed(v()));
+        }
+        let bounds = |field, value: String, bounds| ExecConfigError::Bounds {
+            venue: v(),
+            field,
+            value,
+            bounds,
+        };
+        if !(0.001..=1.0).contains(&self.exec_share) {
+            return Err(bounds(
+                "exec_share",
+                self.exec_share.to_string(),
+                "0.001..=1",
+            ));
+        }
+        if !(1..=365).contains(&self.agent_key_warn_days) {
+            return Err(bounds(
+                "agent_key_warn_days",
+                self.agent_key_warn_days.to_string(),
+                "1..=365",
+            ));
+        }
+        if !(5..=300).contains(&self.heartbeat_stale_secs) {
+            return Err(bounds(
+                "heartbeat_stale_secs",
+                self.heartbeat_stale_secs.to_string(),
+                "5..=300",
+            ));
+        }
+        if !(self.action_cap_share > 0.0 && self.action_cap_share <= 1.0) {
+            return Err(bounds(
+                "action_cap_share",
+                self.action_cap_share.to_string(),
+                "above 0, at most 1",
+            ));
+        }
+        if self.agent_key_var == self.guard_key_var {
+            return Err(ExecConfigError::Shape {
+                venue: v(),
+                detail: "agent_key_var and guard_key_var name one variable: the guard signs with \
+                         an API wallet of its own"
+                    .into(),
+            });
+        }
+        if self.accounts.is_empty() {
+            return Err(ExecConfigError::Shape {
+                venue: v(),
+                detail: "accounts names no sub-account".into(),
+            });
+        }
+        let ledger = config.ledger.as_ref();
+        let declared = ledger
+            .and_then(|l| l.account.get(&self.master))
+            .is_some_and(|a| a.venue == venue);
+        if !declared {
+            return Err(ExecConfigError::MasterNotLedgers {
+                venue: v(),
+                master: self.master.clone(),
+            });
+        }
+        for alias in &self.accounts {
+            if *alias == self.master {
+                return Err(ExecConfigError::TheMaster {
+                    venue: v(),
+                    alias: alias.clone(),
+                });
+            }
+            let ordinal = alias
+                .strip_prefix(&format!("{}_s", self.master))
+                .and_then(|n| n.parse::<u32>().ok());
+            if ordinal.is_none_or(|n| n == 0) {
+                return Err(ExecConfigError::NotASub {
+                    venue: v(),
+                    alias: alias.clone(),
+                    master: self.master.clone(),
+                });
+            }
+        }
+        let walk = config.capture.walk_share;
+        let ledger_share = ledger.map(|l| l.ledger_share).unwrap_or(0.0);
+        let sum = walk + ledger_share + self.exec_share;
+        if sum > 1.0 + 1e-9 {
+            return Err(ExecConfigError::Shares {
+                venue: v(),
+                walk,
+                ledger: ledger_share,
+                exec: self.exec_share,
+                sum,
+            });
+        }
+        Ok(())
+    }
+
+    /// The master's address variable, from the ledger's declaration.
+    pub fn master_address_var(&self, config: &Config) -> Option<String> {
+        config
+            .ledger
+            .as_ref()?
+            .account
+            .get(&self.master)
+            .map(|a| a.address_var.clone())
+    }
+}
+
+/// Every venue `[exec]` declares, each checked.
+pub fn all(config: &Config) -> Result<BTreeMap<String, ExecVenue>, ExecConfigError> {
+    let mut out = BTreeMap::new();
+    for venue in config.exec.iter().flat_map(|t| t.keys()) {
+        out.insert(venue.clone(), ExecVenue::from_config(config, venue)?);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use galata_datawatch::config::Adapters;
+
+    struct Any;
+    impl Adapters for Any {
+        fn supplies(&self, _: &str, _: galata_wire::Series) -> bool {
+            true
+        }
+        fn known(&self, _: &str) -> bool {
+            true
+        }
+        fn known_names(&self) -> Vec<&'static str> {
+            vec!["hyperliquid"]
+        }
+    }
+
+    /// The committed configuration, with a ledger declared as a machine's
+    /// overlay would.
+    const LEDGER: &str = r#"
+[ledger]
+root = "var/ledger"
+snapshot_secs = 300
+discover_secs = 600
+ledger_share = 0.25
+fingerprint_key_var = "FP"
+
+[ledger.account.main]
+venue = "hyperliquid"
+address_var = "ADDR_MAIN"
+dexes = [""]
+"#;
+
+    fn exec(extra: &str) -> Result<ExecVenue, ExecConfigError> {
+        let committed = include_str!("../../../config/datawatch.toml");
+        let doc = format!("{committed}\n{LEDGER}\n[exec.hyperliquid]\n{extra}");
+        let config = Config::load_from_str(
+            &doc,
+            galata_datawatch::config::Origin::File("test".into()),
+            &Any,
+        )
+        .expect("the document loads");
+        ExecVenue::from_config(&config, "hyperliquid")
+    }
+
+    const GOOD: &str = r#"
+network = "mainnet"
+allow_mainnet = true
+master = "main"
+accounts = ["main_s1"]
+agent_key_var = "EXEC_KEY"
+exec_share = 0.25
+guard_key_var = "GUARD_KEY"
+"#;
+
+    #[test]
+    fn a_whole_table_loads_with_its_defaults() {
+        let e = exec(GOOD).unwrap();
+        assert_eq!(e.network, Network::Mainnet);
+        assert_eq!(e.accounts, vec!["main_s1"]);
+        assert_eq!(e.agent_key_warn_days, 14);
+        assert_eq!(e.heartbeat_stale_secs, 20);
+        assert_eq!(e.action_cap_share, 0.9);
+    }
+
+    #[test]
+    fn mainnet_needs_its_switch() {
+        let e = exec(&GOOD.replace("allow_mainnet = true\n", "")).unwrap_err();
+        assert!(e.to_string().contains("allow_mainnet"), "{e}");
+    }
+
+    #[test]
+    fn the_master_and_a_non_sub_are_refused() {
+        let e = exec(&GOOD.replace(r#"["main_s1"]"#, r#"["main"]"#)).unwrap_err();
+        assert!(matches!(e, ExecConfigError::TheMaster { .. }), "{e}");
+        let e = exec(&GOOD.replace(r#"["main_s1"]"#, r#"["other"]"#)).unwrap_err();
+        assert!(matches!(e, ExecConfigError::NotASub { .. }), "{e}");
+        let e = exec(&GOOD.replace(r#"master = "main""#, r#"master = "nope""#)).unwrap_err();
+        assert!(matches!(e, ExecConfigError::MasterNotLedgers { .. }), "{e}");
+    }
+
+    #[test]
+    fn shares_past_the_whole_budget_are_refused_naming_all_three() {
+        let e = exec(&GOOD.replace("exec_share = 0.25", "exec_share = 0.6")).unwrap_err();
+        let text = e.to_string();
+        for part in ["0.25", "0.6", "1.1"] {
+            assert!(text.contains(part), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_key_and_a_shared_wallet_are_refused() {
+        assert!(exec(&format!("{GOOD}surprise = 1\n")).is_err());
+        let e = exec(&GOOD.replace(
+            r#"guard_key_var = "GUARD_KEY""#,
+            r#"guard_key_var = "EXEC_KEY""#,
+        ))
+        .unwrap_err();
+        assert!(e.to_string().contains("of its own"), "{e}");
+    }
+}

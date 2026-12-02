@@ -1,0 +1,109 @@
+//! **galata-exec-guard `<venue>`**: cancels every open order on the accounts
+//! galata-exec trades while galata-exec's heartbeat is stale
+//! (`add-hyperliquid-algo-execution`). Signs with an API wallet of its own,
+//! and cancels alone.
+
+use std::process::ExitCode;
+use std::time::Duration;
+
+use galata_datawatch::adapters;
+use galata_datawatch::config::{Adapters, Config, EnvSecrets, FileSource};
+use galata_exec::config::Network;
+use galata_exec::guard::{Canceller, Guard};
+use galata_exec::run::{Metered, Started, guard_status, heartbeat, key, write_status};
+use galata_exec::sign;
+use galata_exec::venue::{Http, Signer, now_ms};
+
+/// How often the guard reads the heartbeat.
+const EVERY: Duration = Duration::from_secs(5);
+
+/// The guard's share of the venue's budget: a read every five seconds.
+const SHARE: f64 = 0.02;
+
+struct Resolver;
+
+impl Adapters for Resolver {
+    fn supplies(&self, venue: &str, series: galata_wire::Series) -> bool {
+        adapters::supplies(venue, series)
+    }
+    fn known(&self, venue: &str) -> bool {
+        adapters::known().contains(&venue)
+    }
+    fn known_names(&self) -> Vec<&'static str> {
+        adapters::known()
+    }
+    fn subscription_limit(&self, venue: &str) -> Option<u32> {
+        adapters::subscription_limit(venue)
+    }
+    fn instrument_problem(&self, venue: &str, ticker: &str) -> Option<String> {
+        adapters::instrument_problem(venue, ticker)
+    }
+}
+
+fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [venue] = args.as_slice() else {
+        eprintln!("usage: galata-exec-guard <venue>");
+        return ExitCode::from(2);
+    };
+    let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+    match runtime.block_on(start(venue)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(why) => {
+            eprintln!("galata-exec-guard {venue} does not run: {why}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn start(venue: &str) -> Result<(), String> {
+    let config = FileSource::from_env("config/datawatch.toml")
+        .and_then(|source| Config::load(&source, &Resolver))
+        .map_err(|e| e.to_string())?;
+    let secrets = EnvSecrets;
+    let started = Started::read(&config, venue, &secrets)?;
+    let network = match started.exec.network {
+        Network::Mainnet => sign::Network::Mainnet,
+        Network::Testnet => sign::Network::Testnet,
+    };
+    let signer = Signer::new(key(&secrets, &started.exec.guard_key_var)?, network);
+    let http = Metered::new(Http::new(network), SHARE);
+    galata_exec::accounts::wallet(
+        &http,
+        started.master_address,
+        signer.address(),
+        now_ms(),
+        started.exec.agent_key_warn_days,
+    )
+    .await
+    .map_err(|e| format!("the guard's wallet: {e}"))?;
+    let (resolved, assets) = started.resolve(&http).await?;
+    let mut guard = Guard::new(
+        venue,
+        http,
+        Canceller::new(signer),
+        resolved,
+        assets,
+        started.exec.heartbeat_stale_secs,
+    );
+    tracing::info!(venue, "guarding");
+    let mut tick = tokio::time::interval(EVERY);
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => return Ok(()),
+            _ = tick.tick() => {
+                let beat = heartbeat(&started.status, venue);
+                let n = guard.check(beat, now_ms()).await;
+                if n > 0 {
+                    tracing::warn!(cancelled = n, "galata-exec's heartbeat is stale: its orders were cancelled");
+                }
+                if let Err(e) = write_status(&started.status, &guard_status(venue), &guard.report) {
+                    tracing::warn!(error = %e, "the guard's status could not be written");
+                }
+            }
+        }
+    }
+}

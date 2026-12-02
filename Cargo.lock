@@ -1512,16 +1512,25 @@ dependencies = [
 name = "galata-exec"
 version = "0.1.0"
 dependencies = [
+ "async-nats",
+ "futures-util",
+ "galata-broker",
+ "galata-datawatch",
  "galata-wire",
  "k256",
  "reqwest",
  "rmp-serde",
+ "rust_decimal",
  "rustls",
  "serde",
  "serde_json",
  "sha3",
+ "tempfile",
  "thiserror 2.0.20",
  "tokio",
+ "toml 1.1.6+spec-1.1.0",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

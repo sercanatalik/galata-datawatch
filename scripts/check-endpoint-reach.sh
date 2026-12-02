@@ -148,6 +148,12 @@ EXPOSE_ALLOWED = {
     # venue, as `client.rs` puts it into a body (`Secret::expose`). Added
     # 2026-11-28 with `add-realtime-account-ledger`.
     "crates/galata-datawatch/src/adapters/hyperliquid/accounts.rs",
+    # galata-exec: the master's address, parsed for the venue's reads and a
+    # fingerprint, and an API wallet's key, into the signer (`run.rs`); its
+    # bus password, to the connection (`bin/galata-exec.rs`)
+    # (`Secret::expose`). Added 2026-12-02 with `add-hyperliquid-algo-execution`.
+    "crates/galata-exec/src/run.rs",
+    "crates/galata-exec/src/bin/galata-exec.rs",
     # An address and the fingerprint key into the HMAC, never out of it
     # (`Secret::expose`). Added with the same change;
     # `check-no-address-in-names.sh` holds where an address may go.

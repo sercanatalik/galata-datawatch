@@ -178,11 +178,31 @@ pub enum Grouping {
     NormalTpsl,
 }
 
+/// An order named by the venue's id or by its client id, as the venue's
+/// SDK writes either in the same field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum Oid {
+    /// The venue's id.
+    Id(u64),
+    /// The client id, `0x` and 32 hex digits.
+    Cloid(String),
+}
+
+/// One order to cancel by its client id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CancelByCloid {
+    /// Asset number.
+    pub asset: u32,
+    /// The client id.
+    pub cloid: String,
+}
+
 /// One order to replace with another.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Modify {
     /// The order replaced.
-    pub oid: u64,
+    pub oid: Oid,
     /// Its replacement.
     pub order: OrderWire,
 }
@@ -205,6 +225,11 @@ pub enum Action {
         /// The orders.
         cancels: Vec<CancelOne>,
     },
+    /// Cancel orders by client id.
+    CancelByCloid {
+        /// The orders.
+        cancels: Vec<CancelByCloid>,
+    },
     /// Replace orders.
     BatchModify {
         /// The replacements.
@@ -217,24 +242,6 @@ pub enum Action {
         #[serde(skip_serializing_if = "Option::is_none")]
         time: Option<u64>,
     },
-}
-
-/// **An action the probe sends to prove galata-exec may not**: a transfer
-/// between the master and a sub-account (`execution-gateway`, task 1.1).
-/// Never offered by [`Action`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct SubAccountTransfer {
-    /// Always `subAccountTransfer`.
-    #[serde(rename = "type")]
-    pub kind: &'static str,
-    /// The sub-account, as the venue writes it.
-    #[serde(rename = "subAccountUser")]
-    pub sub_account_user: String,
-    /// Into the sub-account.
-    #[serde(rename = "isDeposit")]
-    pub is_deposit: bool,
-    /// US dollars times a million.
-    pub usd: u64,
 }
 
 /// A signature in the venue's form.
@@ -417,7 +424,7 @@ mod tests {
                     .unwrap()
                     .iter()
                     .map(|m| Modify {
-                        oid: m["oid"].as_u64().unwrap(),
+                        oid: Oid::Id(m["oid"].as_u64().unwrap()),
                         order: order_wire(&m["order"]),
                     })
                     .collect(),
@@ -484,7 +491,7 @@ mod tests {
     }
 
     #[test]
-    fn the_deadline_and_the_transfer_encode_as_the_venue_names_them() {
+    fn the_deadline_encodes_as_the_venue_names_it() {
         let deadline = serde_json::to_value(Action::ScheduleCancel { time: Some(5) }).unwrap();
         assert_eq!(
             deadline,
@@ -492,18 +499,38 @@ mod tests {
         );
         let cleared = serde_json::to_value(Action::ScheduleCancel { time: None }).unwrap();
         assert_eq!(cleared, serde_json::json!({"type": "scheduleCancel"}));
-        let transfer = SubAccountTransfer {
-            kind: "subAccountTransfer",
-            sub_account_user: "0xab".into(),
-            is_deposit: true,
-            usd: 1_000_000,
+    }
+
+    #[test]
+    fn a_cancel_and_an_amendment_by_client_id_encode_as_the_venue_names_them() {
+        let cloid = "0x67610007000000010000000000000029".to_string();
+        let cancel = Action::CancelByCloid {
+            cancels: vec![CancelByCloid {
+                asset: 3,
+                cloid: cloid.clone(),
+            }],
         };
-        let text = String::from_utf8_lossy(&encode(&transfer)).into_owned();
-        let order = ["type", "subAccountUser", "isDeposit", "usd"];
-        let at: Vec<usize> = order.iter().map(|k| text.find(k).unwrap()).collect();
-        assert!(
-            at.windows(2).all(|w| w[0] < w[1]),
-            "the venue's field order"
+        assert_eq!(
+            serde_json::to_value(&cancel).unwrap(),
+            serde_json::json!({"type": "cancelByCloid", "cancels": [{"asset": 3, "cloid": cloid}]})
+        );
+        let modify = Action::BatchModify {
+            modifies: vec![Modify {
+                oid: Oid::Cloid(cloid.clone()),
+                order: OrderWire {
+                    a: 3,
+                    b: true,
+                    p: "1".into(),
+                    s: "2".into(),
+                    r: false,
+                    t: OrderKind::limit("Alo"),
+                    c: Some(cloid.clone()),
+                },
+            }],
+        };
+        assert_eq!(
+            serde_json::to_value(&modify).unwrap()["modifies"][0]["oid"],
+            cloid
         );
     }
 

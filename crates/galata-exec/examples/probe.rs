@@ -23,10 +23,23 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use galata_exec::sign::{
-    Action, Address, ApiKey, CancelOne, Grouping, Network, OrderKind, OrderWire,
-    SubAccountTransfer, sign,
+    Action, Address, ApiKey, CancelOne, Grouping, Network, OrderKind, OrderWire, sign,
 };
 use serde_json::{Value, json};
+
+/// A transfer between the master and a sub-account: what galata-exec must
+/// not be able to sign. Here, in the probe, and never in galata-exec's
+/// `Action`.
+#[derive(serde::Serialize)]
+struct SubAccountTransfer {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    #[serde(rename = "subAccountUser")]
+    sub_account_user: String,
+    #[serde(rename = "isDeposit")]
+    is_deposit: bool,
+    usd: u64,
+}
 
 const API: &str = "https://api.hyperliquid.xyz";
 /// The order's distance below mid: it cannot fill.

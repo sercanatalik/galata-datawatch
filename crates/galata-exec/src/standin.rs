@@ -1,0 +1,230 @@
+//! **A stand-in venue** for galata-exec's tests: the master's sub-accounts,
+//! its approved API wallets, each sub-account's open orders, and the answers
+//! Hyperliquid gives to what galata-exec sends. It checks no signature: the
+//! signing is pinned by the venue's own vectors and was proven on mainnet
+//! (`design/measured.md`, 2026-12-02).
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use serde_json::{Value, json};
+
+use crate::venue::{Venue, VenueError};
+
+/// One resting order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resting {
+    /// The venue's id.
+    pub oid: u64,
+    /// Its client id.
+    pub cloid: Option<String>,
+    /// Its asset.
+    pub asset: u32,
+}
+
+/// What the stand-in holds.
+#[derive(Debug, Default)]
+pub struct State {
+    /// The master's sub-accounts, by address text.
+    pub subs: Vec<String>,
+    /// Approved API wallets: address text, name, valid until (ms).
+    pub agents: Vec<(String, String, u64)>,
+    /// Open orders, by sub-account address text.
+    pub open: BTreeMap<String, Vec<Resting>>,
+    /// Each sub-account's mode.
+    pub modes: BTreeMap<String, String>,
+    /// Each sub-account's spot USDC.
+    pub spot_usdc: BTreeMap<String, String>,
+    /// Whether `scheduleCancel` is refused for want of volume.
+    pub deadline_refused: bool,
+    /// The deadline set, by sub-account.
+    pub deadlines: BTreeMap<String, Option<u64>>,
+    /// Every exchange request received, in order.
+    pub sent: Vec<Value>,
+    /// Whether the venue is down.
+    pub down: bool,
+    next_oid: u64,
+}
+
+/// The stand-in, shared by clones.
+#[derive(Debug, Clone, Default)]
+pub struct Standin(pub Arc<Mutex<State>>);
+
+impl Standin {
+    /// Read or change what it holds.
+    pub fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
+        f(&mut self.0.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// Rest an order on `sub` as if an earlier run had placed it.
+    pub fn rest(&self, sub: &str, cloid: Option<&str>) -> u64 {
+        self.with(|s| {
+            s.next_oid += 1;
+            let oid = 1_000 + s.next_oid;
+            s.open.entry(sub.to_string()).or_default().push(Resting {
+                oid,
+                cloid: cloid.map(str::to_string),
+                asset: 0,
+            });
+            oid
+        })
+    }
+
+    /// The open orders on `sub`.
+    pub fn open_on(&self, sub: &str) -> Vec<Resting> {
+        self.with(|s| s.open.get(sub).cloned().unwrap_or_default())
+    }
+
+    fn down(&self, what: &str) -> Result<(), VenueError> {
+        if self.with(|s| s.down) {
+            Err(VenueError {
+                what: what.into(),
+                why: "connection refused".into(),
+            })
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Venue for Standin {
+    async fn info(&self, body: Value) -> Result<Value, VenueError> {
+        let kind = body["type"].as_str().unwrap_or_default().to_string();
+        self.down(&kind)?;
+        let user = body["user"].as_str().unwrap_or_default().to_lowercase();
+        Ok(self.with(|s| match kind.as_str() {
+            "subAccounts" => Value::Array(
+                s.subs
+                    .iter()
+                    .map(|a| json!({"subAccountUser": a, "master": user, "name": "galata-algos"}))
+                    .collect(),
+            ),
+            "extraAgents" => Value::Array(
+                s.agents
+                    .iter()
+                    .map(|(a, n, until)| json!({"address": a, "name": n, "validUntil": until}))
+                    .collect(),
+            ),
+            "openOrders" => Value::Array(
+                s.open
+                    .get(&user)
+                    .into_iter()
+                    .flatten()
+                    .map(|o| json!({"oid": o.oid, "cloid": o.cloid, "coin": "BTC"}))
+                    .collect(),
+            ),
+            "userAbstraction" => json!(s.modes.get(&user).cloned().unwrap_or("default".into())),
+            "spotClearinghouseState" => json!({"balances": [{
+                "coin": "USDC",
+                "total": s.spot_usdc.get(&user).cloned().unwrap_or("0.0".into()),
+            }]}),
+            "clearinghouseState" => json!({"withdrawable": "0.0", "assetPositions": []}),
+            "meta" if body["dex"].as_str().unwrap_or_default() == "xyz" => json!({"universe": [
+                {"name": "xyz:XYZ100", "szDecimals": 4},
+            ]}),
+            "meta" => json!({"universe": [
+                {"name": "BTC", "szDecimals": 5},
+                {"name": "ETH", "szDecimals": 4},
+            ]}),
+            "perpDexs" => json!([null, {"name": "xyz"}]),
+            "orderStatus" => {
+                let wanted = body["oid"].clone();
+                let known = s.open.values().flatten().any(|o| {
+                    o.cloid.as_deref().map(Value::from) == Some(wanted.clone())
+                        || wanted.as_u64() == Some(o.oid)
+                }) || s.sent.iter().any(|b| {
+                    b["action"]["orders"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|o| o["c"] == wanted)
+                });
+                if known {
+                    json!({"status": "order", "order": {"status": "open"}})
+                } else {
+                    json!({"status": "unknownOid"})
+                }
+            }
+            _ => Value::Null,
+        }))
+    }
+
+    async fn exchange(&self, body: Value) -> Result<Value, VenueError> {
+        let kind = body["action"]["type"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        self.down(&kind)?;
+        let vault = body["vaultAddress"]
+            .as_str()
+            .unwrap_or_default()
+            .to_lowercase();
+        Ok(self.with(|s| {
+            s.sent.push(body.clone());
+            match kind.as_str() {
+                "order" => {
+                    let mut statuses = Vec::new();
+                    for order in body["action"]["orders"].as_array().into_iter().flatten() {
+                        s.next_oid += 1;
+                        let oid = 1_000 + s.next_oid;
+                        s.open.entry(vault.clone()).or_default().push(Resting {
+                            oid,
+                            cloid: order["c"].as_str().map(str::to_string),
+                            asset: order["a"].as_u64().unwrap_or(0) as u32,
+                        });
+                        statuses.push(json!({"resting": {"oid": oid, "cloid": order["c"]}}));
+                    }
+                    json!({"status": "ok", "response": {"type": "order",
+                           "data": {"statuses": statuses}}})
+                }
+                "cancel" => {
+                    let mut statuses = Vec::new();
+                    for c in body["action"]["cancels"].as_array().into_iter().flatten() {
+                        let oid = c["o"].as_u64().unwrap_or(0);
+                        let open = s.open.entry(vault.clone()).or_default();
+                        let before = open.len();
+                        open.retain(|o| o.oid != oid);
+                        statuses.push(if open.len() < before {
+                            json!("success")
+                        } else {
+                            json!({"error": "Order was never placed, already canceled, or filled."})
+                        });
+                    }
+                    json!({"status": "ok", "response": {"type": "cancel",
+                           "data": {"statuses": statuses}}})
+                }
+                "cancelByCloid" => {
+                    let mut statuses = Vec::new();
+                    for c in body["action"]["cancels"].as_array().into_iter().flatten() {
+                        let open = s.open.entry(vault.clone()).or_default();
+                        let before = open.len();
+                        open.retain(|o| o.cloid.as_deref() != c["cloid"].as_str());
+                        statuses.push(if open.len() < before {
+                            json!("success")
+                        } else {
+                            json!({"error": "Order was never placed, already canceled, or filled."})
+                        });
+                    }
+                    json!({"status": "ok", "response": {"type": "cancel",
+                           "data": {"statuses": statuses}}})
+                }
+                "batchModify" => {
+                    let n = body["action"]["modifies"].as_array().map_or(0, Vec::len);
+                    json!({"status": "ok", "response": {"type": "order",
+                           "data": {"statuses": vec![json!({"resting": {"oid": 1}}); n]}}})
+                }
+                "scheduleCancel" if s.deadline_refused => json!({
+                    "status": "err",
+                    "response": "Cannot set scheduled cancel time until enough volume traded. \
+                                 Required: $1000000. Traded: $0.",
+                }),
+                "scheduleCancel" => {
+                    s.deadlines
+                        .insert(vault.clone(), body["action"]["time"].as_u64());
+                    json!({"status": "ok", "response": {"type": "default"}})
+                }
+                _ => json!({"status": "err", "response": format!("unknown action {kind}")}),
+            }
+        }))
+    }
+}

@@ -5,9 +5,25 @@
 //! deadline, and always names the sub-account.
 //!
 //! ```text
-//!   sign   an action signed the way Hyperliquid checks it, with its vault
+//!   bus      the order stream, the halts and the records, served until stopped
+//!   accounts which sub-accounts it trades, resolved by alias, and its wallet
+//!   exec     one venue's executor: commands, start cancel, deadline, halts, cap
+//!   guard    cancels every open order while galata-exec's heartbeat is stale
+//!   run      the request budget, status files, and what a start reads
+//!   config   [exec.<venue>], checked against the ledger and the venue's budget
+//!   sign     an action signed the way Hyperliquid checks it, with its vault
+//!   standin  a stand-in venue, for its tests
+//!   venue    the venue over HTTPS, and its signer and nonces
 //! ```
 
 #![deny(missing_docs)]
 
+pub mod accounts;
+pub mod bus;
+pub mod config;
+pub mod exec;
+pub mod guard;
+pub mod run;
 pub mod sign;
+pub mod standin;
+pub mod venue;

@@ -578,6 +578,23 @@ impl Bindings {
         self.masters.get(master)?.get(fingerprint)?.name.clone()
     }
 
+    /// Every alias bound under a master, in ordinal order
+    /// (`add-hyperliquid-algo-execution`: galata-exec tells an alias never
+    /// bound from one bound once and no longer listed).
+    pub fn aliases(&self, master: &Account) -> Vec<Account> {
+        let mut ordinals: Vec<u32> = self
+            .masters
+            .get(master)
+            .into_iter()
+            .flat_map(|under| under.values().map(|b| b.ordinal))
+            .collect();
+        ordinals.sort_unstable();
+        ordinals
+            .into_iter()
+            .filter_map(|n| sub_alias(master, n).ok())
+            .collect()
+    }
+
     /// The alias a fingerprint is bound to under a master, if it is.
     pub fn alias_of(&self, master: &Account, fingerprint: &str) -> Option<Account> {
         let bound = self.masters.get(master)?.get(fingerprint)?;
