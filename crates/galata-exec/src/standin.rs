@@ -43,6 +43,8 @@ pub struct State {
     pub sent: Vec<Value>,
     /// Whether the venue is down.
     pub down: bool,
+    /// Each sub-account's fill history, as `userFillsByTime` answers it.
+    pub fills: BTreeMap<String, Vec<Value>>,
     next_oid: u64,
 }
 
@@ -127,6 +129,19 @@ impl Venue for Standin {
                 {"name": "ETH", "szDecimals": 4},
             ]}),
             "perpDexs" => json!([null, {"name": "xyz"}]),
+            "userFillsByTime" => {
+                let from = body["startTime"].as_u64().unwrap_or(0);
+                Value::Array(
+                    s.fills
+                        .get(&user)
+                        .into_iter()
+                        .flatten()
+                        .filter(|f| f["time"].as_u64().unwrap_or(0) >= from)
+                        .take(2_000)
+                        .cloned()
+                        .collect(),
+                )
+            }
             "orderStatus" => {
                 let wanted = body["oid"].clone();
                 let known = s.open.values().flatten().any(|o| {

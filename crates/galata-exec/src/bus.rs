@@ -16,18 +16,26 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use async_nats::jetstream::consumer::{DeliverPolicy, pull::OrderedConfig};
 use async_nats::jetstream::{self, consumer::AckPolicy, consumer::pull, kv};
 use futures_util::StreamExt;
-use galata_broker::streams::{ALGOS_BUCKET, EXEC_BUCKET, EXEC_ORDER_STREAM, exec_orders_subject};
+use galata_broker::streams::{
+    ACCOUNT_STREAM, ALGOS_BUCKET, EXEC_BUCKET, EXEC_ORDER_STREAM, exec_orders_subject,
+    strategy_subject,
+};
 use galata_broker::{GALATA_EXEC, GALATA_EXEC_INBOX};
 use galata_wire::exec::Message;
+use galata_wire::exec::window::{OpenOrder, OpenOrders, Positions, Refusal};
+use galata_wire::{Event, Kind};
+use rust_decimal::Decimal;
 use serde_json::Value;
 
 use crate::accounts::{self, StartRefusal};
-use crate::exec::{Exec, Outcome};
+use crate::exec::{Assets, Exec, Outcome};
 use crate::run::{exec_status, write_status};
 use crate::sign::Address;
 use crate::venue::{Venue, now_ms};
+use crate::window::{Window, account_fill, rebuild, strategy_by_number};
 
 /// How often galata-exec says it is alive.
 pub const HEARTBEAT: Duration = Duration::from_secs(5);
@@ -37,6 +45,61 @@ pub const DEADLINE_RENEW: Duration = Duration::from_secs(20);
 
 /// How often a refused venue deadline, the wallet and the margins are asked again.
 pub const DAILY: Duration = Duration::from_secs(86_400);
+
+/// How far before the rebuild the account window is replayed from.
+pub const REPLAY_BEFORE_MS: u64 = 5 * 60_000;
+
+/// The account window's kinds galata-exec reads.
+pub const ACCOUNT_KINDS: [&str; 4] = ["fills", "order_updates", "orders", "positions"];
+
+/// Publish one message to the strategy window, acknowledged; a failure is
+/// logged, and the next complete set repairs it.
+async fn send<T: serde::Serialize>(js: &jetstream::Context, subject: String, value: &T) {
+    let payload = serde_json::to_vec(value).expect("serialises");
+    let stored = async { js.publish(subject.clone(), payload.into()).await?.await };
+    if let Err(e) = stored.await {
+        tracing::warn!(subject, error = %e, "the strategy window was not published");
+    }
+}
+
+/// A strategy's complete set of positions.
+async fn publish_positions(
+    js: &jetstream::Context,
+    venue: &str,
+    alias: &str,
+    strategy: &str,
+    window: &Window,
+) {
+    let set = Positions {
+        as_of_ms: now_ms(),
+        positions: window.positions(strategy),
+    };
+    send(
+        js,
+        strategy_subject(venue, alias, strategy, "positions"),
+        &set,
+    )
+    .await;
+}
+
+/// The client id the venue holds for an order, asked before a fill is called
+/// no algo's.
+async fn cloid_from_venue<V: Venue>(venue: &V, sub: Address, order_id: &str) -> Option<String> {
+    let oid: u64 = order_id.parse().ok()?;
+    let status = venue
+        .info(serde_json::json!({"type": "orderStatus", "user": sub.text(), "oid": oid}))
+        .await
+        .ok()?;
+    status["order"]["order"]["cloid"]
+        .as_str()
+        .map(str::to_string)
+}
+
+/// A time in ms as the broker takes a start.
+fn start_time(ms: u64) -> Result<time::OffsetDateTime, String> {
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+        .map_err(|e| e.to_string())
+}
 
 /// Connect as the `exec` identity.
 pub async fn connect(url: &str, password: &str) -> Result<async_nats::Client, String> {
@@ -139,6 +202,71 @@ pub async fn serve<V: Venue>(
         .get_key_value(ALGOS_BUCKET)
         .await
         .map_err(|e| format!("the algo records could not be opened: {e}"))?;
+    // The records as they stand, before any fill is attributed.
+    let mut held = BTreeMap::new();
+    if let Ok(mut keys) = algos.keys().await {
+        while let Some(Ok(key)) = keys.next().await {
+            if let Ok(Some(value)) = algos.get(&key).await
+                && let Ok(v) = serde_json::from_slice::<Value>(&value)
+            {
+                held.insert(key, v);
+            }
+        }
+    }
+    exec.set_numbers(numbers_of(&held));
+
+    // Each strategy's window, rebuilt from the venue's own history before
+    // anything is published (`strategy-window`).
+    let rebuilt_from = now_ms();
+    let mut windows: BTreeMap<String, Window> = BTreeMap::new();
+    for alias in aliases {
+        let mut window = Window::default();
+        let sub = exec.sub_of(alias).expect("resolved");
+        let unbuilt =
+            match rebuild(venue, sub, &mut window, strategy_by_number(exec.numbers())).await {
+                Ok(n) => {
+                    tracing::info!(alias, fills = n, "the strategy window is rebuilt");
+                    None
+                }
+                Err(why) => {
+                    tracing::warn!(alias, why, "the strategy window is not rebuilt");
+                    Some(why)
+                }
+            };
+        exec.set_window(alias, &window, unbuilt);
+        for strategy in exec.numbers().keys() {
+            publish_positions(&js, venue_name, alias, strategy, &window).await;
+        }
+        windows.insert(alias.clone(), window);
+    }
+    write(&exec);
+
+    // The account window from a little before the rebuild, so no fill falls
+    // between the two; a fill seen twice is taken once.
+    let mut account_frames = js
+        .get_stream(ACCOUNT_STREAM)
+        .await
+        .map_err(|e| format!("the account window could not be read: {e}"))?
+        .create_consumer(OrderedConfig {
+            filter_subjects: aliases
+                .iter()
+                .flat_map(|alias| {
+                    ACCOUNT_KINDS
+                        .iter()
+                        .map(move |k| format!("accounts.{venue_name}.{alias}.{k}"))
+                })
+                .collect(),
+            deliver_policy: DeliverPolicy::ByStartTime {
+                start_time: start_time(rebuilt_from.saturating_sub(REPLAY_BEFORE_MS))?,
+            },
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| format!("the account window could not be followed: {e}"))?
+        .messages()
+        .await
+        .map_err(|e| format!("the account window could not be followed: {e}"))?;
+
     let mut records = algos
         .watch_with_history(">")
         .await
@@ -175,7 +303,6 @@ pub async fn serve<V: Venue>(
         );
     }
 
-    let mut held = BTreeMap::new();
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
     let mut renew = tokio::time::interval(DEADLINE_RENEW);
     let mut daily = tokio::time::interval(DAILY);
@@ -190,9 +317,28 @@ pub async fn serve<V: Venue>(
                 match serde_json::from_slice::<Message>(&message.payload) {
                     Ok(command) => {
                         let outcome = exec.handle(&command, redelivered).await;
-                        match &outcome {
-                            Outcome::Sent(_) | Outcome::Repeat => {}
-                            other => tracing::warn!(id = command.message_id(), outcome = ?other, "not placed"),
+                        let refusal = match &outcome {
+                            Outcome::Sent(_) | Outcome::Repeat => None,
+                            Outcome::Refused(why) => Some(("exec", why.clone())),
+                            Outcome::VenueRefused(why) | Outcome::Failed(why) => {
+                                Some(("venue", why.clone()))
+                            }
+                        };
+                        if let Some((by, reason)) = refusal {
+                            tracing::warn!(id = command.message_id(), by, reason, "not placed");
+                            let refusal = Refusal {
+                                cloid: command.command.cloid().map(str::to_string),
+                                by: by.into(),
+                                reason,
+                                at_ms: now_ms(),
+                            };
+                            let subject = strategy_subject(
+                                venue_name,
+                                command.alias.as_str(),
+                                &command.strategy,
+                                "refusals",
+                            );
+                            send(&js, subject, &refusal).await;
                         }
                     }
                     Err(e) => tracing::warn!(error = %e, "a command that is not one was acknowledged and dropped"),
@@ -200,6 +346,84 @@ pub async fn serve<V: Venue>(
                 // Acknowledged once handled: what the venue answered is final.
                 let _ = message.ack().await;
                 write(&exec);
+            }
+            Some(frame) = account_frames.next() => {
+                let frame = frame.map_err(|e| format!("the account window ended: {e}"))?;
+                let Some(alias) = frame.subject.as_str().split('.').nth(2).map(str::to_string) else {
+                    continue;
+                };
+                let (Some(window), Some(sub)) = (windows.get_mut(&alias), exec.sub_of(&alias)) else {
+                    continue;
+                };
+                let Ok(envelope) = galata_broker::decode(&frame.payload) else {
+                    continue;
+                };
+                window.last_frame_ms = Some(now_ms());
+                let at_ms = envelope.at_micros.map_or_else(now_ms, |m| (m / 1_000) as u64);
+                match &envelope.event {
+                    Event::OrderUpdate(o) => {
+                        if let Some(c) = &o.client_id {
+                            window.learn(&o.order_id, c);
+                        }
+                    }
+                    Event::Fill(f) => {
+                        let mut fill = account_fill(f);
+                        fill.time_ms = at_ms;
+                        if window.cloid_of(&fill.order_id).is_none() {
+                            fill.cloid = cloid_from_venue(venue, sub, &fill.order_id).await;
+                        }
+                        if let Some((Some(strategy), published)) =
+                            window.take(fill, strategy_by_number(exec.numbers()))
+                        {
+                            send(&js, strategy_subject(venue_name, &alias, &strategy, "fills"), &published)
+                                .await;
+                            publish_positions(&js, venue_name, &alias, &strategy, window).await;
+                        }
+                    }
+                    Event::StateSet(set) if set.kind == Kind::Orders => {
+                        let of = strategy_by_number(exec.numbers());
+                        let mut by: BTreeMap<String, Vec<OpenOrder>> =
+                            exec.numbers().keys().map(|s| (s.clone(), Vec::new())).collect();
+                        for row in &set.rows {
+                            let Event::OrderUpdate(o) = row else { continue };
+                            let Some(c) = &o.client_id else { continue };
+                            window.learn(&o.order_id, c);
+                            if let Some(strategy) = of(c) {
+                                by.entry(strategy).or_default().push(OpenOrder {
+                                    coin: Assets::coin(&o.market, o.dex.as_deref()),
+                                    side: o.side,
+                                    cloid: c.clone(),
+                                    order_id: o.order_id.clone(),
+                                    remaining: o.remaining,
+                                    price: o.limit_price,
+                                });
+                            }
+                        }
+                        for (strategy, orders) in by {
+                            let set = OpenOrders { as_of_ms: at_ms, orders };
+                            send(&js, strategy_subject(venue_name, &alias, &strategy, "open_orders"), &set)
+                                .await;
+                        }
+                    }
+                    Event::StateSet(set) if set.kind == Kind::Positions => {
+                        let venue_held: BTreeMap<String, Decimal> = set
+                            .rows
+                            .iter()
+                            .filter_map(|row| match row {
+                                Event::Position(p) => {
+                                    Some((Assets::coin(p.ticker.as_str(), p.dex.as_deref()), p.size))
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        if window.reconcile(&venue_held) {
+                            tracing::warn!(alias, mismatched = ?window.mismatched, "strategies against the venue");
+                        }
+                    }
+                    _ => {}
+                }
+                let unbuilt = exec.report.accounts.get(&alias).and_then(|a| a.window_unbuilt.clone());
+                exec.set_window(&alias, window, unbuilt);
             }
             Some(entry) = records.next() => {
                 let entry = entry.map_err(|e| format!("the algo records' watch ended: {e}"))?;

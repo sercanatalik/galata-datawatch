@@ -14,6 +14,7 @@
 //!   sign     an action signed the way Hyperliquid checks it, with its vault
 //!   standin  a stand-in venue, for its tests
 //!   venue    the venue over HTTPS, and its signer and nonces
+//!   window   each strategy's own fills and positions, reconciled with the venue
 //! ```
 
 #![deny(missing_docs)]
@@ -27,3 +28,4 @@ pub mod run;
 pub mod sign;
 pub mod standin;
 pub mod venue;
+pub mod window;

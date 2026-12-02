@@ -20,6 +20,8 @@ futures-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 rust_decimal.workspace = true
+# A start time for the account window's replay, as the broker takes one.
+time = "0.3"
 reqwest = { workspace = true }
 rustls.workspace = true
 tokio = { workspace = true }

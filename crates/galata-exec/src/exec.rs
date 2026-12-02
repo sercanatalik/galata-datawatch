@@ -137,6 +137,16 @@ pub struct AccountReport {
     pub daily_cap: Option<u64>,
     /// Whether the start cancel found nothing left open.
     pub started_clean: bool,
+    /// Whether the strategy window was rebuilt since the start.
+    pub window_rebuilt: bool,
+    /// Why it could not be, while it cannot.
+    pub window_unbuilt: Option<String>,
+    /// Coins whose strategies do not sum to the venue's position.
+    pub mismatched: Vec<String>,
+    /// Coins no algo's fills were seen on, with when.
+    pub no_algo_fills: BTreeMap<String, u64>,
+    /// When the account window last delivered.
+    pub account_frame_ms: Option<u64>,
 }
 
 /// **galata-exec's report**, rewritten at each change and each heartbeat.
@@ -231,6 +241,31 @@ impl<V: Venue> Exec<V> {
         self.report.wallet_valid_until_ms = wallet.valid_until_ms;
         self.report.wallet_days_left = wallet.days_left;
         self.report.wallet_warn = wallet.warn;
+    }
+
+    /// The window's state of `alias`, for the report and the gates.
+    pub fn set_window(
+        &mut self,
+        alias: &str,
+        window: &crate::window::Window,
+        unbuilt: Option<String>,
+    ) {
+        let a = self.account(alias);
+        a.window_rebuilt = window.rebuilt;
+        a.window_unbuilt = unbuilt;
+        a.mismatched = window.mismatched.iter().cloned().collect();
+        a.no_algo_fills = window.no_algo.clone();
+        a.account_frame_ms = window.last_frame_ms;
+    }
+
+    /// The sub-account of `alias`, for the window's reads.
+    pub fn sub_of(&self, alias: &str) -> Option<Address> {
+        self.sub(alias)
+    }
+
+    /// Each strategy's algo number, as last set.
+    pub fn numbers(&self) -> &BTreeMap<String, u16> {
+        &self.numbers
     }
 
     /// Say it is alive, as of now.

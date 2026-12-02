@@ -143,6 +143,105 @@ impl Message {
     }
 }
 
+/// **One strategy's own view of a shared real account**
+/// (`strategy-window`), published by galata-exec under
+/// `strategies.<venue>.<alias>.<strategy>.<kind>`.
+pub mod window {
+    use serde::{Deserialize, Serialize};
+
+    use crate::{Num, Side};
+
+    /// `fills`: one of the strategy's fills.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct StrategyFill {
+        /// The venue's coin name: `BTC`, `xyz:XYZ100`.
+        pub coin: String,
+        /// Its side.
+        pub side: Side,
+        /// How much filled.
+        pub size: Num,
+        /// At what price.
+        pub price: Num,
+        /// The order's client id.
+        pub cloid: String,
+        /// The venue's order id.
+        pub order_id: String,
+        /// The venue's trade id: a fill is published once.
+        pub trade_id: String,
+        /// When it filled, in ms.
+        pub time_ms: u64,
+        /// The fee it paid, where stated.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub fee: Option<Num>,
+    }
+
+    /// One position, at the strategy's own average cost.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct StrategyPosition {
+        /// The coin.
+        pub coin: String,
+        /// Signed: long above zero.
+        pub size: Num,
+        /// The strategy's own average entry.
+        pub entry_price: Num,
+    }
+
+    /// One open order.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct OpenOrder {
+        /// The coin.
+        pub coin: String,
+        /// Its side.
+        pub side: Side,
+        /// Its client id.
+        pub cloid: String,
+        /// The venue's order id.
+        pub order_id: String,
+        /// What is left of it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub remaining: Option<Num>,
+        /// Its limit price.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub price: Option<Num>,
+    }
+
+    /// `positions`: the strategy's complete set.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Positions {
+        /// As of when, in ms.
+        pub as_of_ms: u64,
+        /// Every position, none where flat.
+        pub positions: Vec<StrategyPosition>,
+    }
+
+    /// `open_orders`: the strategy's complete set.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct OpenOrders {
+        /// As of when, in ms.
+        pub as_of_ms: u64,
+        /// Every open order.
+        pub orders: Vec<OpenOrder>,
+    }
+
+    /// `refusals`: a command galata-exec refused before signing it, or the
+    /// venue refused.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Refusal {
+        /// The order, where the command named one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub cloid: Option<String>,
+        /// Who refused: `exec` or `venue`.
+        pub by: String,
+        /// Why, in its words.
+        pub reason: String,
+        /// When, in ms.
+        pub at_ms: u64,
+    }
+
+    /// The kinds a strategy's window carries, as their subjects name them.
+    pub const KINDS: [&str; 4] = ["fills", "positions", "open_orders", "refusals"];
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
