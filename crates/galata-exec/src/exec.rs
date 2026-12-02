@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use galata_wire::Side;
 use galata_wire::algo_id::AlgoId;
-use galata_wire::exec::{Command, Message, SCHEMA, TimeInForce};
+use galata_wire::exec::{Command, Message, SCHEMA, TimeInForce, checks};
 use rust_decimal::Decimal;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -170,6 +170,17 @@ pub struct Report {
     pub heartbeat_ms: u64,
 }
 
+/// What galata-exec holds of one account for the checks.
+#[derive(Debug, Clone, Default)]
+pub struct Book {
+    /// Each strategy's positions.
+    pub positions: BTreeMap<String, Vec<galata_wire::exec::window::StrategyPosition>>,
+    /// Every strategy's open orders.
+    pub open_orders: BTreeMap<String, Vec<galata_wire::exec::window::OpenOrder>>,
+    /// Why the ledger's history cannot be trusted, where it cannot.
+    pub untrusted: Option<String>,
+}
+
 /// **A check a command must pass before it is signed** (`algo-pretrade-checks`):
 /// `Err` with the reason refuses it.
 pub type Gate = Box<dyn Fn(&Message) -> Result<(), String> + Send + Sync>;
@@ -185,6 +196,11 @@ pub struct Exec<V: Venue> {
     halted: BTreeSet<String>,
     /// Each strategy's algo number, from the algo records.
     numbers: BTreeMap<String, u16>,
+    /// Each strategy's limits, from the algo records.
+    limits: BTreeMap<String, checks::Limits>,
+    /// By account: each strategy's positions, every strategy's open orders,
+    /// and why the ledger's history of it cannot be trusted.
+    books: BTreeMap<String, Book>,
     cap_share: f64,
     day: u64,
     gate: Option<Gate>,
@@ -219,6 +235,8 @@ impl<V: Venue> Exec<V> {
             executed: HashSet::new(),
             halted: BTreeSet::new(),
             numbers: BTreeMap::new(),
+            limits: BTreeMap::new(),
+            books: BTreeMap::new(),
             cap_share,
             day: now_ms() / 86_400_000,
             gate: None,
@@ -234,6 +252,31 @@ impl<V: Venue> Exec<V> {
     /// Each strategy's algo number, as the records now state them.
     pub fn set_numbers(&mut self, numbers: BTreeMap<String, u16>) {
         self.numbers = numbers;
+    }
+
+    /// Each strategy's limits, as the records now state them.
+    pub fn set_limits(&mut self, limits: BTreeMap<String, checks::Limits>) {
+        self.limits = limits;
+    }
+
+    /// What galata-exec holds of `alias` for the checks.
+    pub fn book_mut(&mut self, alias: &str) -> &mut Book {
+        self.books.entry(alias.to_string()).or_default()
+    }
+
+    /// **The view a command of `strategy` on `alias` is checked against.**
+    pub fn view(&self, alias: &str, strategy: &str) -> checks::View {
+        let book = self.books.get(alias);
+        let account = self.report.accounts.get(alias);
+        checks::View {
+            positions: book
+                .and_then(|b| b.positions.get(strategy).cloned())
+                .unwrap_or_default(),
+            open_orders: book.map(|b| b.open_orders.clone()).unwrap_or_default(),
+            mismatched: account.map(|a| a.mismatched.clone()).unwrap_or_default(),
+            rebuilt: account.is_some_and(|a| a.window_rebuilt),
+            untrusted: book.and_then(|b| b.untrusted.clone()),
+        }
     }
 
     /// The API wallet's standing, for the report.
@@ -341,6 +384,15 @@ impl<V: Venue> Exec<V> {
                 return Outcome::Refused(format!("{alias} is halted: cancels alone are sent"));
             }
             if let Some(why) = self.capped(alias) {
+                return Outcome::Refused(why);
+            }
+            // The same checks galata-markets made, against galata-exec's own
+            // state: what reached the stream by mistake is still not signed
+            // (`algo-pretrade-checks`).
+            let view = self.view(alias, &m.strategy);
+            if let Err(why) =
+                checks::check(&m.command, &m.strategy, self.limits.get(&m.strategy), &view)
+            {
                 return Outcome::Refused(why);
             }
             if let Some(gate) = &self.gate
@@ -674,6 +726,16 @@ mod tests {
             ("s1".to_string(), 7),
             ("s2".to_string(), 8),
         ]));
+        let roomy = checks::Limits {
+            order_usd: Decimal::from(1_000_000),
+            instrument_usd: Decimal::from(1_000_000),
+            gross_usd: Decimal::from(1_000_000),
+        };
+        e.set_limits(BTreeMap::from([
+            ("s1".to_string(), roomy),
+            ("s2".to_string(), roomy),
+        ]));
+        e.report.accounts.get_mut("main_s1").unwrap().window_rebuilt = true;
         e
     }
 
@@ -707,7 +769,7 @@ mod tests {
             size: Decimal::from_str("0.00100").unwrap(),
             price: Decimal::from_str("41000.0").unwrap(),
             time_in_force: TimeInForce::Alo,
-            reduce_only: true,
+            reduce_only: false,
         })
     }
 
@@ -909,6 +971,38 @@ mod tests {
             !matches!(outcome, Outcome::Refused(_)),
             "a cancel is sent: {outcome:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn galata_exec_checks_again_whatever_reached_the_stream() {
+        let v = Standin::default();
+        let mut e = exec(&v).await;
+        let tight = checks::Limits {
+            order_usd: Decimal::from(10),
+            instrument_usd: Decimal::from(10),
+            gross_usd: Decimal::from(10),
+        };
+        e.set_limits(BTreeMap::from([("s1".to_string(), tight)]));
+        let outcome = e
+            .handle(
+                &message("main_s1", "s1", place(&cloid(7, 1), "BTC", None)),
+                false,
+            )
+            .await;
+        assert!(
+            matches!(outcome, Outcome::Refused(ref w) if w.contains("order_usd")),
+            "{outcome:?}"
+        );
+        e.book_mut("main_s1").untrusted =
+            Some("the ledger's stream of main_s1 is not connected".into());
+        let outcome = e
+            .handle(
+                &message("main_s1", "s2", place(&cloid(8, 1), "BTC", None)),
+                false,
+            )
+            .await;
+        assert!(matches!(outcome, Outcome::Refused(_)), "{outcome:?}");
+        assert!(v.with(|s| s.sent.is_empty()), "nothing signed");
     }
 
     #[tokio::test]

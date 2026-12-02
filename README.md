@@ -1329,6 +1329,38 @@ POST   /v1/algos/{name}/disable   -> {cancelled, unacknowledged}              co
   carries the digest. The records themselves are the `ALGOS` bucket; only
   galata-markets writes either.
 
+### Real algo orders
+
+An algo whose record names a real account (`add-hyperliquid-algo-execution`)
+places through these routes, and only on its own record's account, while
+enabled; every other client is refused (403). A command that passes is
+published to `exec.orders.<venue>.<alias>`, which only galata-exec reads,
+and answered `202` once the broker stored it; what became of it arrives on
+the strategy window (`strategies.<venue>.<alias>.<strategy>.>`).
+
+```text
+POST   /v1/exec/{venue}/{alias}/orders                     {client_order_id, ticker, dex?, side, size, price,
+                                                            time_in_force? (gtc|ioc|alo), reduce_only?}
+PATCH  /v1/exec/{venue}/{alias}/orders/{client_order_id}   {price, size}
+DELETE /v1/exec/{venue}/{alias}/orders/{client_order_id}
+DELETE /v1/exec/{venue}/{alias}/orders                     every open order of its strategy
+POST   /v1/exec/{venue}/{alias}/halt | resume              operator
+```
+
+- **The client id is derived**: the runner's `<name>-<run>-<seq>` and the
+  algo's number make the venue's `cloid` (`galata_wire::algo_id`).
+- **Checked before it is published, and again by galata-exec before it is
+  signed** (`galata_wire::exec::checks`): the record's three limits;
+  reduce-only against the strategy's own position, never sent to the venue;
+  no order crossing another strategy's resting order on the account (post-only
+  excepted); and no new order on a coin whose strategies do not sum to the
+  venue's position, while the ledger's stream is down or its fills lost,
+  before galata-exec has rebuilt the window, or while galata-exec's heartbeat
+  is stale. Cancels pass all of these. A refusal is `409`, naming the check.
+- **A halt** cancels every open order on the account and takes nothing but
+  cancels until resumed; it survives restarts. **Disabling** an algo on a real
+  account cancels its strategy's orders through galata-exec.
+
 ### Signals
 
 The newest computed signals, for any client with a token (`signal-access`,

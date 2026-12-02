@@ -218,6 +218,10 @@ async fn rig_with(rate: u32) -> Rig {
         .entry("hyperliquid".into())
         .or_default()
         .insert("main_s2".into());
+    // The status folder galata-exec's and the ledger's reports are read from.
+    let status = dir.path().join("status");
+    std::fs::create_dir_all(&status).unwrap();
+    markets.health.status = status;
     markets.listings = Listings::default();
     tokio::spawn(galata_markets::watchlist::follow_listings(
         bus.clone(),
@@ -1311,4 +1315,288 @@ async fn a_record_from_before_accounts_named_a_venue_reads_as_paper() {
     assert_eq!(one["account"], "paper/p9", "{one}");
     assert_eq!(one["alias"], "p9", "the alias is still answered");
     assert_eq!(one["number"], Value::Null);
+}
+
+// ---- add-hyperliquid-algo-execution: real orders --------------------------------------
+
+/// galata-exec's report and the ledger's, as their services write them.
+fn reports(rig: &Rig, mismatched: &[&str], heartbeat_ms: u64) {
+    let status = rig._dir.path().join("status");
+    std::fs::write(
+        status.join("exec-hyperliquid.json"),
+        serde_json::to_vec(&json!({
+            "heartbeat_ms": heartbeat_ms,
+            "accounts": {"main_s2": {"window_rebuilt": true, "mismatched": mismatched}},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        status.join("ledger-hyperliquid.json"),
+        serde_json::to_vec(&json!({"accounts": {"main_s2": {
+            "stream_connected": true, "events": {"fills": {"reach": "unknown"}}}}}))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+/// As galata-exec: publish one strategy's window message.
+async fn window(rig: &Rig, strategy: &str, kind: &str, value: Value) {
+    let exec = connect_with(
+        &rig._broker,
+        galata_broker::GALATA_EXEC,
+        async_nats::ConnectOptions::new().custom_inbox_prefix(galata_broker::GALATA_EXEC_INBOX),
+    )
+    .await;
+    async_nats::jetstream::new(exec)
+        .publish(
+            streams::strategy_subject("hyperliquid", "main_s2", strategy, kind),
+            serde_json::to_vec(&value).unwrap().into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+}
+
+/// As galata-exec: every command stored on the account's order stream.
+async fn commands(rig: &Rig) -> Vec<Value> {
+    use futures_util::StreamExt;
+    let exec = connect_with(
+        &rig._broker,
+        galata_broker::GALATA_EXEC,
+        async_nats::ConnectOptions::new().custom_inbox_prefix(galata_broker::GALATA_EXEC_INBOX),
+    )
+    .await;
+    let stream = async_nats::jetstream::new(exec)
+        .get_stream(streams::EXEC_ORDER_STREAM)
+        .await
+        .unwrap();
+    let consumer = stream
+        .create_consumer(async_nats::jetstream::consumer::pull::OrderedConfig::default())
+        .await
+        .unwrap();
+    let pending = consumer.cached_info().num_pending;
+    let mut out = Vec::new();
+    if pending == 0 {
+        return out;
+    }
+    let mut messages = consumer.messages().await.unwrap();
+    while out.len() < pending as usize {
+        let m = tokio::time::timeout(Duration::from_secs(3), messages.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        out.push(serde_json::from_slice(&m.payload).unwrap());
+    }
+    out
+}
+
+fn real_order(id: &str, side: &str, size: &str, price: &str, extra: Value) -> Value {
+    let mut body = json!({
+        "client_order_id": id, "ticker": "BTC", "side": side,
+        "size": size, "price": price,
+    });
+    for (k, v) in extra.as_object().unwrap() {
+        body[k] = v.clone();
+    }
+    body
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn real_orders_come_from_their_algo_alone_and_pass_the_checks() {
+    let rig = rig().await;
+    rig.account("p1").await;
+    reports(&rig, &[], now_ms());
+    let limits = json!({"order_usd": "1000", "instrument_usd": "5000", "gross_usd": "8000"});
+    for (name, strategy, token) in [("a1", "s1", A1), ("a2", "s2", A2)] {
+        let (status, body) = rig
+            .op(
+                "PUT",
+                &format!("/v1/algos/{name}"),
+                Some(json!({
+                    "strategy": strategy, "venue": "hyperliquid", "alias": "main_s2",
+                    "token_sha256": digest(token.as_bytes()),
+                    "scope": [{"venue": "hyperliquid", "ticker": "BTC"}],
+                    "limits": limits,
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let (status, body) = rig.switch(name, true, Who::Client("controlboard")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let path = "/v1/exec/hyperliquid/main_s2/orders";
+    let run = "r1";
+
+    // Nobody else places a real order.
+    let (status, _) = rig
+        .ask(
+            "POST",
+            path,
+            Who::Client("controlboard"),
+            Some(real_order("x-r1-1", "buy", "1", "100", json!({}))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // a1's own, passing every check: published with its derived client id.
+    let (status, body) = rig
+        .ask(
+            "POST",
+            path,
+            Who::Token(A1),
+            Some(real_order(
+                &format!("a1-{run}-1"),
+                "buy",
+                "1",
+                "100",
+                json!({}),
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let cloid = body["cloid"].as_str().unwrap().to_string();
+    assert!(cloid.starts_with("0x67610001"), "a1 is number 1: {cloid}");
+    let stored = commands(&rig).await;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0]["command"], "place");
+    assert_eq!(stored[0]["strategy"], "s1");
+    assert_eq!(stored[0]["cloid"], cloid);
+
+    // Each check refuses, naming itself, and publishes nothing.
+    let refused = |id: &str, side: &str, size: &str, price: &str, extra: Value| {
+        let body = real_order(id, side, size, price, extra);
+        let rig = &rig;
+        async move { rig.ask("POST", path, Who::Token(A1), Some(body)).await }
+    };
+    let (status, body) = refused("a1-r1-2", "buy", "11", "100", json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("order_usd"),
+        "{body}"
+    );
+    let (status, body) = refused("a1-r1-3", "sell", "1", "100", json!({"reduce_only": true})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("reduce-only"),
+        "{body}"
+    );
+    window(
+        &rig,
+        "s2",
+        "open_orders",
+        json!({"as_of_ms": 1, "orders": [{
+        "coin": "BTC", "side": "ask", "cloid": "0x6761000200000001000000000000000a",
+        "order_id": "9", "remaining": "1", "price": "100"}]}),
+    )
+    .await;
+    let (status, body) = refused("a1-r1-4", "buy", "1", "101", json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("cross s2's"),
+        "{body}"
+    );
+    let (status, _) = refused(
+        "a1-r1-5",
+        "buy",
+        "1",
+        "101",
+        json!({"time_in_force": "alo"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "post-only crosses nothing");
+
+    // A mismatched coin stops new orders, never a cancel.
+    reports(&rig, &["BTC"], now_ms());
+    let (status, body) = refused("a1-r1-6", "buy", "1", "99", json!({})).await;
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("BTC is mismatched"),
+        "{status} {body}"
+    );
+    window(
+        &rig,
+        "s1",
+        "open_orders",
+        json!({"as_of_ms": 2, "orders": [{
+        "coin": "BTC", "side": "bid", "cloid": cloid, "order_id": "8",
+        "remaining": "1", "price": "100"}]}),
+    )
+    .await;
+    let (status, body) = rig
+        .ask(
+            "DELETE",
+            &format!("{path}/a1-{run}-1"),
+            Who::Token(A1),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "a cancel passes: {body}");
+
+    // A stopped galata-exec stops new orders.
+    reports(&rig, &[], now_ms() - 120_000);
+    let (_, body) = refused("a1-r1-7", "buy", "1", "99", json!({})).await;
+    assert!(
+        body["error"].as_str().unwrap().contains("not running"),
+        "{body}"
+    );
+
+    // a2 shares the account and places as its own strategy, never as s1.
+    reports(&rig, &[], now_ms());
+    let (status, body) = rig
+        .ask(
+            "POST",
+            path,
+            Who::Token(A2),
+            Some(real_order(
+                "a2-r1-1",
+                "sell",
+                "1",
+                "120",
+                json!({"strategy": "s1"}),
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // Halts are the operator's.
+    let (status, _) = rig
+        .ask(
+            "POST",
+            "/v1/exec/hyperliquid/main_s2/halt",
+            Who::Client("controlboard"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = rig
+        .op("POST", "/v1/exec/hyperliquid/main_s2/halt", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["halted"], true);
+    let (status, body) = rig
+        .op("POST", "/v1/exec/hyperliquid/main_s2/resume", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Disabling a1 cancels its strategy's orders through galata-exec.
+    let before = commands(&rig).await.len();
+    let (status, body) = rig.switch("a1", false, Who::Client("controlboard")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["cancelled"], 1, "one open in the window: {body}");
+    let after = commands(&rig).await;
+    assert_eq!(after.len(), before + 1);
+    assert_eq!(after.last().unwrap()["command"], "cancel_strategy");
+    assert_eq!(after.last().unwrap()["strategy"], "s1");
 }

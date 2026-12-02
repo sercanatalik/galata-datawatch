@@ -1340,17 +1340,28 @@ pub async fn resting(
 /// stream: how many the broker stored, and the ids it did not.
 async fn cancel_resting(markets: &Shared, by: &str, record: &Record) -> (usize, Vec<String>) {
     if !record.on_paper() {
-        // A real account's orders are cancelled through galata-exec
-        // (`add-hyperliquid-algo-execution`, task 8.4).
-        tracing::warn!(
-            venue = record.venue,
-            alias = record.alias,
-            "an algo on a real account was disabled before its cancels go through galata-exec"
-        );
-        return (
-            0,
-            vec!["<a real account's orders are not yet cancelled here>".into()],
-        );
+        // A real account's orders are cancelled through galata-exec, by
+        // strategy, leaving every other algo's on the account
+        // (`add-hyperliquid-algo-execution`): as many as the window says are
+        // open.
+        let name = markets
+            .algos
+            .all()
+            .into_iter()
+            .find(|(_, r)| r.strategy == record.strategy)
+            .map(|(n, _)| n)
+            .unwrap_or_default();
+        return match crate::exec::cancel_strategy(markets, &name, record).await {
+            Ok(n) => (n, Vec::new()),
+            Err(why) => {
+                tracing::warn!(
+                    alias = record.alias,
+                    why,
+                    "an algo was disabled and its cancel was not stored"
+                );
+                (0, vec![format!("<{why}>")])
+            }
+        };
     }
     let ids = match resting(markets, &record.alias, &record.strategy).await {
         Ok(ids) => ids,

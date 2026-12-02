@@ -242,6 +242,255 @@ pub mod window {
     pub const KINDS: [&str; 4] = ["fills", "positions", "open_orders", "refusals"];
 }
 
+/// **The checks a real algo order passes before it is signed**
+/// (`algo-pretrade-checks`), the same at galata-markets and again at
+/// galata-exec. Pure: each caller gathers the view, these judge it.
+pub mod checks {
+    use std::collections::BTreeMap;
+
+    use crate::{Num, Side};
+
+    use super::window::{OpenOrder, StrategyPosition};
+    use super::{Command, Place, TimeInForce};
+
+    /// An algo's limits, in US dollars.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Limits {
+        /// The most one order may be worth.
+        pub order_usd: Num,
+        /// The most its position in one instrument may be worth.
+        pub instrument_usd: Num,
+        /// The most its positions together may be worth.
+        pub gross_usd: Num,
+    }
+
+    /// What the account looks like to a command's strategy.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct View {
+        /// The strategy's own positions.
+        pub positions: Vec<StrategyPosition>,
+        /// Every strategy's open orders on the account, by strategy.
+        pub open_orders: BTreeMap<String, Vec<OpenOrder>>,
+        /// Coins whose strategies do not sum to the venue's position.
+        pub mismatched: Vec<String>,
+        /// Whether the strategy window is rebuilt.
+        pub rebuilt: bool,
+        /// Why the account's history cannot be trusted, where it cannot:
+        /// its stream down, its fills lost.
+        pub untrusted: Option<String>,
+    }
+
+    /// **Whether the ledger's account can be trusted**, judged from the
+    /// ledger's status report: its account stream connected, and its fills'
+    /// history not stated lost. `Some(why)` where it cannot.
+    pub fn ledger_untrusted(report: Option<&serde_json::Value>, alias: &str) -> Option<String> {
+        let Some(report) = report else {
+            return Some("the ledger's status cannot be read".into());
+        };
+        let account = &report["accounts"][alias];
+        if account.is_null() {
+            return Some(format!("the ledger's status names no {alias}"));
+        }
+        if account["stream_connected"] != true {
+            return Some(format!("the ledger's stream of {alias} is not connected"));
+        }
+        if account["events"]["fills"]["reach"] == "lost" {
+            return Some(format!("the ledger states {alias}'s fills lost"));
+        }
+        None
+    }
+
+    /// An algo record's limits, where it states all three as decimal text.
+    pub fn limits_of(record: &serde_json::Value) -> Option<Limits> {
+        let l = &record["limits"];
+        let n = |k: &str| l[k].as_str().and_then(|s| s.parse::<Num>().ok());
+        Some(Limits {
+            order_usd: n("order_usd")?,
+            instrument_usd: n("instrument_usd")?,
+            gross_usd: n("gross_usd")?,
+        })
+    }
+
+    /// The venue's coin name for galata's ticker on a dex.
+    pub fn coin(ticker: &str, dex: Option<&str>) -> String {
+        match dex {
+            Some(dex) if !dex.is_empty() && !ticker.contains(':') => format!("{dex}:{ticker}"),
+            _ => ticker.to_string(),
+        }
+    }
+
+    fn signed(side: Side, size: Num) -> Num {
+        match side {
+            Side::Bid => size,
+            Side::Ask => -size,
+        }
+    }
+
+    /// **The gates** (`algo-pretrade-checks`, "Untrusted views stop new
+    /// orders"): a placement or amendment on a coin mismatched, or while the
+    /// account's history cannot be trusted or the window is not rebuilt. A
+    /// cancel always passes.
+    pub fn gates(command: &Command, view: &View) -> Result<(), String> {
+        if !command.adds() {
+            return Ok(());
+        }
+        if !view.rebuilt {
+            return Err("the strategy window is not rebuilt since galata-exec started".into());
+        }
+        if let Some(why) = &view.untrusted {
+            return Err(format!("the account's history cannot be trusted: {why}"));
+        }
+        let c = match command {
+            Command::Place(p) => coin(p.ticker.as_str(), p.dex.as_deref()),
+            Command::Amend { ticker, dex, .. } => coin(ticker.as_str(), dex.as_deref()),
+            _ => return Ok(()),
+        };
+        if view.mismatched.contains(&c) {
+            return Err(format!(
+                "{c} is mismatched: its strategies do not sum to the venue's position"
+            ));
+        }
+        Ok(())
+    }
+
+    /// **Everything a command of `strategy` must pass**: the gates, its
+    /// limits, reduce-only against its own position, and not crossing
+    /// another strategy's resting order.
+    pub fn check(
+        command: &Command,
+        strategy: &str,
+        limits: Option<&Limits>,
+        view: &View,
+    ) -> Result<(), String> {
+        gates(command, view)?;
+        let (c, side, size, price, amended, reduce_only, tif) = match command {
+            Command::Place(Place {
+                ticker,
+                dex,
+                side,
+                size,
+                price,
+                reduce_only,
+                time_in_force,
+                ..
+            }) => (
+                coin(ticker.as_str(), dex.as_deref()),
+                *side,
+                *size,
+                *price,
+                None,
+                *reduce_only,
+                *time_in_force,
+            ),
+            Command::Amend {
+                cloid,
+                ticker,
+                dex,
+                side,
+                price,
+                size,
+            } => (
+                coin(ticker.as_str(), dex.as_deref()),
+                *side,
+                *size,
+                *price,
+                Some(cloid.as_str()),
+                false,
+                TimeInForce::Gtc,
+            ),
+            _ => return Ok(()),
+        };
+        let limits =
+            limits.ok_or("the algo states no limits: it is not enabled on a real account")?;
+        let held = view
+            .positions
+            .iter()
+            .find(|p| p.coin == c)
+            .map(|p| p.size)
+            .unwrap_or_default();
+
+        if reduce_only {
+            let opposite = !held.is_zero() && held.is_sign_positive() != (side == Side::Bid);
+            if !opposite {
+                return Err(format!(
+                    "reduce-only: {strategy} holds {held} {c}, and this order would not reduce it"
+                ));
+            }
+            if size > held.abs() {
+                return Err(format!(
+                    "reduce-only: {size} {c} exceeds {strategy}'s position of {}",
+                    held.abs()
+                ));
+            }
+        }
+
+        let worth = size * price;
+        if worth > limits.order_usd {
+            return Err(format!(
+                "the order is worth {} USD, above the order_usd limit of {}",
+                worth.round_dp(2),
+                limits.order_usd
+            ));
+        }
+        // The worst its position in the coin could reach: what it holds,
+        // its own resting orders on this side, and this order.
+        let resting: Num = view
+            .open_orders
+            .get(strategy)
+            .into_iter()
+            .flatten()
+            .filter(|o| o.coin == c && o.side == side && Some(o.cloid.as_str()) != amended)
+            .map(|o| o.remaining.unwrap_or_default())
+            .sum();
+        let worst = (held + signed(side, resting + size)).abs();
+        let exposure = worst * price;
+        if exposure > limits.instrument_usd && worst > held.abs() {
+            return Err(format!(
+                "{strategy}'s {c} could reach {} USD, above the instrument_usd limit of {}",
+                exposure.round_dp(2),
+                limits.instrument_usd
+            ));
+        }
+        let others: Num = view
+            .positions
+            .iter()
+            .filter(|p| p.coin != c)
+            .map(|p| p.size.abs() * p.entry_price)
+            .sum();
+        let gross = others + exposure;
+        if gross > limits.gross_usd && worst > held.abs() {
+            return Err(format!(
+                "{strategy}'s positions could reach {} USD, above the gross_usd limit of {}",
+                gross.round_dp(2),
+                limits.gross_usd
+            ));
+        }
+
+        if tif != TimeInForce::Alo {
+            for (other, orders) in &view.open_orders {
+                if other == strategy {
+                    continue;
+                }
+                let crosses = orders.iter().any(|o| {
+                    o.coin == c
+                        && o.side != side
+                        && o.price.is_some_and(|p| match side {
+                            Side::Bid => price >= p,
+                            Side::Ask => price <= p,
+                        })
+                });
+                if crosses {
+                    return Err(format!(
+                        "it would cross {other}'s resting order on {c}: an algo never trades \
+                         against another on one account"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,6 +529,244 @@ mod tests {
             m.message_id(),
             "main_s1:place:0x67610007000000010000000000000029"
         );
+    }
+
+    mod checks_tests {
+        use super::super::checks::{Limits, View, check};
+        use super::super::window::{OpenOrder, StrategyPosition};
+        use super::super::*;
+        use std::collections::BTreeMap;
+        use std::str::FromStr;
+
+        fn n(s: &str) -> Num {
+            Num::from_str(s).unwrap()
+        }
+
+        fn limits() -> Limits {
+            Limits {
+                order_usd: n("1000"),
+                instrument_usd: n("5000"),
+                gross_usd: n("8000"),
+            }
+        }
+
+        fn view(held: &str) -> View {
+            View {
+                positions: vec![StrategyPosition {
+                    coin: "BTC".into(),
+                    size: n(held),
+                    entry_price: n("100"),
+                }],
+                rebuilt: true,
+                ..View::default()
+            }
+        }
+
+        fn order(side: Side, size: &str, price: &str, tif: TimeInForce, reduce: bool) -> Command {
+            Command::Place(Place {
+                cloid: "0xa".into(),
+                ticker: Ticker::new("BTC").unwrap(),
+                dex: None,
+                side,
+                size: n(size),
+                price: n(price),
+                time_in_force: tif,
+                reduce_only: reduce,
+            })
+        }
+
+        #[test]
+        fn the_three_limits_each_refuse_naming_themselves() {
+            let gtc = TimeInForce::Gtc;
+            let e = check(
+                &order(Side::Bid, "11", "100", gtc, false),
+                "s1",
+                Some(&limits()),
+                &view("0"),
+            )
+            .unwrap_err();
+            assert!(e.contains("order_usd"), "{e}");
+            // Holding 48 at 100: buying 5 more would make 5,300.
+            let e = check(
+                &order(Side::Bid, "5", "100", gtc, false),
+                "s1",
+                Some(&limits()),
+                &view("48"),
+            )
+            .unwrap_err();
+            assert!(e.contains("instrument_usd"), "{e}");
+            // Selling to reduce is never refused for exposure.
+            assert!(
+                check(
+                    &order(Side::Ask, "5", "100", gtc, false),
+                    "s1",
+                    Some(&limits()),
+                    &view("48")
+                )
+                .is_ok()
+            );
+            let mut v = view("40");
+            v.positions.push(StrategyPosition {
+                coin: "ETH".into(),
+                size: n("10"),
+                entry_price: n("400"),
+            });
+            let e = check(
+                &order(Side::Bid, "1", "100", gtc, false),
+                "s1",
+                Some(&limits()),
+                &v,
+            )
+            .unwrap_err();
+            assert!(e.contains("gross_usd"), "{e}");
+            assert!(
+                check(
+                    &order(Side::Bid, "1", "100", gtc, false),
+                    "s1",
+                    None,
+                    &view("0")
+                )
+                .is_err()
+            );
+        }
+
+        #[test]
+        fn reduce_only_is_the_strategys_own() {
+            let gtc = TimeInForce::Gtc;
+            // s1 long 1, the account flat: selling 1 reduce-only is s1's to do.
+            assert!(
+                check(
+                    &order(Side::Ask, "1", "100", gtc, true),
+                    "s1",
+                    Some(&limits()),
+                    &view("1")
+                )
+                .is_ok()
+            );
+            let e = check(
+                &order(Side::Ask, "2", "100", gtc, true),
+                "s1",
+                Some(&limits()),
+                &view("1"),
+            )
+            .unwrap_err();
+            assert!(e.contains("exceeds s1's position"), "{e}");
+            let e = check(
+                &order(Side::Bid, "1", "100", gtc, true),
+                "s1",
+                Some(&limits()),
+                &view("1"),
+            )
+            .unwrap_err();
+            assert!(e.contains("would not reduce"), "{e}");
+        }
+
+        #[test]
+        fn an_order_crossing_another_strategys_resting_order_is_refused_unless_post_only() {
+            let mut v = view("0");
+            v.open_orders = BTreeMap::from([(
+                "s2".to_string(),
+                vec![OpenOrder {
+                    coin: "BTC".into(),
+                    side: Side::Ask,
+                    cloid: "0xb".into(),
+                    order_id: "1".into(),
+                    remaining: Some(n("1")),
+                    price: Some(n("100")),
+                }],
+            )]);
+            let e = check(
+                &order(Side::Bid, "1", "100.5", TimeInForce::Gtc, false),
+                "s1",
+                Some(&limits()),
+                &v,
+            )
+            .unwrap_err();
+            assert!(e.contains("cross s2's"), "{e}");
+            assert!(
+                check(
+                    &order(Side::Bid, "1", "99", TimeInForce::Gtc, false),
+                    "s1",
+                    Some(&limits()),
+                    &v
+                )
+                .is_ok()
+            );
+            assert!(
+                check(
+                    &order(Side::Bid, "1", "100.5", TimeInForce::Alo, false),
+                    "s1",
+                    Some(&limits()),
+                    &v
+                )
+                .is_ok()
+            );
+        }
+
+        #[test]
+        fn the_ledgers_status_says_whether_an_account_is_trusted() {
+            use super::super::checks::ledger_untrusted;
+            let ok = serde_json::json!({"accounts": {"main_s1": {
+                "stream_connected": true, "events": {"fills": {"reach": "unknown"}}}}});
+            assert_eq!(ledger_untrusted(Some(&ok), "main_s1"), None);
+            let lost = serde_json::json!({"accounts": {"main_s1": {
+                "stream_connected": true, "events": {"fills": {"reach": "lost"}}}}});
+            assert!(
+                ledger_untrusted(Some(&lost), "main_s1")
+                    .unwrap()
+                    .contains("lost")
+            );
+            let down = serde_json::json!({"accounts": {"main_s1": {"stream_connected": false}}});
+            assert!(
+                ledger_untrusted(Some(&down), "main_s1")
+                    .unwrap()
+                    .contains("not connected")
+            );
+            assert!(ledger_untrusted(None, "main_s1").is_some());
+            assert!(ledger_untrusted(Some(&ok), "main_s2").is_some());
+        }
+
+        #[test]
+        fn untrusted_views_stop_orders_and_never_cancels() {
+            let cancel = Command::Cancel {
+                cloid: "0xa".into(),
+                ticker: Ticker::new("BTC").unwrap(),
+                dex: None,
+            };
+            let mut v = view("0");
+            v.mismatched = vec!["BTC".into()];
+            let e = check(
+                &order(Side::Bid, "1", "100", TimeInForce::Gtc, false),
+                "s1",
+                Some(&limits()),
+                &v,
+            )
+            .unwrap_err();
+            assert!(e.contains("BTC is mismatched"), "{e}");
+            assert!(check(&cancel, "s1", Some(&limits()), &v).is_ok());
+            let mut v = view("0");
+            v.untrusted = Some("its fills are lost".into());
+            assert!(
+                check(
+                    &order(Side::Bid, "1", "100", TimeInForce::Gtc, false),
+                    "s1",
+                    Some(&limits()),
+                    &v
+                )
+                .is_err()
+            );
+            let mut v = view("0");
+            v.rebuilt = false;
+            assert!(
+                check(
+                    &order(Side::Bid, "1", "100", TimeInForce::Gtc, false),
+                    "s1",
+                    Some(&limits()),
+                    &v
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]

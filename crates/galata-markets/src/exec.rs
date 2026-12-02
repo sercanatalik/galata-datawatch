@@ -1,0 +1,601 @@
+//! **Real algo orders, taken and checked** (`add-hyperliquid-algo-execution`:
+//! `execution-gateway`, `algo-pretrade-checks`).
+//!
+//! ```text
+//!   POST   /v1/exec/{venue}/{alias}/orders                      place   {client_order_id, ticker, dex?,
+//!                                                                        side, size, price,
+//!                                                                        time_in_force?, reduce_only?,
+//!                                                                        strategy?}
+//!   PATCH  /v1/exec/{venue}/{alias}/orders/{client_order_id}    amend   {price, size}
+//!   DELETE /v1/exec/{venue}/{alias}/orders/{client_order_id}    cancel
+//!   DELETE /v1/exec/{venue}/{alias}/orders                      cancel every open order of its strategy
+//!   POST   /v1/exec/{venue}/{alias}/halt                        operator: cancel all, take nothing new
+//!   POST   /v1/exec/{venue}/{alias}/resume                      operator
+//! ```
+//!
+//! **Only an algo, on its own record's account, while enabled.** Every other
+//! client is refused as forbidden. A command that passes is published to
+//! `exec.orders.<venue>.<alias>`, which galata-exec alone reads, and answered
+//! once the broker has stored it; its outcome arrives on the strategy window.
+//!
+//! **The checks** are galata-wire's (`exec::checks`), against the strategy
+//! window on the bus, galata-exec's report and the ledger's, as galata-exec
+//! checks again before it signs.
+
+// A refusal here IS the answer, as in `paper`.
+#![allow(clippy::result_large_err)]
+
+use std::collections::BTreeMap;
+use std::str::FromStr;
+use std::time::Duration;
+
+use async_nats::jetstream;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{patch, post};
+use axum::{Extension, Json, Router};
+use galata_broker::streams::{
+    EXEC_BUCKET, STRATEGY_WINDOW_STREAM, exec_orders_subject, strategy_subject,
+};
+use galata_wire::algo_id::AlgoId;
+use galata_wire::exec::checks::{self, View};
+use galata_wire::exec::window::{OpenOrder, OpenOrders, Positions};
+use galata_wire::exec::{Command, Message, Place, SCHEMA, TimeInForce};
+use galata_wire::{Account, Num, Side, Ticker, Venue};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::Shared;
+use crate::access::Client;
+use crate::algos::{self, Record};
+
+/// How long the broker has to store a command.
+const STORED: Duration = Duration::from_secs(5);
+
+/// How old galata-exec's heartbeat may be before galata-markets stops
+/// sending it orders: they would only wait.
+const EXEC_STALE_MS: u64 = 60_000;
+
+/// The clients that halt and resume an execution account.
+pub const HALT_CLIENTS: [&str; 1] = ["operator"];
+
+/// The routes.
+pub fn routes(markets: Shared) -> Router {
+    Router::new()
+        .route(
+            "/v1/exec/{venue}/{alias}/orders",
+            post(place_route).delete(cancel_all_route),
+        )
+        .route(
+            "/v1/exec/{venue}/{alias}/orders/{client_order_id}",
+            patch(amend_route).delete(cancel_route),
+        )
+        .route("/v1/exec/{venue}/{alias}/halt", post(halt_route))
+        .route("/v1/exec/{venue}/{alias}/resume", post(resume_route))
+        .with_state(markets)
+}
+
+fn refuse(status: StatusCode, error: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": error.into() }))).into_response()
+}
+
+fn invalid(error: impl Into<String>) -> Response {
+    refuse(StatusCode::UNPROCESSABLE_ENTITY, error)
+}
+
+fn refused(error: impl Into<String>) -> Response {
+    refuse(StatusCode::CONFLICT, format!("refused: {}", error.into()))
+}
+
+/// Money as text: a number sent as JSON has been through a float.
+fn money(field: &str, text: &str) -> Result<Num, Response> {
+    Num::from_str(text)
+        .ok()
+        .filter(|n| *n > Num::ZERO)
+        .ok_or_else(|| {
+            invalid(format!(
+                "`{field}` is a positive decimal written as text, not {text:?}"
+            ))
+        })
+}
+
+/// **The algo a request is from, on its own account, enabled**, or the
+/// refusal (`execution-gateway`, "galata-markets takes real algo orders only
+/// from that algo").
+fn admitted(
+    markets: &crate::Markets,
+    who: &Client,
+    venue: &str,
+    alias: &str,
+) -> Result<(String, Record), Response> {
+    let Some(name) = algos::algo_of(who) else {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            "this client is not granted real orders: only an algo places them, on its own account",
+        ));
+    };
+    if !markets.executes(venue, alias) {
+        return Err(refuse(
+            StatusCode::NOT_FOUND,
+            format!("galata-exec does not trade {venue}/{alias}"),
+        ));
+    }
+    let disabled = || {
+        refuse(
+            StatusCode::FORBIDDEN,
+            format!("algo {name} is disabled: nothing it sends is placed"),
+        )
+    };
+    let record = markets.algos.record(name).ok_or_else(disabled)?;
+    if !record.enabled {
+        return Err(disabled());
+    }
+    if record.venue != venue || record.alias != alias {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            format!(
+                "{venue}/{alias} is not algo {name}'s account: it trades {}/{}",
+                record.venue, record.alias
+            ),
+        ));
+    }
+    if record.number.is_none() {
+        return Err(refuse(
+            StatusCode::CONFLICT,
+            format!(
+                "algo {name} has no number: the operator changes its record once to give it one"
+            ),
+        ));
+    }
+    Ok((name.to_string(), record))
+}
+
+/// The newest message on one strategy window subject.
+async fn newest<T: serde::de::DeserializeOwned>(markets: &Shared, subject: &str) -> Option<T> {
+    let bus = markets.bus.clone()?;
+    let message = jetstream::new(bus)
+        .get_stream(STRATEGY_WINDOW_STREAM)
+        .await
+        .ok()?
+        .get_last_raw_message_by_subject(subject)
+        .await
+        .ok()?;
+    serde_json::from_slice(&message.payload).ok()
+}
+
+/// A status report from the status folder.
+fn status_report(markets: &crate::Markets, name: &str) -> Option<Value> {
+    let bytes = std::fs::read(markets.health.status.join(name)).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// **The view a command of `strategy` is checked against**: its positions
+/// and every strategy's open orders on the account from the strategy window,
+/// the coins galata-exec states mismatched and whether its window is
+/// rebuilt, and whether the ledger's history and galata-exec can be trusted.
+async fn view(markets: &Shared, venue: &str, alias: &str, strategy: &str) -> View {
+    let positions = newest::<Positions>(
+        markets,
+        &strategy_subject(venue, alias, strategy, "positions"),
+    )
+    .await
+    .map(|p| p.positions)
+    .unwrap_or_default();
+    let mut open_orders: BTreeMap<String, Vec<OpenOrder>> = BTreeMap::new();
+    let sharing: Vec<String> = markets
+        .algos
+        .all()
+        .into_values()
+        .filter(|r| r.venue == venue && r.alias == alias)
+        .map(|r| r.strategy)
+        .collect();
+    for s in sharing {
+        if let Some(set) =
+            newest::<OpenOrders>(markets, &strategy_subject(venue, alias, &s, "open_orders")).await
+        {
+            open_orders.insert(s, set.orders);
+        }
+    }
+    let exec = status_report(markets, &format!("exec-{venue}.json"));
+    let account = exec.as_ref().map(|e| e["accounts"][alias].clone());
+    let ledger = status_report(markets, &format!("ledger-{venue}.json"));
+    let mut untrusted = checks::ledger_untrusted(ledger.as_ref(), alias);
+    let beat = exec.as_ref().and_then(|e| e["heartbeat_ms"].as_u64());
+    let now = crate::now_micros() as u64 / 1_000;
+    if beat.is_none_or(|b| now.saturating_sub(b) > EXEC_STALE_MS) {
+        untrusted = Some(format!(
+            "galata-exec {venue} is not running: its heartbeat is stale"
+        ));
+    }
+    View {
+        positions,
+        open_orders,
+        mismatched: account
+            .as_ref()
+            .and_then(|a| a["mismatched"].as_array().cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|c| c.as_str().map(str::to_string))
+            .collect(),
+        rebuilt: account.is_some_and(|a| a["window_rebuilt"] == true),
+        untrusted,
+    }
+}
+
+/// The record's limits, as the checks take them.
+fn limits(record: &Record) -> Option<checks::Limits> {
+    checks::limits_of(&json!({ "limits": record.limits.clone()? }))
+}
+
+/// **Publish one command**, stored once by its message id, and answer.
+async fn publish(markets: &Shared, message: &Message) -> Result<Response, Response> {
+    let bus = markets.bus.clone().ok_or_else(|| {
+        refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "not placed: galata-markets is not connected to the bus",
+        )
+    })?;
+    let payload = serde_json::to_vec(message).expect("a command serialises");
+    let mut headers = async_nats::HeaderMap::new();
+    headers.insert("Nats-Msg-Id", message.message_id().as_str());
+    let subject = exec_orders_subject(message.venue.as_str(), message.alias.as_str());
+    let stored = async {
+        jetstream::new(bus)
+            .publish_with_headers(subject, headers, payload.into())
+            .await
+            .map_err(|e| e.to_string())?
+            .await
+            .map_err(|e| e.to_string())
+    };
+    match tokio::time::timeout(STORED, stored).await {
+        Ok(Ok(ack)) => Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "cloid": message.command.cloid(),
+                "stored": true,
+                "repeat": ack.duplicate,
+            })),
+        )
+            .into_response()),
+        Ok(Err(e)) => Err(refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("not placed: the broker did not store it: {e}"),
+        )),
+        Err(_) => Err(refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "not placed: the broker did not answer in time",
+        )),
+    }
+}
+
+fn message(
+    venue: &str,
+    alias: &str,
+    algo: &str,
+    strategy: &str,
+    command: Command,
+) -> Result<Message, Response> {
+    Ok(Message {
+        schema: SCHEMA,
+        venue: Venue::new(venue).map_err(|e| invalid(e.to_string()))?,
+        alias: Account::new(alias).map_err(|e| invalid(e.to_string()))?,
+        algo: algo.to_string(),
+        strategy: strategy.to_string(),
+        received_micros: crate::now_micros(),
+        command,
+    })
+}
+
+/// A placement's body. Money is text.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlaceBody {
+    /// The runner's own id: `<name>-<run>-<seq>`.
+    pub client_order_id: String,
+    /// galata's ticker.
+    pub ticker: String,
+    /// The dex, where not the main one.
+    #[serde(default)]
+    pub dex: Option<String>,
+    /// `buy` or `sell`.
+    pub side: String,
+    /// The size.
+    pub size: String,
+    /// The limit price; a market order is a limit at its worst price, `ioc`.
+    pub price: String,
+    /// `gtc`, `ioc` or `alo`; `gtc` where absent.
+    #[serde(default)]
+    pub time_in_force: Option<String>,
+    /// Reduce the strategy's own position only.
+    #[serde(default)]
+    pub reduce_only: bool,
+    /// The strategy, which may only be the algo's own.
+    #[serde(default)]
+    pub strategy: Option<String>,
+}
+
+/// `POST /v1/exec/{venue}/{alias}/orders`.
+pub async fn place_route(
+    State(markets): State<Shared>,
+    Extension(who): Extension<Client>,
+    Path((venue, alias)): Path<(String, String)>,
+    Json(body): Json<PlaceBody>,
+) -> Response {
+    let placed = async {
+        let (name, record) = admitted(&markets, &who, &venue, &alias)?;
+        let strategy = algos::strategy_of(&record, body.strategy.as_deref())?;
+        algos::in_scope(&record, &name, &venue, &body.ticker)?;
+        let ticker = Ticker::new(body.ticker.clone())
+            .map_err(|_| invalid(format!("{:?} is not a ticker galata takes", body.ticker)))?;
+        let side = match body.side.as_str() {
+            "buy" | "bid" => Side::Bid,
+            "sell" | "ask" => Side::Ask,
+            other => return Err(invalid(format!("`side` is buy or sell, not {other:?}"))),
+        };
+        let time_in_force = match body.time_in_force.as_deref() {
+            None | Some("gtc") => TimeInForce::Gtc,
+            Some("ioc") => TimeInForce::Ioc,
+            Some("alo") => TimeInForce::Alo,
+            Some(other) => {
+                return Err(invalid(format!(
+                    "`time_in_force` is gtc, ioc or alo, not {other:?}"
+                )));
+            }
+        };
+        let size = money("size", &body.size)?;
+        let price = money("price", &body.price)?;
+        let number = record.number.expect("admitted");
+        let cloid = AlgoId::from_runner_id(number, &body.client_order_id)
+            .map_err(|e| invalid(e.to_string()))?
+            .to_cloid();
+        algos::within_rate(&markets, &who)?;
+        let command = Command::Place(Place {
+            cloid,
+            ticker,
+            dex: body.dex.clone().filter(|d| !d.is_empty()),
+            side,
+            size,
+            price,
+            time_in_force,
+            reduce_only: body.reduce_only,
+        });
+        let v = view(&markets, &venue, &alias, &strategy).await;
+        checks::check(&command, &strategy, limits(&record).as_ref(), &v).map_err(refused)?;
+        publish(
+            &markets,
+            &message(&venue, &alias, &name, &strategy, command)?,
+        )
+        .await
+    };
+    match placed.await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+/// The open order of `strategy` a runner's id names, from the window.
+async fn open_order(
+    markets: &Shared,
+    venue: &str,
+    alias: &str,
+    strategy: &str,
+    cloid: &str,
+) -> Result<OpenOrder, Response> {
+    newest::<OpenOrders>(
+        markets,
+        &strategy_subject(venue, alias, strategy, "open_orders"),
+    )
+    .await
+    .and_then(|set| set.orders.into_iter().find(|o| o.cloid == cloid))
+    .ok_or_else(|| {
+        refuse(
+            StatusCode::NOT_FOUND,
+            format!("no open order {cloid} of {strategy}"),
+        )
+    })
+}
+
+/// galata's ticker and dex of a venue coin name.
+fn ticker_of(coin: &str) -> Result<(Ticker, Option<String>), Response> {
+    let (dex, bare) = match coin.split_once(':') {
+        Some((dex, bare)) => (Some(dex.to_string()), bare),
+        None => (None, coin),
+    };
+    let ticker = Ticker::new(bare).map_err(|e| invalid(e.to_string()))?;
+    Ok((ticker, dex))
+}
+
+/// An amendment's body.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AmendBody {
+    /// The new price.
+    pub price: String,
+    /// The new total size.
+    pub size: String,
+}
+
+/// `PATCH /v1/exec/{venue}/{alias}/orders/{client_order_id}`.
+pub async fn amend_route(
+    State(markets): State<Shared>,
+    Extension(who): Extension<Client>,
+    Path((venue, alias, client_order_id)): Path<(String, String, String)>,
+    Json(body): Json<AmendBody>,
+) -> Response {
+    let amended = async {
+        let (name, record) = admitted(&markets, &who, &venue, &alias)?;
+        let number = record.number.expect("admitted");
+        let cloid = AlgoId::from_runner_id(number, &client_order_id)
+            .map_err(|e| invalid(e.to_string()))?
+            .to_cloid();
+        let order = open_order(&markets, &venue, &alias, &record.strategy, &cloid).await?;
+        let (ticker, dex) = ticker_of(&order.coin)?;
+        algos::in_scope(&record, &name, &venue, ticker.as_str())?;
+        algos::within_rate(&markets, &who)?;
+        let command = Command::Amend {
+            cloid,
+            ticker,
+            dex,
+            side: order.side,
+            price: money("price", &body.price)?,
+            size: money("size", &body.size)?,
+        };
+        let v = view(&markets, &venue, &alias, &record.strategy).await;
+        checks::check(&command, &record.strategy, limits(&record).as_ref(), &v).map_err(refused)?;
+        publish(
+            &markets,
+            &message(&venue, &alias, &name, &record.strategy, command)?,
+        )
+        .await
+    };
+    match amended.await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+/// `DELETE /v1/exec/{venue}/{alias}/orders/{client_order_id}`: never refused
+/// for a halt, a cap or an untrusted view.
+pub async fn cancel_route(
+    State(markets): State<Shared>,
+    Extension(who): Extension<Client>,
+    Path((venue, alias, client_order_id)): Path<(String, String, String)>,
+) -> Response {
+    let cancelled = async {
+        let (name, record) = admitted(&markets, &who, &venue, &alias)?;
+        let number = record.number.expect("admitted");
+        let cloid = AlgoId::from_runner_id(number, &client_order_id)
+            .map_err(|e| invalid(e.to_string()))?
+            .to_cloid();
+        let order = open_order(&markets, &venue, &alias, &record.strategy, &cloid).await?;
+        let (ticker, dex) = ticker_of(&order.coin)?;
+        let command = Command::Cancel { cloid, ticker, dex };
+        publish(
+            &markets,
+            &message(&venue, &alias, &name, &record.strategy, command)?,
+        )
+        .await
+    };
+    match cancelled.await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+/// `DELETE /v1/exec/{venue}/{alias}/orders`: every open order of the algo's
+/// own strategy.
+pub async fn cancel_all_route(
+    State(markets): State<Shared>,
+    Extension(who): Extension<Client>,
+    Path((venue, alias)): Path<(String, String)>,
+) -> Response {
+    let cancelled = async {
+        let (name, record) = admitted(&markets, &who, &venue, &alias)?;
+        publish(
+            &markets,
+            &message(
+                &venue,
+                &alias,
+                &name,
+                &record.strategy,
+                Command::CancelStrategy,
+            )?,
+        )
+        .await
+    };
+    match cancelled.await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+/// **Cancel every open order of an algo's strategy on its real account**,
+/// for its disable: how many the window says are open, or the refusal.
+pub async fn cancel_strategy(
+    markets: &Shared,
+    name: &str,
+    record: &Record,
+) -> Result<usize, String> {
+    let open = newest::<OpenOrders>(
+        markets,
+        &strategy_subject(
+            &record.venue,
+            &record.alias,
+            &record.strategy,
+            "open_orders",
+        ),
+    )
+    .await
+    .map_or(0, |set| set.orders.len());
+    let m = message(
+        &record.venue,
+        &record.alias,
+        name,
+        &record.strategy,
+        Command::CancelStrategy,
+    )
+    .map_err(|_| "the record's account is not a token".to_string())?;
+    publish(markets, &m)
+        .await
+        .map(|_| open)
+        .map_err(|_| "the broker did not store the cancel".to_string())
+}
+
+async fn set_halt(
+    markets: &Shared,
+    who: &Client,
+    venue: &str,
+    alias: &str,
+    halted: bool,
+) -> Result<Response, Response> {
+    if !crate::access::granted(&HALT_CLIENTS, who) {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            "this client is not granted halts",
+        ));
+    }
+    if !markets.executes(venue, alias) {
+        return Err(refuse(
+            StatusCode::NOT_FOUND,
+            format!("galata-exec does not trade {venue}/{alias}"),
+        ));
+    }
+    let bus = markets.bus.clone().ok_or_else(|| {
+        refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "galata-markets is not connected to the bus",
+        )
+    })?;
+    let value = json!({"halted": halted, "by": who.name(), "at": crate::now_micros()});
+    jetstream::new(bus)
+        .get_key_value(EXEC_BUCKET)
+        .await
+        .map_err(|e| refuse(StatusCode::SERVICE_UNAVAILABLE, format!("the halts: {e}")))?
+        .put(
+            format!("{venue}.{alias}"),
+            serde_json::to_vec(&value).expect("serialises").into(),
+        )
+        .await
+        .map_err(|e| refuse(StatusCode::SERVICE_UNAVAILABLE, format!("not halted: {e}")))?;
+    Ok(Json(json!({"venue": venue, "alias": alias, "halted": halted})).into_response())
+}
+
+/// `POST /v1/exec/{venue}/{alias}/halt`: galata-exec cancels every open order
+/// on the account and takes nothing new but cancels until resumed.
+pub async fn halt_route(
+    State(markets): State<Shared>,
+    Extension(who): Extension<Client>,
+    Path((venue, alias)): Path<(String, String)>,
+) -> Response {
+    match set_halt(&markets, &who, &venue, &alias, true).await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+/// `POST /v1/exec/{venue}/{alias}/resume`.
+pub async fn resume_route(
+    State(markets): State<Shared>,
+    Extension(who): Extension<Client>,
+    Path((venue, alias)): Path<(String, String)>,
+) -> Response {
+    match set_halt(&markets, &who, &venue, &alias, false).await {
+        Ok(r) | Err(r) => r,
+    }
+}

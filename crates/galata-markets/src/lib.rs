@@ -15,6 +15,7 @@
 pub mod access;
 pub mod accounts;
 pub mod algos;
+pub mod exec;
 pub mod fill;
 pub mod health;
 pub mod history;
@@ -278,6 +279,7 @@ pub fn routes_granting(markets: Shared, grant: access::AccountGrant) -> Router {
     let paper = paper::routes(markets.clone());
     let strategies = strategies::routes(markets.clone(), grant);
     let algos = algos::routes(markets.clone(), grant);
+    let exec = exec::routes(markets.clone());
     Router::new()
         .route("/v1/tape/{kind}", get(history::tape))
         .route("/v1/candles", get(periods::candles))
@@ -298,6 +300,7 @@ pub fn routes_granting(markets: Shared, grant: access::AccountGrant) -> Router {
         .merge(paper)
         .merge(strategies)
         .merge(algos)
+        .merge(exec)
 }
 
 /// **The service as it is served**: `/health` and `/v1/health` open, every

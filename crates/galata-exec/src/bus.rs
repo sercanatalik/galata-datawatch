@@ -25,6 +25,7 @@ use galata_broker::streams::{
 };
 use galata_broker::{GALATA_EXEC, GALATA_EXEC_INBOX};
 use galata_wire::exec::Message;
+use galata_wire::exec::checks;
 use galata_wire::exec::window::{OpenOrder, OpenOrders, Positions, Refusal};
 use galata_wire::{Event, Kind};
 use rust_decimal::Decimal;
@@ -134,6 +135,36 @@ fn numbers_of(records: &BTreeMap<String, Value>) -> BTreeMap<String, u16> {
         .collect()
 }
 
+/// Each strategy's limits, from the records as they stand.
+fn limits_of(records: &BTreeMap<String, Value>) -> BTreeMap<String, checks::Limits> {
+    records
+        .values()
+        .filter_map(|r| Some((r["strategy"].as_str()?.to_string(), checks::limits_of(r)?)))
+        .collect()
+}
+
+/// Each account's trust, from the ledger's status report.
+fn read_trust<V: Venue>(
+    exec: &mut Exec<V>,
+    status: &std::path::Path,
+    venue: &str,
+    aliases: &[String],
+) {
+    let report = std::fs::read(status.join(format!("ledger-{venue}.json")))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    for alias in aliases {
+        exec.book_mut(alias).untrusted = checks::ledger_untrusted(report.as_ref(), alias);
+    }
+}
+
+/// A strategy's positions, into the view its commands are checked against.
+fn keep_positions<V: Venue>(exec: &mut Exec<V>, alias: &str, strategy: &str, window: &Window) {
+    exec.book_mut(alias)
+        .positions
+        .insert(strategy.to_string(), window.positions(strategy));
+}
+
 /// The API wallet's daily recheck.
 pub struct WalletCheck {
     /// The master's address.
@@ -191,6 +222,7 @@ pub async fn serve<V: Venue>(
             exec.set_halt(alias, true).await;
         }
     }
+    read_trust(&mut exec, &status, venue_name, aliases);
     // Then everything an earlier run left resting.
     exec.start_cancel().await?;
     exec.margins().await;
@@ -214,6 +246,7 @@ pub async fn serve<V: Venue>(
         }
     }
     exec.set_numbers(numbers_of(&held));
+    exec.set_limits(limits_of(&held));
 
     // Each strategy's window, rebuilt from the venue's own history before
     // anything is published (`strategy-window`).
@@ -234,8 +267,10 @@ pub async fn serve<V: Venue>(
                 }
             };
         exec.set_window(alias, &window, unbuilt);
-        for strategy in exec.numbers().keys() {
+        let strategies: Vec<String> = exec.numbers().keys().cloned().collect();
+        for strategy in &strategies {
             publish_positions(&js, venue_name, alias, strategy, &window).await;
+            keep_positions(&mut exec, alias, strategy, &window);
         }
         windows.insert(alias.clone(), window);
     }
@@ -310,164 +345,168 @@ pub async fn serve<V: Venue>(
     tokio::pin!(stop);
     loop {
         tokio::select! {
-            () = &mut stop => return Ok(()),
-            Some(message) = orders.next() => {
-                let message = message.map_err(|e| format!("the order stream ended: {e}"))?;
-                let redelivered = message.info().map(|i| i.delivered > 1).unwrap_or(false);
-                match serde_json::from_slice::<Message>(&message.payload) {
-                    Ok(command) => {
-                        let outcome = exec.handle(&command, redelivered).await;
-                        let refusal = match &outcome {
-                            Outcome::Sent(_) | Outcome::Repeat => None,
-                            Outcome::Refused(why) => Some(("exec", why.clone())),
-                            Outcome::VenueRefused(why) | Outcome::Failed(why) => {
-                                Some(("venue", why.clone()))
-                            }
-                        };
-                        if let Some((by, reason)) = refusal {
-                            tracing::warn!(id = command.message_id(), by, reason, "not placed");
-                            let refusal = Refusal {
-                                cloid: command.command.cloid().map(str::to_string),
-                                by: by.into(),
-                                reason,
-                                at_ms: now_ms(),
-                            };
-                            let subject = strategy_subject(
-                                venue_name,
-                                command.alias.as_str(),
-                                &command.strategy,
-                                "refusals",
-                            );
-                            send(&js, subject, &refusal).await;
-                        }
-                    }
-                    Err(e) => tracing::warn!(error = %e, "a command that is not one was acknowledged and dropped"),
-                }
-                // Acknowledged once handled: what the venue answered is final.
-                let _ = message.ack().await;
-                write(&exec);
-            }
-            Some(frame) = account_frames.next() => {
-                let frame = frame.map_err(|e| format!("the account window ended: {e}"))?;
-                let Some(alias) = frame.subject.as_str().split('.').nth(2).map(str::to_string) else {
-                    continue;
-                };
-                let (Some(window), Some(sub)) = (windows.get_mut(&alias), exec.sub_of(&alias)) else {
-                    continue;
-                };
-                let Ok(envelope) = galata_broker::decode(&frame.payload) else {
-                    continue;
-                };
-                window.last_frame_ms = Some(now_ms());
-                let at_ms = envelope.at_micros.map_or_else(now_ms, |m| (m / 1_000) as u64);
-                match &envelope.event {
-                    Event::OrderUpdate(o) => {
-                        if let Some(c) = &o.client_id {
-                            window.learn(&o.order_id, c);
-                        }
-                    }
-                    Event::Fill(f) => {
-                        let mut fill = account_fill(f);
-                        fill.time_ms = at_ms;
-                        if window.cloid_of(&fill.order_id).is_none() {
-                            fill.cloid = cloid_from_venue(venue, sub, &fill.order_id).await;
-                        }
-                        if let Some((Some(strategy), published)) =
-                            window.take(fill, strategy_by_number(exec.numbers()))
-                        {
-                            send(&js, strategy_subject(venue_name, &alias, &strategy, "fills"), &published)
-                                .await;
-                            publish_positions(&js, venue_name, &alias, &strategy, window).await;
-                        }
-                    }
-                    Event::StateSet(set) if set.kind == Kind::Orders => {
-                        let of = strategy_by_number(exec.numbers());
-                        let mut by: BTreeMap<String, Vec<OpenOrder>> =
-                            exec.numbers().keys().map(|s| (s.clone(), Vec::new())).collect();
-                        for row in &set.rows {
-                            let Event::OrderUpdate(o) = row else { continue };
-                            let Some(c) = &o.client_id else { continue };
-                            window.learn(&o.order_id, c);
-                            if let Some(strategy) = of(c) {
-                                by.entry(strategy).or_default().push(OpenOrder {
-                                    coin: Assets::coin(&o.market, o.dex.as_deref()),
-                                    side: o.side,
-                                    cloid: c.clone(),
-                                    order_id: o.order_id.clone(),
-                                    remaining: o.remaining,
-                                    price: o.limit_price,
-                                });
-                            }
-                        }
-                        for (strategy, orders) in by {
-                            let set = OpenOrders { as_of_ms: at_ms, orders };
-                            send(&js, strategy_subject(venue_name, &alias, &strategy, "open_orders"), &set)
-                                .await;
-                        }
-                    }
-                    Event::StateSet(set) if set.kind == Kind::Positions => {
-                        let venue_held: BTreeMap<String, Decimal> = set
-                            .rows
-                            .iter()
-                            .filter_map(|row| match row {
-                                Event::Position(p) => {
-                                    Some((Assets::coin(p.ticker.as_str(), p.dex.as_deref()), p.size))
+                () = &mut stop => return Ok(()),
+                Some(message) = orders.next() => {
+                    let message = message.map_err(|e| format!("the order stream ended: {e}"))?;
+                    let redelivered = message.info().map(|i| i.delivered > 1).unwrap_or(false);
+                    match serde_json::from_slice::<Message>(&message.payload) {
+                        Ok(command) => {
+                            let outcome = exec.handle(&command, redelivered).await;
+                            let refusal = match &outcome {
+                                Outcome::Sent(_) | Outcome::Repeat => None,
+                                Outcome::Refused(why) => Some(("exec", why.clone())),
+                                Outcome::VenueRefused(why) | Outcome::Failed(why) => {
+                                    Some(("venue", why.clone()))
                                 }
-                                _ => None,
-                            })
-                            .collect();
-                        if window.reconcile(&venue_held) {
-                            tracing::warn!(alias, mismatched = ?window.mismatched, "strategies against the venue");
+                            };
+                            if let Some((by, reason)) = refusal {
+                                tracing::warn!(id = command.message_id(), by, reason, "not placed");
+                                let refusal = Refusal {
+                                    cloid: command.command.cloid().map(str::to_string),
+                                    by: by.into(),
+                                    reason,
+                                    at_ms: now_ms(),
+                                };
+                                let subject = strategy_subject(
+                                    venue_name,
+                                    command.alias.as_str(),
+                                    &command.strategy,
+                                    "refusals",
+                                );
+                                send(&js, subject, &refusal).await;
+                            }
                         }
+                        Err(e) => tracing::warn!(error = %e, "a command that is not one was acknowledged and dropped"),
                     }
-                    _ => {}
+                    // Acknowledged once handled: what the venue answered is final.
+                    let _ = message.ack().await;
+                    write(&exec);
                 }
-                let unbuilt = exec.report.accounts.get(&alias).and_then(|a| a.window_unbuilt.clone());
-                exec.set_window(&alias, window, unbuilt);
-            }
-            Some(entry) = records.next() => {
-                let entry = entry.map_err(|e| format!("the algo records' watch ended: {e}"))?;
-                match entry.operation {
-                    kv::Operation::Put => {
-                        if let Ok(v) = serde_json::from_slice::<Value>(&entry.value) {
-                            held.insert(entry.key.clone(), v);
+                Some(frame) = account_frames.next() => {
+                    let frame = frame.map_err(|e| format!("the account window ended: {e}"))?;
+                    let Some(alias) = frame.subject.as_str().split('.').nth(2).map(str::to_string) else {
+                        continue;
+                    };
+                    let (Some(window), Some(sub)) = (windows.get_mut(&alias), exec.sub_of(&alias)) else {
+                        continue;
+                    };
+                    let Ok(envelope) = galata_broker::decode(&frame.payload) else {
+                        continue;
+                    };
+                    window.last_frame_ms = Some(now_ms());
+                    let at_ms = envelope.at_micros.map_or_else(now_ms, |m| (m / 1_000) as u64);
+                    match &envelope.event {
+                        Event::OrderUpdate(o) => {
+                            if let Some(c) = &o.client_id {
+                                window.learn(&o.order_id, c);
+                            }
                         }
+                        Event::Fill(f) => {
+                            let mut fill = account_fill(f);
+                            fill.time_ms = at_ms;
+                            if window.cloid_of(&fill.order_id).is_none() {
+                                fill.cloid = cloid_from_venue(venue, sub, &fill.order_id).await;
+                            }
+                            if let Some((Some(strategy), published)) =
+                                window.take(fill, strategy_by_number(exec.numbers()))
+                            {
+                                send(&js, strategy_subject(venue_name, &alias, &strategy, "fills"), &published)
+                                    .await;
+                                publish_positions(&js, venue_name, &alias, &strategy, window).await;
+                                keep_positions(&mut exec, &alias, &strategy, window);
+                            }
+                        }
+                        Event::StateSet(set) if set.kind == Kind::Orders => {
+                            let of = strategy_by_number(exec.numbers());
+                            let mut by: BTreeMap<String, Vec<OpenOrder>> =
+                                exec.numbers().keys().map(|s| (s.clone(), Vec::new())).collect();
+                            for row in &set.rows {
+                                let Event::OrderUpdate(o) = row else { continue };
+                                let Some(c) = &o.client_id else { continue };
+                                window.learn(&o.order_id, c);
+                                if let Some(strategy) = of(c) {
+                                    by.entry(strategy).or_default().push(OpenOrder {
+                                        coin: Assets::coin(&o.market, o.dex.as_deref()),
+                                        side: o.side,
+                                        cloid: c.clone(),
+                                        order_id: o.order_id.clone(),
+                                        remaining: o.remaining,
+                                        price: o.limit_price,
+                                    });
+                                }
+                            }
+                            exec.book_mut(&alias).open_orders = by.clone();
+                            for (strategy, orders) in by {
+                                let set = OpenOrders { as_of_ms: at_ms, orders };
+                                send(&js, strategy_subject(venue_name, &alias, &strategy, "open_orders"), &set)
+                                    .await;
+                            }
+                        }
+                        Event::StateSet(set) if set.kind == Kind::Positions => {
+                            let venue_held: BTreeMap<String, Decimal> = set
+                                .rows
+                                .iter()
+                                .filter_map(|row| match row {
+                                    Event::Position(p) => {
+                                        Some((Assets::coin(p.ticker.as_str(), p.dex.as_deref()), p.size))
+                                    }
+                                    _ => None,
+                                })
+                                .collect();
+                            if window.reconcile(&venue_held) {
+                                tracing::warn!(alias, mismatched = ?window.mismatched, "strategies against the venue");
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => { held.remove(&entry.key); }
+                    let unbuilt = exec.report.accounts.get(&alias).and_then(|a| a.window_unbuilt.clone());
+                    exec.set_window(&alias, window, unbuilt);
                 }
-                exec.set_numbers(numbers_of(&held));
-            }
-            Some(entry) = halt_changes.next() => {
-                let entry = entry.map_err(|e| format!("the halts' watch ended: {e}"))?;
-                let alias = entry.key.strip_prefix(&format!("{venue_name}.")).unwrap_or_default().to_string();
-                let on = entry.operation == kv::Operation::Put && halted(&entry.value);
-                exec.set_halt(&alias, on).await;
-                write(&exec);
-            }
-            _ = heartbeat.tick() => {
-                exec.beat();
-                write(&exec);
-            }
-            _ = renew.tick(), if exec.deadline_set() => {
-                exec.deadline().await;
-            }
-            _ = minute.tick() => {
-                exec.margins().await;
-            }
-            _ = daily.tick() => {
-                if !exec.deadline_set() {
+                Some(entry) = records.next() => {
+                    let entry = entry.map_err(|e| format!("the algo records' watch ended: {e}"))?;
+                    match entry.operation {
+                        kv::Operation::Put => {
+                            if let Ok(v) = serde_json::from_slice::<Value>(&entry.value) {
+                                held.insert(entry.key.clone(), v);
+                            }
+                        }
+                        _ => { held.remove(&entry.key); }
+                    }
+                    exec.set_numbers(numbers_of(&held));
+        exec.set_limits(limits_of(&held));
+                }
+                Some(entry) = halt_changes.next() => {
+                    let entry = entry.map_err(|e| format!("the halts' watch ended: {e}"))?;
+                    let alias = entry.key.strip_prefix(&format!("{venue_name}.")).unwrap_or_default().to_string();
+                    let on = entry.operation == kv::Operation::Put && halted(&entry.value);
+                    exec.set_halt(&alias, on).await;
+                    write(&exec);
+                }
+                _ = heartbeat.tick() => {
+                    read_trust(&mut exec, &status, venue_name, aliases);
+                    exec.beat();
+                    write(&exec);
+                }
+                _ = renew.tick(), if exec.deadline_set() => {
                     exec.deadline().await;
                 }
-                match accounts::wallet(venue, wallet.master, wallet.agent, now_ms(), wallet.warn_days).await {
-                    Ok(w) => exec.set_wallet(&w),
-                    Err(e @ StartRefusal::Expired(_)) | Err(e @ StartRefusal::NotApproved) => {
-                        write(&exec);
-                        return Err(e.to_string());
-                    }
-                    Err(e) => tracing::warn!(error = %e, "the wallet could not be checked today"),
+                _ = minute.tick() => {
+                    exec.margins().await;
                 }
-                write(&exec);
+                _ = daily.tick() => {
+                    if !exec.deadline_set() {
+                        exec.deadline().await;
+                    }
+                    match accounts::wallet(venue, wallet.master, wallet.agent, now_ms(), wallet.warn_days).await {
+                        Ok(w) => exec.set_wallet(&w),
+                        Err(e @ StartRefusal::Expired(_)) | Err(e @ StartRefusal::NotApproved) => {
+                            write(&exec);
+                            return Err(e.to_string());
+                        }
+                        Err(e) => tracing::warn!(error = %e, "the wallet could not be checked today"),
+                    }
+                    write(&exec);
+                }
             }
-        }
     }
 }

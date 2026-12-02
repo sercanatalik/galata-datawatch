@@ -123,6 +123,14 @@ async fn start(
         )]
     });
     let exec = Exec::new("hyperliquid", venue.clone(), signer, accounts, assets, 0.9);
+    // The ledger's account stream is up, and its fills are not lost.
+    std::fs::write(
+        status.join("ledger-hyperliquid.json"),
+        serde_json::to_vec(&serde_json::json!({"accounts": {"main_s1": {
+            "stream_connected": true, "events": {"fills": {"reach": "unknown"}}}}}))
+        .unwrap(),
+    )
+    .unwrap();
     let client = as_identity(broker, GALATA_EXEC, GALATA_EXEC_INBOX).await;
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let (venue, status) = (venue.clone(), status.to_path_buf());
@@ -178,6 +186,7 @@ async fn commands_run_once_a_halt_holds_across_a_restart_and_a_resume_lets_order
     let admin = as_identity(&broker, BUS_ADMIN, BUS_ADMIN_INBOX).await;
     streams::apply(&admin).await;
     let markets = as_identity(&broker, GALATA_MARKETS, GALATA_MARKETS_INBOX).await;
+    record(&markets, "a1", "s1", 7).await;
     let status = tempfile::tempdir().unwrap();
     let venue = Standin::default();
     venue.rest(SUB, None); // left by an earlier run
@@ -304,6 +313,8 @@ async fn record(markets: &async_nats::Client, name: &str, strategy: &str, number
             serde_json::to_vec(&serde_json::json!({
                 "strategy": strategy, "venue": "hyperliquid", "alias": "main_s1",
                 "number": number, "enabled": true,
+                "limits": {"order_usd": "1000000", "instrument_usd": "1000000",
+                           "gross_usd": "1000000"},
             }))
             .unwrap()
             .into(),
