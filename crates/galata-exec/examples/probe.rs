@@ -155,13 +155,23 @@ impl Probe {
             ),
             None => println!("the API wallet is NOT approved by the master: stop here"),
         }
-        let state = self
-            .info(json!({"type": "clearinghouseState", "user": self.sub.text()}))
+        let mode = self
+            .info(json!({"type": "userAbstraction", "user": self.sub.text()}))
             .await;
-        println!(
-            "the sub-account can use {} USDC for margin",
-            state["withdrawable"]
-        );
+        println!("the sub-account's mode: {mode}");
+        // A unified account's USDC is a spot balance: the perpetuals'
+        // `withdrawable` reads 0 there.
+        let spot = self
+            .info(json!({"type": "spotClearinghouseState", "user": self.sub.text()}))
+            .await;
+        let usdc = spot["balances"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|b| b["coin"] == "USDC")
+            .map(|b| b["total"].clone())
+            .unwrap_or(Value::Null);
+        println!("the sub-account holds {usdc} USDC as a spot balance");
         let (asset, price, size) = self.planned().await;
         println!(
             "planned: post-only buy of {size} BTC (asset {asset}) at {price}, {}% below mid",

@@ -1,0 +1,39 @@
+{
+  "fill_fields": [
+    "closedPnl",
+    "coin",
+    "crossed",
+    "dir",
+    "fee",
+    "feeToken",
+    "hash",
+    "oid",
+    "px",
+    "side",
+    "startPosition",
+    "sz",
+    "tid",
+    "time",
+    "twapId"
+  ],
+  "fills_carry_cloid": true,
+  "fills_joined_by_oid": true,
+  "order_fields": [
+    "children",
+    "cloid",
+    "coin",
+    "isPositionTpsl",
+    "isTrigger",
+    "limitPx",
+    "oid",
+    "orderType",
+    "origSz",
+    "reduceOnly",
+    "side",
+    "sz",
+    "tif",
+    "timestamp",
+    "triggerCondition",
+    "triggerPx"
+  ]
+}

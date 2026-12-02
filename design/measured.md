@@ -6742,3 +6742,28 @@ handover).
   gets a `downtime` gap from the last durable receipt to the start, and one
   from the start to the handover's subscription, contiguous (00:36:25.243 to
   00:36:26.682 to 00:36:46.080 at that deploy).
+
+## Hyperliquid sub-account execution, probed on mainnet — 2026-12-02
+
+`add-hyperliquid-algo-execution`, task 1.1. `crates/galata-exec/examples/probe.rs`,
+signed by galata-exec's own API wallet approved by the master, on the
+master's one sub-account. No algo was involved. The answers are kept in
+`crates/galata-exec/tests/fixtures/probe/`, every address replaced by its
+role and no price or size.
+
+| Fact | Measured |
+|---|---|
+| An order signed by the API wallet with `vaultAddress` set to the sub-account | **Rests on the sub-account** (`order_on_sub.json`), so the vault byte and address after the nonce are signed as the venue checks them. The API wallet cancels it the same way (`cleanup_cancel.json`). |
+| The sub-account's mode | `unifiedAccount`: its USDC is a spot balance, and `clearinghouseState.withdrawable` reads 0. Margin is read from the spot state. Unified accounts are capped at 50,000 actions a day. |
+| `scheduleCancel` on the sub-account | **Refused**: "Cannot set scheduled cancel time until enough volume traded. Required: $1000000. Traded: $0." (`schedule_cancel_on_sub.json`). The volume counted is the sub-account's own: the master's is not $0. |
+| `subAccountTransfer` signed by the API wallet | Refused, but **not because of the signer**: "Action disabled when unified account is active" (`sub_account_transfer_by_agent.json`). Whether an API wallet may sign one is still unknown. galata-exec cannot build it either way: its `Action` has no transfer. |
+| `cloid` on the master's recorded orders and fills | Orders placed with one carry it; **fills carry it themselves**, and every fill of such an order also joins it by `oid` (`cloid_fields.json`). |
+
+The probe order was post-only, at the minimum size, 30% below mid; it did
+not fill, and nothing was left open on the sub-account.
+
+**What follows** (owner's decision, 2026-12-02): with no venue deadline
+until the sub-account has traded $1M, galata-exec cancels every open order
+on its account when it starts, a separate guard with its own API wallet
+cancels them when galata-exec's heartbeat stops, and galata-exec sets the
+venue deadline once the venue accepts it.
