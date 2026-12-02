@@ -14,6 +14,7 @@
 
 #![deny(missing_docs)]
 
+#[cfg(feature = "job")]
 pub mod job;
 
 use std::fs::{File, OpenOptions};

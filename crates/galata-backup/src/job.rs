@@ -189,10 +189,45 @@ fn said(out: &std::process::Output) -> String {
     format!("restic exited {}: {last}", out.status)
 }
 
-/// Run restic with `args`; its standard output, or why it failed.
-fn restic(restic: &Path, args: &[&str]) -> Result<String, String> {
+/// The vault's names for a repository's secrets, as the launcher hands them:
+/// the repositories' password, and this job's rest-server login.
+pub fn secret_names(repo: Repo) -> [&'static str; 2] {
+    match repo {
+        Repo::Records => [
+            "GALATA_BACKUP_RESTIC_PASSWORD",
+            "GALATA_BACKUP_REST_RECORDS",
+        ],
+        Repo::Market | Repo::Reference => {
+            ["GALATA_BACKUP_RESTIC_PASSWORD", "GALATA_BACKUP_REST_MARKET"]
+        }
+    }
+}
+
+/// restic's own variables, from the vault's names, through the one door
+/// secrets are read by. A name not handed over leaves restic's own variable
+/// as the environment has it.
+fn restic_env(repo: Repo) -> Vec<(&'static str, String)> {
+    use galata_datawatch::config::{EnvSecrets, SecretSource};
+    let [password, login] = secret_names(repo);
+    [
+        ("RESTIC_PASSWORD", password),
+        ("RESTIC_REST_PASSWORD", login),
+    ]
+    .into_iter()
+    .filter_map(|(theirs, ours)| {
+        EnvSecrets
+            .secret(ours)
+            .ok()
+            .map(|s| (theirs, s.expose().to_string()))
+    })
+    .collect()
+}
+
+/// Run restic with `args` and `env`; its standard output, or why it failed.
+fn restic(restic: &Path, args: &[&str], env: &[(&'static str, String)]) -> Result<String, String> {
     let out = Command::new(restic)
         .args(args)
+        .envs(env.iter().map(|(k, v)| (*k, v.as_str())))
         .output()
         .map_err(|e| format!("restic could not be run: {e}"))?;
     if out.status.success() {
@@ -217,8 +252,9 @@ pub fn run(repo: Repo, root: &Path, restic_bin: &Path) -> Result<(String, Option
             root.display()
         ));
     }
-    if restic(restic_bin, &["cat", "config"]).is_err() {
-        restic(restic_bin, &["init"])
+    let env = restic_env(repo);
+    if restic(restic_bin, &["cat", "config"], &env).is_err() {
+        restic(restic_bin, &["init"], &env)
             .map_err(|e| format!("the repository could not be made: {e}"))?;
     }
     let _hold = match repo {
@@ -235,9 +271,9 @@ pub fn run(repo: Repo, root: &Path, restic_bin: &Path) -> Result<(String, Option
     ];
     args.extend(paths.iter().map(|p| p.display().to_string()));
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let output = restic(restic_bin, &refs)?;
+    let output = restic(restic_bin, &refs, &env)?;
     let snapshot = snapshot_of(&output).ok_or("restic named no snapshot")?;
-    let bytes = restic(restic_bin, &["stats", "--json", "--mode", "raw-data"])
+    let bytes = restic(restic_bin, &["stats", "--json", "--mode", "raw-data"], &env)
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .and_then(|v| v["total_size"].as_u64());

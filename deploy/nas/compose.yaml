@@ -29,9 +29,8 @@ services:
     image: galata-backup:latest
     restart: unless-stopped
     user: "${STATE_UID}:${STATE_GID}"
-    command: ["--broker", "nats://${GALATA_BROKER_HOST}:4222", "--out", "/data/state"]
-    environment:
-      GALATA_BROKER_PASSWORD_BACKUP_FILE: /run/secrets/backup_bus_password
+    command: ["--broker", "nats://${GALATA_BROKER_HOST}:4222", "--out", "/data/state",
+              "--password-file", "/run/secrets/backup_bus_password"]
     secrets:
       - backup_bus_password
     volumes:

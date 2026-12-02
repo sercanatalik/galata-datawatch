@@ -357,7 +357,7 @@ service="${1:-}"
 # The name a start is recorded under: the service as var/containers.conf
 # names it, `capture:<venue>` and `ledger:<venue>` with their venue.
 case "$service" in
-    capture|ledger|algo) RECORD_AS="$service${2:+:$2}" ;;
+    capture|ledger|algo|backup) RECORD_AS="$service${2:+:$2}" ;;
     ?*) RECORD_AS="$service" ;;
 esac
 case "$service" in
@@ -606,7 +606,53 @@ case "$service" in
             "${CONTAINER_RUN[@]}" with-secrets "${secrets[@]}" -- \
             galata-algos --algo "$name" --markets "http://$tailnet:$MARKETS_PORT"
         ;;
+    backup)
+        # One backup job (add-state-backup, design D4 and D5): restic and
+        # galata-backup-run, from the backup-job image, against the backup
+        # host's append-only rest-server that var/backup.toml names. Each
+        # job is given what it backs up **read-only**, path by path, and the
+        # status folder for its report; nothing else of var/. Its two secrets
+        # (the repositories' password, its own rest-server login) on standard
+        # input, through its own token.
+        repo="${2:-}"
+        conf="$ROOT/var/backup.toml"
+        [[ -f "$conf" ]] || refuse "no $conf: write one naming the backup host's rest-server (deploy/nas/README.md)"
+        jobs="$(python3 "$ROOT/scripts/lib/backup_conf.py" "$conf" --jobs 2>&1)" || refuse "$jobs"
+        known="$(printf '%s' "$jobs" | tr '\n' '|')"
+        printf '%s\n' "$jobs" | grep -qx -- "$repo" || refuse "usage: run-service.sh backup <$known>"
+        rest="$(python3 "$ROOT/scripts/lib/backup_conf.py" "$conf" rest 2>&1)" || refuse "$rest"
+        use_config
+        root_mounts paths.status
+        mounts=("${ROOT_MOUNTS[@]}")
+        case "$repo" in
+            records)
+                repository=galata-records; login=records
+                for p in var/ledger var/paper var/state var/datawatch.overlay.toml var/containers.conf \
+                         var/reference.local.toml var/algos.image var/backup.toml; do
+                    [[ -f "$ROOT/$p" || -d "$ROOT/$p" ]] && mounts+=(--mount "type=bind,source=$ROOT/$p,target=/app/$p,readonly")
+                done ;;
+            market)
+                repository=galata-market; login=market
+                [[ -d "$ROOT/var/archive" ]] || refuse "no folder at $ROOT/var/archive"
+                mounts+=(--mount "type=bind,source=$ROOT/var/archive,target=/app/var/archive,readonly") ;;
+            reference)
+                repository=galata-market; login=market
+                where="$(python3 "$ROOT/scripts/lib/backup_conf.py" "$conf" reference)"
+                [[ -d "$where" ]] || refuse "no folder at $where, which var/backup.toml names as the reference store"
+                mounts+=(--mount "type=bind,source=$where,target=/app/reference,readonly") ;;
+        esac
+        login_var="GALATA_BACKUP_REST_$(printf '%s' "$login" | tr '[:lower:]' '[:upper:]')"
+        secrets=(GALATA_BACKUP_RESTIC_PASSWORD "$login_var")
+        only=(--only "${secrets[0]}" --only "${secrets[1]}")
+        in_container "backup:$repo" "$(service_image "backup:$repo")" -i "${mounts[@]}" \
+            -e "RESTIC_REPOSITORY=rest:$rest/$repository" -e "RESTIC_REST_USERNAME=$login" \
+            -e "RESTIC_CACHE_DIR=/tmp/restic-cache"
+        from_vault "backup-$repo" "${only[@]}" -- \
+            /bin/bash "$ROOT/scripts/lib/hand-secrets.sh" "${secrets[@]}" -- \
+            "${CONTAINER_RUN[@]}" with-secrets "${secrets[@]}" -- \
+            galata-backup-run "$repo" --root /app --status /app/var/status
+        ;;
     *)
-        refuse "usage: run-service.sh [--check] nats | capture <venue> | ledger <venue> | flows | markets | risk | paper | algo <name>"
+        refuse "usage: run-service.sh [--check] nats | capture <venue> | ledger <venue> | flows | markets | risk | paper | algo <name> | backup <records|market|reference>"
         ;;
 esac

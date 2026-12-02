@@ -97,6 +97,19 @@ required() {
             done < <(awk '$1 ~ /^algo:/ { sub(/^algo:/, "", $1); print $1 }' "$conf")
         fi
     fi
+    # The backup jobs (add-state-backup): in the template always, and on this
+    # machine once var/backup.toml names the backup host.
+    local jobs job
+    if [[ "$MODE" == template ]]; then jobs=$'records\nmarket'
+    else jobs="$(python3 "$ROOT/scripts/lib/backup_conf.py" "$ROOT/var/backup.toml" --jobs 2>/dev/null || true)"; fi
+    while read -r job; do
+        [[ -n "$job" ]] || continue
+        printf 'backup:%s\tGALATA_BACKUP_RESTIC_PASSWORD\n' "$job"
+        case "$job" in
+            reference) printf 'backup:%s\tGALATA_BACKUP_REST_MARKET\n' "$job" ;;
+            *) printf 'backup:%s\tGALATA_BACKUP_REST_%s\n' "$job" "$(printf '%s' "$job" | tr '[:lower:]' '[:upper:]')" ;;
+        esac
+    done <<< "$jobs"
     while read -r venue; do
         [[ -n "$venue" ]] || continue
         if names="$(python3 "$ROOT/scripts/lib/ledger_vars.py" "$CONFIG" "$venue" 2>/dev/null)"; then

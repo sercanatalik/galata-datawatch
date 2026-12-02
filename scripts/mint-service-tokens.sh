@@ -67,6 +67,9 @@ known=(nats markets risk paper)
 for venue in $capture_venues; do known+=("capture-$venue"); done
 for venue in $ledger_venues; do known+=("ledger-$venue"); done
 for algo in $algos; do known+=("algo-$algo"); done
+# The backup jobs, where var/backup.toml names the backup host (add-state-backup).
+backups="$(python3 "$ROOT/scripts/lib/backup_conf.py" "$ROOT/var/backup.toml" --jobs 2>/dev/null || true)"
+for job in $backups; do known+=("backup-$job"); done
 for asked in ${ONLY_SERVICES[@]+"${ONLY_SERVICES[@]}"}; do
     [[ " ${known[*]} " == *" $asked "* ]] \
         || { echo "mint-service-tokens: no service $asked here (${known[*]}) — nothing minted" >&2; exit 1; }
@@ -168,6 +171,13 @@ mint paper GALATA_BROKER_PASSWORD_PAPER
 for algo in $algos; do
     mint "algo-$algo" "$(password_var algos)" \
         "GALATA_MARKETS_TOKEN_ALGO_$(printf '%s' "${algo//-/_}" | tr '[:lower:]' '[:upper:]')"
+done
+# Each backup job: the repositories' password and its own rest-server login,
+# and no broker password, address or key (add-state-backup).
+for job in $backups; do
+    login="$job"; [[ "$job" == reference ]] && login=market
+    mint "backup-$job" GALATA_BACKUP_RESTIC_PASSWORD \
+        "GALATA_BACKUP_REST_$(printf '%s' "$login" | tr '[:lower:]' '[:upper:]')"
 done
 
 # The ledger, per venue: that venue's account addresses and the fingerprint

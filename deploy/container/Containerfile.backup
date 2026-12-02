@@ -14,7 +14,7 @@ FROM rust:1.98.1-bookworm AS build
 WORKDIR /src
 COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
 COPY crates ./crates
-RUN cargo build --release --locked -p galata-backup --bin galata-backup \
+RUN cargo build --release --locked -p galata-backup --no-default-features --bin galata-backup \
  && mkdir /out \
  && cp target/release/galata-backup /out/
 

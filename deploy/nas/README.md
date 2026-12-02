@@ -64,7 +64,10 @@ docker load -i galata-backup.tar
 Beside `compose.yaml` on the NAS, owner-only:
 
 - `backup_bus_password`: the `backup` identity's broker password,
-  `GALATA_BROKER_PASSWORD_BACKUP` in the Mac's vault. It can only read the
+  `GALATA_BROKER_PASSWORD_BACKUP` in the Mac's vault, owned by `galata-state`,
+  mode 400 (compose hands a file secret over as the file itself, so its
+  owner is who can read it). galata-backup reads it with `--password-file`,
+  never from its environment. It can only read the
   algo records, the overrides and the watchlist: no address, key or amount.
 - `.env`:
 

@@ -87,6 +87,10 @@ root = pathlib.Path(sys.argv[1])
 # Where a URL is allowed to leave the type: a client is built, or a socket is
 # dialled. Nowhere else.
 EXPOSE_ALLOWED = {
+    # The repositories' password and the rest-server login, into restic's
+    # environment, to the backup host (`Secret::expose`). Added 2026-12-02
+    # with `add-state-backup`.
+    "crates/galata-backup/src/job.rs",
     "crates/galata-datawatch/src/source/stream.rs",
     # The one signed GET every polled venue shares — the poll's `stream.rs`.
     # Added 2026-09-24 with `poll-a-venue`.

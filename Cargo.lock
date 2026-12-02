@@ -1449,6 +1449,7 @@ dependencies = [
  "async-nats",
  "futures-util",
  "galata-broker",
+ "galata-datawatch",
  "serde",
  "serde_json",
  "tempfile",
