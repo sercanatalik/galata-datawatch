@@ -37,6 +37,11 @@ pub struct Record {
     pub enabled: bool,
 }
 
+/// A signal row's key: signal, horizon, measure, the instruments and the
+/// step ahead. A forecast of several steps answers one row per step at one
+/// `asof`, and each is handed.
+type SignalKey = (String, String, String, String, Option<String>, Option<i64>);
+
 /// What the core is handed.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Input {
@@ -127,8 +132,9 @@ pub struct Core {
     ids: Ids,
     record: Option<Record>,
     phase: Phase,
-    /// Each signal row's key and the newest `asof` handed.
-    handed: BTreeMap<(String, String, String, String, Option<String>), i64>,
+    /// Each signal row's key, its step ahead included, and the newest `asof`
+    /// handed.
+    handed: BTreeMap<SignalKey, i64>,
 }
 
 impl std::fmt::Debug for Core {
@@ -255,6 +261,7 @@ impl Core {
                     row.measure.clone(),
                     row.ticker_i.clone(),
                     row.ticker_j.clone(),
+                    row.h,
                 );
                 if self
                     .handed
@@ -578,6 +585,8 @@ mod tests {
             measure: "correlation".into(),
             ticker_i: "BTC".into(),
             ticker_j: Some("ETH".into()),
+            h: None,
+            target_micros: None,
             value: Some(0.5),
             absent: None,
             asof_micros: asof,
@@ -756,6 +765,58 @@ mod tests {
         core.handle(Input::Signal(signal(90)), 0).unwrap();
         core.handle(Input::Signal(signal(200)), 0).unwrap();
         assert_eq!(seen.lock().unwrap().signals, vec![100, 200]);
+    }
+
+    #[test]
+    fn each_step_of_a_forecast_is_handed_once() {
+        let (mut core, seen) = core(None, false);
+        core.handle(Input::Record(Some(record(true))), 0).unwrap();
+        core.handle(Input::Book(Book::default()), 0).unwrap();
+        let step = |h: i64| SignalRow {
+            signal: "jump_risk".into(),
+            horizon: "1h".into(),
+            measure: "p_jump".into(),
+            ticker_j: None,
+            h: Some(h),
+            target_micros: Some(100 + h * 3_600_000_000),
+            ..signal(100)
+        };
+        for _ in 0..2 {
+            for h in 1..=72 {
+                core.handle(Input::Signal(step(h)), 0).unwrap();
+            }
+        }
+        assert_eq!(
+            seen.lock().unwrap().signals,
+            vec![100; 72],
+            "72 steps, once each"
+        );
+        core.handle(Input::Signal(signal(100)), 0).unwrap();
+        core.handle(Input::Signal(signal(100)), 0).unwrap();
+        assert_eq!(
+            seen.lock().unwrap().signals.len(),
+            73,
+            "a stepless row once"
+        );
+    }
+
+    #[test]
+    fn a_row_without_a_step_reads_as_none() {
+        let row: SignalRow = serde_json::from_value(serde_json::json!({
+            "signal": "realvol", "horizon": "1d", "measure": "sigma_1d",
+            "ticker_i": "HYPE", "ticker_j": null, "value": 0.045, "absent": null,
+            "asof_micros": 1, "computed_micros": 2, "run_id": "r"
+        }))
+        .unwrap();
+        assert_eq!((row.h, row.target_micros), (None, None));
+        let row: SignalRow = serde_json::from_value(serde_json::json!({
+            "signal": "jump_risk", "horizon": "1h", "measure": "p_jump",
+            "ticker_i": "BTC", "ticker_j": null, "h": 3, "target_micros": 30,
+            "value": 0.1, "absent": null, "asof_micros": 1, "computed_micros": 2,
+            "run_id": "r"
+        }))
+        .unwrap();
+        assert_eq!((row.h, row.target_micros), (Some(3), Some(30)));
     }
 
     #[test]

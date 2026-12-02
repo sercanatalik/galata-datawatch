@@ -463,6 +463,15 @@ pub struct SignalRow {
     pub ticker_i: String,
     /// The second of a pair.
     pub ticker_j: Option<String>,
+    /// The step ahead of a forecast of several (`jump_risk`'s 1..72): each
+    /// step is its own row, handed once per `asof`. `None` where galata-markets
+    /// gives none.
+    #[serde(default)]
+    pub h: Option<i64>,
+    /// The end of the bar a forecast step is for. `None` where galata-markets
+    /// gives none.
+    #[serde(default)]
+    pub target_micros: Option<i64>,
     /// The number, or `None` with `absent` saying why. A statistic, not money.
     pub value: Option<f64>,
     /// Why there is no number.
