@@ -468,6 +468,15 @@ instrument list, `/v1/instruments?venue=`, which answers in milliseconds, not
 the one instrument's route, which also works out what the tape holds and could
 take tens of seconds.
 
+- **The lane runs on cereyan 3.5.0** (`upgrade-datawatch-cereyan-3-5`), the
+  release the watcher lane runs. The pin moves to `>=3.5.0,<4`. 3.4.3 stops a run being handed to two engines and
+  left with neither, which stalled a one-at-a-time flow's schedule for good.
+  3.5.0 applies `max_engines` as given, even above the CPU count, so
+  `py/tests/pool.py` now holds the 4-processor ceiling for the lane's own
+  reason: every run spawns a binary that works on the container's CPUs, read
+  from the `flows` line of `config/containers.conf.example` rather than kept
+  as a literal 4. Engines still serve one module each, and the run store is
+  unchanged.
 - **The lane runs on cereyan 3.4.3** (`upgrade-datawatch-cereyan-3-4`). The
   pin moves from `>=2.3.1,<3` to `>=3.4.3,<4`. 2.3.1 never reaped the engines
   it told to exit, so each stayed a zombie child of `cereyan serve` and the

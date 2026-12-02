@@ -7,21 +7,24 @@
 # `scripts/check-python-flows.sh` holds the rule, and `design.md` of
 # `schedule-the-record` is the argument.
 #
-# The floor is cereyan 3.4.3. Before 3.4 the server never reaped the engines
+# The floor is cereyan 3.5.0. Before 3.4 the server never reaped the engines
 # it told to exit, so each one stayed a zombie child of `cereyan serve` (the
 # watcher lane's container filled with them on 2026-11-30), and 3.4.0 to 3.4.2
 # carry pool and restart fixes this lane depends on: a restart used to drop the
-# `galata-record` units a running writer held. The cap below 4 stays because
-# the flows lean on `Cron`, `retry_on`, `start_deadline` and resource
-# declarations, and a major bump is where those move
-# (upgrade-datawatch-cereyan-3-4).
+# `galata-record` units a running writer held. 3.4.3 stops a run being handed
+# to two engines and left with neither, which stalled a one-at-a-time flow's
+# schedule for good, and 3.5.0 is the release the watcher lane runs, so both
+# lanes share one cereyan (upgrade-datawatch-cereyan-3-5). Engines still serve
+# one module each here. The cap below 4 stays because the flows lean on `Cron`,
+# `retry_on`, `start_deadline` and resource declarations, and a major bump is
+# where those move (upgrade-datawatch-cereyan-3-4).
 
 [project]
 name = "galata-flows"
 version = "0.1.0"
 description = "The schedule for galata-datawatch's record maintenance"
 requires-python = ">=3.11"
-dependencies = ["cereyan>=3.4.3,<4"]
+dependencies = ["cereyan>=3.5.0,<4"]
 
 [dependency-groups]
 dev = ["pytest>=8"]

@@ -14,9 +14,22 @@ from pathlib import Path
 from cereyan.flows import Flow
 
 LANE = Path(__file__).resolve().parents[1]
-# The container's CPUs (config/containers.conf.example); cereyan caps
-# processors at the CPU count.
-CONTAINER_CPUS = 4
+# The file the flows container is sized from (scripts/run-service.sh reads a
+# copy of it in var/). cereyan 3.5 applies max_engines as given, even above the
+# CPU count, so the ceiling is the lane's to hold: every run spawns a binary
+# that works on the container's CPUs, and a container resized there without
+# the pool following fails here.
+CONTAINERS = LANE.parent / "config" / "containers.conf.example"
+
+
+def container_cpus() -> int:
+    for line in CONTAINERS.read_text().splitlines():
+        fields = line.split()
+        if fields and fields[0] == "flows":
+            assert len(fields) == 3 and fields[1].isdigit(), f"cannot read the flows line of {CONTAINERS}: {line!r}"
+            return int(fields[1])
+    raise AssertionError(f"{CONTAINERS} has no flows line")
+
 # The flows that write the archive or the tape.
 WRITERS = {
     "compact-the-archive",
@@ -55,7 +68,10 @@ def a_retrying_writer_leaves_a_processor_for_every_flow_that_holds_no_record():
     readers = [f.name for f in flows if f.schedules and "galata-record" not in f.resources]
     processors = settings()["server"]["max_engines"]
     assert processors >= 1 + len(readers), f"{processors} processors for one writer and {sorted(readers)}"
-    assert processors <= CONTAINER_CPUS, "processors cannot exceed the container's CPUs"
+    cpus = container_cpus()
+    assert processors <= cpus, (
+        f"{processors} processors, but the flows container has {cpus} CPUs and every run is a binary working on them"
+    )
 
 
 def every_writer_holds_the_one_unit_of_the_record():
