@@ -35,7 +35,8 @@ cleanup() { "$tool" rm -f "$NAME" >/dev/null 2>&1 || true; rm -rf "$scratch"; }
 trap cleanup EXIT
 
 # The stand-in tree.
-mkdir -p "$scratch/root/var"/{ledger,paper,state,tape,tokens,logs} "$scratch/status" "$scratch/rest"
+mkdir -p "$scratch/root/var"/{ledger,paper,state,tape,tokens,logs} "$scratch/root/var/archive/hl/2026-12-02" \
+    "$scratch/status" "$scratch/rest"
 echo record >"$scratch/root/var/ledger/r"
 echo journal >"$scratch/root/var/paper/j"
 echo '{"seq":1}' >"$scratch/root/var/state/algos.jsonl"
@@ -43,12 +44,15 @@ echo tape >"$scratch/root/var/tape/t"
 echo token >"$scratch/root/var/tokens/x.gvt"
 echo 'PASSWORD=x' >"$scratch/root/var/broker.env"
 echo '[markets]' >"$scratch/root/var/datawatch.overlay.toml"
+echo segment >"$scratch/root/var/archive/hl/2026-12-02/a.parquet"
 chmod -R a+rX "$scratch/root"
 chmod 777 "$scratch/status" "$scratch/rest"
 
 # The rest-server, append-only, with one login.
 "$tool" run --rm --cpus 1 --memory 256M -v "$scratch/rest:/data" --entrypoint htpasswd \
     "$REST_IMAGE" -B -b -c /data/.htpasswd records rest-secret >/dev/null 2>&1
+"$tool" run --rm --cpus 1 --memory 256M -v "$scratch/rest:/data" --entrypoint htpasswd \
+    "$REST_IMAGE" -B -b /data/.htpasswd market market-secret >/dev/null 2>&1
 "$tool" run -d --name "$NAME" --cpus 1 --memory 256M -v "$scratch/rest:/data" \
     -e OPTIONS=--append-only "$REST_IMAGE" >/dev/null
 address=""
@@ -96,5 +100,13 @@ fi
 count="$(in_job restic snapshots --json 2>/dev/null | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))' || echo 0)"
 [[ "$count" == 1 ]] || say "the snapshot did not remain after the refused forget: $count snapshots"
 
+# The archive, to its own repository under its own login.
+"$tool" run --rm --cpus 1 --memory 512M \
+    -e "RESTIC_REPOSITORY=rest:http://$address:8000/galata-market" -e RESTIC_PASSWORD=repo-secret \
+    -e RESTIC_REST_USERNAME=market -e RESTIC_REST_PASSWORD=market-secret \
+    --mount "type=bind,source=$scratch/root,target=/app,readonly" \
+    -v "$scratch/status:/status" "$JOB_IMAGE" galata-backup-run market --root /app --status /status >/dev/null 2>&1 \
+    || say "galata-backup-run market did not succeed: $(cat "$scratch/status/backup-market.json" 2>/dev/null)"
+
 if (( fail )); then exit 1; fi
-echo "prove-backup-append-only: ok — records backed up without a tape, token or secrets file, and a forget from this Mac refused"
+echo "prove-backup-append-only: ok — the archive backed up; records backed up without a tape, token or secrets file, and a forget from this Mac refused"

@@ -1,7 +1,7 @@
 # The backup jobs on this Mac (add-state-backup, design D5): restic, pinned by
-# digest, and galata-backup-run, which takes the archive's shared hold so a
-# backup never reads mid-compaction, runs restic against the backup host's
-# append-only rest-server, and writes the job's report.
+# digest, and galata-backup-run, which runs restic against the backup host's
+# append-only rest-server, fails an archive run a compaction overlapped, and
+# writes the job's report.
 #
 #   scripts/build-images.sh backup-job
 #

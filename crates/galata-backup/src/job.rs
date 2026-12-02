@@ -4,28 +4,28 @@
 //!
 //! ```text
 //!   galata-records   var/ledger  var/paper  var/state  the machine's configuration   hourly
-//!   galata-market    var/archive, under a shared hold: never mid-compaction         hourly
+//!   galata-market    var/archive: a run a compaction overlapped is failed, retried  hourly
 //!   galata-reference galata-research's reference store                             daily
 //! ```
+//!
+//! **A compaction cannot be waited for.** It runs in the flows container, and
+//! each Apple container is a VM of its own: a file lock taken in one is not
+//! seen in another or on the host (measured 2026-12-02). So the archive's run
+//! lists the archive before and after, and a file gone in between means a
+//! compaction overlapped it: the run is reported failed, and the next hour's
+//! is the retry. Capture's new files are not a change: only a removal is.
 //!
 //! **Never a tape, a log, a token or a secrets file**: each repository names
 //! its paths, and nothing else is read. The report names the repository,
 //! its last success and failure, its newest snapshot and its size: no path
 //! from the record, no address, no figure.
 
-use std::fs::File;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-
-/// The file every holder of a store root locks (`galata_segments::hold`).
-pub const HOLD_FILE: &str = ".compact.lock";
-
-/// How long a backup waits for a compaction to finish.
-pub const HOLD_PATIENCE: Duration = Duration::from_secs(30 * 60);
 
 /// What a repository is a backup of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,35 +92,35 @@ impl Repo {
     }
 }
 
-/// **A reader's hold on a store root**, on a read-only open: it waits while a
-/// compaction holds the root, and keeps one from starting while it is held.
-/// A root whose hold file does not exist has never been held.
-pub fn hold_shared(root: &Path, patience: Duration) -> Result<Option<File>, String> {
-    let path = root.join(HOLD_FILE);
-    let file = match File::open(&path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{} could not be opened: {e}", path.display())),
-    };
-    let deadline = Instant::now() + patience;
-    loop {
-        match file.try_lock_shared() {
-            Ok(()) => return Ok(Some(file)),
-            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(500));
-            }
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(format!(
-                    "{} stayed held by a compaction for {} min",
-                    root.display(),
-                    patience.as_secs() / 60
-                ));
-            }
-            Err(std::fs::TryLockError::Error(e)) => {
-                return Err(format!("{} could not be held: {e}", path.display()));
+/// Every file under `root`, by its path below it: the archive as a run
+/// starts and as it ends.
+pub fn listing(root: &Path) -> Result<BTreeSet<PathBuf>, String> {
+    let mut out = BTreeSet::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| format!("{} could not be listed: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("{} could not be listed: {e}", dir.display()))?;
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => dirs.push(path),
+                Ok(_) => {
+                    if let Ok(rel) = path.strip_prefix(root) {
+                        out.insert(rel.to_path_buf());
+                    }
+                }
+                Err(_) => {}
             }
         }
     }
+    Ok(out)
+}
+
+/// **Whether a compaction overlapped a run**: how many files the run began
+/// with are gone at its end. New files are capture's and change nothing.
+pub fn removed_during(before: &BTreeSet<PathBuf>, after: &BTreeSet<PathBuf>) -> usize {
+    before.difference(after).count()
 }
 
 /// **A repository's report**, `backup-<repo>.json` in the status folder.
@@ -238,7 +238,8 @@ fn restic(restic: &Path, args: &[&str], env: &[(&'static str, String)]) -> Resul
 }
 
 /// **One run**: the repository made where it has none yet, the paths backed
-/// up (the archive under a shared hold), and the repository's size read.
+/// up (the archive refused when a compaction overlapped it), and the
+/// repository's size read.
 /// The snapshot and the size, or why it failed. The repository, its password
 /// and the rest-server's login come from restic's own environment
 /// (`RESTIC_REPOSITORY`, `RESTIC_PASSWORD`, `RESTIC_REST_USERNAME`,
@@ -257,8 +258,9 @@ pub fn run(repo: Repo, root: &Path, restic_bin: &Path) -> Result<(String, Option
         restic(restic_bin, &["init"], &env)
             .map_err(|e| format!("the repository could not be made: {e}"))?;
     }
-    let _hold = match repo {
-        Repo::Market => hold_shared(&root.join("var/archive"), HOLD_PATIENCE)?,
+    let archive = root.join("var/archive");
+    let before = match repo {
+        Repo::Market => Some(listing(&archive)?),
         _ => None,
     };
     let mut args: Vec<String> = vec![
@@ -273,6 +275,15 @@ pub fn run(repo: Repo, root: &Path, restic_bin: &Path) -> Result<(String, Option
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let output = restic(restic_bin, &refs, &env)?;
     let snapshot = snapshot_of(&output).ok_or("restic named no snapshot")?;
+    if let Some(before) = before {
+        let gone = removed_during(&before, &listing(&archive)?);
+        if gone > 0 {
+            return Err(format!(
+                "a compaction overlapped the run: {gone} archive files went while it read \
+                 (snapshot {snapshot} may hold a segment twice); the next run retries"
+            ));
+        }
+    }
     let bytes = restic(restic_bin, &["stats", "--json", "--mode", "raw-data"], &env)
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -323,18 +334,27 @@ mod tests {
     }
 
     #[test]
-    fn a_reader_waits_while_a_compaction_holds_the_archive() {
+    fn only_a_removal_says_a_compaction_overlapped() {
         let d = tempfile::tempdir().unwrap();
-        assert!(
-            hold_shared(d.path(), Duration::ZERO).unwrap().is_none(),
-            "never held"
-        );
-        let lock = File::create(d.path().join(HOLD_FILE)).unwrap();
-        lock.lock().unwrap();
-        let refused = hold_shared(d.path(), Duration::from_millis(600)).unwrap_err();
-        assert!(refused.contains("stayed held"), "{refused}");
-        lock.unlock().unwrap();
-        assert!(hold_shared(d.path(), Duration::ZERO).unwrap().is_some());
+        std::fs::create_dir_all(d.path().join("hyperliquid/2026-12-02")).unwrap();
+        for f in [
+            "hyperliquid/2026-12-02/a.parquet",
+            "hyperliquid/2026-12-02/b.parquet",
+        ] {
+            std::fs::write(d.path().join(f), "x").unwrap();
+        }
+        let before = listing(d.path()).unwrap();
+        assert_eq!(before.len(), 2);
+        // Capture adds a segment: not an overlap.
+        std::fs::write(d.path().join("hyperliquid/2026-12-02/c.parquet"), "x").unwrap();
+        assert_eq!(removed_during(&before, &listing(d.path()).unwrap()), 0);
+        // A compaction merges a and b into m: an overlap.
+        std::fs::write(d.path().join("hyperliquid/2026-12-02/m.parquet"), "xx").unwrap();
+        for f in ["a", "b"] {
+            std::fs::remove_file(d.path().join(format!("hyperliquid/2026-12-02/{f}.parquet")))
+                .unwrap();
+        }
+        assert_eq!(removed_during(&before, &listing(d.path()).unwrap()), 2);
     }
 
     #[test]
