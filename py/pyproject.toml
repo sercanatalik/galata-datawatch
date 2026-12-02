@@ -14,10 +14,10 @@
 # `galata-record` units a running writer held. 3.4.3 stops a run being handed
 # to two engines and left with neither, which stalled a one-at-a-time flow's
 # schedule for good, and 3.5.0 is the release the watcher lane runs, so both
-# lanes share one cereyan. Engines still serve one module each here. The cap below 4 stays because
-# the flows lean on `Cron`, `retry_on`, `start_deadline` and resource
-# declarations, and a major bump is where those move
-# (upgrade-datawatch-cereyan-3-4).
+# lanes share one cereyan (upgrade-datawatch-cereyan-3-5). Engines still serve
+# one module each here. The cap below 4 stays because the flows lean on `Cron`,
+# `retry_on`, `start_deadline` and resource declarations, and a major bump is
+# where those move (upgrade-datawatch-cereyan-3-4).
 
 [project]
 name = "galata-flows"
