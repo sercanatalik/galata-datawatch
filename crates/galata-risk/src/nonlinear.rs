@@ -456,6 +456,58 @@ fn ladder(legs: &[q::Leg], shocks: &[f64], s: f64, linear_units: f64) -> Option<
     Some(out)
 }
 
+/// How recently the venue's greeks must have been read for its delta $ to be
+/// compared with the revalued one, micros. Derive's `position_state` is read
+/// every `snapshot_secs` (300 deployed), and between two reads its delta is
+/// the one of the last read while the revaluation follows the market: compared
+/// regardless, the two drifted apart until each read and the warning fired on
+/// nearly every measurement (measured 2026-12-02: the gap averaged about 0%
+/// an hour, flipped sign, and closed at each read).
+pub const VENUE_GREEKS_FRESH_MICROS: i64 = 30_000_000;
+
+/// The venue's delta $ and the revalued one agree within this share of the
+/// venue's, or within [`DELTA_AGREE_FLOOR_USD`], whichever is larger.
+/// Measured 2026-12-02 on the first measurement after each read: a median gap
+/// of 2.5%, 7% at the 90th percentile, from the venue's own forward and
+/// volatility beside capture's. What the comparison is for — a convention
+/// drifting, a per-contract figure taken for a position's, a sign — is a
+/// gap of a multiple, not of a few percent.
+pub const DELTA_AGREE_SHARE: f64 = 0.05;
+
+/// The smallest gap, USD, that counts as a disagreement: a book's options
+/// nearly flat in delta would otherwise disagree on every cent.
+pub const DELTA_AGREE_FLOOR_USD: f64 = 100.0;
+
+/// What comparing the venue's delta $ with the revalued one finds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeltaCheck {
+    /// The venue's greeks were read too long ago, or when is not known: a
+    /// gap would say how far the market moved since, so none is judged.
+    Stale,
+    Agrees,
+    Differs,
+}
+
+/// Compare the venue's delta $ with the revalued one (design D2), only when
+/// the oldest read of the venue's greeks behind it is fresh.
+pub fn delta_check(
+    venue: f64,
+    revalued: f64,
+    oldest_read_micros: Option<i64>,
+    now: i64,
+) -> DeltaCheck {
+    match oldest_read_micros {
+        Some(read) if now - read <= VENUE_GREEKS_FRESH_MICROS => {}
+        _ => return DeltaCheck::Stale,
+    }
+    let tolerance = DELTA_AGREE_FLOOR_USD.max(DELTA_AGREE_SHARE * venue.abs());
+    if (revalued - venue).abs() > tolerance {
+        DeltaCheck::Differs
+    } else {
+        DeltaCheck::Agrees
+    }
+}
+
 /// The nearest `shown` expiries of the live options, each with its contracts
 /// and USD greeks.
 fn nearest(options: &[Live], mark: Option<f64>, now: i64, shown: usize) -> Vec<Expiry> {
@@ -478,6 +530,48 @@ mod tests {
     use super::*;
 
     const NOW: i64 = 1_795_900_000_000_000;
+
+    #[test]
+    fn a_venue_delta_read_long_ago_is_not_judged() {
+        // A 20% gap five minutes after the read is the market moving.
+        let read = NOW - 300_000_000;
+        assert_eq!(
+            delta_check(-1_000.0, -1_200.0, Some(read), NOW),
+            DeltaCheck::Stale
+        );
+        assert_eq!(
+            delta_check(-1_000.0, -1_200.0, None, NOW),
+            DeltaCheck::Stale
+        );
+        // At the edge it still counts as fresh.
+        let edge = NOW - VENUE_GREEKS_FRESH_MICROS;
+        assert_eq!(
+            delta_check(-1_000.0, -1_200.0, Some(edge), NOW),
+            DeltaCheck::Differs
+        );
+    }
+
+    #[test]
+    fn a_fresh_venue_delta_agrees_within_the_share_or_the_floor() {
+        let read = Some(NOW - 5_000_000);
+        // Within 5% of a large figure.
+        assert_eq!(
+            delta_check(-10_000.0, -10_400.0, read, NOW),
+            DeltaCheck::Agrees
+        );
+        assert_eq!(
+            delta_check(-10_000.0, -10_600.0, read, NOW),
+            DeltaCheck::Differs
+        );
+        // Near flat: the floor, not a share of nearly nothing.
+        assert_eq!(delta_check(3.0, 80.0, read, NOW), DeltaCheck::Agrees);
+        assert_eq!(delta_check(3.0, 150.0, read, NOW), DeltaCheck::Differs);
+        // A sign taken the wrong way is a multiple, and differs.
+        assert_eq!(
+            delta_check(-1_500.0, 1_500.0, read, NOW),
+            DeltaCheck::Differs
+        );
+    }
     const DAY: i64 = 86_400_000_000;
 
     fn option(name: &str, amount: f64, greeks: [f64; 4]) -> Holding {
