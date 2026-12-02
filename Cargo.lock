@@ -1426,6 +1426,7 @@ dependencies = [
  "futures-util",
  "galata-broker",
  "galata-datawatch",
+ "galata-exec",
  "galata-markets",
  "galata-paper",
  "galata-wire",

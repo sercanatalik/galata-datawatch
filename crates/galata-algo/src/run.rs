@@ -213,11 +213,17 @@ fn phase_name(phase: Phase) -> &'static str {
 /// the strategy it was placed under.
 fn restart_for(
     name: &str,
-    alias: &str,
+    (venue, alias): (&str, &str),
     strategy: &str,
     scope: &crate::Scope,
     record: &Record,
 ) -> Option<String> {
+    if record.venue != venue {
+        return Some(format!(
+            "the record of {name} moved to {}/{}: restarting to follow it",
+            record.venue, record.alias
+        ));
+    }
     if record.strategy != strategy {
         return Some(format!(
             "the strategy of {name} changed to {}: restarting as a new run",
@@ -260,7 +266,16 @@ pub async fn run(
         .await?
         .ok_or_else(|| format!("{name} has no record: the operator creates it first"))?;
     let alias = record.alias.clone();
+    let venue = record.venue.clone();
     let strategy_at_start = record.strategy.clone();
+    // On a real account its book is its strategy's window
+    // (`add-hyperliquid-algo-execution`); on paper, its paper account.
+    let real = (venue != galata_broker::PAPER_VENUE).then(|| crate::bus::RealAccount {
+        venue: venue.clone(),
+        alias: alias.clone(),
+        strategy: strategy_at_start.clone(),
+        name: name.clone(),
+    });
     let scope = record.scope.clone();
 
     let ids = Ids::new(&name, now_micros()).map_err(|e| e.to_string())?;
@@ -289,9 +304,13 @@ pub async fn run(
         });
     }
     {
-        let (js, tx, alias) = (js.clone(), tx.clone(), alias.clone());
+        let (js, tx, alias, real) = (js.clone(), tx.clone(), alias.clone(), real.clone());
         tasks.spawn(async move {
-            if let Err(error) = crate::bus::account(js, alias, tx).await {
+            let read = match real {
+                Some(account) => crate::bus::real_account(js, account, tx).await,
+                None => crate::bus::account(js, alias, tx).await,
+            };
+            if let Err(error) = read {
                 tracing::error!(%error, "the account window is not being read");
             }
         });
@@ -402,7 +421,8 @@ pub async fn run(
         };
         let now = now_micros();
         if let Input::Record(Some(record)) = &input
-            && let Some(why) = restart_for(&name, &alias, &strategy_at_start, &scope, record)
+            && let Some(why) =
+                restart_for(&name, (&venue, &alias), &strategy_at_start, &scope, record)
         {
             break Err(why);
         }
@@ -427,7 +447,10 @@ pub async fn run(
         });
         for out in outs {
             match out {
-                Out::ReadBook => match crate::bus::book(&js, &alias).await {
+                Out::ReadBook => match match &real {
+                    Some(account) => crate::bus::real_book(&js, account).await,
+                    None => crate::bus::book(&js, &alias).await,
+                } {
                     Ok(book) => queue.push_back(Input::Book(book)),
                     Err(error) => break_book(&mut report, now, &error),
                 },
@@ -462,7 +485,7 @@ pub async fn run(
                         | Intent::Cancel { client_order_id } => client_order_id.clone(),
                         Intent::CancelAll => "cancel_all".to_string(),
                     };
-                    let status = match markets.send(&alias, &strategy, &intent).await {
+                    let status = match markets.send(&venue, &alias, &strategy, &intent).await {
                         Ok(Answer::Accepted { duplicate: false }) => "accepted".to_string(),
                         Ok(Answer::Accepted { duplicate: true }) => "repeat".to_string(),
                         Ok(Answer::Refused { reason, .. }) => {
@@ -516,6 +539,7 @@ mod restart_tests {
     fn record(alias: &str, ticker: &str, enabled: bool) -> Record {
         Record {
             strategy: "s1".into(),
+            venue: "paper".into(),
             alias: alias.into(),
             scope: Scope::new([Instrument::new("hyperliquid", ticker)]),
             enabled,
@@ -526,18 +550,51 @@ mod restart_tests {
     fn a_new_scope_or_account_restarts_the_runner_and_nothing_else_does() {
         let hype = Scope::new([Instrument::new("hyperliquid", "HYPE")]);
         assert_eq!(
-            restart_for("a1", "p1", "s1", &hype, &record("p1", "HYPE", false)),
+            restart_for(
+                "a1",
+                ("paper", "p1"),
+                "s1",
+                &hype,
+                &record("p1", "HYPE", false)
+            ),
             None
         );
         assert_eq!(
-            restart_for("a1", "p1", "s1", &hype, &record("p1", "HYPE", true)),
+            restart_for(
+                "a1",
+                ("paper", "p1"),
+                "s1",
+                &hype,
+                &record("p1", "HYPE", true)
+            ),
             None
         );
-        let why = restart_for("a1", "p1", "s1", &hype, &record("p1", "BTC", false)).unwrap();
+        let why = restart_for(
+            "a1",
+            ("paper", "p1"),
+            "s1",
+            &hype,
+            &record("p1", "BTC", false),
+        )
+        .unwrap();
         assert!(why.contains("scope of a1 changed"), "{why}");
-        let why = restart_for("a1", "p1", "s1", &hype, &record("p2", "HYPE", false)).unwrap();
+        let why = restart_for(
+            "a1",
+            ("paper", "p1"),
+            "s1",
+            &hype,
+            &record("p2", "HYPE", false),
+        )
+        .unwrap();
         assert!(why.contains("paper/p2"), "{why}");
-        let why = restart_for("a1", "p1", "s0", &hype, &record("p1", "HYPE", false)).unwrap();
+        let why = restart_for(
+            "a1",
+            ("paper", "p1"),
+            "s0",
+            &hype,
+            &record("p1", "HYPE", false),
+        )
+        .unwrap();
         assert!(why.contains("strategy of a1 changed to s1"), "{why}");
     }
 }

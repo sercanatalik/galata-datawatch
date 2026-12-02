@@ -28,13 +28,21 @@ use crate::ids::Ids;
 pub struct Record {
     /// The strategy every order is placed under.
     pub strategy: String,
-    /// Its paper account.
+    /// Its account's venue: `paper`, or a real venue galata-exec trades
+    /// (`add-hyperliquid-algo-execution`). A record from before reads as paper.
+    #[serde(default = "paper")]
+    pub venue: String,
+    /// Its account.
     pub alias: String,
     /// The instruments it may trade; none where the record names none.
     #[serde(default)]
     pub scope: Scope,
     /// Whether it may trade.
     pub enabled: bool,
+}
+
+fn paper() -> String {
+    galata_broker::PAPER_VENUE.to_string()
 }
 
 /// A signal row's key: signal, horizon, measure, the instruments and the
@@ -549,6 +557,7 @@ mod tests {
     fn record(enabled: bool) -> Record {
         Record {
             strategy: "s1".into(),
+            venue: "paper".into(),
             alias: "p1".into(),
             scope: btc(),
             enabled,

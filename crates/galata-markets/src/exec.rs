@@ -353,7 +353,14 @@ pub async fn place_route(
         let command = Command::Place(Place {
             cloid,
             ticker,
-            dex: body.dex.clone().filter(|d| !d.is_empty()),
+            // An algo names a venue and a ticker; the dex is its scope's.
+            dex: body.dex.clone().filter(|d| !d.is_empty()).or_else(|| {
+                record
+                    .scope
+                    .iter()
+                    .find(|e| e.venue == venue && e.ticker == body.ticker)
+                    .and_then(|e| e.dex.clone())
+            }),
             side,
             size,
             price,
@@ -409,10 +416,12 @@ fn ticker_of(coin: &str) -> Result<(Ticker, Option<String>), Response> {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AmendBody {
-    /// The new price.
-    pub price: String,
-    /// The new total size.
-    pub size: String,
+    /// The new price; the order's where absent.
+    #[serde(default)]
+    pub price: Option<String>,
+    /// The new size; what is left of the order where absent.
+    #[serde(default)]
+    pub size: Option<String>,
 }
 
 /// `PATCH /v1/exec/{venue}/{alias}/orders/{client_order_id}`.
@@ -437,8 +446,18 @@ pub async fn amend_route(
             ticker,
             dex,
             side: order.side,
-            price: money("price", &body.price)?,
-            size: money("size", &body.size)?,
+            price: match &body.price {
+                Some(p) => money("price", p)?,
+                None => order
+                    .price
+                    .ok_or_else(|| invalid("the order states no price: name one"))?,
+            },
+            size: match &body.size {
+                Some(s) => money("size", s)?,
+                None => order
+                    .remaining
+                    .ok_or_else(|| invalid("the order states no size left: name one"))?,
+            },
         };
         let v = view(&markets, &venue, &alias, &record.strategy).await;
         checks::check(&command, &record.strategy, limits(&record).as_ref(), &v).map_err(refused)?;

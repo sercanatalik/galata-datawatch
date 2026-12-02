@@ -183,3 +183,161 @@ pub async fn book(js: &jetstream::Context, alias: &str) -> Result<Book, String> 
     }
     Ok(book)
 }
+
+// ---- an algo on a real account (add-hyperliquid-algo-execution) -------------------
+
+/// Where an algo on a real account reads: its account and its strategy.
+#[derive(Debug, Clone)]
+pub struct RealAccount {
+    /// The venue.
+    pub venue: String,
+    /// The shared account.
+    pub alias: String,
+    /// Its strategy.
+    pub strategy: String,
+    /// The algo's name: its orders are named back to it by its own ids.
+    pub name: String,
+}
+
+impl RealAccount {
+    fn window(&self, kind: &str) -> String {
+        galata_broker::streams::strategy_subject(&self.venue, &self.alias, &self.strategy, kind)
+    }
+
+    fn shared(&self, kind: Kind) -> String {
+        format!("accounts.{}.{}.{}", self.venue, self.alias, kind.as_str())
+    }
+}
+
+/// **Its strategy's window, and the account's shared balances and margin**,
+/// from now on, handed as a paper account's events are.
+pub async fn real_account(
+    js: jetstream::Context,
+    account: RealAccount,
+    tx: Sender<Input>,
+) -> Result<(), String> {
+    use galata_wire::exec::window::{OpenOrders, Positions, Refusal, StrategyFill};
+    let window = js
+        .get_stream(galata_broker::streams::STRATEGY_WINDOW_STREAM)
+        .await
+        .map_err(|e| format!("the strategy window: {e}"))?
+        .create_consumer(OrderedConfig {
+            filter_subjects: crate::real::WINDOW_KINDS
+                .iter()
+                .map(|k| account.window(k))
+                .collect(),
+            deliver_policy: DeliverPolicy::New,
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| format!("a consumer of the strategy window: {e}"))?
+        .messages()
+        .await
+        .map_err(|e| e.to_string())?;
+    let shared = js
+        .get_stream(ACCOUNT_STREAM)
+        .await
+        .map_err(|e| format!("the account window: {e}"))?
+        .create_consumer(OrderedConfig {
+            filter_subjects: crate::real::SHARED_KINDS
+                .iter()
+                .map(|k| account.shared(*k))
+                .collect(),
+            deliver_policy: DeliverPolicy::New,
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| format!("a consumer of the account window: {e}"))?
+        .messages()
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut both =
+        futures_util::stream::select(window.map(|m| (true, m)), shared.map(|m| (false, m)));
+    let (v, a, name) = (&account.venue, &account.alias, &account.name);
+    while let Some((from_window, message)) = both.next().await {
+        let message = message.map_err(|e| e.to_string())?;
+        let input = if from_window {
+            let kind = message
+                .subject
+                .as_str()
+                .rsplit('.')
+                .next()
+                .unwrap_or_default();
+            let p = &message.payload;
+            match kind {
+                "fills" => serde_json::from_slice::<StrategyFill>(p)
+                    .ok()
+                    .and_then(|f| crate::real::fill(v, a, &f))
+                    .map(Input::Account),
+                "positions" => serde_json::from_slice::<Positions>(p)
+                    .ok()
+                    .and_then(|x| crate::real::positions(v, a, &x))
+                    .map(Input::Account),
+                "open_orders" => serde_json::from_slice::<OpenOrders>(p)
+                    .ok()
+                    .and_then(|x| crate::real::open_orders(v, a, name, &x))
+                    .map(Input::Account),
+                "refusals" => serde_json::from_slice::<Refusal>(p).ok().map(|r| {
+                    let (client_order_id, reason) = crate::real::refused(name, &r);
+                    Input::Refused {
+                        client_order_id,
+                        reason,
+                    }
+                }),
+                _ => None,
+            }
+        } else {
+            galata_broker::decode(&message.payload)
+                .ok()
+                .map(Input::Account)
+        };
+        if let Some(input) = input
+            && tx.send(input).await.is_err()
+        {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// **Its book on a real account**: its strategy's positions and open orders
+/// from the window, and the account's shared balances and margin.
+pub async fn real_book(js: &jetstream::Context, account: &RealAccount) -> Result<Book, String> {
+    use galata_wire::exec::window::{OpenOrders, Positions};
+    let window = js
+        .get_stream(galata_broker::streams::STRATEGY_WINDOW_STREAM)
+        .await
+        .map_err(|e| format!("the strategy window: {e}"))?;
+    let accounts = js
+        .get_stream(ACCOUNT_STREAM)
+        .await
+        .map_err(|e| format!("the account window: {e}"))?;
+    let rows_of = |e: Option<galata_wire::Envelope>| match e.map(|e| e.event) {
+        Some(Event::StateSet(set)) => set.rows,
+        _ => Vec::new(),
+    };
+    let mut book = Book::default();
+    let positions = window
+        .get_last_raw_message_by_subject(&account.window("positions"))
+        .await
+        .ok()
+        .and_then(|m| serde_json::from_slice::<Positions>(&m.payload).ok())
+        .and_then(|p| crate::real::positions(&account.venue, &account.alias, &p));
+    book.sets.insert(Kind::Positions, rows_of(positions));
+    let orders = window
+        .get_last_raw_message_by_subject(&account.window("open_orders"))
+        .await
+        .ok()
+        .and_then(|m| serde_json::from_slice::<OpenOrders>(&m.payload).ok())
+        .and_then(|o| crate::real::open_orders(&account.venue, &account.alias, &account.name, &o));
+    book.sets.insert(Kind::Orders, rows_of(orders));
+    for kind in crate::real::SHARED_KINDS {
+        let shared = accounts
+            .get_last_raw_message_by_subject(&account.shared(kind))
+            .await
+            .ok()
+            .and_then(|m| galata_broker::decode(&m.payload).ok());
+        book.sets.insert(kind, rows_of(shared));
+    }
+    Ok(book)
+}

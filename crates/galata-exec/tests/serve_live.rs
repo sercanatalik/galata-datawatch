@@ -396,6 +396,42 @@ async fn each_strategy_sees_its_own_book_and_a_hand_fill_mismatches_its_coin() {
         "s1 does not see s2's fill"
     );
 
+    // The account's open orders, as the ledger's complete set: each
+    // strategy is handed its own.
+    let s1_open = AlgoId {
+        number: 7,
+        run: 1,
+        seq: 2,
+    }
+    .to_cloid();
+    let open: galata_wire::Order = serde_json::from_value(serde_json::json!({
+        "market": "BTC", "side": "bid", "order_id": "601", "client_id": s1_open,
+        "order_type": "Limit", "remaining": "0.5", "limit_price": "39000",
+    }))
+    .unwrap();
+    ledger(
+        &broker,
+        galata_wire::Event::StateSet(
+            galata_wire::StateSet::of(
+                galata_wire::Kind::Orders,
+                vec![galata_wire::Event::Order(open)],
+            )
+            .unwrap(),
+        ),
+    )
+    .await;
+    until_async("s1's open order", || async {
+        newest(&broker, "s1", "open_orders")
+            .await
+            .is_some_and(|o| o["orders"][0]["cloid"] == s1_open.as_str())
+    })
+    .await;
+    assert_eq!(
+        newest(&broker, "s2", "open_orders").await.unwrap()["orders"],
+        serde_json::json!([]),
+        "s2 holds none"
+    );
+
     // The venue holds their sum: nothing mismatched.
     ledger(&broker, positions_event("0.5")).await;
     tokio::time::sleep(Duration::from_millis(300)).await;

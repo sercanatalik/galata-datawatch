@@ -421,7 +421,7 @@ pub async fn serve<V: Venue>(
                             let mut by: BTreeMap<String, Vec<OpenOrder>> =
                                 exec.numbers().keys().map(|s| (s.clone(), Vec::new())).collect();
                             for row in &set.rows {
-                                let Event::OrderUpdate(o) = row else { continue };
+                                let (Event::Order(o) | Event::OrderUpdate(o)) = row else { continue };
                                 let Some(c) = &o.client_id else { continue };
                                 window.learn(&o.order_id, c);
                                 if let Some(strategy) = of(c) {
