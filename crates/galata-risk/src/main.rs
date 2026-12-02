@@ -133,8 +133,16 @@ async fn print_once() -> Result<(), String> {
     let markets = Markets::new(&markets_url()?, secret("GALATA_MARKETS_TOKEN_RISK")?);
     let books = markets.books().await?;
     let mut history = BTreeMap::new();
-    let (figures, _) =
-        measure_once(&markets, &books.real, &mut history, now_micros(), &cfg, &[]).await?;
+    let (figures, _) = measure_once(
+        &markets,
+        &books.real,
+        &books.greeks_read,
+        &mut history,
+        now_micros(),
+        &cfg,
+        &[],
+    )
+    .await?;
     println!("{}", serde_json::to_string_pretty(&figures).expect("JSON"));
     for (alias, holdings) in &books.paper {
         let paper =
@@ -203,7 +211,16 @@ async fn run() -> Result<(), String> {
                         tracing::warn!(%option, %why, "a held option could not be added to the watchlist");
                     }
                     let now = now_micros();
-                    match measure_once(&markets, &holdings, &mut history, now, &cfg, &before).await
+                    match measure_once(
+                        &markets,
+                        &holdings,
+                        &books.greeks_read,
+                        &mut history,
+                        now,
+                        &cfg,
+                        &before,
+                    )
+                    .await
                     {
                         Err(e) => {
                             tracing::warn!(error = %e, "the book could not be measured; trying again")
@@ -242,6 +259,7 @@ async fn run() -> Result<(), String> {
 async fn measure_once(
     markets: &Markets,
     holdings: &[Holding],
+    greeks_read: &BTreeMap<(String, String), i64>,
     history: &mut BTreeMap<String, (i64, Vec<Daily>)>,
     now: i64,
     cfg: &Config,
@@ -278,7 +296,7 @@ async fn measure_once(
         risk.as_ref().ok(),
         cfg.vega_shock_points,
     );
-    let option_risk = option_risk(markets, holdings, &prices, now, cfg).await?;
+    let option_risk = option_risk(markets, holdings, greeks_read, &prices, now, cfg).await?;
     let [var, gross, share] = figures(&book, &risk);
     let states = limits::evaluate_all(&cfg.limits, [&var, &gross, &share], before);
     let mut measurement =
@@ -381,6 +399,7 @@ async fn measure_paper(
 async fn option_risk(
     markets: &Markets,
     holdings: &[Holding],
+    greeks_read: &BTreeMap<(String, String), i64>,
     prices: &BTreeMap<String, f64>,
     now: i64,
     cfg: &Config,
@@ -410,7 +429,9 @@ async fn option_risk(
         now_micros: now,
     });
     // The venue's delta $ and the revalued one should agree at 0 (design D2):
-    // a gap says stale pricing or a convention drifting.
+    // a gap says stale pricing or a convention drifting. Judged only while
+    // the venue's greeks behind it are fresh: between two reads of them the
+    // gap is the market's move since (`nonlinear::delta_check`).
     for u in &measured.underlyings {
         let Some((l, venue)) = u
             .ladder
@@ -419,14 +440,46 @@ async fn option_risk(
         else {
             continue;
         };
-        if let Some(k) = measured.shocks.iter().position(|s| *s == 0.0) {
-            let revalued = l.options_delta_usd[k];
-            if (revalued - venue).abs() > 0.01 * venue.abs().max(1.0) {
-                tracing::warn!(factor = %u.factor, venue, revalued, "the revalued delta $ differs from the venue's by over 1%");
-            }
+        let Some(k) = measured.shocks.iter().position(|s| *s == 0.0) else {
+            continue;
+        };
+        let revalued = l.options_delta_usd[k];
+        let oldest_read = oldest_greeks_read(holdings, &u.factor, greeks_read, cfg);
+        match nonlinear::delta_check(venue, revalued, oldest_read, now) {
+            nonlinear::DeltaCheck::Differs => tracing::warn!(
+                factor = %u.factor,
+                venue,
+                revalued,
+                "the revalued delta $ differs from the venue's past tolerance, its greeks freshly read"
+            ),
+            nonlinear::DeltaCheck::Stale => tracing::debug!(
+                factor = %u.factor,
+                "the venue's greeks were not read recently; its delta $ is not compared"
+            ),
+            nonlinear::DeltaCheck::Agrees => {}
         }
     }
     Ok(measured)
+}
+
+/// The oldest read of the venue's greeks among the accounts holding a
+/// revalued option on `factor`; `None` when any of them states no read.
+fn oldest_greeks_read(
+    holdings: &[Holding],
+    factor: &str,
+    greeks_read: &BTreeMap<(String, String), i64>,
+    cfg: &Config,
+) -> Option<i64> {
+    let mut oldest: Option<i64> = None;
+    for h in holdings.iter().filter(|h| {
+        h.leg == Leg::Option
+            && h.venue == OPTIONS_VENUE
+            && book::factor(h, &cfg.assets).ok().flatten().as_deref() == Some(factor)
+    }) {
+        let read = *greeks_read.get(&(h.venue.clone(), h.account.clone()))?;
+        oldest = Some(oldest.map_or(read, |o| o.min(read)));
+    }
+    oldest
 }
 
 fn code() -> String {

@@ -61,6 +61,14 @@ pub const PAPER: &str = "paper";
 pub struct Books {
     pub real: Vec<Holding>,
     pub paper: BTreeMap<String, Vec<Holding>>,
+    /// When each real account's venue greeks (`position_state`) were read,
+    /// by (venue, alias); an account with none stated is absent.
+    pub greeks_read: BTreeMap<(String, String), i64>,
+}
+
+/// When an account's `position_state` set was read, as `now` states it.
+fn greeks_read_micros(now: &Value) -> Option<i64> {
+    now["kinds"]["position_state"]["read_micros"].as_i64()
 }
 
 /// Each strategy's units by factor, or why it cannot be measured.
@@ -328,6 +336,11 @@ impl Markets {
                 {
                     out.push(held(ticker, Leg::Perp, size));
                 }
+            }
+            if let Some(read) = greeks_read_micros(&now) {
+                books
+                    .greeks_read
+                    .insert((venue.to_string(), alias.to_string()), read);
             }
             out.extend(
                 rows("position_state")
@@ -608,6 +621,17 @@ mod tests {
     fn a_row_with_no_amount_is_no_holding() {
         let row = json!({"ticker": "ETH-PERP", "instrument_type": "perp", "amount": "0"});
         assert_eq!(position_state("derive-xyz", "sub1", &row), None);
+    }
+
+    #[test]
+    fn the_venue_greeks_read_time_is_the_position_state_sets() {
+        let now = serde_json::json!({"kinds": {
+            "position_state": {"read_micros": 1_795_900_000_000_000_i64, "rows": []},
+            "margin_state": {"read_micros": 1_795_900_009_000_000_i64, "rows": []},
+        }});
+        assert_eq!(greeks_read_micros(&now), Some(1_795_900_000_000_000));
+        let none = serde_json::json!({"kinds": {"positions": {"read_micros": 1, "rows": []}}});
+        assert_eq!(greeks_read_micros(&none), None);
     }
 
     // ---- add-strategy-risk --------------------------------------------------------
