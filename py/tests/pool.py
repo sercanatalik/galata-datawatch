@@ -56,11 +56,19 @@ def flows_by_module() -> dict[str, list[Flow]]:
     return found
 
 
-def every_flow_module_has_a_warm_engine():
-    modules = flows_by_module()
-    warm = settings()["server"]["warm_engines"]
-    assert len(modules) >= 8, sorted(modules)
-    assert warm >= len(modules), f"{len(modules)} flow modules, {warm} warm engines"
+def every_run_that_can_execute_at_once_has_a_warm_engine_and_one_to_spare():
+    server = settings()["server"]
+    flows = [f for fs in flows_by_module().values() for f in fs]
+    assert len(flows) >= 8, sorted(f.name for f in flows)
+    assert server.get("engine_scope") == "project", "engines must serve every module of the lane"
+    # An isolated flow starts an engine per run, outside the shared pool.
+    assert [f.name for f in flows if f.options.get("isolated")] == []
+    unheld = [f.name for f in flows if f.holds_processor is False]
+    needed = server["max_engines"] + len(unheld) + 1
+    assert server["warm_engines"] >= needed, (
+        f"{server['warm_engines']} warm engines, but {server['max_engines']} processors"
+        f" + {len(unheld)} runs that hold none {sorted(unheld)} + 1 spare need {needed}"
+    )
 
 
 def a_retrying_writer_leaves_a_processor_for_every_flow_that_holds_no_record():
