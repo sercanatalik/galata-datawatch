@@ -33,6 +33,8 @@ pub struct Sources {
     pub snapshot_secs: u64,
     /// The ledger's events cadence, where declared.
     pub events_secs: Option<u64>,
+    /// Each venue galata-exec trades (`add-hyperliquid-algo-execution`).
+    pub execs: Vec<String>,
 }
 
 impl Sources {
@@ -51,6 +53,7 @@ impl Sources {
             ledgers,
             snapshot_secs: config.ledger.as_ref().map_or(0, |l| l.snapshot_secs),
             events_secs: config.ledger.as_ref().and_then(|l| l.events_secs),
+            execs: config.exec.iter().flat_map(|t| t.keys().cloned()).collect(),
         }
     }
 }
@@ -111,6 +114,16 @@ pub fn reports(markets: &crate::Markets) -> Reports {
         // How the algo records are followed, where galata-markets is on the
         // bus (`add-algo-runner`).
         algo_records: markets.bus.as_ref().and(markets.algos.following()),
+        // galata-exec and its guard, by venue (`add-hyperliquid-algo-execution`).
+        execs: sources
+            .execs
+            .iter()
+            .map(|venue| galata_datawatch::health::ExecReports {
+                venue: venue.clone(),
+                exec: document(folder, &format!("exec-{venue}.json")),
+                guard: document(folder, &format!("exec-guard-{venue}.json")),
+            })
+            .collect(),
     }
 }
 
@@ -191,6 +204,7 @@ mod tests {
             ledgers: vec!["derive-xyz".into()],
             snapshot_secs: 300,
             events_secs: Some(300),
+            execs: Vec::new(),
         };
         (dir, Arc::new(markets))
     }

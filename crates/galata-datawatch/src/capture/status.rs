@@ -348,6 +348,7 @@ mod tests {
                 events_secs: None,
                 paper: None,
                 algo_records: None,
+                execs: Vec::new(),
             };
             serde_json::to_string(&crate::health::judge(&reports, now))
                 .unwrap()

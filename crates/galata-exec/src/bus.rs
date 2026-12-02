@@ -122,6 +122,12 @@ fn halted(value: &[u8]) -> bool {
     serde_json::from_slice::<Value>(value).is_ok_and(|v| v["halted"] == true)
 }
 
+/// Who halted an account and when, as its halt record states.
+fn who(value: &[u8]) -> (Option<String>, Option<i64>) {
+    let v = serde_json::from_slice::<Value>(value).unwrap_or_default();
+    (v["by"].as_str().map(str::to_string), v["at"].as_i64())
+}
+
 /// Each strategy's algo number, from the records as they stand.
 fn numbers_of(records: &BTreeMap<String, Value>) -> BTreeMap<String, u16> {
     records
@@ -220,6 +226,8 @@ pub async fn serve<V: Venue>(
             && halted(&value)
         {
             exec.set_halt(alias, true).await;
+            let (by, at) = who(&value);
+            exec.halted_by(alias, by, at);
         }
     }
     read_trust(&mut exec, &status, venue_name, aliases);
@@ -480,6 +488,8 @@ pub async fn serve<V: Venue>(
                     let alias = entry.key.strip_prefix(&format!("{venue_name}.")).unwrap_or_default().to_string();
                     let on = entry.operation == kv::Operation::Put && halted(&entry.value);
                     exec.set_halt(&alias, on).await;
+                let (by, at) = if on { who(&entry.value) } else { (None, None) };
+                exec.halted_by(&alias, by, at);
                     write(&exec);
                 }
                 _ = heartbeat.tick() => {

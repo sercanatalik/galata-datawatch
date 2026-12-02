@@ -125,6 +125,10 @@ fn wire(n: Decimal) -> String {
 pub struct AccountReport {
     /// Whether it is halted.
     pub halted: bool,
+    /// Who halted it, while it is.
+    pub halted_by: Option<String>,
+    /// When, in micros, while it is.
+    pub halted_at_micros: Option<i64>,
     /// The venue deadline, while set: when it falls due.
     pub deadline_until_ms: Option<u64>,
     /// The venue's reason for refusing the deadline, while it refuses.
@@ -309,6 +313,16 @@ impl<V: Venue> Exec<V> {
     /// Each strategy's algo number, as last set.
     pub fn numbers(&self) -> &BTreeMap<String, u16> {
         &self.numbers
+    }
+
+    /// Who halted `alias` and when, as the halt states it; cleared on a resume.
+    pub fn halted_by(&mut self, alias: &str, by: Option<String>, at_micros: Option<i64>) {
+        if self.sub(alias).is_none() {
+            return;
+        }
+        let a = self.account(alias);
+        a.halted_by = by;
+        a.halted_at_micros = at_micros;
     }
 
     /// Say it is alive, as of now.
