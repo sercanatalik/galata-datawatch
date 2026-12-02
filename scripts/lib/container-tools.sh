@@ -69,7 +69,8 @@ service_image() {
         # galata-risk runs from the markets image, which builds it beside
         # galata-markets (add-risk-controls), as capture and the ledger share one.
         # galata-paper too (add-paper-trading).
-        markets|risk|paper) printf '%s' "${GALATA_MARKETS_IMAGE:-galata-markets:latest}" ;;
+        # galata-exec and its guard too (add-hyperliquid-algo-execution).
+        markets|risk|paper|exec:*|exec-guard:*) printf '%s' "${GALATA_MARKETS_IMAGE:-galata-markets:latest}" ;;
         # An algo's image is built in a private repository and named on this
         # machine alone (add-algo-runner, design D5): GALATA_ALGOS_IMAGE, or
         # the one line of var/algos.image. **No default**, so a deployment
@@ -260,6 +261,8 @@ container_name() {
         capture:*) printf 'galata-capture-%s' "${1#capture:}" ;;
         ledger:*) printf 'galata-ledger-%s' "${1#ledger:}" ;;
         algo:*) printf 'galata-algo-%s' "${1#algo:}" ;;
+        exec:*) printf 'galata-exec-%s' "${1#exec:}" ;;
+        exec-guard:*) printf 'galata-exec-guard-%s' "${1#exec-guard:}" ;;
         *) printf 'galata-%s' "$1" ;;
     esac
 }

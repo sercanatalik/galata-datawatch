@@ -34,6 +34,11 @@ RUN cargo build --release --locked -p galata-risk --bin galata-risk \
 # galata-risk is.
 RUN cargo build --release --locked -p galata-paper --bin galata-paper \
  && cp target/release/galata-paper /out/
+# galata-exec and its guard (add-hyperliquid-algo-execution): the one process
+# holding a trading key, and the one that cancels when it stops, each in a
+# container of its own, from the same image.
+RUN cargo build --release --locked -p galata-exec --bin galata-exec --bin galata-exec-guard \
+ && cp target/release/galata-exec target/release/galata-exec-guard /out/
 
 FROM debian:bookworm-slim
 RUN useradd --uid 10001 --create-home galata \
@@ -41,6 +46,8 @@ RUN useradd --uid 10001 --create-home galata \
 COPY --from=build /out/galata-markets /usr/local/bin/galata-markets
 COPY --from=build /out/galata-risk /usr/local/bin/galata-risk
 COPY --from=build /out/galata-paper /usr/local/bin/galata-paper
+COPY --from=build /out/galata-exec /usr/local/bin/galata-exec
+COPY --from=build /out/galata-exec-guard /usr/local/bin/galata-exec-guard
 # How a secret enters: over standard input, never `-e` (see the script).
 COPY --chmod=755 deploy/container/with-secrets /usr/local/bin/with-secrets
 # The tree this image was built from. `install-services.sh --status` reports

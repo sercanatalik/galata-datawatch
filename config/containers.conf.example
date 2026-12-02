@@ -55,6 +55,11 @@
 #           21 MiB of a 256M limit; the VM around it costs the host about
 #           140 MiB settled, up to 470 MiB as it boots. The names are this
 #           machine's: the repository names none.
+#   exec:<venue>, exec-guard:<venue>
+#           galata-exec, the one process holding a venue trading key, and its
+#           guard (add-hyperliquid-algo-execution): a strategy window per
+#           shared account and a short-lived order queue; 256M each, proposed
+#           until measured. Stated only where [exec.<venue>] is.
 #   reserve the memory of the containers outside this repository, counted
 #           toward the total and starting nothing: a start whose stated
 #           memory, every line here together, exceeds this machine's is
@@ -72,5 +77,8 @@ ledger:derive-xyz      1     512M
 # The vault's container (1G), the watcher's two (1G each) and the image
 # builder while it runs (12G).
 reserve                -     15G
+# Where this machine trades real algo orders (its [exec.<venue>]):
+# exec:hyperliquid        1     256M
+# exec-guard:hyperliquid  1     256M
 # One line per algo, by its name:
 #algo:<name>           1     256M
