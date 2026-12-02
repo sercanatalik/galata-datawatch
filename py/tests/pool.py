@@ -14,8 +14,9 @@ from pathlib import Path
 from cereyan.flows import Flow
 
 LANE = Path(__file__).resolve().parents[1]
-# The container's CPUs (config/containers.conf.example); cereyan caps
-# processors at the CPU count.
+# The container's CPUs (config/containers.conf.example). cereyan 3.5 applies
+# max_engines as given, even above the CPU count, so this test holds the
+# ceiling: every run spawns a binary that works on these CPUs.
 CONTAINER_CPUS = 4
 # The flows that write the archive or the tape.
 WRITERS = {
@@ -55,7 +56,7 @@ def a_retrying_writer_leaves_a_processor_for_every_flow_that_holds_no_record():
     readers = [f.name for f in flows if f.schedules and "galata-record" not in f.resources]
     processors = settings()["server"]["max_engines"]
     assert processors >= 1 + len(readers), f"{processors} processors for one writer and {sorted(readers)}"
-    assert processors <= CONTAINER_CPUS, "processors cannot exceed the container's CPUs"
+    assert processors <= CONTAINER_CPUS, "more processors than the container's CPUs"
 
 
 def every_writer_holds_the_one_unit_of_the_record():

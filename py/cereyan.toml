@@ -1,8 +1,10 @@
 # Processors and warm engines (upgrade-datawatch-cereyan-3-4).
 #
-# **max_engines** is how many runs execute at once, at most the CPU count (4 in
-# the container). Since cereyan 3.0 the server starts with one unless told
-# otherwise; under 2.x this lane had one per CPU. One is not enough here: a
+# **max_engines** is how many runs execute at once. cereyan 3.5 applies it as
+# given, even above the CPU count, so the lane holds the ceiling itself: the
+# container has 4 CPUs and every run spawns a binary that works on them. Since
+# cereyan 3.0 the server starts with one unless told otherwise; under 2.x this
+# lane had one per CPU. One is not enough here: a
 # history rebuild that fails as broken waits 30, 120 and 600 s between attempts
 # *inside its engine*, holding its processor (and galata-record) throughout.
 # With one processor the record's judge and the retention report would wait
