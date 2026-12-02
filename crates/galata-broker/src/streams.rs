@@ -227,6 +227,59 @@ pub async fn apply(client: &AdminClient) -> Vec<Applied> {
     outcomes
 }
 
+/// **The backup host's consumers** (`add-state-backup`, design D3): one
+/// durable pull consumer named [`BACKUP_CONSUMER`] on each stream whose
+/// messages are the deployment's authoritative state. The broker's start
+/// creates them; the `backup` identity may only fetch from them and
+/// acknowledge, so the broker remembers how far the backup host's copy is.
+pub const BACKUP_CONSUMER: &str = "backup";
+
+/// The streams the backup host follows.
+pub const BACKED_UP: [&str; 4] = [
+    ALGOS_STREAM,
+    STRATEGIES_STREAM,
+    WATCHLIST_STREAM,
+    ALGO_CHANGES_STREAM,
+];
+
+/// The backup consumer's settings: every message from the first, each
+/// acknowledged once the backup host has written it.
+pub fn backup_consumer() -> async_nats::jetstream::consumer::pull::Config {
+    async_nats::jetstream::consumer::pull::Config {
+        durable_name: Some(BACKUP_CONSUMER.to_string()),
+        description: Some("the backup host's copy (add-state-backup)".into()),
+        deliver_policy: async_nats::jetstream::consumer::DeliverPolicy::All,
+        ack_policy: async_nats::jetstream::consumer::AckPolicy::Explicit,
+        ack_wait: Duration::from_secs(60),
+        max_ack_pending: 1_000,
+        ..Default::default()
+    }
+}
+
+/// **Create the backup consumers** where missing, through a client connected
+/// as [`crate::grants::BUS_ADMIN`]: each stream's outcome, a failure said by
+/// name and stopping none of the others.
+pub async fn apply_consumers(client: &AdminClient) -> Vec<(&'static str, Result<(), String>)> {
+    let jetstream = async_nats::jetstream::new(client.clone());
+    let mut out = Vec::new();
+    for name in BACKED_UP {
+        let made = async {
+            let stream = jetstream
+                .get_stream(name)
+                .await
+                .map_err(|e| e.to_string())?;
+            stream
+                .get_or_create_consumer(BACKUP_CONSUMER, backup_consumer())
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+        .await;
+        out.push((name, made));
+    }
+    out
+}
+
 /// The market window's name.
 pub const MARKET_STREAM: &str = "MARKETS";
 
@@ -513,6 +566,28 @@ mod tests {
         assert_eq!(config.storage, StorageType::File, "a restart keeps it");
         assert_eq!(config.discard, DiscardPolicy::New);
         assert!(config.allow_rollup && config.deny_delete && config.allow_direct);
+    }
+
+    #[test]
+    fn the_backup_host_follows_the_four_authoritative_streams_from_the_first_message() {
+        let names: Vec<&str> = table().iter().map(|s| s.name).collect();
+        for stream in BACKED_UP {
+            assert!(names.contains(&stream), "{stream} is declared");
+        }
+        assert_eq!(
+            BACKED_UP,
+            ["KV_ALGOS", "KV_STRATEGIES", "KV_WATCHLIST", "ALGO_CHANGES"]
+        );
+        let c = backup_consumer();
+        assert_eq!(c.durable_name.as_deref(), Some("backup"));
+        assert_eq!(
+            c.deliver_policy,
+            async_nats::jetstream::consumer::DeliverPolicy::All
+        );
+        assert_eq!(
+            c.ack_policy,
+            async_nats::jetstream::consumer::AckPolicy::Explicit
+        );
     }
 
     #[test]
