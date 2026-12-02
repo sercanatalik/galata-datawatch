@@ -1,0 +1,42 @@
+# The backup host's two services (add-state-backup, design D3, D4 and D6).
+# Copied to the NAS with its README; the values in ${...} are the NAS's own,
+# in a .env beside this file there, never in the repository.
+#
+#   rest-server    restic's REST server, --append-only: this Mac adds
+#                  snapshots and can remove none
+#   galata-backup  the live copy of the broker's authoritative state
+#
+# Both write only into the `galata-backup` share, which is exported over no
+# file protocol, each as a NAS user of its own owning only its folder.
+
+services:
+  rest-server:
+    image: restic/rest-server:0.14.0@sha256:d2aff06f47eb38637dff580c3e6bce4af98f386c396a25d32eb6727ec96214a5
+    restart: unless-stopped
+    user: "${REST_UID}:${REST_GID}"
+    environment:
+      # Append-only: a client may add, never delete or overwrite.
+      OPTIONS: "--append-only"
+      # Its logins, one per backup job (`create_user` in the container).
+      PASSWORD_FILE: /data/.htpasswd
+    volumes:
+      - ${BACKUP_SHARE}/restic:/data
+    ports:
+      # On the NAS's tailnet address alone.
+      - "${NAS_TAILNET_ADDRESS}:8000:8000"
+
+  galata-backup:
+    image: galata-backup:latest
+    restart: unless-stopped
+    user: "${STATE_UID}:${STATE_GID}"
+    command: ["--broker", "nats://${GALATA_BROKER_HOST}:4222", "--out", "/data/state"]
+    environment:
+      GALATA_BROKER_PASSWORD_BACKUP_FILE: /run/secrets/backup_bus_password
+    secrets:
+      - backup_bus_password
+    volumes:
+      - ${BACKUP_SHARE}/state:/data/state
+
+secrets:
+  backup_bus_password:
+    file: ./backup_bus_password

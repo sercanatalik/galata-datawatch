@@ -31,8 +31,21 @@ fn main() -> ExitCode {
         eprintln!("usage: galata-backup --broker <url> --out <dir>");
         return ExitCode::from(2);
     };
-    let Ok(password) = std::env::var("GALATA_BROKER_PASSWORD_BACKUP") else {
-        eprintln!("galata-backup: GALATA_BROKER_PASSWORD_BACKUP is not set");
+    // The variable itself, or a file it names, as a Docker secret is handed
+    // over (`GALATA_BROKER_PASSWORD_BACKUP_FILE=/run/secrets/...`).
+    let password = std::env::var("GALATA_BROKER_PASSWORD_BACKUP")
+        .ok()
+        .or_else(|| {
+            let file = std::env::var("GALATA_BROKER_PASSWORD_BACKUP_FILE").ok()?;
+            std::fs::read_to_string(file)
+                .ok()
+                .map(|p| p.trim().to_string())
+        });
+    let Some(password) = password.filter(|p| !p.is_empty()) else {
+        eprintln!(
+            "galata-backup: neither GALATA_BROKER_PASSWORD_BACKUP nor the file \
+             GALATA_BROKER_PASSWORD_BACKUP_FILE names holds the bus password"
+        );
         return ExitCode::from(2);
     };
     let dir = PathBuf::from(out);
