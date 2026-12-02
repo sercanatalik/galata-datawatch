@@ -26,6 +26,21 @@ break.
 
 ### Added
 
+**Candles of a sampled series** (`workspace-option-panels-and-charts`)
+
+- `GET /v1/candles` takes `series=mark` or `series=iv`, and builds the bars
+  from an instrument's sampled mark (`marks`) or implied volatility
+  (`option_pricing`) instead of captured candles: for a Derive option, which
+  the venue gives no candles for. Each minute's samples become a 1m source
+  bar, so a sampled bar is aligned, counted and marked complete or not as a
+  captured one is; a minute with no sample is never filled. A sampled bar
+  states no volume and no trades. Gaps are read from the venue's own captured
+  series (`quotes` for Derive, `funding` for Hyperliquid's mark). A series not
+  offered, or not recorded at the venue asked, is refused by name. A request
+  without `series` is answered as before.
+- `tape::bars::Sources::from_samples` folds a sampled column into 1m source
+  bars.
+
 **An algo is handed every step of a forecast**
 
 - `galata_algo::SignalRow` gains `h` and `target_micros`, as galata-markets

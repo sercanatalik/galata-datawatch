@@ -135,6 +135,9 @@ pub enum Refusal {
     /// A period not offered, in the bars module's words.
     #[error("{0}")]
     Period(String),
+    /// A sampled series not offered, or not recorded at the venue asked.
+    #[error("{0}")]
+    Series(String),
     /// More bars than one answer holds.
     #[error(
         "the answer would hold {bars} bars, more than the limit of {limit}; ask for a shorter window or a longer period"

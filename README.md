@@ -819,7 +819,7 @@ alike, and the refusal names no client.
 | Route | Answers | As |
 |---|---|---|
 | `/v1/tape/{kind}?venue&ticker&from&to` | one dataset's rows over a venue-time window | Arrow IPC |
-| `/v1/candles?venue&ticker&period&from&to[&format=json]` | candles at a period (`tape::bars`) | Arrow IPC, or JSON with `format=json` |
+| `/v1/candles?venue&ticker&period&from&to[&series][&format=json]` | candles at a period (`tape::bars`); with `series=mark` or `series=iv`, bars of the instrument's sampled mark or implied volatility, for instruments the venue gives no candles for | Arrow IPC, or JSON with `format=json` |
 | `/v1/prices?venue&tickers[&since]` | each ticker's newest mid and mark from the market window, and its range since a moment | JSON |
 | `/v1/venues` | each venue, its dexes, and its capture's latest health | JSON |
 | `/v1/instruments?venue&base&contract_type&active&at` | each instrument's reference data, in the one format | JSON |
@@ -857,6 +857,10 @@ curl -sH "$T" "$M/v1/tape/funding?venue=hyperliquid&ticker=BTC&from=179556480000
 
 # BTC's 5m candles over an hour.
 curl -sH "$T" "$M/v1/candles?venue=hyperliquid&ticker=BTC&period=5m&from=1795687200000000&to=1795690800000000" -o btc-5m.arrows
+
+# A Derive option's hourly mark candles, and its implied volatility, over a day.
+curl -sH "$T" "$M/v1/candles?venue=derive-xyz&ticker=BTC-20261225-60000-P&period=1h&series=mark&from=1795564800000000&to=1795651200000000&format=json"
+curl -sH "$T" "$M/v1/candles?venue=derive-xyz&ticker=BTC-20261225-60000-P&period=1h&series=iv&from=1795564800000000&to=1795651200000000&format=json"
 
 # Every venue and its capture's health.
 curl -sH "$T" "$M/v1/venues"
