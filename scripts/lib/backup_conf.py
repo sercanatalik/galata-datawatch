@@ -10,7 +10,8 @@
 
 `rest` prints the rest-server's address; `reference` the reference store's
 folder (exit 3 where none is named); `--jobs` each backup job this machine
-runs, one per line: records and market always, reference where named. Exits
+runs, one per line: records, market and the weekly restore-test always,
+reference where named. Exits
 3, printing nothing, where there is no var/backup.toml.
 """
 
@@ -27,7 +28,7 @@ if unknown:
     sys.exit(f"{path} names {', '.join(sorted(unknown))}, which no backup job reads (rest, reference)")
 ask = sys.argv[2]
 if ask == "--jobs":
-    print("records\nmarket" + ("\nreference" if conf.get("reference") else ""))
+    print("records\nmarket" + ("\nreference" if conf.get("reference") else "") + "\nrestore-test")
 elif ask == "rest":
     rest = conf.get("rest", "")
     if not rest.startswith(("http://", "https://")):

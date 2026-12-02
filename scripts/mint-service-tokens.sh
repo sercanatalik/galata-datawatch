@@ -175,9 +175,13 @@ done
 # Each backup job: the repositories' password and its own rest-server login,
 # and no broker password, address or key (add-state-backup).
 for job in $backups; do
-    login="$job"; [[ "$job" == reference ]] && login=market
-    mint "backup-$job" GALATA_BACKUP_RESTIC_PASSWORD \
-        "GALATA_BACKUP_REST_$(printf '%s' "$login" | tr '[:lower:]' '[:upper:]')"
+    case "$job" in
+        restore-test) mint "backup-$job" GALATA_BACKUP_RESTIC_PASSWORD \
+                          GALATA_BACKUP_REST_RECORDS GALATA_BACKUP_REST_MARKET ;;
+        reference) mint "backup-$job" GALATA_BACKUP_RESTIC_PASSWORD GALATA_BACKUP_REST_MARKET ;;
+        *) mint "backup-$job" GALATA_BACKUP_RESTIC_PASSWORD \
+               "GALATA_BACKUP_REST_$(printf '%s' "$job" | tr '[:lower:]' '[:upper:]')" ;;
+    esac
 done
 
 # The ledger, per venue: that venue's account addresses and the fingerprint

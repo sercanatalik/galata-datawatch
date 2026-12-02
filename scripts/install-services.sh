@@ -399,9 +399,9 @@ for spec in "${services[@]}"; do
         algo:*) service=algo; arg="${spec#algo:}"; label="com.galata.algo.$arg"
                 [[ "$arg" =~ ^[A-Za-z0-9_-]{1,40}$ ]] || refuse "an algo's name is a token of at most 40, got '$arg'" ;;
         backup:*) service=backup; arg="${spec#backup:}"; label="com.galata.backup.$arg"
-                  [[ "$arg" == records || "$arg" == market || "$arg" == reference ]] \
-                      || refuse "a backup is records, market or reference, got '$arg'" ;;
-        *) refuse "unknown service '$spec' (nats, capture:<venue>, ledger:<venue>, flows, markets, risk, paper, algo:<name>, backup:<records|market|reference>)" ;;
+                  [[ "$arg" == records || "$arg" == market || "$arg" == reference || "$arg" == restore-test ]] \
+                      || refuse "a backup is records, market, reference or restore-test, got '$arg'" ;;
+        *) refuse "unknown service '$spec' (nats, capture:<venue>, ledger:<venue>, flows, markets, risk, paper, algo:<name>, backup:<records|market|reference|restore-test>)" ;;
     esac
     plist="$AGENTS/$label.plist"
 
@@ -442,6 +442,8 @@ for spec in "${services[@]}"; do
             records) schedule='    <dict><key>Minute</key><integer>5</integer></dict>' ;;
             market) schedule='    <dict><key>Minute</key><integer>35</integer></dict>' ;;
             reference) schedule='    <dict><key>Hour</key><integer>4</integer><key>Minute</key><integer>50</integer></dict>' ;;
+            # The restore test weekly, Sunday 03:10, clear of every backup.
+            restore-test) schedule='    <dict><key>Weekday</key><integer>0</integer><key>Hour</key><integer>3</integer><key>Minute</key><integer>10</integer></dict>' ;;
         esac
         [[ -f "$JOB_TEMPLATE" ]] || refuse "no template at $JOB_TEMPLATE"
         sed -e "s|@LABEL@|$label|g" -e "s|@REPO@|$ROOT|g" -e "s|@SERVICE@|$service|g" \

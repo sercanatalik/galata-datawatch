@@ -206,7 +206,7 @@ pub fn secret_names(repo: Repo) -> [&'static str; 2] {
 /// restic's own variables, from the vault's names, through the one door
 /// secrets are read by. A name not handed over leaves restic's own variable
 /// as the environment has it.
-fn restic_env(repo: Repo) -> Vec<(&'static str, String)> {
+pub(crate) fn restic_env(repo: Repo) -> Vec<(&'static str, String)> {
     use galata_datawatch::config::{EnvSecrets, SecretSource};
     let [password, login] = secret_names(repo);
     [
@@ -224,7 +224,11 @@ fn restic_env(repo: Repo) -> Vec<(&'static str, String)> {
 }
 
 /// Run restic with `args` and `env`; its standard output, or why it failed.
-fn restic(restic: &Path, args: &[&str], env: &[(&'static str, String)]) -> Result<String, String> {
+pub(crate) fn restic(
+    restic: &Path,
+    args: &[&str],
+    env: &[(&'static str, String)],
+) -> Result<String, String> {
     let out = Command::new(restic)
         .args(args)
         .envs(env.iter().map(|(k, v)| (*k, v.as_str())))

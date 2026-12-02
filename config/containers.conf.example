@@ -76,6 +76,9 @@ ledger:hyperliquid     1     512M
 ledger:derive-xyz      1     512M
 backup:records         1     512M
 backup:market          1     1G
+# The weekly restore test: restic, a throwaway broker and one day's tape
+# rebuild at once.
+backup:restore-test    2     2G
 # Where var/backup.toml names a reference store:
 #backup:reference      1     512M
 # The vault's container (1G), the watcher's two (1G each) and the image

@@ -100,13 +100,14 @@ required() {
     # The backup jobs (add-state-backup): in the template always, and on this
     # machine once var/backup.toml names the backup host.
     local jobs job
-    if [[ "$MODE" == template ]]; then jobs=$'records\nmarket'
+    if [[ "$MODE" == template ]]; then jobs=$'records\nmarket\nrestore-test'
     else jobs="$(python3 "$ROOT/scripts/lib/backup_conf.py" "$ROOT/var/backup.toml" --jobs 2>/dev/null || true)"; fi
     while read -r job; do
         [[ -n "$job" ]] || continue
         printf 'backup:%s\tGALATA_BACKUP_RESTIC_PASSWORD\n' "$job"
         case "$job" in
             reference) printf 'backup:%s\tGALATA_BACKUP_REST_MARKET\n' "$job" ;;
+            restore-test) printf 'backup:%s\tGALATA_BACKUP_REST_RECORDS\nbackup:%s\tGALATA_BACKUP_REST_MARKET\n' "$job" "$job" ;;
             *) printf 'backup:%s\tGALATA_BACKUP_REST_%s\n' "$job" "$(printf '%s' "$job" | tr '[:lower:]' '[:upper:]')" ;;
         esac
     done <<< "$jobs"

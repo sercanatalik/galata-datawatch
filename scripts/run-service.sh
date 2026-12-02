@@ -624,6 +624,22 @@ case "$service" in
         use_config
         root_mounts paths.status
         mounts=("${ROOT_MOUNTS[@]}")
+        if [[ "$repo" == restore-test ]]; then
+            # The weekly restore test (task 6.1): both repositories restored
+            # into the container's own scratch, never into var/; the
+            # deployment's configuration, for the tape rebuild; the status
+            # folder for its report. The password and both logins.
+            config_mount backup-restore-test
+            secrets=(GALATA_BACKUP_RESTIC_PASSWORD GALATA_BACKUP_REST_RECORDS GALATA_BACKUP_REST_MARKET)
+            only=(--only "${secrets[0]}" --only "${secrets[1]}" --only "${secrets[2]}")
+            in_container "backup:$repo" "$(service_image "backup:$repo")" -i "${mounts[@]}" "${CONFIG_MOUNT[@]}" \
+                -e "RESTIC_CACHE_DIR=/tmp/restic-cache"
+            from_vault "backup-$repo" "${only[@]}" -- \
+                /bin/bash "$ROOT/scripts/lib/hand-secrets.sh" "${secrets[@]}" -- \
+                "${CONTAINER_RUN[@]}" with-secrets "${secrets[@]}" -- \
+                galata-restore-test --records "rest:$rest/galata-records" --market "rest:$rest/galata-market" \
+                    --status /app/var/status --scratch /tmp/restore-test
+        fi
         case "$repo" in
             records)
                 repository=galata-records; login=records
@@ -653,6 +669,6 @@ case "$service" in
             galata-backup-run "$repo" --root /app --status /app/var/status
         ;;
     *)
-        refuse "usage: run-service.sh [--check] nats | capture <venue> | ledger <venue> | flows | markets | risk | paper | algo <name> | backup <records|market|reference>"
+        refuse "usage: run-service.sh [--check] nats | capture <venue> | ledger <venue> | flows | markets | risk | paper | algo <name> | backup <records|market|reference|restore-test>"
         ;;
 esac

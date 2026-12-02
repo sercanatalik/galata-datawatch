@@ -8,15 +8,21 @@
 # For this Mac's platform. Its secrets (the repositories' password and the
 # rest-server's login) arrive over standard input, as every service's do.
 
+# nats-server for the restore test's throwaway broker: the broker's own version.
+ARG NATS_VERSION=2.15.3
+FROM nats:${NATS_VERSION} AS nats
+
 FROM docker.io/restic/restic:0.18.0@sha256:4cf4a61ef9786f4de53e9de8c8f5c040f33830eb0a10bf3d614410ee2fcb6120 AS restic
 
 FROM rust:1.98.1-bookworm AS build
 WORKDIR /src
 COPY rust-toolchain.toml Cargo.toml Cargo.lock ./
 COPY crates ./crates
-RUN cargo build --release --locked -p galata-backup --bin galata-backup-run \
+RUN cargo build --release --locked -p galata-backup --bin galata-backup-run --bin galata-restore-test \
+ && cargo build --release --locked -p galata-datawatch --bin galata-tape-rebuild \
  && mkdir /out \
- && cp target/release/galata-backup-run /out/
+ && cp target/release/galata-backup-run target/release/galata-restore-test \
+       target/release/galata-tape-rebuild /out/
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
@@ -24,7 +30,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
  && useradd --uid 10001 --create-home galata \
  && mkdir -p /app/var && chown -R galata /app
 COPY --from=restic /usr/bin/restic /usr/local/bin/restic
-COPY --from=build /out/galata-backup-run /usr/local/bin/galata-backup-run
+COPY --from=nats /nats-server /usr/local/bin/nats-server
+COPY --from=build /out/ /usr/local/bin/
 COPY --chmod=755 deploy/container/with-secrets /usr/local/bin/with-secrets
 ARG SOURCE_TREE=unknown
 LABEL org.galata.source-tree=$SOURCE_TREE

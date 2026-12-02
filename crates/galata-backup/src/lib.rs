@@ -16,6 +16,8 @@
 
 #[cfg(feature = "job")]
 pub mod job;
+#[cfg(feature = "job")]
+pub mod restore;
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
