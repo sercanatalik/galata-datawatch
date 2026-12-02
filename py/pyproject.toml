@@ -15,7 +15,9 @@
 # to two engines and left with neither, which stalled a one-at-a-time flow's
 # schedule for good, and 3.5.0 is the release the watcher lane runs, so both
 # lanes share one cereyan (upgrade-datawatch-cereyan-3-5). Engines still serve
-# one module each here. The cap below 4 stays because the flows lean on `Cron`,
+# one module each here. 3.6.0 stops the binaries a run spawned when its engine
+# is stopped, so a writer cannot outlive its engine and its hold on
+# galata-record while the next writer starts (upgrade-galata-lanes-cereyan-3-6). The cap below 4 stays because the flows lean on `Cron`,
 # `retry_on`, `start_deadline` and resource declarations, and a major bump is
 # where those move (upgrade-datawatch-cereyan-3-4).
 
@@ -24,7 +26,7 @@ name = "galata-flows"
 version = "0.1.0"
 description = "The schedule for galata-datawatch's record maintenance"
 requires-python = ">=3.11"
-dependencies = ["cereyan>=3.5.0,<4"]
+dependencies = ["cereyan>=3.6.0,<4"]
 
 [dependency-groups]
 dev = ["pytest>=8"]

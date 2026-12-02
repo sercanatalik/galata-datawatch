@@ -468,6 +468,13 @@ instrument list, `/v1/instruments?venue=`, which answers in milliseconds, not
 the one instrument's route, which also works out what the tape holds and could
 take tens of seconds.
 
+- **The lane runs on cereyan 3.6.0** (`upgrade-galata-lanes-cereyan-3-6`).
+  The pin moves to `>=3.6.0,<4`. Up to 3.5.0, a cancelled, timed-out or
+  killed engine was signalled alone, and a binary its run had spawned kept
+  running: a `galata-tape-rebuild` or `galata-compact` could outlive its
+  engine and its hold on `galata-record` while the next writer started. 3.6.0
+  stops the engine's whole process group. No flow needs a binary to outlive
+  its engine. The pool and the run store are unchanged.
 - **The lane runs on cereyan 3.5.0** (`upgrade-datawatch-cereyan-3-5`), the
   release the watcher lane runs. The pin moves to `>=3.5.0,<4`. 3.4.3 stops a run being handed to two engines and
   left with neither, which stalled a one-at-a-time flow's schedule for good.
