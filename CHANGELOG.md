@@ -477,6 +477,13 @@ instrument list, `/v1/instruments?venue=`, which answers in milliseconds, not
 the one instrument's route, which also works out what the tape holds and could
 take tens of seconds.
 
+- **One engine serves every flow module of the lane**
+  (`adopt-project-scoped-engines-datawatch`). `py/cereyan.toml` sets
+  `engine_scope = "project"`, as the watcher lane does, and `warm_engines`
+  falls from 8 to 5: the 4 processors, no runs that hold none, and one spare.
+  Warm engines now follow how many runs execute at once, not how many flow
+  modules there are, so adding a module needs no change to the pool.
+  `py/tests/pool.py` holds the scope, that no flow is isolated, and the count.
 - **The lane runs on cereyan 3.6.0** (`upgrade-galata-lanes-cereyan-3-6`).
   The pin moves to `>=3.6.0,<4`. Up to 3.5.0, a cancelled, timed-out or
   killed engine was signalled alone, and a binary its run had spawned kept

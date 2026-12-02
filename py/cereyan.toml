@@ -12,18 +12,26 @@
 # that holds no record (the judge, the retention report, the reference). The
 # writers still run one at a time, because galata-record has one unit.
 #
-# **warm_engines** is how many engine processes are kept ready. Each flow
-# module needs one of its own, and `cereyan check --strict` (scripts/check-all.sh)
-# reads the whole tree, eight modules, not the six the image copies. Fewer warm
-# engines than modules and engines are stopped and started to make room for
-# each other. py/tests/pool.py holds both numbers.
+# **engine_scope = "project"**: any engine serves any flow module of the lane
+# (adopt-project-scoped-engines-datawatch), as in the watcher lane. Every flow
+# module holds only constants, so sharing a process is safe and no flow is
+# `isolated`. A module that fails to import fails its own runs; the engine
+# keeps serving the rest.
+#
+# **warm_engines** is how many engine processes may be kept, idle or busy.
+# cereyan starts one only when a run needs it. With engines shared, the count
+# follows the runs that execute at once, not the number of modules: the 4
+# processors, plus each run that holds no processor (none here), plus one
+# spare. A rebuild waiting between retries holds an engine and a processor,
+# so it is among the 4. py/tests/pool.py holds both numbers.
 #
 # cereyan before 3.4 never reaped the engines it told to exit: in the watcher
 # lane's container they piled up as zombies until nothing could start
 # (2026-11-30). That is why the floor in pyproject.toml is 3.4.3.
 [server]
 max_engines = 4
-warm_engines = 8
+warm_engines = 5
+engine_scope = "project"
 
 # One writer of the record at a time.
 #
