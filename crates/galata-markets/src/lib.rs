@@ -27,6 +27,7 @@ pub mod risk;
 pub mod rows;
 pub mod signals;
 pub mod spot;
+pub mod state;
 pub mod status;
 pub mod strategies;
 pub mod watchlist;
@@ -97,6 +98,11 @@ pub struct Markets {
     pub algo_orders_per_minute: u32,
     /// The newest signals, folded from the tape (`add-algo-runner`, design D9).
     pub signals: signals::Signals,
+    /// Where every change to the broker's authoritative buckets is kept
+    /// (`add-state-backup`); `None` where none is open, as in a test.
+    pub state: Option<state::StateLog>,
+    /// What the start made of it: seeded, rebuilt, differing.
+    pub state_sync: Option<state::Sync>,
 }
 
 impl Markets {
@@ -126,6 +132,8 @@ impl Markets {
             algos: algos::Registry::default(),
             algo_orders_per_minute: algos::ORDERS_PER_MINUTE,
             signals: signals::Signals::default(),
+            state: None,
+            state_sync: None,
         }
     }
 }
@@ -141,7 +149,7 @@ pub fn assets_of(table: Option<&toml::Table>) -> Result<galata_book::assets::Ass
 
 /// **galata-markets' own settings**, from the configuration's `[markets]`
 /// (`add-algo-runner`): none means every default.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     /// How many placements and amendments one algo may make in a minute
     /// (design D10).
@@ -150,6 +158,10 @@ pub struct Settings {
     pub signals_lookback_days: u32,
     /// How often the signals cache reads the tape's new segments, in seconds.
     pub signals_refresh_secs: u64,
+    /// The state folder (`add-state-backup`): `[markets] state`, `var/state`
+    /// where absent. Declared here, not in `[paths]`, which the capture and
+    /// ledger images refuse a key of they do not know.
+    pub state: std::path::PathBuf,
 }
 
 impl Default for Settings {
@@ -158,6 +170,7 @@ impl Default for Settings {
             algo_orders_per_minute: algos::ORDERS_PER_MINUTE,
             signals_lookback_days: 7,
             signals_refresh_secs: 30,
+            state: std::path::PathBuf::from("var/state"),
         }
     }
 }
@@ -189,10 +202,20 @@ pub fn settings_of(table: Option<&toml::Table>) -> Result<Settings, String> {
             "signals_refresh_secs" => {
                 settings.signals_refresh_secs = whole(key, value, 1, 3_600)? as u64;
             }
+            "state" => {
+                settings.state = value
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(std::path::PathBuf::from)
+                    .ok_or_else(|| {
+                        format!("[markets] state must be a folder's path, not {value}")
+                    })?;
+            }
             other => {
                 return Err(format!(
                     "[markets] {other} is not a setting galata-markets reads; it reads \
-                     algo_orders_per_minute, signals_lookback_days and signals_refresh_secs"
+                     algo_orders_per_minute, signals_lookback_days, signals_refresh_secs and \
+                     state"
                 ));
             }
         }

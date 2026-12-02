@@ -94,6 +94,9 @@ pub struct Reports {
     /// Whether galata-markets follows the algo records, where it is on the bus
     /// (`add-algo-runner`): an algo's token and switch are read from them.
     pub algo_records: Option<AlgoRecords>,
+    /// What galata-markets' start made of its state folder, where it has one
+    /// (`add-state-backup`): seeded, rebuilt, differing, or failed.
+    pub state_sync: Option<serde_json::Value>,
 }
 
 /// How galata-markets follows the algo records (`add-algo-runner`).
@@ -757,6 +760,53 @@ fn algo_records(records: AlgoRecords, now: i64) -> Judged {
     judged
 }
 
+/// **galata-markets' state folder against the broker's buckets**
+/// (`bus-state-export`): a start that could not compare them, buckets rebuilt
+/// from the folder, and each key the two disagree on.
+fn state_sync(sync: &serde_json::Value, judged: &mut Judged) {
+    if let Some(why) = sync["failed"].as_str() {
+        judged.say(
+            State::Warning,
+            "markets/state-unsynced".into(),
+            "state-unsynced",
+            format!("galata-markets could not compare its state folder with the buckets at its start: {why}"),
+            "compared at each start".into(),
+            None,
+        );
+    }
+    if let Some(rebuilt) = sync["rebuilt"].as_object()
+        && !rebuilt.is_empty()
+    {
+        judged.say(
+            State::Warning,
+            "markets/state-rebuilt".into(),
+            "state-rebuilt",
+            format!(
+                "the broker's buckets were empty and were rebuilt from the state folder ({}); \
+                 no algo token is accepted until the operator replaces each",
+                rebuilt
+                    .iter()
+                    .map(|(b, n)| format!("{b} {n}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            "each algo's token replaced after a rebuild".into(),
+            None,
+        );
+    }
+    for key in sync["differing"].as_array().into_iter().flatten() {
+        let key = key.as_str().unwrap_or_default();
+        judged.say(
+            State::Warning,
+            format!("markets/state-differs/{key}"),
+            "state-differs",
+            format!("{key} holds one value in the broker's bucket and another in the state folder; neither is overwritten"),
+            "the bucket and the state folder alike".into(),
+            None,
+        );
+    }
+}
+
 /// Judge the deployment at `now_micros`.
 pub fn judge(reports: &Reports, now_micros: i64) -> Judgement {
     let now = now_micros;
@@ -780,6 +830,12 @@ pub fn judge(reports: &Reports, now_micros: i64) -> Judgement {
     }
     if let Some(records) = reports.algo_records {
         judged.insert("markets".into(), algo_records(records, now));
+    }
+    if let Some(sync) = &reports.state_sync {
+        let markets = judged
+            .entry("markets".into())
+            .or_insert_with(|| Judged::at(None));
+        state_sync(sync, markets);
     }
     for document in &reports.starts {
         starts(document, now, &mut judged);
@@ -863,6 +919,7 @@ mod tests {
             events_secs: Some(300),
             paper: None,
             algo_records: None,
+            state_sync: None,
         }
     }
 
@@ -1454,6 +1511,46 @@ mod tests {
         assert_eq!(service(&judged, "ledger:derive-xyz").state, State::Warning);
         let as_json = serde_json::to_value(&judged).unwrap();
         assert_eq!(as_json["state"], "down");
+    }
+
+    #[test]
+    fn a_rebuild_and_a_difference_of_the_state_folder_are_said() {
+        let reports = Reports {
+            state_sync: Some(json!({
+                "seeded": {}, "rebuilt": {"ALGOS": 2, "STRATEGIES": 40},
+                "differing": ["STRATEGIES/hyperliquid.main.7"], "failed": null,
+            })),
+            ..Reports::default()
+        };
+        let j = judge(&reports, T);
+        let markets = j.services.iter().find(|s| s.service == "markets").unwrap();
+        let ids: Vec<&str> = markets.findings.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "markets/state-differs/STRATEGIES/hyperliquid.main.7",
+                "markets/state-rebuilt"
+            ]
+        );
+        assert!(
+            markets.findings[1].observed.contains("token"),
+            "{:?}",
+            markets.findings[1]
+        );
+        let quiet = Reports {
+            state_sync: Some(
+                json!({"seeded": {"ALGOS": 1}, "rebuilt": {}, "differing": [], "failed": null}),
+            ),
+            ..Reports::default()
+        };
+        let j = judge(&quiet, T);
+        assert!(
+            j.services
+                .iter()
+                .find(|s| s.service == "markets")
+                .is_none_or(|m| m.findings.is_empty()),
+            "a seed says nothing"
+        );
     }
 
     #[test]

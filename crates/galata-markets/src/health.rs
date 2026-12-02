@@ -111,6 +111,11 @@ pub fn reports(markets: &crate::Markets) -> Reports {
         // How the algo records are followed, where galata-markets is on the
         // bus (`add-algo-runner`).
         algo_records: markets.bus.as_ref().and(markets.algos.following()),
+        // What the start made of the state folder (add-state-backup).
+        state_sync: markets
+            .state_sync
+            .as_ref()
+            .and_then(|s| serde_json::to_value(s).ok()),
     }
 }
 

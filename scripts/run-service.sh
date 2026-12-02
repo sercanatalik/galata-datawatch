@@ -513,6 +513,13 @@ case "$service" in
         if [[ -d "$ROOT/var/paper-tape" ]]; then
             mounts+=(--mount "type=bind,source=$ROOT/var/paper-tape,target=/app/var/paper-tape,readonly")
         fi
+        # Its state folder, var/state, **writable**: every change to the algo
+        # records, the strategy overrides and the watchlist is kept there
+        # before it is made (add-state-backup). Owner-only, and never created
+        # here: a deployment that has not made it is told to.
+        [[ -d "$ROOT/var/state" ]] \
+            || refuse "no folder at $ROOT/var/state — mkdir -m 700 it: galata-markets keeps every change to its buckets there"
+        mounts+=(-v "$ROOT/var/state:/app/var/state")
         config_mount "$(container_name markets)"
         secrets=(); only=()
         while read -r name; do secrets+=("$name"); only+=(--only "$name"); done < <(markets_secrets)

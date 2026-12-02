@@ -492,6 +492,13 @@ unset GALATA_REFERENCE
 cp "$scratch/var/tokens/capture-hyperliquid.gvt" "$scratch/var/tokens/markets.gvt"
 chmod 600 "$scratch/var/tokens/markets.gvt"
 printf 'markets    2     2G\n' > "$scratch/containers.conf"
+# Its state folder (add-state-backup): refused while missing, then writable.
+line="$(GALATA_VAULT_BIN="$scratch/vault-bin" GALATA_CONTAINER_BIN="$stubs/up/container" \
+        GALATA_CONTAINERS_CONF="$scratch/containers.conf" GALATA_TAILSCALE_BIN="$stubs/ts-up/tailscale" \
+        /bin/bash "$scratch/scripts/run-service.sh" --check markets 2>&1 || true)"
+[[ "$line" == *"REFUSED"*"var/state"*"mkdir -m 700"* ]] \
+    || say "galata-markets with no state folder is not refused naming it: $line"
+mkdir -m 700 "$scratch/var/state"
 markets_names="$(markets_secrets | paste -sd ' ' -)"
 [[ "$markets_names" == GALATA_BROKER_PASSWORD_MARKETS\ GALATA_MARKETS_TOKEN_* ]] \
     || say "galata-markets' secrets are not its bus password and then its clients' tokens: $markets_names"
@@ -510,6 +517,7 @@ else
     has " with-secrets $markets_names -- galata-markets" "the entrypoint receives every name, then becomes galata-markets"
     [[ "$line" == *" -v $scratch/var/archive"* || "$line" == *" -v $scratch/var/tape"* ]] \
         && say "galata-markets is given the archive or the tape writable"
+    has " -v $scratch/var/state:/app/var/state " "it is given its state folder writable: every change to its buckets is kept there"
     has "source=$scratch/var/status,target=/app/var/status,readonly" "it is given the status folder read-only: it judges the reports in it, and must not change them"
     [[ "$line" == *" -v $scratch/var/status"* ]] \
         && say "galata-markets is given the status folder writable"
