@@ -1,0 +1,24 @@
+[package]
+name = "galata-exec"
+version.workspace = true
+description = "The one process that holds a venue trading key: signs and sends algos' orders to real sub-accounts, every order through galata-markets"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+k256.workspace = true
+sha3.workspace = true
+rmp-serde.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+# The probe (examples/probe.rs) talks to the venue over HTTPS.
+reqwest = { workspace = true }
+rustls.workspace = true
+tokio = { workspace = true }
+galata-wire = { path = "../galata-wire" }
