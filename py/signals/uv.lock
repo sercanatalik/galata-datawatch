@@ -306,7 +306,7 @@ dependencies = [
 [[package]]
 name = "galata-research"
 version = "0.1.0"
-source = { git = "file:///Users/sercan/codebase/trading-works/galata-research?rev=11cd689#11cd6894b9a7bc17879bf4a867b29214877447ce" }
+source = { git = "file:///Users/sercan/codebase/trading-works/galata-research?rev=d7c0b62#d7c0b62a0cacd7186e1ad4ac9e3e82022c1c0664" }
 dependencies = [
     { name = "altair" },
     { name = "duckdb" },
@@ -343,7 +343,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "galata-research", extras = ["models", "calendars"], git = "file:///Users/sercan/codebase/trading-works/galata-research?rev=11cd689" },
+    { name = "galata-research", extras = ["models", "calendars"], git = "file:///Users/sercan/codebase/trading-works/galata-research?rev=d7c0b62" },
     { name = "polars", specifier = ">=1.30" },
     { name = "pyarrow", specifier = ">=17" },
 ]

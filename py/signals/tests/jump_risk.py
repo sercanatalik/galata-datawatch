@@ -221,3 +221,122 @@ def a_failed_refit_is_absent_for_that_instrument_alone(setup, monkeypatch):
     assert all(r["value"] is None and "no Binance" in r["absent"] for r in rows if r["ticker_i"] == "ETH")
     assert all(r["value"] is not None for r in rows if r["ticker_i"] == "BTC")
     assert not math.isnan(sum(r["value"] for r in rows if r["ticker_i"] == "BTC"))
+
+
+# ---- the addendum's tickers (evaluate-jump-risk-for-xyz-perps) ----------------------------------
+
+ADDED = {
+    **DECLARED,
+    "xyz": ["GOLD", "NVDA"],
+    "transfer": ["HYPE"],
+    "layers": {"GOLD": ["p_jump_clock", "p_jump"], "NVDA": ["p_jump_clock"], "HYPE": ["p_jump_clock", "p_jump"]},
+}
+VERDICTS = {"GOLD": ("p_jump_clock", "p_jump"), "NVDA": ("p_jump_clock",), "HYPE": ("p_jump_clock", "p_jump")}
+
+
+@pytest.fixture(scope="module")
+def tapes():
+    start = datetime(2025, 9, 1, tzinfo=UTC)  # judged from October: 28 days precede it
+    return {t: _judged(t, start, ASOF + timedelta(days=10), seed=s) for t, s in (("GOLD", 4), ("NVDA", 5), ("HYPE", 6))}
+
+
+@pytest.fixture
+def added(setup, monkeypatch, tapes):
+    tape, asked = setup
+    monkeypatch.setattr(jump_risk, "RECORDED", dict(VERDICTS))
+    read: list[tuple[str, datetime]] = []
+
+    def tape_history(ticker, through):
+        read.append((ticker, through))
+        return tapes[ticker].filter(pl.col("close_ts") <= through)
+
+    monkeypatch.setattr(jump_risk, "tape_history", tape_history)
+    return tape, asked, read
+
+
+def _asof(monkeypatch, at: datetime):
+    bars = [{"ticker": "BTC", "ts": at - timedelta(minutes=5), "close_ts": at}]
+    monkeypatch.setattr(jump_risk, "fivemin", lambda: pl.DataFrame(bars, schema={"ticker": pl.String, "ts": UTC_DT, "close_ts": UTC_DT}))
+
+
+@pytest.mark.parametrize(
+    ("change", "said"),
+    [
+        ({"xyz": ["AMD"], "layers": {"AMD": ["p_jump_clock"]}}, "AMD has no recorded verdict"),
+        ({"xyz": ["NVDA"], "layers": {"NVDA": ["p_jump_clock", "p_jump"]}}, "did not make eligible"),
+        ({"xyz": ["SOL"], "layers": {"SOL": ["p_jump_clock"]}}, "no registered oracle schedule"),
+        ({"xyz": ["GOLD"]}, "layers.GOLD"),
+        ({"xyz": ["GOLD"], "layers": {"GOLD": ["p_jump_clock"], "CL": ["p_jump_clock"]}}, "not declared under xyz or transfer"),
+        ({"instruments": ["BTC"], "transfer": ["HYPE"], "layers": {"HYPE": ["p_jump_clock"]}}, "both must be instruments"),
+        ({"transfer": ["SOL"], "layers": {"SOL": ["p_jump_clock"]}}, "the addendum registers HYPE"),
+        ({"xyz": ["BTC"], "layers": {"BTC": ["p_jump_clock"]}}, "under two rules"),
+        ({"sourced": False, "xyz": ["GOLD"], "layers": {"GOLD": ["p_jump_clock", "p_jump"]}}, "layers.GOLD"),
+    ],
+)
+def every_added_ticker_the_recorded_verdict_does_not_allow_is_refused(monkeypatch, change, said):
+    monkeypatch.setattr(jump_risk, "RECORDED", dict(VERDICTS))
+    with pytest.raises(ValueError, match=said):
+        jump_risk.Declared.declared({**DECLARED, **change})
+
+
+def no_added_ticker_can_be_declared_before_a_verdict_is_recorded():
+    assert jump_risk.RECORDED == {}  # the addendum's span ends 2027-03-01; nothing is recorded before
+    with pytest.raises(ValueError, match="GOLD has no recorded verdict"):
+        jump_risk.Declared.declared({**DECLARED, "xyz": ["GOLD"], "layers": {"GOLD": ["p_jump_clock"]}})
+
+
+def every_added_ticker_writes_its_declared_layers_only(added, tmp_path):
+    tape, _, _ = added
+    rows = _run(tape, ADDED).rows
+    by = {(t, m): [r for r in rows if r["ticker_i"] == t and r["measure"] == m] for t in ("BTC", "ETH", "GOLD", "NVDA", "HYPE") for m in ("p_jump_clock", "p_jump")}
+    assert all(len(by[(t, m)]) == 72 for t in ("BTC", "ETH", "GOLD", "HYPE") for m in ("p_jump_clock", "p_jump"))
+    assert len(by[("NVDA", "p_jump_clock")]) == 72 and not by[("NVDA", "p_jump")]
+    assert all(r["value"] is not None and 0 < r["value"] < 1 for r in rows)
+    nvda, hype = json.loads(by[("NVDA", "p_jump_clock")][0]["params"]), json.loads(by[("HYPE", "p_jump")][0]["params"])
+    assert nvda["rule"] == "xyz" and nvda["schedule"] == "us_equity_24_5"
+    assert hype["rule"] == "transfer" and hype["base"] == "BTC+ETH" and hype["alpha_through"] == "2025-12-05T00:00:00+00:00"
+    assert by[("GOLD", "p_jump")][0]["fitted_through_micros"] == varcov.micros(datetime(2025, 12, 1, tzinfo=UTC))  # Monday's
+    schema.write(rows, tmp_path / "out.arrow")
+
+
+def an_xyz_fit_is_made_once_a_week_and_no_bar_is_read_between(added, monkeypatch):
+    tape, _, read = added
+    _run(tape, ADDED)
+    assert {(t, w) for t, w in read if t != "HYPE"} == {("GOLD", datetime(2025, 12, 1, tzinfo=UTC)), ("NVDA", datetime(2025, 12, 1, tzinfo=UTC))}
+    read.clear()
+    _asof(monkeypatch, datetime(2025, 12, 6, 10, 10, tzinfo=UTC))  # Saturday, the same week
+    _run(tape, ADDED)
+    assert not [t for t, _ in read if t != "HYPE"], "a run inside the week reads no xyz bar"
+    _asof(monkeypatch, datetime(2025, 12, 8, 0, 10, tzinfo=UTC))  # the next Monday
+    rows = _run(tape, ADDED).rows
+    assert ("GOLD", datetime(2025, 12, 8, tzinfo=UTC)) in read
+    assert {r["fitted_through_micros"] for r in rows if r["ticker_i"] == "GOLD"} == {varcov.micros(datetime(2025, 12, 8, tzinfo=UTC))}
+
+
+def the_hype_level_is_refitted_once_a_day_and_the_pairs_fits_stay_for_the_month(added, monkeypatch):
+    tape, asked, read = added
+    _run(tape, ADDED)
+    fitted = list(asked)
+    assert [t for t, _ in read].count("HYPE") == 1
+    _asof(monkeypatch, datetime(2025, 12, 5, 22, 10, tzinfo=UTC))  # later the same day
+    _run(tape, ADDED)
+    assert [t for t, _ in read].count("HYPE") == 1, "the same day's α is kept"
+    _asof(monkeypatch, datetime(2025, 12, 6, 0, 10, tzinfo=UTC))  # the next day
+    rows = _run(tape, ADDED).rows
+    assert ("HYPE", datetime(2025, 12, 6, tzinfo=UTC)) in read
+    assert asked == fitted, "BTC's and ETH's fits, and so HYPE's base, are not refitted mid-month"
+    assert {json.loads(r["params"])["alpha_through"] for r in rows if r["ticker_i"] == "HYPE"} == {"2025-12-06T00:00:00+00:00"}
+
+
+def a_short_tape_is_absent_and_the_pair_still_stands(added, monkeypatch, tapes):
+    tape, _, _ = added
+
+    def short(ticker, through):  # two weeks of judged tape before the week, and 12 days before HYPE's day
+        days = 14 if ticker != "HYPE" else 12
+        return tapes[ticker].filter((pl.col("close_ts") <= through) & (pl.col("ts") >= through - timedelta(days=days)))
+
+    monkeypatch.setattr(jump_risk, "tape_history", short)
+    rows = _run(tape, ADDED).rows
+    assert all(r["value"] is None and "needs 4" in r["absent"] for r in rows if r["ticker_i"] in ("GOLD", "NVDA"))
+    assert all(r["value"] is None and "α needs 30" in r["absent"] for r in rows if r["ticker_i"] == "HYPE")
+    assert all(r["value"] is not None for r in rows if r["ticker_i"] in ("BTC", "ETH"))

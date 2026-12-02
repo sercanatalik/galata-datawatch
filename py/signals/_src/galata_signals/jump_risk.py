@@ -62,7 +62,14 @@ HORIZON = "1h"
 MODELS = {"p_jump_clock": "K", "p_jump": "E"}
 HISTORY_FROM = "2020-01-01T00:00Z"
 REGISTRATION = "planning/preregistered/jump-risk.md"
-KEYS = ("instruments", "model", "sourced", "sizes", "hours", "calendar_days")
+KEYS = ("instruments", "model", "sourced", "sizes", "hours", "calendar_days", "xyz", "transfer", "layers")
+#: The tickers fitted on the tape under the addendum of 2026-12-02 (`evaluate-jump-risk-for-xyz-perps`).
+TAPE_FROM = "2026-11-01T00:00Z"
+TRANSFER_TICKERS = ("HYPE",)
+#: The addendum's recorded verdicts: ticker → the layers it made eligible. **Only a ticker here can be
+#: declared, and only for these layers.** Filled from the registration's "Addendum results" once its
+#: span (2027-02-01 to 03-01) has ended and the verdict is appended; empty until then.
+RECORDED: dict[str, tuple[str, ...]] = {}
 
 
 @dataclass(frozen=True)
@@ -74,6 +81,16 @@ class Declared:
     hours: int
     calendar_days: float
     digest: str
+    xyz: tuple[str, ...] = ()
+    transfer: tuple[str, ...] = ()
+    layers: tuple[tuple[str, tuple[str, ...]], ...] = ()
+
+    def measures(self, ticker: str) -> list[str]:
+        """The measures written for `ticker`: both (or the clock alone) for BTC and ETH, its declared layers for an added one."""
+        for t, layers in self.layers:
+            if t == ticker:
+                return list(layers)
+        return _measures(self)
 
     @classmethod
     def declared(cls, table: dict) -> Declared:
@@ -99,7 +116,52 @@ class Declared:
         if isinstance(days, bool) or not isinstance(days, int | float) or days <= 0:
             raise ValueError(f"[jump_risk.1h] calendar_days = {days!r}: a positive number of days")
         digest = hashlib.sha256(json.dumps(table, sort_keys=True).encode()).hexdigest()[:16]
-        return cls(tuple(instruments), sourced, hours, float(days), digest)
+        xyz, transfer, layers = _added(table, instruments, sourced)
+        return cls(tuple(instruments), sourced, hours, float(days), digest, xyz, transfer, layers)
+
+
+def _names(table: dict, key: str) -> tuple[str, ...]:
+    got = table.get(key, [])
+    if not isinstance(got, list) or not all(isinstance(t, str) for t in got):
+        raise ValueError(f"[jump_risk.1h] {key} must be a list of tickers")
+    if len(set(got)) != len(got):
+        raise ValueError(f"[jump_risk.1h] {key} names a ticker twice: {got}")
+    return tuple(got)
+
+
+def _added(table: dict, instruments: list[str], sourced: bool) -> tuple[tuple[str, ...], tuple[str, ...], tuple]:
+    """`xyz`, `transfer` and `layers`, refused unless the addendum's recorded verdict allows each ticker and layer."""
+    xyz, transfer = _names(table, "xyz"), _names(table, "transfer")
+    both = set(xyz) & set(transfer) | (set(xyz) | set(transfer)) & set(instruments)
+    if both:
+        raise ValueError(f"[jump_risk.1h] {sorted(both)} declared under two rules")
+    for t in xyz:
+        if t not in gr.calendar.XYZ_SCHEDULES:
+            raise ValueError(f"[jump_risk.1h] xyz names {t}, which has no registered oracle schedule")
+    for t in transfer:
+        if t not in TRANSFER_TICKERS:
+            raise ValueError(f"[jump_risk.1h] transfer names {t}; the addendum registers {', '.join(TRANSFER_TICKERS)}")
+    if transfer and not {"BTC", "ETH"} <= set(instruments):
+        raise ValueError("[jump_risk.1h] transfer takes the BTC and ETH mean: both must be instruments")
+    layers = table.get("layers", {})
+    if not isinstance(layers, dict):
+        raise ValueError("[jump_risk.1h] layers must be a table of ticker = [measures]")
+    stray = sorted(set(layers) - set(xyz) - set(transfer))
+    if stray:
+        raise ValueError(f"[jump_risk.1h] layers names {stray}, which are not declared under xyz or transfer")
+    allowed = ["p_jump_clock", "p_jump"] if sourced else ["p_jump_clock"]
+    out = []
+    for t in xyz + transfer:
+        if t not in RECORDED:
+            raise ValueError(f"[jump_risk.1h] {t} has no recorded verdict in the registration's addendum: it cannot be declared")
+        got = layers.get(t)
+        if not isinstance(got, list) or not got or not all(m in allowed for m in got) or len(set(got)) != len(got):
+            raise ValueError(f"[jump_risk.1h] layers.{t} = {got!r}: a list of {allowed}")
+        beyond = sorted(set(got) - set(RECORDED[t]))
+        if beyond:
+            raise ValueError(f"[jump_risk.1h] layers.{t} declares {beyond}, which its recorded verdict did not make eligible")
+        out.append((t, tuple(m for m in allowed if m in got)))
+    return xyz, transfer, tuple(out)
 
 
 def fivemin() -> pl.DataFrame:
@@ -155,6 +217,109 @@ def fits(ticker: str, declared: Declared, state: Path, month: datetime, code: st
     return out
 
 
+def _stored(path: Path, want: dict) -> gr.models.hazard.Fit | None:
+    """The fit kept at `path` if every field of `want` (code, digest, through, ...) is what it was kept with."""
+    if not path.is_file():
+        return None
+    try:
+        kept = json.loads(path.read_text())
+        f = gr.models.hazard.Fit.from_json(kept["fit"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None  # an unreadable file is refitted
+    return f if all(kept.get(k) == v for k, v in want.items()) else None
+
+
+def _keep(path: Path, want: dict, f: gr.models.hazard.Fit) -> None:
+    tmp = path.with_name(f".{path.name}.writing")
+    tmp.write_text(json.dumps({**want, "fit": f.to_json()}, sort_keys=True))
+    os.replace(tmp, path)
+
+
+def tape_history(ticker: str, through: datetime) -> pl.DataFrame:
+    """`ticker`'s 5m returns on the tape from `TAPE_FROM` to `through`, judged as the addendum's evaluation judges them. A name a test can replace."""
+    bars = gr.market.candles([ticker], "1m", TAPE_FROM, through).collect()
+    if bars.height == 0:
+        raise Refused(f"the tape holds no 1m bars for {ticker}")
+    judged = gr.jumps.flag(gr.timeseries.returns(gr.timeseries.resample(bars, "5m"), kind="log"))
+    return judged.filter(pl.col("close_ts") <= through)
+
+
+def _week_start(at: datetime) -> datetime:
+    day = datetime(at.year, at.month, at.day, tzinfo=UTC)
+    return day - timedelta(days=day.weekday())
+
+
+def _day_start(at: datetime) -> datetime:
+    return datetime(at.year, at.month, at.day, tzinfo=UTC)
+
+
+def offsets_base(state: Path, code: str) -> dict[str, gr.models.hazard.Fit]:
+    """The BTC and ETH mean through 2026-11-30, whose release, FOMC and venue β the xyz perps hold: kept once per galata-research commit."""
+    want = {"code": code, "through": gr.models.hazard.OFFSETS_THROUGH}
+    out = {m: _stored(state / f"crypto-offsets-{m}.json", want) for m in ("K", "E")}
+    if all(out.values()):
+        return out
+    through = datetime.fromisoformat(gr.models.hazard.OFFSETS_THROUGH.replace("Z", "+00:00"))
+    base = gr.models.hazard.crypto_base(through, history=history)
+    for m in ("K", "E"):
+        _keep(state / f"crypto-offsets-{m}.json", want, base[m])
+    return {m: base[m] for m in ("K", "E")}
+
+
+def xyz_fits(ticker: str, declared: Declared, state: Path, week: datetime, code: str) -> dict[str, gr.models.hazard.Fit]:
+    """An xyz perp's K (and E when `p_jump` is declared), fitted on the tape through `week`'s Monday 00:00 UTC: stored, or refitted and stored.
+
+    Refitted once a week, on every judged bar before the week, with the crypto pair's β as offsets
+    (`shape="ny_oracle"`, the ticker's registered oracle schedule). A refusal (under four weeks of
+    judged bars) raises for the caller to write absent rows; no older fit is used in its place.
+    """
+    wanted = ["K", "E"] if "p_jump" in declared.measures(ticker) else ["K"]
+    want = {"code": code, "digest": declared.digest, "through": week.isoformat()}
+    out, judged, base = {}, None, None
+    for model in wanted:
+        path = state / f"{ticker}-{model}.json"
+        if (f := _stored(path, want)) is not None:
+            out[model] = f
+            continue
+        if judged is None:
+            judged, base = tape_history(ticker, week), offsets_base(state, code)
+        table = gr.jumps.events(judged["ts"].min(), week, xyz=ticker, sourced=model == "E")
+        f = gr.models.hazard.fit(judged, table, model=model, shape="ny_oracle", offsets=gr.models.hazard.crypto_offsets(base[model]), through=week)
+        _keep(path, want, f)
+        out[model] = f
+    return out
+
+
+def transfer_fits(ticker: str, declared: Declared, state: Path, day: datetime, crypto: dict, code: str) -> dict[str, gr.models.hazard.Fit]:
+    """HYPE's K (and E): the BTC and ETH mean of this month's fits, α alone refitted on the 30 judged days of tape before `day`.
+
+    `crypto` is `{"BTC": fits, "ETH": fits}` as `fits` made them this run. α is refitted once a UTC day
+    and kept; the rest follows BTC's and ETH's monthly refit. Refused with under 30 days of judged tape.
+    """
+    wanted = ["K", "E"] if "p_jump" in declared.measures(ticker) else ["K"]
+    out, trailing = {}, None
+    since = day - timedelta(days=gr.models.hazard.TRANSFER_DAYS)
+    for model in wanted:
+        base = gr.models.hazard.crypto_mean([crypto["BTC"][model], crypto["ETH"][model]])
+        want = {"code": code, "digest": declared.digest, "through": day.isoformat(), "base_through": base.fit_through}
+        path = state / f"{ticker}-{model}.json"
+        if (f := _stored(path, want)) is not None:
+            out[model] = f
+            continue
+        if trailing is None:
+            judged = tape_history(ticker, day)
+            first = judged["ts"].min()
+            if judged.height == 0 or first > since:
+                held = 0.0 if judged.height == 0 else (day - first).total_seconds() / 86_400
+                raise Refused(f"{held:.1f} days of judged tape for {ticker} before {day:%Y-%m-%d}; α needs {gr.models.hazard.TRANSFER_DAYS}")
+            trailing = judged.filter(pl.col("ts") >= since)
+        table = gr.jumps.events(since, day, sourced=model == "E")
+        f = gr.models.hazard.refit_intercept(base, trailing, table)
+        _keep(path, want, f)
+        out[model] = f
+    return out
+
+
 def _fetched(asof: datetime) -> dict[str, str | None]:
     """Each event source's newest fetch, as a date, from its age at the asof; None for one never fetched."""
     ages = gr.jumps.calendar_age(asof)
@@ -165,14 +330,27 @@ def _iso_micros(text: str) -> int:
     return micros(datetime.fromisoformat(text))
 
 
+def _tables(declared: Declared, asof_ts: datetime, xyz: bool | str):
+    """The event table over the forecast's hours, sourced when declared and fresh: `(table, full_absent, fetched)`."""
+    ahead = asof_ts + timedelta(hours=declared.hours + 1)
+    table = gr.jumps.events(asof_ts, ahead, sourced=False, xyz=xyz)
+    if not declared.sourced:
+        return table, None, None
+    try:
+        return gr.jumps.events(asof_ts, ahead, asof=asof_ts, calendar_days=declared.calendar_days, xyz=xyz), None, _fetched(asof_ts)
+    except Refused as why:
+        return table, str(why), None
+
+
 def compute(declared: Declared, tape: Path, run: Run) -> Run:
     frame = fivemin()
     if frame.height == 0:
         run.said.append("jump_risk: no 5m bars")
         return run
-    held = frame.filter(pl.col("ticker").is_in(list(declared.instruments)))
+    everyone = list(declared.instruments) + list(declared.xyz) + list(declared.transfer)
+    held = frame.filter(pl.col("ticker").is_in(everyone))
     if held.height == 0:
-        run.said.append(f"jump_risk: no 5m bars for {', '.join(declared.instruments)}")
+        run.said.append(f"jump_risk: no 5m bars for {', '.join(everyone)}")
         return run
     asof_ts = held["close_ts"].max()
     asof = micros(asof_ts)
@@ -180,34 +358,45 @@ def compute(declared: Declared, tape: Path, run: Run) -> Run:
     if stored is not None and asof <= stored:
         run.said.append(f"jump_risk: nothing new since {asof_ts:%Y-%m-%d %H:%M}")
         return run
-    ahead = asof_ts + timedelta(hours=declared.hours + 1)
-    full_absent, fetched = None, None
-    table = gr.jumps.events(asof_ts, ahead, sourced=False)
-    if declared.sourced:
-        try:
-            table = gr.jumps.events(asof_ts, ahead, asof=asof_ts, calendar_days=declared.calendar_days)
-            fetched = _fetched(asof_ts)
-        except Refused as why:
-            full_absent = str(why)
+    crypto_table = _tables(declared, asof_ts, False)
     state = tape.parent / "signals-state" / SIGNAL
-    month = _month_start(asof_ts)
+    state.mkdir(parents=True, exist_ok=True)
+    month, week, day = _month_start(asof_ts), _week_start(asof_ts), _day_start(asof_ts)
+    crypto: dict[str, dict] = {}
     written = 0
-    for ticker in declared.instruments:
+    for ticker in everyone:
+        measures = declared.measures(ticker)
+        table, full_absent, fetched = crypto_table if ticker not in declared.xyz else _tables(declared, asof_ts, ticker)
         try:
-            got = fits(ticker, declared, state, month, run.code)
+            if ticker in declared.xyz:
+                got = xyz_fits(ticker, declared, state, week, run.code)
+            elif ticker in declared.transfer:
+                for pair in ("BTC", "ETH"):
+                    if pair not in crypto:
+                        raise Refused(f"{pair}'s fit is absent this run, so the mean {ticker} takes cannot be made")
+                got = transfer_fits(ticker, declared, state, day, crypto, run.code)
+            else:
+                got = fits(ticker, declared, state, month, run.code)
+                crypto[ticker] = got
             k, e = got["K"], got.get("E")
             ahead_rows = gr.models.hazard.forecast(
                 k, None, table, asof_ts, hours=declared.hours, sizes=False,
-                full=e if declared.sourced and full_absent is None else None,
-                full_absent=full_absent if declared.sourced else "not declared",
+                full=e if "p_jump" in measures and full_absent is None else None,
+                full_absent=full_absent if "p_jump" in measures else "not declared",
             )  # fmt: skip
         except Refused as why:
             run.rows.extend(_absent(ticker, asof, declared, str(why), run))
             run.said.append(f"jump_risk: {ticker} absent, {why}")
             continue
-        run.rows.extend(_rows(ticker, asof, declared, k, e, ahead_rows, fetched, run))
+        if ticker in declared.xyz:
+            rule = {"rule": "xyz", "schedule": k.schedule}
+        elif ticker in declared.transfer:
+            rule = {"rule": "transfer", "base": k.ticker, "alpha_through": day.isoformat()}
+        else:
+            rule = {}
+        run.rows.extend(_rows(ticker, asof, declared, k, e, ahead_rows, fetched, run, rule))
         written += 1
-    run.said.append(f"jump_risk: {written} of {len(declared.instruments)} instruments at {asof_ts:%Y-%m-%d %H:%M}, {declared.hours} hours")
+    run.said.append(f"jump_risk: {written} of {len(everyone)} instruments at {asof_ts:%Y-%m-%d %H:%M}, {declared.hours} hours")
     return run
 
 
@@ -232,16 +421,20 @@ def _absent(ticker: str, asof: int, declared: Declared, reason: str, run: Run) -
     return [
         _row(ticker, asof, h, m, run, value=None, absent=reason, params={**params, "model": MODELS[m]})
         for h in range(1, declared.hours + 1)
-        for m in _measures(declared)
+        for m in declared.measures(ticker)
     ]
 
 
-def _rows(ticker, asof, declared, k, e, ahead: pl.DataFrame, fetched, run) -> list[dict]:
+def _rows(ticker, asof, declared, k, e, ahead: pl.DataFrame, fetched, run, rule: dict | None = None) -> list[dict]:
+    """A row per hour and declared measure; `rule` names an added ticker's rule (and HYPE's α-through) in `params`."""
     rows = []
+    measures = declared.measures(ticker)
+    rule = rule or {}
     for r in ahead.iter_rows(named=True):
-        base = {"events": r["kinds"], "registration": REGISTRATION}
-        rows.append(_row(ticker, asof, r["h"], "p_jump_clock", run, value=r["p_jump_clock"], absent=None, params={**base, "model": "K"}, fit=k))
-        if declared.sourced:
+        base = {"events": r["kinds"], "registration": REGISTRATION, **rule}
+        if "p_jump_clock" in measures:
+            rows.append(_row(ticker, asof, r["h"], "p_jump_clock", run, value=r["p_jump_clock"], absent=None, params={**base, "model": "K"}, fit=k))
+        if "p_jump" in measures:
             ok = r["p_jump"] is not None
             rows.append(_row(
                 ticker, asof, r["h"], "p_jump", run, value=r["p_jump"] if ok else None, absent=None if ok else r["absent"],
