@@ -32,9 +32,10 @@ reached from the Mac only through rest-server's append-only API.
 2. Create two NAS users with no login and no share access: `galata-rest` and
    `galata-state`. Make `restic/` owned by `galata-rest` and `state/` by
    `galata-state`, each mode 700. Note their UIDs and GIDs.
-3. Schedule Btrfs snapshots of the share daily, kept 48 hourly, 90 daily and
-   monthly for good (the retention the backups themselves follow). Schedule
-   the `marketdata` share's daily, kept 30 days, when it moves here.
+3. Schedule Btrfs snapshots of the share daily, kept 30 days, and the
+   `marketdata` share's the same when it moves here. Nothing prunes the
+   repositories themselves: every backup is kept, and each repository's size
+   is in its status on the Mac.
 
 ## 2. Tailscale and the tailnet rules
 

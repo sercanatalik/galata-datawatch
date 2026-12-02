@@ -5,7 +5,7 @@
 #   build-images.sh [--dirty] [image ...]
 #
 #   images: datawatch  nats  flows  markets     (default: all four)
-#           backup                               (named only: for the backup host)
+#           backup  backup-job                   (named only: the backups')
 #
 #   datawatch   capture, the ledger and the maintenance binaries
 #   nats        the broker, with the door its passwords enter by
@@ -13,6 +13,7 @@
 #   markets     galata-markets, the one door for market data
 #   backup      galata-backup, for the backup host: linux/amd64, not this Mac's
 #               platform (add-state-backup)
+#   backup-job  restic and galata-backup-run: this Mac's backups, by launchd
 #
 # **An image is built from a tree someone can name.** Each is labelled with
 # `git describe` (org.galata.source-tree), which `install-services.sh
@@ -98,7 +99,8 @@ for image in "${images[@]}"; do
         flows) file=deploy/container/Containerfile.flows ;;
         markets) file=deploy/container/Containerfile.markets ;;
         backup) file=deploy/container/Containerfile.backup ;;
-        *) refuse "unknown image '$image' (datawatch, nats, flows, markets, backup)" ;;
+        backup-job) file=deploy/container/Containerfile.backup-job ;;
+        *) refuse "unknown image '$image' (datawatch, nats, flows, markets, backup, backup-job)" ;;
     esac
     # The backup host's image is built for its platform, not this Mac's.
     PLATFORM_ARGS=()
