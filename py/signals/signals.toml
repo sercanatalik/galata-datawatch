@@ -96,6 +96,10 @@ dex = { xyz = ["CL", "GOLD", "XYZ100"] }
 # on ETH (the expanding fit does not follow 2024-25's fall); no trailing
 # intercept is registered, so none is applied.
 # model = "F" and sizes = true are refused: declaring them is a new verdict.
+# The addendum of 2026-12-02 adds the ten xyz perps (xyz = [...]) and HYPE
+# (transfer = [...]), each with layers = {TICKER = [...]}. None is declarable
+# before its verdict is recorded (`jump_risk.RECORDED`, empty until the span
+# 2027-02-01 to 03-01 has ended and the verdict is appended).
 instruments = ["BTC", "ETH"]
 model = "E"
 sourced = true
