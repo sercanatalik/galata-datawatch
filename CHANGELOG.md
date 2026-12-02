@@ -26,6 +26,15 @@ break.
 
 ### Added
 
+**An algo is handed every step of a forecast**
+
+- `galata_algo::SignalRow` gains `h` and `target_micros`, as galata-markets
+  answers them; `None` where it gives none.
+- The runner hands a row once per new `asof` **and step `h`**. Before, a
+  forecast of several steps (`jump_risk` 1h, 72 rows per `asof`) reached the
+  algo as one arbitrary row per run, with nothing to say which hour it was
+  for. A signal of one step is handed as before.
+
 **Hyperliquid's spot pairs, named and marked** (`summary-algo-windows-usd-trades`)
 
 - Hyperliquid's capture reads `spotMetaAndAssetCtxs` with each dex's `meta`,

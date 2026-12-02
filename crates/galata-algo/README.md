@@ -21,8 +21,10 @@ public; the algos are not, and this repository names none of them.
   `algo:<name>` with that algo's own galata-markets token.
 - **Its inputs**: the market data it declares, from the bus's market window
   through one consumer; its own paper account's events; the newest rows of the
-  signals it declares, from galata-markets; and its timer. One at a time,
-  never concurrently.
+  signals it declares, from galata-markets, each once per new `asof` and step
+  ahead `h` (a forecast of several steps is handed as one row per step, each
+  with its `h` and `target_micros`); and its timer. One at a time, never
+  concurrently.
 - **Its instruments' terms**, readable in any callback as
   `ctx.terms(venue, ticker)`: the size step (`lot_size`), minimum size,
   minimum notional and tick of each instrument it declares, read from
