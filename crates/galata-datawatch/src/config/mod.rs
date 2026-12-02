@@ -767,6 +767,15 @@ pub struct Config {
     /// galata-markets' defaults.
     #[serde(default)]
     pub markets: Option<toml::Table>,
+    /// Each venue's execution settings (`[exec.<venue>]`), **held as written
+    /// and read by galata-exec and galata-markets alone**
+    /// (`add-hyperliquid-algo-execution`): the network, the master, the
+    /// sub-accounts algos may trade, the API wallet's secret variable and the
+    /// share of the venue's budget. Accepted here so that a document declaring
+    /// it still loads for every other tool. Absent means no real account takes
+    /// algo orders.
+    #[serde(default)]
+    pub exec: Option<toml::Table>,
 }
 
 /// What a caller must answer about an adapter, so this module can refuse a

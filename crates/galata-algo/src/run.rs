@@ -208,7 +208,22 @@ fn phase_name(phase: Phase) -> &'static str {
 /// **Why a record change restarts the runner**, where it does: its paper
 /// account moved, or its scope changed (`add-algo-scope`, design D7). Its
 /// market window and account window are built once, from what it started on.
-fn restart_for(name: &str, alias: &str, scope: &crate::Scope, record: &Record) -> Option<String> {
+/// Or its strategy changed (`add-hyperliquid-algo-execution`): one run is
+/// one strategy, so a real order's client id, which carries the run, names
+/// the strategy it was placed under.
+fn restart_for(
+    name: &str,
+    alias: &str,
+    strategy: &str,
+    scope: &crate::Scope,
+    record: &Record,
+) -> Option<String> {
+    if record.strategy != strategy {
+        return Some(format!(
+            "the strategy of {name} changed to {}: restarting as a new run",
+            record.strategy
+        ));
+    }
     if record.alias != alias {
         return Some(format!(
             "the record of {name} moved to paper/{}: restarting to follow it",
@@ -245,6 +260,7 @@ pub async fn run(
         .await?
         .ok_or_else(|| format!("{name} has no record: the operator creates it first"))?;
     let alias = record.alias.clone();
+    let strategy_at_start = record.strategy.clone();
     let scope = record.scope.clone();
 
     let ids = Ids::new(&name, now_micros()).map_err(|e| e.to_string())?;
@@ -386,7 +402,7 @@ pub async fn run(
         };
         let now = now_micros();
         if let Input::Record(Some(record)) = &input
-            && let Some(why) = restart_for(&name, &alias, &scope, record)
+            && let Some(why) = restart_for(&name, &alias, &strategy_at_start, &scope, record)
         {
             break Err(why);
         }
@@ -510,16 +526,18 @@ mod restart_tests {
     fn a_new_scope_or_account_restarts_the_runner_and_nothing_else_does() {
         let hype = Scope::new([Instrument::new("hyperliquid", "HYPE")]);
         assert_eq!(
-            restart_for("a1", "p1", &hype, &record("p1", "HYPE", false)),
+            restart_for("a1", "p1", "s1", &hype, &record("p1", "HYPE", false)),
             None
         );
         assert_eq!(
-            restart_for("a1", "p1", &hype, &record("p1", "HYPE", true)),
+            restart_for("a1", "p1", "s1", &hype, &record("p1", "HYPE", true)),
             None
         );
-        let why = restart_for("a1", "p1", &hype, &record("p1", "BTC", false)).unwrap();
+        let why = restart_for("a1", "p1", "s1", &hype, &record("p1", "BTC", false)).unwrap();
         assert!(why.contains("scope of a1 changed"), "{why}");
-        let why = restart_for("a1", "p1", &hype, &record("p2", "HYPE", false)).unwrap();
+        let why = restart_for("a1", "p1", "s1", &hype, &record("p2", "HYPE", false)).unwrap();
         assert!(why.contains("paper/p2"), "{why}");
+        let why = restart_for("a1", "p1", "s0", &hype, &record("p1", "HYPE", false)).unwrap();
+        assert!(why.contains("strategy of a1 changed to s1"), "{why}");
     }
 }

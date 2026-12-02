@@ -212,6 +212,12 @@ async fn rig_with(rate: u32) -> Rig {
     .await;
     let mut markets = Markets::over(dir.path().join("tape"));
     markets.algo_orders_per_minute = rate;
+    // One real account galata-exec trades, for the records that name one.
+    markets
+        .exec_accounts
+        .entry("hyperliquid".into())
+        .or_default()
+        .insert("main_s2".into());
     markets.listings = Listings::default();
     tokio::spawn(galata_markets::watchlist::follow_listings(
         bus.clone(),
@@ -1133,4 +1139,176 @@ async fn the_watcher_reads_paper_accounts_and_writes_none() {
         StatusCode::FORBIDDEN,
         "a paper read is no paper write: {body}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn algos_share_a_real_account_with_numbers_never_reused_and_limits_to_enable() {
+    let rig = rig().await;
+    let real = |strategy: &str, alias: &str, token: &str, scope: Value, limits: Value| {
+        json!({
+            "strategy": strategy,
+            "venue": "hyperliquid",
+            "alias": alias,
+            "token_sha256": digest(token.as_bytes()),
+            "scope": scope,
+            "limits": limits,
+        })
+    };
+    let btc = json!([{"venue": "hyperliquid", "ticker": "BTC"}]);
+
+    // Two algos on one real account, each numbered.
+    let (status, a1) = rig
+        .op(
+            "PUT",
+            "/v1/algos/a1",
+            Some(real("s1", "main_s2", A1, btc.clone(), Value::Null)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{a1}");
+    assert_eq!(a1["account"], "hyperliquid/main_s2");
+    assert_eq!(a1["number"], 1);
+    let (status, a2) = rig
+        .op(
+            "PUT",
+            "/v1/algos/a2",
+            Some(real("s2", "main_s2", A2, btc.clone(), Value::Null)),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "a real account is shared: {a2}"
+    );
+    assert_eq!(a2["number"], 2);
+
+    // A strategy is still one algo's.
+    let (status, body) = rig
+        .op(
+            "PUT",
+            "/v1/algos/a3",
+            Some(real("s1", "main_s2", "t3", btc.clone(), Value::Null)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    // A real account galata-exec does not trade, and a scope off the venue.
+    let (status, body) = rig
+        .op(
+            "PUT",
+            "/v1/algos/a3",
+            Some(real("s3", "main", "t3", btc.clone(), Value::Null)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("galata-exec does not trade hyperliquid/main"),
+        "{body}"
+    );
+    let derive = json!([{"venue": "derive-xyz", "ticker": "HYPE-20261225-40-C"}]);
+    let (status, body) = rig
+        .op(
+            "PUT",
+            "/v1/algos/a3",
+            Some(real("s3", "main_s2", "t3", derive, Value::Null)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("derive-xyz:HYPE-20261225-40-C"),
+        "{body}"
+    );
+
+    // A limit that is not a positive decimal string.
+    let (status, body) = rig
+        .op(
+            "PUT",
+            "/v1/algos/a1",
+            Some(real(
+                "s1",
+                "main_s2",
+                A1,
+                btc.clone(),
+                json!({"order_usd": "-5"}),
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    // Enabling on a real account needs all three limits.
+    let (status, body) = rig
+        .op(
+            "PUT",
+            "/v1/algos/a1",
+            Some(real(
+                "s1",
+                "main_s2",
+                A1,
+                btc.clone(),
+                json!({"order_usd": "100", "gross_usd": "1000"}),
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["number"], 1, "a change keeps the number");
+    let (status, body) = rig.switch("a1", true, Who::Client("controlboard")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("instrument_usd"),
+        "{body}"
+    );
+    let (_, one) = rig.op("GET", "/v1/algos/a1", None).await;
+    assert_eq!(one["enabled"], false);
+    let limits = json!({"order_usd": "100", "instrument_usd": "500", "gross_usd": "1000"});
+    let (status, body) = rig
+        .op(
+            "PUT",
+            "/v1/algos/a1",
+            Some(real("s1", "main_s2", A1, btc.clone(), limits)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = rig.switch("a1", true, Who::Client("controlboard")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["enabled"], true);
+
+    // A deleted algo's number is never given again.
+    let (status, body) = rig.op("DELETE", "/v1/algos/a2", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, a4) = rig
+        .op(
+            "PUT",
+            "/v1/algos/a4",
+            Some(real("s4", "main_s2", "t4", btc.clone(), Value::Null)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{a4}");
+    assert_eq!(a4["number"], 3, "2 was a2's: {a4}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_record_from_before_accounts_named_a_venue_reads_as_paper() {
+    let rig = rig().await;
+    let old = json!({
+        "strategy": "s9", "alias": "p9", "token_sha256": digest(b"t9"),
+        "enabled": false, "changed_by": "operator", "changed_at": 0,
+    });
+    async_nats::jetstream::new(rig.writer.clone())
+        .get_key_value("ALGOS")
+        .await
+        .unwrap()
+        .put("a9", serde_json::to_vec(&old).unwrap().into())
+        .await
+        .unwrap();
+    let one = rig
+        .until("/v1/algos/a9", |status, _| status == StatusCode::OK)
+        .await;
+    assert_eq!(one["account"], "paper/p9", "{one}");
+    assert_eq!(one["alias"], "p9", "the alias is still answered");
+    assert_eq!(one["number"], Value::Null);
 }

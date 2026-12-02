@@ -46,7 +46,13 @@ use std::fmt::Write as _;
 /// `algos.` arrived with the algo registry (`add-algo-runner`): galata-markets
 /// publishes every change to an algo's record under `algos.changes.<name>`,
 /// and nobody else publishes under it.
-pub const ROOTS: [&str; 7] = [
+///
+/// `exec.` and `strategies.` arrived with real algo execution
+/// (`add-hyperliquid-algo-execution`): galata-markets alone publishes each
+/// accepted real algo order under `exec.orders.<venue>.<alias>`, which
+/// galata-exec alone reads; galata-exec alone publishes each strategy's own
+/// book under `strategies.<venue>.<alias>.<strategy>.<kind>`.
+pub const ROOTS: [&str; 9] = [
     "markets.",
     "status.",
     "accounts.",
@@ -54,6 +60,8 @@ pub const ROOTS: [&str; 7] = [
     "listings.",
     "paper.",
     "algos.",
+    "exec.",
+    "strategies.",
 ];
 
 /// One identity's authority.
@@ -217,6 +225,9 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
         crate::streams::STRATEGIES_STREAM,
         crate::streams::ALGOS_STREAM,
         crate::streams::ALGO_CHANGES_STREAM,
+        crate::streams::EXEC_ORDER_STREAM,
+        crate::streams::STRATEGY_WINDOW_STREAM,
+        crate::streams::EXEC_STREAM,
     ] {
         markets.push(format!("$JS.API.STREAM.INFO.{stream}"));
         // An unnamed consumer — an ordered replay — is created on the stream's
@@ -272,6 +283,23 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
     markets.push(format!("$JS.FC.{}.>", crate::streams::ALGOS_STREAM));
     markets.push(format!("$KV.{}.>", crate::streams::ALGOS_BUCKET));
     markets.push("algos.changes.>".into());
+    // **Real algo orders and halts, its fifth write**
+    // (`add-hyperliquid-algo-execution`): each accepted real algo order,
+    // amendment and cancel under `exec.orders.<venue>.<alias>`, and a put of
+    // one execution account's halt, a key read directly, never the bucket's
+    // purge. Nobody else writes either. And a strategy's newest set of each
+    // kind, read as an account's is.
+    markets.push("exec.orders.>".into());
+    markets.push(format!(
+        "$JS.API.DIRECT.GET.{}.>",
+        crate::streams::EXEC_STREAM
+    ));
+    markets.push(format!("$JS.FC.{}.>", crate::streams::EXEC_STREAM));
+    markets.push(format!("$KV.{}.>", crate::streams::EXEC_BUCKET));
+    markets.push(format!(
+        "$JS.API.STREAM.MSG.GET.{}",
+        crate::streams::STRATEGY_WINDOW_STREAM
+    ));
     grants.push(Grant {
         identity: GALATA_MARKETS.into(),
         publish: markets,
@@ -290,6 +318,43 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
         publish: algos_reads(),
         subscribe: vec![format!("{GALATA_ALGOS_INBOX}.>")],
     });
+    // **galata-exec, the one holder of a trading key**
+    // (`add-hyperliquid-algo-execution`). It reads the real algo orders,
+    // acknowledging each, the account window its fills arrive on, the algo
+    // records and the halts, through consumers of its own, and publishes each
+    // strategy's own book under `strategies.>` and nothing else. It writes no
+    // record, no halt and no order: those are galata-markets'.
+    let mut exec = vec!["strategies.>".into()];
+    for stream in [
+        crate::streams::EXEC_ORDER_STREAM,
+        crate::streams::ACCOUNT_STREAM,
+        crate::streams::ALGOS_STREAM,
+        crate::streams::EXEC_STREAM,
+    ] {
+        exec.push(format!("$JS.API.STREAM.INFO.{stream}"));
+        exec.push(format!("$JS.API.CONSUMER.CREATE.{stream}"));
+        for verb in ["CREATE", "DELETE", "INFO", "MSG.NEXT"] {
+            exec.push(format!("$JS.API.CONSUMER.{verb}.{stream}.>"));
+        }
+    }
+    exec.push(format!("$JS.ACK.{}.>", crate::streams::EXEC_ORDER_STREAM));
+    for stream in [crate::streams::ALGOS_STREAM, crate::streams::EXEC_STREAM] {
+        exec.push(format!("$JS.FC.{stream}.>"));
+        exec.push(format!("$JS.API.DIRECT.GET.{stream}.>"));
+    }
+    exec.push(format!(
+        "$JS.API.STREAM.MSG.GET.{}",
+        crate::streams::ACCOUNT_STREAM
+    ));
+    exec.push(format!(
+        "$JS.API.STREAM.INFO.{}",
+        crate::streams::STRATEGY_WINDOW_STREAM
+    ));
+    grants.push(Grant {
+        identity: GALATA_EXEC.into(),
+        publish: exec,
+        subscribe: vec![format!("{GALATA_EXEC_INBOX}.>")],
+    });
     Grants(grants)
 }
 
@@ -303,6 +368,7 @@ fn algos_reads() -> Vec<String> {
         crate::streams::MARKET_STREAM,
         crate::streams::ACCOUNT_STREAM,
         crate::streams::ALGOS_STREAM,
+        crate::streams::STRATEGY_WINDOW_STREAM,
     ] {
         reads.push(format!("$JS.API.STREAM.INFO.{stream}"));
         reads.push(format!("$JS.API.CONSUMER.CREATE.{stream}"));
@@ -316,6 +382,12 @@ fn algos_reads() -> Vec<String> {
     reads.push(format!(
         "$JS.API.STREAM.MSG.GET.{}",
         crate::streams::ACCOUNT_STREAM
+    ));
+    // A strategy's newest set of each kind, on a shared real account
+    // (`add-hyperliquid-algo-execution`).
+    reads.push(format!(
+        "$JS.API.STREAM.MSG.GET.{}",
+        crate::streams::STRATEGY_WINDOW_STREAM
     ));
     reads.push(format!(
         "$JS.API.DIRECT.GET.{}.>",
@@ -376,6 +448,14 @@ pub const GALATA_ALGOS: &str = "algos";
 /// The inbox prefix [`GALATA_ALGOS`] connects with, and the only one it may
 /// hear on.
 pub const GALATA_ALGOS_INBOX: &str = "_INBOX_ALGOS";
+
+/// galata-exec's identity (`add-hyperliquid-algo-execution`): the one reader
+/// of `exec.orders.>` and the one publisher of `strategies.>`.
+pub const GALATA_EXEC: &str = "exec";
+
+/// The inbox prefix [`GALATA_EXEC`] connects with, and the only one it may
+/// hear on.
+pub const GALATA_EXEC_INBOX: &str = "_INBOX_EXEC";
 
 /// galata-risk's identity (`add-risk-controls`): the one publisher of `risk.>`.
 pub const GALATA_RISK: &str = "risk";
@@ -707,6 +787,10 @@ mod tests {
                     || subject == "$JS.FC.KV_ALGOS.>"
                     || subject == "$KV.ALGOS.>"
                     || subject == "algos.changes.>"
+                    || subject == "exec.orders.>"
+                    || subject == "$JS.API.DIRECT.GET.KV_EXEC.>"
+                    || subject == "$JS.FC.KV_EXEC.>"
+                    || subject == "$KV.EXEC.>"
                     || gets.contains(subject),
                 "it administers no stream and publishes no data: {subject}"
             );
@@ -819,6 +903,7 @@ mod tests {
                 || grant.identity == GALATA_MARKETS
                 || grant.identity == GALATA_PAPER
                 || grant.identity == GALATA_ALGOS
+                || grant.identity == GALATA_EXEC
                 || grant.identity.starts_with("datawatch-")
             {
                 continue;
@@ -875,7 +960,7 @@ mod tests {
     }
 
     #[test]
-    fn algo_runners_read_their_three_streams_and_publish_nothing() {
+    fn algo_runners_read_their_four_streams_and_publish_nothing() {
         let grants = table(&["hyperliquid"], &["hyperliquid"]);
         let algos = grants.iter().find(|g| g.identity == GALATA_ALGOS).unwrap();
         for subject in &algos.publish {
@@ -886,16 +971,69 @@ mod tests {
             assert!(
                 subject.contains(".MARKETS")
                     || subject.contains(".ACCOUNTS")
-                    || subject.contains(".KV_ALGOS"),
-                "only its three streams: {subject}"
+                    || subject.contains(".KV_ALGOS")
+                    || subject.contains(".STRATEGY_WINDOW"),
+                "only its four streams: {subject}"
             );
             for forbidden in ["STREAM.CREATE", "STREAM.UPDATE", "STREAM.DELETE", "PURGE"] {
                 assert!(!subject.contains(forbidden), "{subject}");
             }
         }
         assert!(!algos.publish.iter().any(|s| s.starts_with("paper.")));
+        assert!(!algos.publish.iter().any(|s| s.starts_with("exec.")));
         assert!(!algos.publish.iter().any(|s| s.starts_with("$KV.")));
         assert_eq!(algos.subscribe, vec![format!("{GALATA_ALGOS_INBOX}.>")]);
+    }
+
+    #[test]
+    fn galata_exec_reads_its_orders_and_publishes_the_strategy_window_alone() {
+        let grants = table(&["hyperliquid"], &["hyperliquid"]);
+        let exec = grants.iter().find(|g| g.identity == GALATA_EXEC).unwrap();
+        let data: Vec<&String> = exec
+            .publish
+            .iter()
+            .filter(|s| !s.starts_with('$'))
+            .collect();
+        assert_eq!(data, vec!["strategies.>"], "its one data subject");
+        for subject in exec.publish.iter().filter(|s| s.starts_with('$')) {
+            assert!(
+                [
+                    ".EXEC_ORDERS",
+                    ".ACCOUNTS",
+                    ".KV_ALGOS",
+                    ".KV_EXEC",
+                    ".STRATEGY_WINDOW"
+                ]
+                .iter()
+                .any(|s| subject.contains(s)),
+                "only its streams: {subject}"
+            );
+            for forbidden in ["STREAM.CREATE", "STREAM.UPDATE", "STREAM.DELETE", "PURGE"] {
+                assert!(!subject.contains(forbidden), "{subject}");
+            }
+            assert!(!subject.starts_with("$KV."), "it writes no key: {subject}");
+        }
+        assert_eq!(exec.subscribe, vec![format!("{GALATA_EXEC_INBOX}.>")]);
+        // Nobody but galata-markets places a real order, and nobody but
+        // galata-exec publishes the strategy window.
+        for grant in grants.iter() {
+            let places = grant.publish.iter().any(|s| s.starts_with("exec."));
+            assert_eq!(
+                places,
+                grant.identity == GALATA_MARKETS,
+                "{}",
+                grant.identity
+            );
+            let window = grant.publish.iter().any(|s| s.starts_with("strategies."));
+            assert_eq!(window, grant.identity == GALATA_EXEC, "{}", grant.identity);
+            let halts = grant.publish.iter().any(|s| s.starts_with("$KV.EXEC"));
+            assert_eq!(
+                halts,
+                grant.identity == GALATA_MARKETS,
+                "{}",
+                grant.identity
+            );
+        }
     }
 
     #[test]

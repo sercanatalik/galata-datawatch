@@ -19,7 +19,17 @@
 //!   PAPER_ORDERS  paper.orders.>     seven days, duplicates refused  paper orders; acknowledged
 //!   KV_ALGOS      $KV.ALGOS.>        a key-value bucket              each algo's record
 //!   ALGO_CHANGES  algos.changes.>    kept, no limit                  every change to a record
+//!   EXEC_ORDERS   exec.orders.>      seven days, duplicates refused  real algo orders; acknowledged
+//!   STRATEGY_WINDOW strategies.>     seven days                      each strategy's own book
+//!   KV_EXEC       $KV.EXEC.>         a key-value bucket, history 64  each execution account's halt
 //! ```
+//!
+//! **Real algo orders are a log of commands** (`add-hyperliquid-algo-execution`),
+//! as paper orders are: galata-markets alone publishes them, each with a
+//! message id, and galata-exec alone reads them, in order, once each. Its
+//! outcome is the strategy window, which galata-exec alone publishes: each
+//! strategy's fills, orders and positions on a shared real account, the newest
+//! complete set of each kind the last message on its subject.
 //!
 //! **An algo's record is a bucket, its changes a log** (`add-algo-runner`,
 //! design D2): the bucket holds what an algo is now — its strategy, its paper
@@ -278,6 +288,40 @@ pub const ALGOS_HISTORY: i64 = 5;
 /// record, under `algos.changes.<name>`, never expired.
 pub const ALGO_CHANGES_STREAM: &str = "ALGO_CHANGES";
 
+/// How long the execution order stream refuses a message id it already
+/// stored: as for paper orders, longer than any client's retry.
+pub const EXEC_ORDERS_DEDUP: Duration = Duration::from_secs(10 * 60);
+
+/// The real algo order stream (`add-hyperliquid-algo-execution`):
+/// `exec.orders.<venue>.<alias>`.
+pub const EXEC_ORDER_STREAM: &str = "EXEC_ORDERS";
+
+/// The subject one execution account's commands are published under.
+pub fn exec_orders_subject(venue: &str, alias: &str) -> String {
+    format!("exec.orders.{venue}.{alias}")
+}
+
+/// Each strategy's own book on a shared real account
+/// (`add-hyperliquid-algo-execution`):
+/// `strategies.<venue>.<alias>.<strategy>.<kind>`.
+pub const STRATEGY_WINDOW_STREAM: &str = "STRATEGY_WINDOW";
+
+/// The subject of one strategy's messages of one kind.
+pub fn strategy_subject(venue: &str, alias: &str, strategy: &str, kind: &str) -> String {
+    format!("strategies.{venue}.{alias}.{strategy}.{kind}")
+}
+
+/// The execution accounts' halts (`add-hyperliquid-algo-execution`): one key
+/// per account, `<venue>.<alias>`.
+pub const EXEC_BUCKET: &str = "EXEC";
+
+/// The stream behind [`EXEC_BUCKET`].
+pub const EXEC_STREAM: &str = "KV_EXEC";
+
+/// How many changes each account's halt keeps: who halted and resumed it,
+/// and when, as far back as anyone will ask.
+pub const EXEC_HISTORY: i64 = 64;
+
 /// The subject one algo's changes are published under.
 pub fn algo_changes_subject(name: &str) -> String {
     format!("algos.changes.{name}")
@@ -374,6 +418,33 @@ pub fn table() -> Vec<Stream> {
             max_age: Duration::ZERO,
             max_bytes: -1,
             max_messages_per_subject: -1,
+            duplicate_window: Duration::ZERO,
+        },
+        Stream {
+            kind: Kind::Log,
+            name: EXEC_ORDER_STREAM,
+            subjects: vec!["exec.orders.>".into()],
+            max_age: ACCOUNTS_KEPT,
+            max_bytes: -1,
+            max_messages_per_subject: -1,
+            duplicate_window: EXEC_ORDERS_DEDUP,
+        },
+        Stream {
+            kind: Kind::Log,
+            name: STRATEGY_WINDOW_STREAM,
+            subjects: vec!["strategies.>".into()],
+            max_age: ACCOUNTS_KEPT,
+            max_bytes: -1,
+            max_messages_per_subject: -1,
+            duplicate_window: Duration::ZERO,
+        },
+        Stream {
+            kind: Kind::KeyValue,
+            name: EXEC_STREAM,
+            subjects: vec![format!("$KV.{EXEC_BUCKET}.>")],
+            max_age: Duration::ZERO,
+            max_bytes: -1,
+            max_messages_per_subject: EXEC_HISTORY,
             duplicate_window: Duration::ZERO,
         },
     ]
@@ -512,6 +583,43 @@ mod tests {
         let config = algos.config();
         assert_eq!(config.storage, StorageType::File, "a restart keeps it");
         assert_eq!(config.discard, DiscardPolicy::New);
+        assert!(config.allow_rollup && config.deny_delete && config.allow_direct);
+    }
+
+    #[test]
+    fn real_algo_orders_are_kept_as_accounts_are_and_refuse_a_repeated_id() {
+        let exec = named("EXEC_ORDERS");
+        assert_eq!(exec.kind, Kind::Log);
+        assert_eq!(exec.subjects, vec!["exec.orders.>"]);
+        assert_eq!(exec.max_age, ACCOUNTS_KEPT);
+        assert_eq!(exec.config().duplicate_window, EXEC_ORDERS_DEDUP);
+        assert_eq!(
+            exec_orders_subject("hyperliquid", "main_s2"),
+            "exec.orders.hyperliquid.main_s2"
+        );
+    }
+
+    #[test]
+    fn the_strategy_window_is_kept_as_accounts_are() {
+        let window = named("STRATEGY_WINDOW");
+        assert_eq!(window.kind, Kind::Log);
+        assert_eq!(window.subjects, vec!["strategies.>"]);
+        assert_eq!(window.max_age, ACCOUNTS_KEPT);
+        assert_eq!(
+            strategy_subject("hyperliquid", "main_s2", "s1", "positions"),
+            "strategies.hyperliquid.main_s2.s1.positions"
+        );
+    }
+
+    #[test]
+    fn execution_halts_are_a_bucket_that_keeps_each_accounts_history() {
+        let exec = named("KV_EXEC");
+        assert_eq!(exec.kind, Kind::KeyValue);
+        assert_eq!(exec.subjects, vec!["$KV.EXEC.>"]);
+        assert_eq!(exec.max_age, Duration::ZERO);
+        assert_eq!(exec.max_messages_per_subject, EXEC_HISTORY);
+        let config = exec.config();
+        assert_eq!(config.storage, StorageType::File, "a restart keeps it");
         assert!(config.allow_rollup && config.deny_delete && config.allow_direct);
     }
 

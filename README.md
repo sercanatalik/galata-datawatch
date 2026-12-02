@@ -1256,15 +1256,17 @@ are synthetic.
 An algo is a strategy written as code and run by the algo runner
 (`galata-algo`, `add-algo-runner`), each in a container of its own. Its
 logic lives outside this repository. galata-markets keeps **one record per
-algo**: the strategy it places under, the paper account it trades on, its
-scope (the instruments it may trade), the SHA-256 of its token, and whether
+algo**: the strategy it places under, the account it trades on (a paper
+account, or a real one galata-exec trades), its number, its scope (the
+instruments it may trade), its limits, the SHA-256 of its token, and whether
 it is enabled.
 
 ```text
 GET    /v1/algos                                   every record             account grant
 GET    /v1/algos/{name}                            one record               account grant
 GET    /v1/algos/{name}/changes                    every change, in order   account grant
-PUT    /v1/algos/{name}  {strategy, alias, token_sha256, scope}   create or change   operator, while disabled
+PUT    /v1/algos/{name}  {strategy, venue?, alias, token_sha256, scope, limits?}
+                                                   create or change         operator, while disabled
 DELETE /v1/algos/{name}                                                       operator, while disabled
 POST   /v1/algos/{name}/enable                                                controlboard, operator
 POST   /v1/algos/{name}/disable   -> {cancelled, unacknowledged}              controlboard, operator
@@ -1273,6 +1275,19 @@ POST   /v1/algos/{name}/disable   -> {cancelled, unacknowledged}              co
 - **A record starts disabled.** A strategy, a paper account and a token's
   digest each belong to one algo (409, naming the holder); the account must
   exist (422). A name is a token of at most 40 characters.
+- **Its account is `{venue, alias}`** (`add-hyperliquid-algo-execution`):
+  `venue` is `paper` where absent, and a record kept before accounts named a
+  venue reads as `paper`. A real account must be one `[exec.<venue>]
+  accounts` names (422 otherwise), and **several algos may share it**; its
+  scope holds that venue's instruments alone. Answers give `venue`, `alias`
+  and `account` (`<venue>/<alias>`).
+- **Each record has a number**, 1 to 65535, given once and never reused,
+  deleted records' included: a real order's venue client id carries it
+  (`galata_wire::algo_id`), so every order and fill names its algo for good.
+- **An algo on a real account is enabled only with limits**:
+  `"limits": {"order_usd": "...", "instrument_usd": "...", "gross_usd": "..."}`,
+  each a positive decimal string of US dollars; enabling without all three is
+  refused (409, naming the missing one).
 - **An algo's scope is the instruments it may trade** (`add-algo-scope`):
   `"scope": [{"venue": "hyperliquid", "ticker": "HYPE"}, ...]`, each a venue
   that takes paper orders and galata's ticker, with `"dex"` where the venue
@@ -1734,6 +1749,7 @@ scripts/install-services.sh --status                     # CONTAINER: state, ima
   scripts/algo-token.sh <name>                    # its token into the vault; prints only its SHA-256
   # create its paper account, then, as the operator:
   #   PUT /v1/algos/<name> {"strategy": ..., "alias": ..., "token_sha256": ...}
+  #   (a real account adds "venue": ... and "limits": {...})
   echo 'algo:<name>    1     256M' >> var/containers.conf
   scripts/mint-service-tokens.sh algo-<name>      # its read token: the algos password and its own token
   scripts/install-services.sh algo:<name>         # it starts disabled; enable it from the desk

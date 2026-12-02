@@ -31,6 +31,7 @@ pub mod status;
 pub mod strategies;
 pub mod watchlist;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -97,6 +98,10 @@ pub struct Markets {
     pub algo_orders_per_minute: u32,
     /// The newest signals, folded from the tape (`add-algo-runner`, design D9).
     pub signals: signals::Signals,
+    /// The real accounts galata-exec trades, by venue, from `[exec.<venue>]
+    /// accounts` (`add-hyperliquid-algo-execution`): the only real accounts an
+    /// algo's record may name.
+    pub exec_accounts: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Markets {
@@ -126,8 +131,56 @@ impl Markets {
             algos: algos::Registry::default(),
             algo_orders_per_minute: algos::ORDERS_PER_MINUTE,
             signals: signals::Signals::default(),
+            exec_accounts: BTreeMap::new(),
         }
     }
+
+    /// Whether galata-exec trades `venue`/`alias`.
+    pub fn executes(&self, venue: &str, alias: &str) -> bool {
+        self.exec_accounts
+            .get(venue)
+            .is_some_and(|aliases| aliases.contains(alias))
+    }
+}
+
+/// **The real accounts galata-exec trades**, from `[exec.<venue>] accounts`:
+/// each venue's list of aliases, each a token. A table that is not one, or an
+/// alias that is not a token, is refused naming it; the rest of `[exec]` is
+/// galata-exec's to check.
+pub fn exec_accounts_of(
+    table: Option<&toml::Table>,
+) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
+    let mut out = BTreeMap::new();
+    let Some(table) = table else {
+        return Ok(out);
+    };
+    for (venue, value) in table {
+        let venue_table = value
+            .as_table()
+            .ok_or_else(|| format!("[exec.{venue}] is not a table"))?;
+        let Some(accounts) = venue_table.get("accounts") else {
+            out.insert(venue.clone(), BTreeSet::new());
+            continue;
+        };
+        let accounts = accounts
+            .as_array()
+            .ok_or_else(|| format!("[exec.{venue}] accounts is not a list of aliases"))?;
+        let mut aliases = BTreeSet::new();
+        for alias in accounts {
+            let alias = alias
+                .as_str()
+                .filter(|a| {
+                    !a.is_empty()
+                        && a.len() <= 64
+                        && a.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                })
+                .ok_or_else(|| format!("[exec.{venue}] accounts holds {alias}, not an alias"))?;
+            aliases.insert(alias.to_string());
+        }
+        out.insert(venue.clone(), aliases);
+    }
+    Ok(out)
 }
 
 /// **How assets are named**, from the configuration's `[risk_assets]`, parsed
@@ -273,6 +326,21 @@ pub fn app(tokens: access::Tokens, guarded: Router) -> Router {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn exec_accounts_are_read_per_venue_and_a_bad_alias_refused() {
+        let table: toml::Table =
+            toml::from_str("[hyperliquid]\nnetwork = \"mainnet\"\naccounts = [\"main_s2\"]\n")
+                .unwrap();
+        let read = super::exec_accounts_of(Some(&table)).unwrap();
+        assert!(read["hyperliquid"].contains("main_s2"));
+        assert!(super::exec_accounts_of(None).unwrap().is_empty());
+        let bad: toml::Table = toml::from_str("[hyperliquid]\naccounts = [\"main.s2\"]\n").unwrap();
+        assert!(
+            super::exec_accounts_of(Some(&bad))
+                .unwrap_err()
+                .contains("main.s2")
+        );
+    }
     use super::*;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
@@ -374,7 +442,10 @@ mod tests {
             "a1",
             Some(algos::Record {
                 strategy: "s1".into(),
+                venue: "paper".into(),
                 alias: "p1".into(),
+                number: Some(1),
+                limits: None,
                 token_sha256: algos::digest(b"algo-token-a1"),
                 scope: Vec::new(),
                 enabled: false,
@@ -448,7 +519,10 @@ mod tests {
             "a1",
             Some(algos::Record {
                 strategy: "s1".into(),
+                venue: "paper".into(),
                 alias: "p1".into(),
+                number: Some(1),
+                limits: None,
                 token_sha256: algos::digest(b"algo-token-a1"),
                 scope: Vec::new(),
                 enabled: false,
