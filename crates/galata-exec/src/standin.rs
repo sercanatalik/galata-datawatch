@@ -98,7 +98,7 @@ impl Venue for Standin {
             "subAccounts" => Value::Array(
                 s.subs
                     .iter()
-                    .map(|a| json!({"subAccountUser": a, "master": user, "name": "galata-algos"}))
+                    .map(|a| json!({"subAccountUser": a, "master": user, "name": "sub-1"}))
                     .collect(),
             ),
             "extraAgents" => Value::Array(
