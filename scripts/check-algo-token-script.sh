@@ -26,10 +26,17 @@ STUB
 chmod +x "$T/bin/gv"
 
 # run <gv's exit status> <name>
+#
+# **Its output is read through a pipe, not a file.** On Linux /dev/stderr is
+# /proc/self/fd/2: a token sent to it by `tee /dev/stderr` reopens a file the
+# output was redirected to, truncating it, and the script's next lines are
+# written over the token at the shell's own offset, so the file never shows
+# it. A pipe has no offset to write over. (On macOS /dev/stderr duplicates the
+# descriptor, and both ways see it.) `pipefail` keeps the script's status.
 run() {
     (cd "$T/work" && env GALATA_VAULT_BIN="$T/bin" GV_STUB_DIR="$T" GV_STUB_EXIT="$1" \
         GALATA_VAULT_ENV=test-project/mainnet \
-        "$ROOT/scripts/algo-token.sh" "$2" > "$T/out" 2>&1)
+        "$ROOT/scripts/algo-token.sh" "$2" 2>&1) | cat > "$T/out"
 }
 
 # in_a_file <value>: any file under the scratch folder but gv's own record.
