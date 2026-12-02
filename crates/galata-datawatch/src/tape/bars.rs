@@ -230,6 +230,66 @@ impl Sources {
         Ok(sources)
     }
 
+    /// **One instrument's sampled series as 1m source bars**
+    /// (`market-periods`: a sampled bar is built from its minutes): the
+    /// first, highest, lowest and last value of `column` recorded in each
+    /// minute, with no volume and no trade count. A minute holding no sample
+    /// holds no bar, and is never filled from a neighbour. A minute is final
+    /// once it has ended by `now_micros`.
+    ///
+    /// A sample is placed by its venue time, or by its receipt where the venue
+    /// stated none — as `marks` mostly does (see `tape::schema`). Rows of
+    /// another venue or ticker, and null values, are not its.
+    pub fn from_samples(
+        batches: &[RecordBatch],
+        venue: &str,
+        ticker: &str,
+        column: &'static str,
+        now_micros: i64,
+    ) -> Result<Sources, BarsError> {
+        let mut minutes: BTreeMap<i64, Minute> = BTreeMap::new();
+        for batch in batches {
+            let v = text(batch, "venue")?;
+            let t = text(batch, "ticker")?;
+            let at = int(batch, "at_micros")?;
+            let recv = int(batch, "recv_micros")?;
+            let value = dec(batch, column)?;
+            for i in 0..batch.num_rows() {
+                if v.value(i) != venue || t.value(i) != ticker || value.is_null(i) {
+                    continue;
+                }
+                let when = if at.is_null(i) {
+                    recv.value(i)
+                } else {
+                    at.value(i)
+                };
+                let start = when - when.rem_euclid(MINUTE);
+                minutes
+                    .entry(start)
+                    .or_default()
+                    .take(when, recv.value(i), value.value(i));
+            }
+        }
+        let mut sources = Sources::default();
+        for (start, m) in minutes {
+            sources.take(
+                MINUTE,
+                SourceBar {
+                    at_micros: start,
+                    recv_micros: m.recv,
+                    open: m.open.1,
+                    high: m.high,
+                    low: m.low,
+                    close: m.close.1,
+                    volume: 0,
+                    trade_count: None,
+                    is_final: start + MINUTE <= now_micros,
+                },
+            );
+        }
+        Ok(sources)
+    }
+
     /// Take every source bar another holds, each kept where it is newer — so a
     /// window read a day at a time folds to what reading it whole would.
     pub fn merge(&mut self, other: Sources) {
@@ -297,6 +357,43 @@ impl Bar {
     /// Whether it holds every source bar of its period.
     pub fn is_complete(&self) -> bool {
         self.sources == self.sources_expected
+    }
+}
+
+/// One minute's samples as they are folded: the earliest and the latest by
+/// when they were taken, the extremes, and the latest receipt.
+#[derive(Debug, Clone, Copy)]
+struct Minute {
+    open: (i64, i128),
+    close: (i64, i128),
+    high: i128,
+    low: i128,
+    recv: i64,
+}
+
+impl Default for Minute {
+    fn default() -> Minute {
+        Minute {
+            open: (i64::MAX, 0),
+            close: (i64::MIN, 0),
+            high: i128::MIN,
+            low: i128::MAX,
+            recv: i64::MIN,
+        }
+    }
+}
+
+impl Minute {
+    fn take(&mut self, when: i64, recv: i64, value: i128) {
+        if when < self.open.0 {
+            self.open = (when, value);
+        }
+        if when >= self.close.0 {
+            self.close = (when, value);
+        }
+        self.high = self.high.max(value);
+        self.low = self.low.min(value);
+        self.recv = self.recv.max(recv);
     }
 }
 
@@ -735,6 +832,131 @@ mod tests {
         );
         assert_eq!(hour.bars[0].volume, 90 * UNIT, "sixty volumes of 1.5");
         assert_eq!(hour.bars[0].trade_count, Some(180));
+    }
+
+    /// A Derive option's marks and implied volatility written through the
+    /// tape: one sample every `every` micros from `from`, `n` of them, the
+    /// `k`th mark `100 + k` and its volatility `0.5`. Rows carry no venue
+    /// time where `timed` is false, as `marks` mostly does.
+    fn sampled_tape(from: i64, every: i64, n: i64, timed: bool) -> tempfile::TempDir {
+        use crate::tape::{Row, Tape};
+        use galata_wire::{Envelope, Event, Mark, Num, OptionPricing, Ticker, Venue};
+        use std::str::FromStr;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut tape = Tape::open(root.path());
+        for k in 0..n {
+            let at = from + k * every;
+            let row = |event: Event| Row {
+                stream_seq: k as u64 + 1,
+                source_recv_micros: at,
+                envelope: Envelope::new(
+                    Venue::new("derive-xyz").unwrap(),
+                    Ticker::new("BTC-20270129-60000-P").unwrap(),
+                    timed.then_some(at),
+                    at,
+                    event,
+                ),
+            };
+            tape.take(row(Event::Mark(Mark {
+                mark: Some(Num::from_str(&(100 + k).to_string()).unwrap()),
+                ..Mark::default()
+            })));
+            tape.take(row(Event::OptionPricing(OptionPricing {
+                iv: Some(Num::from_str("0.5").unwrap()),
+                ..OptionPricing::default()
+            })));
+        }
+        tape.commit().unwrap();
+        root
+    }
+
+    fn sampled(
+        root: &std::path::Path,
+        kind: galata_wire::Kind,
+        column: &'static str,
+        now: i64,
+    ) -> Sources {
+        use crate::tape::{Reader, Window};
+        let scope = format!("kind={}", kind.as_str());
+        let reader = Reader::open(root, &[scope.as_str()]).unwrap();
+        let batches = reader
+            .view(Window {
+                kind,
+                from_micros: T10,
+                to_micros: T10 + HOUR,
+                ticker: Some("BTC-20270129-60000-P".into()),
+            })
+            .unwrap();
+        Sources::from_samples(&batches, "derive-xyz", "BTC-20270129-60000-P", column, now).unwrap()
+    }
+
+    #[test]
+    fn a_sampled_minute_is_its_first_highest_lowest_and_last_sample() {
+        // Four samples a minute, 15 s apart, rising by one each: a minute's
+        // open is its first, its close its last.
+        let root = sampled_tape(T10, 15_000_000, 8, false);
+        let sources = sampled(root.path(), galata_wire::Kind::Marks, "mark", T10 + HOUR);
+        let got = bars(&sources, period("1m"), T10, T10 + 2 * MINUTE, &[]);
+        assert_eq!(got.bars.len(), 2);
+        let first = &got.bars[0];
+        assert_eq!(first.open, 100 * UNIT);
+        assert_eq!(first.high, 103 * UNIT);
+        assert_eq!(first.low, 100 * UNIT);
+        assert_eq!(first.close, 103 * UNIT);
+        assert_eq!(first.volume, 0, "a sample has no volume");
+        assert_eq!(first.trade_count, None, "nor trades");
+        assert_eq!(first.source_interval_micros, MINUTE);
+        assert!(first.is_final);
+        assert_eq!(got.bars[1].open, 104 * UNIT);
+    }
+
+    #[test]
+    fn a_sampled_series_is_read_from_its_own_column() {
+        let root = sampled_tape(T10, 15_000_000, 4, true);
+        let sources = sampled(
+            root.path(),
+            galata_wire::Kind::OptionPricing,
+            "iv",
+            T10 + HOUR,
+        );
+        let got = bars(&sources, period("1m"), T10, T10 + MINUTE, &[]);
+        assert_eq!(got.bars[0].close, UNIT / 2, "the volatility, 0.5");
+    }
+
+    #[test]
+    fn a_minute_with_no_sample_is_not_filled() {
+        // Samples at 0, 75, 150 and 225 s fill the first four minutes and
+        // leave the fifth empty.
+        let root = sampled_tape(T10, 75_000_000, 4, false);
+        let sources = sampled(root.path(), galata_wire::Kind::Marks, "mark", T10 + HOUR);
+        let got = bars(&sources, period("5m"), T10, T10 + 5 * MINUTE, &[]);
+        let bar = &got.bars[0];
+        assert_eq!((bar.sources, bar.sources_expected), (4, 5));
+        assert!(!bar.is_complete(), "a quiet minute leaves it incomplete");
+        let minutes = bars(&sources, period("1m"), T10, T10 + 5 * MINUTE, &[]);
+        assert_eq!(
+            minutes.unsourced,
+            vec![(T10 + 4 * MINUTE, T10 + 5 * MINUTE)],
+            "named, not filled"
+        );
+    }
+
+    #[test]
+    fn the_minute_still_forming_is_not_final() {
+        let root = sampled_tape(T10, 15_000_000, 6, false);
+        // Now is 10:01:30: the first minute has ended, the second has not.
+        let sources = sampled(
+            root.path(),
+            galata_wire::Kind::Marks,
+            "mark",
+            T10 + MINUTE + 30_000_000,
+        );
+        let got = bars(&sources, period("1m"), T10, T10 + 2 * MINUTE, &[]);
+        assert!(got.bars[0].is_final);
+        assert!(!got.bars[1].is_final);
+        let five = bars(&sources, period("5m"), T10, T10 + 5 * MINUTE, &[]);
+        assert!(!five.bars[0].is_final, "the forming bar says so");
     }
 
     #[test]
