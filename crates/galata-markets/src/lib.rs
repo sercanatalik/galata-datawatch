@@ -15,6 +15,7 @@
 pub mod access;
 pub mod accounts;
 pub mod algos;
+pub mod backup;
 pub mod fill;
 pub mod health;
 pub mod history;
@@ -103,6 +104,8 @@ pub struct Markets {
     pub state: Option<state::StateLog>,
     /// What the start made of it: seeded, rebuilt, differing.
     pub state_sync: Option<state::Sync>,
+    /// How far the backup host's live copy is behind, as last read.
+    pub backup_copy: backup::CopyWatch,
 }
 
 impl Markets {
@@ -134,6 +137,7 @@ impl Markets {
             signals: signals::Signals::default(),
             state: None,
             state_sync: None,
+            backup_copy: backup::CopyWatch::default(),
         }
     }
 }

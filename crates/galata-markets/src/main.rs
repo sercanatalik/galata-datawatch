@@ -173,6 +173,11 @@ async fn serve(listen: &str) -> Result<(), String> {
             let synced = galata_markets::state::sync(&client, &state).await;
             tracing::info!(sync = ?synced, "the state folder and the buckets");
             markets.state_sync = Some(synced);
+            // How far the backup host's live copy is behind (add-state-backup).
+            tokio::spawn(galata_markets::backup::follow(
+                client.clone(),
+                markets.backup_copy.clone(),
+            ));
             markets.bus = Some(client);
         }
         None => tracing::warn!(
