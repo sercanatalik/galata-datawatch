@@ -6707,3 +6707,38 @@ process (`com.apple.Virtualization.VirtualMachine`), the container's runtime
   multiply (design D12).
 - **No failure and no order in the hour**: its report stayed `running`, with
   market data received to the last sample.
+
+## Two derive-xyz restarts the record does not mark — 2026-12-01
+
+`record-restart-gaps-for-watched-pairs`, its open question. `derive-xyz`
+declares no instruments and follows four pairs from the watchlist (ETH-PERP,
+ETH-USD and two ETH options). Before that change, a restart wrote no gap for a
+watched pair; at its first deploy, the gap ran only to the start, not to the
+handover's subscription. Both restarts were clean stops, for deploys. Their
+holes are **left unmarked in the record**: capture alone appends to the
+archive, and no maintenance tool writes a gap after the fact. They are stated
+here instead.
+
+The times are from the archive's `quotes` (each pair's last receipt before the
+stop, and its first after) and the capture log (the stop, the start and the
+handover).
+
+| | 20:14 restart | 22:09 restart |
+|---|---|---|
+| asked to terminate | 20:14:04.703 | 22:09:16.183 |
+| last receipt before the stop, per pair | 20:14:03.925 to 20:14:04.399 | 22:09:13.398 to 22:09:15.627 |
+| the new process started | 20:14:06.693 | 22:09:17.667 |
+| the watchlist read, handing over | 20:14:22.918 | 22:09:32.186 |
+| handed over | 20:14:24.088 | 22:09:33.358 |
+| first receipt after, per pair | 20:14:24.361 to 20:14:25.613 | 22:09:33.480 to 22:09:34.425 |
+| the hole, per pair | 20.4 to 21.2 s | 18.2 to 21.0 s |
+| what `kind=gaps` holds | nothing | `downtime` 22:09:15.627 to 22:09:17.667, each pair |
+| unmarked | the whole hole | 22:09:17.667 to the handover, about 15.7 s |
+
+- **Treat both windows as gaps** when reading `derive-xyz` quotes for
+  2026-12-01: the record's continuity across them is not evidence of
+  coverage.
+- **Since `8ca4bc6` (2026-12-02 00:36) a restart marks all of it**: each pair
+  gets a `downtime` gap from the last durable receipt to the start, and one
+  from the start to the handover's subscription, contiguous (00:36:25.243 to
+  00:36:26.682 to 00:36:46.080 at that deploy).
