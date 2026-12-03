@@ -1434,6 +1434,13 @@ algos, uninstall `exec:hyperliquid` (the guard cancels anything left), and
 move the algos' records back to paper. Nothing in the ledger, the strategy
 drill-down or paper trading depends on galata-exec running.
 
+**Stopping galata-exec is `scripts/install-services.sh --uninstall
+exec:hyperliquid`, never `launchctl bootout` alone.** Unloading an agent does
+not stop its container: on 2026-12-03 a booted-out galata-exec went on
+running, and holding its key, until its container was stopped by hand.
+`--uninstall` stops the container with the agent; `--status` lists any
+container still running under a service's name with no agent (TWIN).
+
 **Small size first.** A new algo on a real account starts with limits sized to
 lose little, and post-only orders, until a week of clean reconciliation,
 no mismatched coin and no hand fill, says the account is what galata says it is.

@@ -421,6 +421,16 @@ for spec in "${services[@]}"; do
     if (( UNINSTALL )); then
         launchctl bootout "$DOMAIN/$label" 2>/dev/null && echo "unloaded $label" || echo "$label was not loaded"
         rm -f "$plist"
+        # **Unloading the agent does not stop its container.** On 2026-12-03
+        # a galata-exec whose agent was booted out went on running, and
+        # trading, unsupervised, until its container was stopped by hand. The
+        # container under the service's name goes with the agent.
+        if [[ "$service" != vault ]] && ctool="$(container_tool 2>/dev/null)" \
+            && [[ -n "$(container_state "$ctool" "$(container_name "$spec")")" ]]; then
+            "$ctool" rm -f "$(container_name "$spec")" >/dev/null 2>&1 \
+                && echo "stopped its container $(container_name "$spec")" \
+                || refuse "unloaded $label, but its container $(container_name "$spec") would not stop: stop it by hand"
+        fi
         continue
     fi
 
