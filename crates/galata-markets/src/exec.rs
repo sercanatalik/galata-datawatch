@@ -388,7 +388,7 @@ pub async fn place_route(
 const ROUTED_KEPT: usize = 4_096;
 
 /// **The instrument of each order routed lately**, by its venue client id,
-/// oldest first and at most [`ROUTED_KEPT`]: what a cancel of an order not
+/// oldest first and at most 4,096 (`ROUTED_KEPT`): what a cancel of an order not
 /// yet in its strategy's window is sent with.
 #[derive(Debug, Clone, Default)]
 pub struct Routed(std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<RoutedOrder>>>);
