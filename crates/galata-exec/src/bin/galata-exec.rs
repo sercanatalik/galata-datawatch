@@ -118,6 +118,7 @@ async fn start(venue: &str) -> Result<(), String> {
                 agent,
                 warn_days: started.exec.agent_key_warn_days,
             },
+            books_from_ms: started.exec.books_from_ms,
         },
         async {
             let _ = tokio::signal::ctrl_c().await;

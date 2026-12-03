@@ -191,6 +191,8 @@ pub struct Serving {
     pub status: PathBuf,
     /// The wallet's daily recheck.
     pub wallet: WalletCheck,
+    /// The time the strategy window's books start, where one is set.
+    pub books_from_ms: Option<u64>,
 }
 
 /// **Serve one venue's accounts until `stop`**, or until something it cannot
@@ -207,6 +209,7 @@ pub async fn serve<V: Venue>(
         aliases,
         status,
         wallet,
+        books_from_ms,
     } = serving;
     let (venue_name, aliases) = (venue_name.as_str(), aliases.as_slice());
     let js = jetstream::new(client);
@@ -263,17 +266,24 @@ pub async fn serve<V: Venue>(
     for alias in aliases {
         let mut window = Window::default();
         let sub = exec.sub_of(alias).expect("resolved");
-        let unbuilt =
-            match rebuild(venue, sub, &mut window, strategy_by_number(exec.numbers())).await {
-                Ok(n) => {
-                    tracing::info!(alias, fills = n, "the strategy window is rebuilt");
-                    None
-                }
-                Err(why) => {
-                    tracing::warn!(alias, why, "the strategy window is not rebuilt");
-                    Some(why)
-                }
-            };
+        let unbuilt = match rebuild(
+            venue,
+            sub,
+            &mut window,
+            strategy_by_number(exec.numbers()),
+            books_from_ms.unwrap_or(0),
+        )
+        .await
+        {
+            Ok(n) => {
+                tracing::info!(alias, fills = n, "the strategy window is rebuilt");
+                None
+            }
+            Err(why) => {
+                tracing::warn!(alias, why, "the strategy window is not rebuilt");
+                Some(why)
+            }
+        };
         exec.set_window(alias, &window, unbuilt);
         let strategies: Vec<String> = exec.numbers().keys().cloned().collect();
         for strategy in &strategies {

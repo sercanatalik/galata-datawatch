@@ -248,16 +248,17 @@ pub fn venue_fill(f: &serde_json::Value) -> Option<FillIn> {
     })
 }
 
-/// **Rebuild from the venue's own history of `sub`**, oldest first, paged
-/// by time. Refused, leaving the window unbuilt, when the history reaches
+/// **Rebuild from the venue's own history of `sub`** since `from_ms` (0, its
+/// whole history), oldest first, paged by time. Refused, leaving the window unbuilt, when the history reaches
 /// what the venue keeps: older fills are no longer the venue's to give.
 pub async fn rebuild<V: crate::venue::Venue>(
     venue: &V,
     sub: crate::sign::Address,
     window: &mut Window,
     strategy_of: impl Fn(&str) -> Option<String>,
+    from_ms: u64,
 ) -> Result<usize, String> {
-    let mut from = 0u64;
+    let mut from = from_ms;
     let mut taken = 0usize;
     loop {
         let page = venue
@@ -414,13 +415,51 @@ mod tests {
             )
         });
         let mut w = Window::default();
-        let n = rebuild(&v, sub, &mut w, strategy_by_number(&numbers()))
+        let n = rebuild(&v, sub, &mut w, strategy_by_number(&numbers()), 0)
             .await
             .unwrap();
         assert_eq!(n, 2);
         assert!(w.rebuilt);
         assert_eq!(w.positions("s1")[0].size, d("2"));
         assert_eq!(w.positions("s2")[0].size, d("-1"));
+    }
+
+    #[tokio::test]
+    async fn books_started_after_a_hand_close_hold_nothing_and_match_a_flat_venue() {
+        // 2026-12-03: s1 short, closed by hand (no client id), the venue flat;
+        // the window mismatched until its books were started after it.
+        let v = crate::standin::Standin::default();
+        let sub = crate::sign::Address([0x22; 20]);
+        v.with(|s| {
+            s.fills.insert(
+                sub.text(),
+                vec![
+                    serde_json::json!({"coin": "BTC", "side": "A", "sz": "1", "px": "100",
+                        "oid": 1, "cloid": c(7), "tid": 11, "time": 5, "fee": "0.1"}),
+                    serde_json::json!({"coin": "BTC", "side": "B", "sz": "1", "px": "101",
+                        "oid": 2, "cloid": null, "tid": 12, "time": 6, "fee": "0.1"}),
+                ],
+            )
+        });
+        let flat = BTreeMap::new();
+        let mut whole = Window::default();
+        rebuild(&v, sub, &mut whole, strategy_by_number(&numbers()), 0)
+            .await
+            .unwrap();
+        whole.reconcile(&flat);
+        assert!(
+            whole.mismatched.contains("BTC"),
+            "its whole history: mismatched"
+        );
+        let mut fresh = Window::default();
+        let n = rebuild(&v, sub, &mut fresh, strategy_by_number(&numbers()), 7)
+            .await
+            .unwrap();
+        assert_eq!(n, 0, "no fill since its books started");
+        assert!(fresh.rebuilt);
+        assert!(fresh.positions("s1").is_empty());
+        fresh.reconcile(&flat);
+        assert!(fresh.mismatched.is_empty());
     }
 
     #[test]

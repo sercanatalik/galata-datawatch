@@ -12,6 +12,7 @@
 //! exec_share = 0.25              # with the ledger's and capture's, at most 1
 //! guard_key_var = "GALATA_EXEC_HL_AGENT_KEY"   # the same wallet, or one of its own
 //! heartbeat_stale_secs = 20      # the guard cancels past this
+//! books_from_ms = 1796330000000  # optional: the window counts fills from here
 //! action_cap_share = 0.9         # new orders stop at this share of the venue's daily cap
 //! ```
 //!
@@ -58,6 +59,13 @@ pub struct ExecVenue {
     /// How old galata-exec's heartbeat may be before the guard cancels.
     #[serde(default = "stale_secs")]
     pub heartbeat_stale_secs: u64,
+    /// **The time its books start**, in ms: the strategy window counts the
+    /// venue's fills from this time on, and none before. Absent, the
+    /// account's whole history. Set only while the accounts are flat and no
+    /// order rests: the books then start empty, as the venue is. It resets
+    /// an algo's books after hand trades it cannot explain (2026-12-03).
+    #[serde(default)]
+    pub books_from_ms: Option<u64>,
     /// The share of the venue's daily action cap from which new orders are
     /// refused.
     #[serde(default = "cap_share")]

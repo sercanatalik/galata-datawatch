@@ -148,6 +148,7 @@ async fn start(
                     agent,
                     warn_days: 14,
                 },
+                books_from_ms: None,
             },
             async {
                 let _ = stopped.await;
