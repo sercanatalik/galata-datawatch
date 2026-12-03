@@ -145,16 +145,17 @@ threshold = 0.01
 markets = [{ ticker = "CL", dex = "xyz" }, { ticker = "GOLD", dex = "xyz" }]
 
 [macro.3h.classes.bonds]
-# IN PRICE DIRECTION: +1 is bonds up, yields down. 10Y and 30Y are quoted as
-# yields in percent, so they are inverted; TLT (the 20+ year Treasury ETF) is
-# a price. 1% of a 5% yield is about 5 bp, and 1% of TLT about 6 bp of long
+# IN YIELD DIRECTION: +1 is yields up and bond prices down, -1 is yields down
+# and bond prices up (the operator's choice, 2026-12-03). 10Y and 30Y are
+# quoted as yields in percent and count as they are; TLT (the 20+ year
+# Treasury ETF) is a price, so it is inverted. 1% of a 5% yield is about 5 bp, and 1% of TLT about 6 bp of long
 # yield, so one threshold serves all three. TLT and 30Y move together: the
 # long end is two of three equal markets, accepted for now.
 threshold = 0.01
 markets = [
-  { ticker = "10Y", dex = "para", invert = true },
-  { ticker = "30Y", dex = "para", invert = true },
-  { ticker = "TLT", dex = "xyz" },
+  { ticker = "10Y", dex = "para" },
+  { ticker = "30Y", dex = "para" },
+  { ticker = "TLT", dex = "xyz", invert = true },
 ]
 
 [macro.3h.classes.usd]

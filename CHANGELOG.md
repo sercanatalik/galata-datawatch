@@ -33,8 +33,8 @@ break.
   from the oracle prices of the Hyperliquid perps `[macro.3h]` declares for
   it. The 24-hour change carries 70% of the score and the last three hours
   30%, each divided by its own threshold first.
-- `bonds` is in price direction (the `para` dex's `10Y` and `30Y` yields
-  inverted, with `TLT`), and `usd` is a DXY-weighted proxy of EUR, JPY and
+- `bonds` is in yield direction: +1 is yields up and bond prices down (the
+  `para` dex's `10Y` and `30Y` yields, with `TLT` inverted), and `usd` is a DXY-weighted proxy of EUR, JPY and
   GBP that reads +1 when the dollar is stronger.
 - A class with a market that has no oracle print in the 15 minutes before the
   asof, or before 3 or 24 hours earlier, is written absent, naming the market

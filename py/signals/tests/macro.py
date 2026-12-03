@@ -32,7 +32,7 @@ TABLE = _table(
     crypto={"threshold": 0.01, "markets": [{"ticker": "BTC"}, {"ticker": "ETH"}]},
     bonds={
         "threshold": 0.01,
-        "markets": [{"ticker": "10Y", "dex": "para", "invert": True}, {"ticker": "30Y", "dex": "para", "invert": True}, {"ticker": "TLT", "dex": "xyz"}],
+        "markets": [{"ticker": "10Y", "dex": "para"}, {"ticker": "30Y", "dex": "para"}, {"ticker": "TLT", "dex": "xyz", "invert": True}],
     },
     usd={
         "threshold": 0.005,
@@ -120,7 +120,7 @@ def the_committed_declaration_loads():
         "bonds": ["10Y", "30Y", "TLT"],
         "usd": ["EUR", "JPY", "GBP"],
     }
-    assert [m.ticker for c in declared.classes for m in c.markets if m.invert] == ["10Y", "30Y", "EUR", "GBP"]
+    assert [m.ticker for c in declared.classes for m in c.markets if m.invert] == ["TLT", "EUR", "GBP"]
     assert [round(m.weight, 3) for m in classes["usd"].markets] == [0.693, 0.164, 0.143]
     assert (declared.blend, declared.ratio, declared.stale_us) == ({"r3": 0.3, "r24": 0.7}, 0.35, 15 * MIN)
 
@@ -177,13 +177,13 @@ def a_time_at_midnight_reads_the_day_before(tmp_path):
 # The changes.
 
 
-def a_yield_that_rose_is_a_fall(record, tmp_path):
+def a_yield_that_rose_is_a_rise(record, tmp_path):
     record[T3] = {**FLAT, "10Y": 5.000, "30Y": 5.000}
     record[A] = {**FLAT, "10Y": 5.050, "30Y": 5.000}
     got = _got(tmp_path, "bonds")
-    assert got["r3"]["value"] == pytest.approx(-math.log(5.050 / 5.000) / 3)
+    assert got["r3"]["value"] == pytest.approx(math.log(5.050 / 5.000) / 3)
     own = {m["ticker"]: m for m in json.loads(got["r3"]["params"])["markets"]}
-    assert own["10Y"]["r3"] == pytest.approx(-0.00995, abs=1e-5) and own["TLT"]["r3"] == 0.0
+    assert own["10Y"]["r3"] == pytest.approx(0.00995, abs=1e-5) and own["TLT"]["r3"] == 0.0
 
 
 def a_class_is_the_weighted_change_of_its_markets(record, tmp_path):
@@ -216,12 +216,12 @@ def the_state_weighs_the_day_more(record, tmp_path, r24, r3, score, state):
     assert got["state"]["value"] == state
 
 
-def the_yields_rising_across_the_curve_are_bonds_down(record, tmp_path):
+def the_yields_rising_across_the_curve_are_bonds_positive(record, tmp_path):
     record[A] = _moved(_10Y=1.5, _30Y=1.5, TLT=-1.5)
     record[T3] = dict(record[A])  # no 3-hour change
     got = _got(tmp_path, "bonds")
-    assert got["r24"]["value"] == pytest.approx(-0.015) and got["r3"]["value"] == pytest.approx(0.0)
-    assert got["score"]["value"] == pytest.approx(-1.05) and got["state"]["value"] == -1.0
+    assert got["r24"]["value"] == pytest.approx(0.015) and got["r3"]["value"] == pytest.approx(0.0)
+    assert got["score"]["value"] == pytest.approx(1.05) and got["state"]["value"] == 1.0
 
 
 def a_falling_euro_is_a_stronger_dollar(record, tmp_path):

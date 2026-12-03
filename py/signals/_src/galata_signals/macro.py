@@ -5,9 +5,9 @@ at each three-hour close in UTC:
 
 - `r3` and `r24`, the class's change over the last 3 and 24 hours: the
   weighted sum of its markets' **log changes in the oracle price**, a market
-  declared `invert` negated. A yield is inverted so `bonds` reads in price
-  direction; a quote in dollars per unit is inverted so `usd` reads as the
-  dollar's strength. A log change makes both exact, and weights add;
+  declared `invert` negated. A bond price is inverted so `bonds` reads in
+  yield direction (yields up is +1); a quote in dollars per unit is inverted
+  so `usd` reads as the dollar's strength. A log change makes both exact, and weights add;
 - `score = w24 × r24 / θ24 + w3 × r3 / θ3`. Each change is divided by its own
   threshold first: a 3-hour move is about √(3/24) the size of a 24-hour one,
   so blended raw it would not register;
