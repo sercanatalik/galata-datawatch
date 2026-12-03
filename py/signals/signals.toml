@@ -146,16 +146,18 @@ markets = [{ ticker = "CL", dex = "xyz" }, { ticker = "GOLD", dex = "xyz" }]
 
 [macro.3h.classes.bonds]
 # IN BASIS POINTS OF YIELD, yields up being +1 and yields down (bond prices
-# up) -1, at a threshold of 4 bp (the operator's choices, 2026-12-03). 10Y and
+# up) -1, leaving neutral at a day's move of 4 bp (the operator's choices,
+# 2026-12-03). 10Y and
 # 30Y are quoted as yields in percent: their change is the difference, times
 # 100. TLT (the 20+ year Treasury ETF) is a price: its log change is inverted
 # and scaled by 606, 1% of price being about 6 bp of long yield at a duration
 # near 16.5 years. THAT DURATION IS AN ESTIMATE, not read from the fund: check
-# it when it matters. As for every class, 4 bp is the threshold the blend
-# divides by: a day's move alone leaves neutral at 4 / 0.7, about 5.7 bp.
+# it when it matters. The threshold is 2.8 bp because the blend gives the day
+# 70%: a day's move alone then leaves neutral at 2.8 / 0.7 = 4 bp, and the
+# last three hours alone at 2.8 x 0.35 / 0.3, about 3.3 bp.
 # TLT and 30Y move together: the long end is two of three equal markets,
 # accepted for now.
-threshold = 4.0
+threshold = 2.8
 markets = [
   { ticker = "10Y", dex = "para", change = "difference", scale = 100 },
   { ticker = "30Y", dex = "para", change = "difference", scale = 100 },

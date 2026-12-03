@@ -1758,7 +1758,7 @@ cd py && CEREYAN_HOME=~/.cereyan-galata uv run cereyan serve . --no-open
   yields up and -1 yields down (bond prices up): a yield's change is its
   difference, and TLT's price change is inverted and scaled by its duration;
   `score = 0.7 × r24/θ24 + 0.3 × r3/θ3` and the state leaves 0 at ±1
-  (`[macro.3h]` in `signals.toml`: 1% a day, 0.5% for `usd`, 4 bp for `bonds`). A class with a
+  (`[macro.3h]` in `signals.toml`: 1% a day, 0.5% for `usd`, 2.8 bp for `bonds`, so that a day's move of 4 bp alone leaves neutral). A class with a
   market that has no oracle print at one of the three times is absent,
   naming it. Its markets off the main dex are pinned in `config/datawatch.toml`.
   `galata-signals leadlag` measures whether BTC's mid moves before each other
