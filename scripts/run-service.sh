@@ -672,10 +672,30 @@ case "$service" in
         case "$repo" in
             records)
                 repository=galata-records; login=records
-                for p in var/ledger var/paper var/state var/datawatch.overlay.toml var/containers.conf \
-                         var/reference.local.toml var/algos.image var/backup.toml; do
-                    [[ -f "$ROOT/$p" || -d "$ROOT/$p" ]] && mounts+=(--mount "type=bind,source=$ROOT/$p,target=/app/$p,readonly")
-                done ;;
+                # Apple's `container` mounts a folder, never a file
+                # (config_mount): the machine's configuration files are
+                # copied into a folder of this job's own, mounted read-only
+                # at /app/var, and the record's folders and the status folder
+                # are mounted inside it, each onto a mount point made there
+                # (a read-only folder cannot have one made in it). The
+                # snapshot's paths stay var/<name>.
+                staged="$ROOT/var/run/galata-backup-records"
+                inner=()
+                if (( ! CHECK )); then
+                    rm -rf "$staged" && mkdir -p "$staged/status" && chmod 700 "$staged" \
+                        || refuse "could not make $staged"
+                fi
+                for p in ledger paper state; do
+                    [[ -d "$ROOT/var/$p" ]] || continue
+                    (( CHECK )) || mkdir "$staged/$p" || refuse "could not make $staged/$p"
+                    inner+=(--mount "type=bind,source=$ROOT/var/$p,target=/app/var/$p,readonly")
+                done
+                for f in datawatch.overlay.toml containers.conf reference.local.toml algos.image backup.toml; do
+                    if [[ -f "$ROOT/var/$f" ]] && (( ! CHECK )); then
+                        cp -p "$ROOT/var/$f" "$staged/$f" || refuse "could not copy var/$f into $staged"
+                    fi
+                done
+                mounts=(--mount "type=bind,source=$staged,target=/app/var,readonly" "${mounts[@]}" "${inner[@]+"${inner[@]}"}") ;;
             market)
                 repository=galata-market; login=market
                 [[ -d "$ROOT/var/archive" ]] || refuse "no folder at $ROOT/var/archive"
