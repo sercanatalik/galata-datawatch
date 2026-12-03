@@ -440,6 +440,14 @@ async fn the_example_algo_receives_its_scopes_quotes_and_sends_no_order() {
         "no order sent: {}",
         rig.report()
     );
+    // The counter it declared, counted from zero in this run, and whether
+    // its record says paused (`add-controlroom-algos`).
+    assert!(
+        rig.report()["counters"]["quotes"].as_u64() >= Some(1),
+        "its quotes are counted: {}",
+        rig.report()
+    );
+    assert_eq!(rig.report()["paused"], false);
     assert!(rig.orders_under("s1").await.is_empty());
     stop.send(()).unwrap();
     handle.await.unwrap().unwrap();
@@ -863,6 +871,97 @@ async fn terms_galata_markets_does_not_have_at_the_start_are_read_again_until_it
         );
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
+    stop.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+/// Buys once on each quote, and keeps what it was told: each refusal, and
+/// whether it read as paused.
+struct Adder {
+    refused: Arc<Mutex<Vec<String>>>,
+    paused: Arc<Mutex<Vec<bool>>>,
+}
+
+impl Algo for Adder {
+    fn declare(&self, _scope: &Scope) -> Declared {
+        Declared::market([Instrument::new("hyperliquid", "BTC")], [Kind::Quotes])
+    }
+    fn on_start(&mut self, _ctx: &mut Ctx, _book: &Book) {}
+    fn on_market(&mut self, ctx: &mut Ctx, _envelope: &Envelope) {
+        self.paused.lock().unwrap().push(ctx.paused());
+        ctx.place(Order::limit_buy("hyperliquid", "BTC", n("0.05"), n("900")));
+    }
+    fn on_refused(&mut self, _ctx: &mut Ctx, _id: &str, reason: &str) {
+        self.refused.lock().unwrap().push(reason.to_string());
+    }
+}
+
+/// `add-controlroom-algos`, "A refused add while paused" and "Resuming": a
+/// paused algo's adding order is answered to it as refused because it is
+/// paused, no failure is recorded, and the runner neither stops nor restarts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_algos_add_is_refused_to_it_as_paused_and_is_no_failure() {
+    let rig = rig().await;
+    rig.setup().await;
+    let refused = Arc::new(Mutex::new(Vec::new()));
+    let paused = Arc::new(Mutex::new(Vec::new()));
+    let (r, p) = (refused.clone(), paused.clone());
+    let registry = Registry::new().register("a1", move || {
+        Box::new(Adder {
+            refused: r.clone(),
+            paused: p.clone(),
+        })
+    });
+    rig.switch(true).await;
+    let (status, body) = rig
+        .op(reqwest::Method::POST, "/v1/algos/a1/pause", None)
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let (stop, handle) = start(registry, rig.settings());
+    until("running, paused", || async {
+        let report = rig.report();
+        report["phase"] == "running" && report["paused"] == true
+    })
+    .await;
+    let run = rig.report()["run"].clone();
+
+    rig.publish(&["BTC"], vec![quote()]).await;
+    until("the refusal reaches the algo", || async {
+        !refused.lock().unwrap().is_empty()
+    })
+    .await;
+    assert!(
+        refused.lock().unwrap()[0].contains("paused"),
+        "{:?}",
+        refused.lock().unwrap()
+    );
+    assert_eq!(paused.lock().unwrap().first(), Some(&true));
+    until("the report says refused", || async {
+        rig.report()["last_order"]["status"] == "refused"
+    })
+    .await;
+    let report = rig.report();
+    assert!(report["last_failure"].is_null(), "no failure: {report}");
+    assert_eq!(report["phase"], "running", "{report}");
+    assert!(rig.orders_under("s1").await.is_empty(), "nothing placed");
+
+    // Resumed, with no restart: it reads as not paused, and its order rests.
+    let (status, body) = rig
+        .op(reqwest::Method::POST, "/v1/algos/a1/resume", None)
+        .await;
+    assert_eq!(status, 200, "{body}");
+    until("the runner sees the resume", || async {
+        rig.report()["paused"] == false
+    })
+    .await;
+    rig.publish(&["BTC"], vec![quote()]).await;
+    until("its order rests", || async {
+        !rig.orders_under("s1").await.is_empty()
+    })
+    .await;
+    assert_eq!(paused.lock().unwrap().last(), Some(&false));
+    assert!(!handle.is_finished(), "neither stopped the runner");
+    assert_eq!(rig.report()["run"], run, "the same run: no restart");
     stop.send(()).unwrap();
     handle.await.unwrap().unwrap();
 }

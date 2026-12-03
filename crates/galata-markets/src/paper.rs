@@ -297,6 +297,22 @@ pub async fn reset_route(
     if let Err(r) = token("the alias", &alias) {
         return r;
     }
+    // Not under an enabled algo (`add-controlroom-algos`): its runner holds
+    // the account's book in memory, and would trade on from what is gone.
+    if let Some(name) = markets
+        .algos
+        .all()
+        .into_iter()
+        .find(|(_, r)| r.on_paper() && r.alias == alias && r.enabled)
+        .map(|(name, _)| name)
+    {
+        return refuse(
+            StatusCode::CONFLICT,
+            format!(
+                "algo {name} trades paper/{alias} and is enabled: disable it first, then reset"
+            ),
+        );
+    }
     let cash = match amount(&body, "cash", true) {
         Ok(Some(cash)) => cash,
         Ok(None) => return invalid("`cash` is missing"),
@@ -534,9 +550,11 @@ pub async fn place_route(
     Path(alias): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    match place(&markets, &client, &alias, &body).await {
+    let answer = match place(&markets, &client, &alias, &body).await {
         Ok(r) | Err(r) => r,
-    }
+    };
+    algos::count_order(&markets, &client, true, &answer);
+    answer
 }
 
 async fn place(
@@ -604,6 +622,12 @@ async fn place(
     let dex = text(body, "dex", false)?;
     if let (Some(record), Some(name)) = (&algo, algos::algo_of(who)) {
         algos::in_scope(record, name, &venue_name, ticker.as_str())?;
+        // A paused algo may only reduce its position (`add-controlroom-algos`).
+        // Its position is read only while it is paused.
+        if record.paused {
+            let held = algos::paper_held(markets, alias, &strategy, ticker.as_str()).await?;
+            algos::while_paused(name, held, side, size)?;
+        }
     }
     algos::within_rate(markets, who)?;
 
@@ -646,7 +670,7 @@ async fn place(
         command,
     )
     .await?;
-    Ok((
+    let mut answer = (
         StatusCode::ACCEPTED,
         Json(json!({
             "venue": PAPER,
@@ -657,7 +681,11 @@ async fn place(
             "duplicate": duplicate,
         })),
     )
-        .into_response())
+        .into_response();
+    if duplicate {
+        answer.extensions_mut().insert(algos::Repeat);
+    }
+    Ok(answer)
 }
 
 /// An order's state, from the account's order updates and fills in its
@@ -816,6 +844,29 @@ pub async fn amend_route(
                 // An order from before rows named their venue.
                 None => algos::ticker_in_scope(&record, name, ticker)?,
             }
+            // A paused algo's amendment must leave an order that only reduces
+            // its position: by the order's side and the size it would have.
+            if record.paused {
+                let side = order["updates"]
+                    .as_array()
+                    .and_then(|u| u.last())
+                    .and_then(|u| u["side"].as_str())
+                    .and_then(|s| match s {
+                        "bid" | "buy" => Some(Side::Bid),
+                        "ask" | "sell" => Some(Side::Ask),
+                        _ => None,
+                    });
+                let left = size.or_else(|| {
+                    order["remaining"]
+                        .as_str()
+                        .and_then(|s| Num::from_str(s).ok())
+                });
+                let (Some(side), Some(left)) = (side, left) else {
+                    return Err(algos::paused_refusal(name));
+                };
+                let held = algos::paper_held(&markets, &alias, &record.strategy, ticker).await?;
+                algos::while_paused(name, held, side, left)?;
+            }
         }
         algos::within_rate(&markets, &who)?;
         open(&markets, &alias, &order_id).await?;
@@ -842,9 +893,11 @@ pub async fn amend_route(
         )
             .into_response())
     };
-    match amended.await {
+    let answer = match amended.await {
         Ok(r) | Err(r) => r,
-    }
+    };
+    algos::count_order(&markets, &who, false, &answer);
+    answer
 }
 
 /// `DELETE /v1/paper/accounts/{alias}/orders/{order_id}`.

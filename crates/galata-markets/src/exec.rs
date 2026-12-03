@@ -223,6 +223,40 @@ async fn view(markets: &Shared, venue: &str, alias: &str, strategy: &str) -> Vie
     }
 }
 
+/// **A paused algo's placement or amendment** (`add-controlroom-algos`):
+/// admitted only where it reduces the strategy's own position in the coin, as
+/// the strategy window states it. A cancel is never refused.
+fn paused(name: &str, record: &Record, command: &Command, view: &View) -> Result<(), Response> {
+    if !record.paused {
+        return Ok(());
+    }
+    let (coin, side, size) = match command {
+        Command::Place(p) => (
+            checks::coin(p.ticker.as_str(), p.dex.as_deref()),
+            p.side,
+            p.size,
+        ),
+        Command::Amend {
+            ticker,
+            dex,
+            side,
+            size,
+            ..
+        } => (checks::coin(ticker.as_str(), dex.as_deref()), *side, *size),
+        _ => return Ok(()),
+    };
+    algos::while_paused(name, held(view, &coin), side, size)
+}
+
+/// The strategy's own position in a coin, signed; nothing where it holds none.
+fn held(view: &View, coin: &str) -> Num {
+    view.positions
+        .iter()
+        .find(|p| p.coin == coin)
+        .map(|p| p.size)
+        .unwrap_or_default()
+}
+
 /// The record's limits, as the checks take them.
 fn limits(record: &Record) -> Option<checks::Limits> {
     checks::limits_of(&json!({ "limits": record.limits.clone()? }))
@@ -249,15 +283,21 @@ async fn publish(markets: &Shared, message: &Message) -> Result<Response, Respon
             .map_err(|e| e.to_string())
     };
     match tokio::time::timeout(STORED, stored).await {
-        Ok(Ok(ack)) => Ok((
-            StatusCode::ACCEPTED,
-            Json(json!({
-                "cloid": message.command.cloid(),
-                "stored": true,
-                "repeat": ack.duplicate,
-            })),
-        )
-            .into_response()),
+        Ok(Ok(ack)) => {
+            let mut answer = (
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "cloid": message.command.cloid(),
+                    "stored": true,
+                    "repeat": ack.duplicate,
+                })),
+            )
+                .into_response();
+            if ack.duplicate {
+                answer.extensions_mut().insert(algos::Repeat);
+            }
+            Ok(answer)
+        }
         Ok(Err(e)) => Err(refuse(
             StatusCode::SERVICE_UNAVAILABLE,
             format!("not placed: the broker did not store it: {e}"),
@@ -368,6 +408,7 @@ pub async fn place_route(
             reduce_only: body.reduce_only,
         });
         let v = view(&markets, &venue, &alias, &strategy).await;
+        paused(&name, &record, &command, &v)?;
         checks::check(&command, &strategy, limits(&record).as_ref(), &v).map_err(refused)?;
         if let Command::Place(p) = &command {
             markets.routed.routed(&p.cloid, &p.ticker, p.dex.as_deref());
@@ -378,9 +419,11 @@ pub async fn place_route(
         )
         .await
     };
-    match placed.await {
+    let answer = match placed.await {
         Ok(r) | Err(r) => r,
-    }
+    };
+    algos::count_order(&markets, &who, true, &answer);
+    answer
 }
 
 /// How many routed orders are remembered: far more than an algo places
@@ -496,6 +539,7 @@ pub async fn amend_route(
             },
         };
         let v = view(&markets, &venue, &alias, &record.strategy).await;
+        paused(&name, &record, &command, &v)?;
         checks::check(&command, &record.strategy, limits(&record).as_ref(), &v).map_err(refused)?;
         publish(
             &markets,
@@ -503,9 +547,11 @@ pub async fn amend_route(
         )
         .await
     };
-    match amended.await {
+    let answer = match amended.await {
         Ok(r) | Err(r) => r,
-    }
+    };
+    algos::count_order(&markets, &who, false, &answer);
+    answer
 }
 
 /// `DELETE /v1/exec/{venue}/{alias}/orders/{client_order_id}`: never refused
@@ -598,6 +644,62 @@ pub async fn cancel_strategy(
         .await
         .map(|_| open)
         .map_err(|_| "the broker did not store the cancel".to_string())
+}
+
+/// **Cancel each open order of a paused algo's strategy that would open or
+/// add to a position** (`add-controlroom-algos`), each by its own cancel, and
+/// leave those that only reduce one: how many the broker stored, and the
+/// orders it did not.
+pub async fn cancel_adding(
+    markets: &Shared,
+    name: &str,
+    record: &Record,
+) -> Result<(usize, Vec<String>), String> {
+    let subject =
+        |kind: &str| strategy_subject(&record.venue, &record.alias, &record.strategy, kind);
+    let orders = newest::<OpenOrders>(markets, &subject("open_orders"))
+        .await
+        .map(|set| set.orders)
+        .unwrap_or_default();
+    let view = View {
+        positions: newest::<Positions>(markets, &subject("positions"))
+            .await
+            .map(|p| p.positions)
+            .unwrap_or_default(),
+        ..View::default()
+    };
+    let mut cancelled = 0;
+    let mut unacknowledged = Vec::new();
+    for order in orders {
+        // An order that states no size left is cancelled, as one that might add.
+        if order
+            .remaining
+            .is_some_and(|left| algos::reducing(held(&view, &order.coin), order.side, left))
+        {
+            continue;
+        }
+        let stored = async {
+            let (ticker, dex) = ticker_of(&order.coin)?;
+            let command = Command::Cancel {
+                cloid: order.cloid.clone(),
+                ticker,
+                dex,
+            };
+            let m = message(
+                &record.venue,
+                &record.alias,
+                name,
+                &record.strategy,
+                command,
+            )?;
+            publish(markets, &m).await
+        };
+        match stored.await {
+            Ok(_) => cancelled += 1,
+            Err(_) => unacknowledged.push(order.cloid),
+        }
+    }
+    Ok((cancelled, unacknowledged))
 }
 
 async fn set_halt(

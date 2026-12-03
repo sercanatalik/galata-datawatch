@@ -170,6 +170,8 @@ struct Rig {
     /// Connected as galata-markets, the one writer of the records.
     writer: async_nats::Client,
     app: Router,
+    /// galata-markets' own state, for what a background task would do.
+    markets: Arc<Markets>,
     _dir: tempfile::TempDir,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
 }
@@ -248,11 +250,16 @@ async fn rig_with(rate: u32) -> Rig {
     ));
     let writer = bus.clone();
     markets.bus = Some(bus);
-    let app = service(Tokens::from_source(&Stand).unwrap(), Arc::new(markets));
+    // What each algo did is counted from now, in memory.
+    markets.algo_activity =
+        galata_markets::algo_activity::Activity::in_memory(galata_markets::now_micros());
+    let markets = Arc::new(markets);
+    let app = service(Tokens::from_source(&Stand).unwrap(), markets.clone());
     Rig {
         _broker: broker,
         writer,
         app,
+        markets,
         _dir: dir,
         stop: Some(stop),
     }
@@ -832,6 +839,261 @@ async fn disabling_cancels_the_algos_resting_orders_keeps_its_position_and_is_ke
         !shown.contains(&digest(A1.as_bytes())),
         "no change carries the digest"
     );
+}
+
+/// `add-controlroom-algos`: an enabled algo is paused and resumed by
+/// controlboard and the operator alone; a pause cancels its resting orders
+/// that would open or add to a position and leaves those that only reduce
+/// it; while paused it may only reduce; a disable clears the pause.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_algo_may_only_reduce_its_position_and_its_adding_orders_are_cancelled() {
+    let rig = rig().await;
+    rig.account("p1").await;
+    assert_eq!(
+        rig.record("a1", "s1", "p1", A1).await.0,
+        StatusCode::CREATED
+    );
+    let pause = |name: &'static str, verb: &'static str, who: Who<'static>| {
+        let rig = &rig;
+        async move {
+            rig.ask("POST", &format!("/v1/algos/{name}/{verb}"), who, None)
+                .await
+        }
+    };
+    let send = |id: &'static str, extra: Value| {
+        let rig = &rig;
+        async move {
+            rig.ask(
+                "POST",
+                "/v1/paper/accounts/p1/orders",
+                Who::Token(A1),
+                Some(order(id, extra)),
+            )
+            .await
+        }
+    };
+    let sell = |size: &str| json!({"side": "sell", "size": size, "limit_price": "1100"});
+
+    // A disabled algo is not paused.
+    let (status, body) = pause("a1", "pause", Who::Client("controlboard")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("disabled"),
+        "{body}"
+    );
+
+    rig.switch("a1", true, Who::Client("controlboard")).await;
+    let (_, read) = rig.op("GET", "/v1/algos/a1", None).await;
+    assert_eq!(read["paused"], false, "{read}");
+
+    // Long 0.05 BTC, from a market buy that fills at the ask.
+    let (status, body) = send("a1-r1-1", json!({"type": "market", "limit_price": null})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    rig.until("/v1/paper/accounts/p1/orders/a1-r1-1", |s, b| {
+        s == StatusCode::OK && b["status"] == "filled"
+    })
+    .await;
+    rig.until("/v1/strategies/paper/p1/s1", |s, b| {
+        s == StatusCode::OK
+            && b["instruments"]
+                .as_array()
+                .is_some_and(|i| i.iter().any(|row| row["ticker"] == "BTC"))
+    })
+    .await;
+    // Resting: a buy, which adds; a sell of the position, which reduces it;
+    // a sell through the position, which would open the other side.
+    for (id, extra) in [
+        ("a1-r1-2", json!({})),
+        ("a1-r1-3", sell("0.05")),
+        ("a1-r1-4", sell("0.06")),
+    ] {
+        let (status, body) = send(id, extra).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    }
+    rig.until_open("p1", "s1", 3).await;
+    let before = rig.positions("p1").await;
+
+    // Only controlboard and the operator pause; an algo cannot.
+    let (status, _) = pause("a1", "pause", Who::Token(A1)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = pause("a1", "pause", Who::Client("watcher")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, body) = pause("a1", "pause", Who::Client("controlboard")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["paused"], true, "{body}");
+    assert_eq!(body["changed"], true, "{body}");
+    assert_eq!(body["cancelled"], 2, "the buy and the sell through: {body}");
+    assert_eq!(body["unacknowledged"], json!([]), "{body}");
+    rig.until_open("p1", "s1", 1).await;
+    assert_eq!(
+        rig.open_under("p1", "s1").await,
+        vec!["a1-r1-3".to_string()],
+        "the sell that only reduces stays open"
+    );
+    let after = rig.positions("p1").await;
+    let sizes = |rows: &Value| -> Vec<(String, String)> {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r["ticker"].to_string(), r["size"].to_string()))
+            .collect()
+    };
+    assert_eq!(sizes(&before), sizes(&after), "nothing closed");
+    let (_, read) = rig.op("GET", "/v1/algos/a1", None).await;
+    assert_eq!(read["enabled"], true, "{read}");
+    assert_eq!(read["paused"], true, "{read}");
+
+    // Paused again: nothing changes, and it says so.
+    let (status, body) = pause("a1", "pause", Who::Client("operator")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["changed"], false, "{body}");
+
+    // While paused: an add is refused, a sell through is refused, a sell of
+    // the position is taken, and nothing refused is published.
+    let (status, body) = send("a1-r1-5", json!({"size": "0.01"})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("paused"), "{body}");
+    let (status, body) = send("a1-r1-6", sell("0.06")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("paused"), "{body}");
+    let (status, body) = send("a1-r1-7", sell("0.05")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    rig.until_open("p1", "s1", 2).await;
+    for refused in ["a1-r1-5", "a1-r1-6"] {
+        let (status, _) = rig
+            .op(
+                "GET",
+                &format!("/v1/paper/accounts/p1/orders/{refused}"),
+                None,
+            )
+            .await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "{refused} was never published"
+        );
+    }
+
+    // An amendment is judged by the order it would leave.
+    let amend = |body: Value| {
+        let rig = &rig;
+        async move {
+            rig.ask(
+                "PATCH",
+                "/v1/paper/accounts/p1/orders/a1-r1-3",
+                Who::Token(A1),
+                Some(body),
+            )
+            .await
+        }
+    };
+    let (status, body) = amend(json!({"size": "0.06"})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("paused"), "{body}");
+    let (status, body) = amend(json!({"price": "1090"})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    // A cancel is always taken.
+    let (status, body) = rig
+        .ask(
+            "DELETE",
+            "/v1/paper/accounts/p1/orders/a1-r1-7",
+            Who::Token(A1),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    // An algo cannot resume itself; controlboard can, and then it adds again.
+    let (status, _) = pause("a1", "resume", Who::Token(A1)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = pause("a1", "resume", Who::Client("controlboard")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["paused"], false, "{body}");
+    let (status, body) = pause("a1", "resume", Who::Client("controlboard")).await;
+    assert_eq!(body["changed"], false, "{status} {body}");
+    let (status, body) = send("a1-r1-8", json!({})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    // Each pause and resume is kept, with what the pause cancelled.
+    let (_, changes) = rig.op("GET", "/v1/algos/a1/changes", None).await;
+    let actions: Vec<(&str, &str)> = changes["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["action"].as_str().unwrap(), c["by"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        actions,
+        vec![
+            ("create", "operator"),
+            ("enable", "controlboard"),
+            ("pause", "controlboard"),
+            ("resume", "controlboard"),
+        ],
+        "{changes}"
+    );
+    let kept = &changes["changes"][2];
+    assert_eq!(kept["cancelled"], 2, "{kept}");
+    assert_eq!(kept["before"]["paused"], false, "{kept}");
+    assert_eq!(kept["after"]["paused"], true, "{kept}");
+
+    // A disable clears the pause: enabled again, it is not paused.
+    pause("a1", "pause", Who::Client("controlboard")).await;
+    rig.switch("a1", false, Who::Client("controlboard")).await;
+    let (_, read) = rig.op("GET", "/v1/algos/a1", None).await;
+    assert_eq!(read["paused"], false, "{read}");
+    rig.switch("a1", true, Who::Client("controlboard")).await;
+    let (_, read) = rig.op("GET", "/v1/algos/a1", None).await;
+    assert_eq!(
+        (&read["enabled"], &read["paused"]),
+        (&json!(true), &json!(false))
+    );
+}
+
+/// `add-controlroom-algos`, "Pausing while flat" and "Opening while paused
+/// and flat": with nothing held, every resting order would open a position.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flat_algo_paused_has_every_resting_order_cancelled_and_opens_nothing() {
+    let rig = rig().await;
+    rig.account("p1").await;
+    rig.record("a1", "s1", "p1", A1).await;
+    rig.switch("a1", true, Who::Client("controlboard")).await;
+    for (id, extra) in [
+        ("a1-r1-1", json!({})),
+        ("a1-r1-2", json!({"side": "sell", "limit_price": "1100"})),
+    ] {
+        let (status, body) = rig
+            .ask(
+                "POST",
+                "/v1/paper/accounts/p1/orders",
+                Who::Token(A1),
+                Some(order(id, extra)),
+            )
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    }
+    rig.until_open("p1", "s1", 2).await;
+    let (status, body) = rig
+        .ask("POST", "/v1/algos/a1/pause", Who::Client("operator"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["cancelled"], 2, "{body}");
+    rig.until_open("p1", "s1", 0).await;
+    let (status, body) = rig
+        .ask(
+            "POST",
+            "/v1/paper/accounts/p1/orders",
+            Who::Token(A1),
+            Some(order(
+                "a1-r1-3",
+                json!({"side": "sell", "limit_price": "1100"}),
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("paused"), "{body}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1665,4 +1927,373 @@ async fn real_orders_come_from_their_algo_alone_and_pass_the_checks() {
     assert_eq!(after.len(), before + 1);
     assert_eq!(after.last().unwrap()["command"], "cancel_strategy");
     assert_eq!(after.last().unwrap()["strategy"], "s1");
+}
+
+/// `add-controlroom-algos`, on a real account: a pause cancels each adding
+/// order by its own cancel and leaves the reducing one; a paused algo's
+/// adding order is refused and published nowhere, its reducing one placed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paused_algo_on_a_real_account_may_only_reduce_its_position() {
+    let rig = rig().await;
+    reports(&rig, &[], now_ms());
+    let (status, body) = rig
+        .op(
+            "PUT",
+            "/v1/algos/a1",
+            Some(json!({
+                "strategy": "s1", "venue": "hyperliquid", "alias": "main_s2",
+                "token_sha256": digest(A1.as_bytes()),
+                "scope": [{"venue": "hyperliquid", "ticker": "BTC"}],
+                "limits": {"order_usd": "1000", "instrument_usd": "5000", "gross_usd": "8000"},
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    rig.switch("a1", true, Who::Client("controlboard")).await;
+    // As galata-exec states it: long 2 BTC, with a buy, a sell of 2 and a
+    // sell of 3 resting.
+    window(
+        &rig,
+        "s1",
+        "positions",
+        json!({"as_of_ms": 1, "positions": [
+            {"coin": "BTC", "size": "2", "entry_price": "100"}]}),
+    )
+    .await;
+    let resting = |n: u8, side: &str, left: &str| {
+        json!({"coin": "BTC", "side": side, "order_id": n.to_string(),
+               "cloid": format!("0x676100010000000100000000000000{n:02x}"),
+               "remaining": left, "price": "100"})
+    };
+    window(
+        &rig,
+        "s1",
+        "open_orders",
+        json!({"as_of_ms": 1, "orders": [
+            resting(1, "bid", "1"), resting(2, "ask", "2"), resting(3, "ask", "3")]}),
+    )
+    .await;
+
+    let (status, body) = rig
+        .ask(
+            "POST",
+            "/v1/algos/a1/pause",
+            Who::Client("controlboard"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["cancelled"], 2, "{body}");
+    assert_eq!(body["unacknowledged"], json!([]), "{body}");
+    let stored = commands(&rig).await;
+    let cancels: Vec<&str> = stored
+        .iter()
+        .filter(|c| c["command"] == "cancel")
+        .map(|c| c["cloid"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        cancels,
+        vec![
+            "0x67610001000000010000000000000001",
+            "0x67610001000000010000000000000003"
+        ],
+        "the buy and the sell through, each by its own cancel: {stored:?}"
+    );
+    assert!(
+        stored.iter().all(|c| c["command"] != "cancel-strategy"),
+        "a pause never cancels the whole strategy"
+    );
+
+    let path = "/v1/exec/hyperliquid/main_s2/orders";
+    let before = commands(&rig).await.len();
+    for (id, side, size) in [("a1-r1-1", "buy", "1"), ("a1-r1-2", "sell", "3")] {
+        let (status, body) = rig
+            .ask(
+                "POST",
+                path,
+                Who::Token(A1),
+                Some(real_order(id, side, size, "100", json!({}))),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(body["error"].as_str().unwrap().contains("paused"), "{body}");
+    }
+    assert_eq!(
+        commands(&rig).await.len(),
+        before,
+        "nothing refused is published"
+    );
+    let (status, body) = rig
+        .ask(
+            "POST",
+            path,
+            Who::Token(A1),
+            Some(real_order("a1-r1-3", "sell", "2", "100", json!({}))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+}
+
+/// `add-controlroom-algos`, `algo-status`: the reads give each algo's status
+/// beside its record, to a client granted account data alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_algos_status_is_served_with_its_record_and_judged_fresh_stale_or_never() {
+    let rig = rig().await;
+    rig.account("p1").await;
+    rig.account("p2").await;
+    rig.record("a1", "s1", "p1", A1).await;
+    rig.record("a2", "s2", "p2", A2).await;
+    rig.switch("a1", true, Who::Client("controlboard")).await;
+    let now = (now_ms() * 1_000) as i64;
+    let status = rig._dir.path().join("status");
+    std::fs::write(
+        status.join("algo-a1.json"),
+        json!({
+            "name": "a1", "run": "r1", "enabled": true, "paused": false,
+            "phase": "running", "last_market_micros": now,
+            "last_order": {"client_order_id": "a1-r1-1", "status": "accepted"},
+            "last_failure": null, "counters": {}, "written_at_micros": now,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        status.join("service-algo-a1.json"),
+        json!({"service": "algo-a1", "starts": [{"at_micros": now, "outcome": "started"}]})
+            .to_string(),
+    )
+    .unwrap();
+
+    let (code, body) = rig
+        .ask("GET", "/v1/algos", Who::Client("controlboard"), None)
+        .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let of = |name: &str| {
+        body["algos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    let a1 = of("a1");
+    assert_eq!(a1["enabled"], true, "its record: {a1}");
+    assert_eq!(a1["status"]["freshness"], "fresh", "{a1}");
+    assert_eq!(a1["status"]["follows"], "yes", "{a1}");
+    assert_eq!(a1["status"]["phase"], "running", "{a1}");
+    assert_eq!(a1["status"]["written_at_micros"], now, "{a1}");
+    assert_eq!(a1["status"]["starts"][0]["outcome"], "started", "{a1}");
+    let a2 = of("a2");
+    assert_eq!(a2["status"]["freshness"], "never", "{a2}");
+    assert_eq!(a2["status"]["follows"], "unknown", "{a2}");
+
+    // One algo's read gives the same.
+    let (_, one) = rig.op("GET", "/v1/algos/a1", None).await;
+    assert_eq!(one["status"]["freshness"], "fresh", "{one}");
+
+    // An algo is not granted account data.
+    for path in ["/v1/algos", "/v1/algos/a1"] {
+        let (code, _) = rig.ask("GET", path, Who::Token(A1), None).await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "{path}");
+    }
+
+    // A write answers the record alone, and a change keeps no status.
+    let (_, switched) = rig.switch("a1", false, Who::Client("controlboard")).await;
+    assert!(switched.get("status").is_none(), "{switched}");
+    let (_, changes) = rig.op("GET", "/v1/algos/a1/changes", None).await;
+    assert!(!changes.to_string().contains("freshness"), "{changes}");
+    // The disable is not yet followed: the report still reads enabled.
+    let (_, one) = rig.op("GET", "/v1/algos/a1", None).await;
+    assert_eq!(one["status"]["follows"], "no", "{one}");
+}
+
+/// `add-controlroom-algos`, `algo-activity` and the reset guard: an algo's
+/// fills, orders placed and refused and declared counters are counted by
+/// period and by epoch; an account is not reset under an enabled algo; a
+/// reset starts the epoch's counts again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_algos_activity_is_counted_and_its_account_resets_only_while_it_is_disabled() {
+    let rig = rig().await;
+    rig.account("p1").await;
+    rig.account("p2").await;
+    rig.record("a1", "s1", "p1", A1).await;
+    rig.switch("a1", true, Who::Client("controlboard")).await;
+    let send = |id: &'static str, extra: Value| {
+        let rig = &rig;
+        async move {
+            rig.ask(
+                "POST",
+                "/v1/paper/accounts/p1/orders",
+                Who::Token(A1),
+                Some(order(id, extra)),
+            )
+            .await
+        }
+    };
+    let activity = |query: &'static str| {
+        let rig = &rig;
+        async move {
+            let (status, body) = rig
+                .ask(
+                    "GET",
+                    &format!("/v1/algos/a1/activity{query}"),
+                    Who::Client("controlboard"),
+                    None,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body
+        }
+    };
+
+    // A market buy that fills, a limit that rests, and the limit sent again.
+    let (status, body) = send("a1-r1-1", json!({"type": "market", "limit_price": null})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    for _ in 0..2 {
+        let (status, body) = send("a1-r1-2", json!({})).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    }
+    rig.until("/v1/paper/accounts/p1/orders/a1-r1-1", |s, b| {
+        s == StatusCode::OK && b["status"] == "filled"
+    })
+    .await;
+    rig.until_open("p1", "s1", 1).await;
+    // Paused: an add is refused. A cancel is counted as nothing.
+    rig.ask(
+        "POST",
+        "/v1/algos/a1/pause",
+        Who::Client("controlboard"),
+        None,
+    )
+    .await;
+    let (status, _) = send("a1-r1-3", json!({})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    rig.ask(
+        "POST",
+        "/v1/algos/a1/resume",
+        Who::Client("controlboard"),
+        None,
+    )
+    .await;
+    let (status, body) = send("a1-r1-4", json!({})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    // (The pause cancelled the first limit: a buy while long adds.)
+    rig.until("/v1/paper/accounts/p1/orders/a1-r1-4", |s, b| {
+        s == StatusCode::OK && b["status"] == "open"
+    })
+    .await;
+    let (status, _) = rig
+        .ask(
+            "DELETE",
+            "/v1/paper/accounts/p1/orders/a1-r1-4",
+            Who::Token(A1),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    // Its runner reports two stops, then restarts and reports one.
+    let status_dir = rig._dir.path().join("status");
+    for (run, stops) in [("r1", 2), ("r2", 1)] {
+        std::fs::write(
+            status_dir.join("algo-a1.json"),
+            json!({"name": "a1", "run": run, "enabled": true, "paused": false,
+                   "phase": "running", "counters": {"stops": stops},
+                   "written_at_micros": galata_markets::now_micros()})
+            .to_string(),
+        )
+        .unwrap();
+        // Past the status cache's second, as the background sampler runs.
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        galata_markets::algo_activity::sample_all(&rig.markets);
+    }
+
+    rig.until("/v1/algos/a1/activity", |s, b| {
+        s == StatusCode::OK && b["periods"]["epoch"]["fills"] == 1
+    })
+    .await;
+    let body = activity("").await;
+    assert_eq!(body["epoch"], 1, "{body}");
+    assert_eq!(body["account"], "paper/p1", "{body}");
+    for label in ["24h", "7d", "30d", "epoch"] {
+        let p = &body["periods"][label];
+        assert_eq!(p["fills"], 1, "{label}: {body}");
+        assert_eq!(
+            p["orders_placed"], 3,
+            "a repeat is counted once: {label}: {body}"
+        );
+        assert_eq!(p["orders_refused"], 1, "{label}: {body}");
+        assert_eq!(
+            p["counters"]["stops"], 3,
+            "across the restart: {label}: {body}"
+        );
+        assert!(p["from_micros"].is_i64(), "{body}");
+    }
+    // Every value is a count, a period or a time.
+    let text = body.to_string();
+    for word in ["size", "price", "cash", "pnl", "token"] {
+        assert!(!text.contains(word), "{word} in {text}");
+    }
+
+    // Only a client granted account data reads it.
+    let (status, _) = rig
+        .ask("GET", "/v1/algos/a1/activity", Who::Token(A1), None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = rig.op("GET", "/v1/algos/a9/activity", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // The account is not reset under the enabled algo, and stays in its epoch.
+    let reset = |alias: &'static str| {
+        let rig = &rig;
+        async move {
+            rig.ask(
+                "POST",
+                &format!("/v1/paper/accounts/{alias}/reset"),
+                Who::Client("controlboard"),
+                Some(json!({"cash": "100000"})),
+            )
+            .await
+        }
+    };
+    let (status, body) = reset("p1").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let why = body["error"].as_str().unwrap();
+    assert!(
+        why.contains("a1") && why.contains("disable it first"),
+        "{why}"
+    );
+    assert_eq!(activity("").await["epoch"], 1, "unchanged");
+    // An account no algo names resets as before.
+    let (status, body) = reset("p2").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["epoch"], 2, "{body}");
+
+    // Disabled, it resets; the epoch's counts start again, and the earlier
+    // epoch's stay readable by its number.
+    rig.switch("a1", false, Who::Client("controlboard")).await;
+    let (status, body) = reset("p1").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["epoch"], 2, "{body}");
+    rig.until("/v1/algos/a1/activity", |s, b| {
+        s == StatusCode::OK && b["epoch"] == 2
+    })
+    .await;
+    let now = activity("").await;
+    for label in ["24h", "7d", "30d", "epoch"] {
+        let p = &now["periods"][label];
+        assert_eq!(p["fills"], 0, "{label}: {now}");
+        assert_eq!(p["orders_placed"], 0, "{label}: {now}");
+        assert_eq!(p["counters"]["stops"], 0, "{label}: {now}");
+    }
+    let earlier = activity("?epoch=1").await;
+    assert_eq!(earlier["epoch"], 1, "{earlier}");
+    let p = &earlier["periods"]["epoch"];
+    assert_eq!(p["fills"], 1, "{earlier}");
+    assert_eq!(p["orders_placed"], 3, "{earlier}");
+    assert_eq!(p["orders_refused"], 1, "{earlier}");
+    assert_eq!(p["counters"]["stops"], 3, "{earlier}");
+    assert!(earlier["periods"].get("24h").is_none(), "{earlier}");
+    let (status, _) = rig.op("GET", "/v1/algos/a1/activity?epoch=7", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }

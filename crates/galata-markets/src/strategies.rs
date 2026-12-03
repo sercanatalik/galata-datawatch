@@ -1335,6 +1335,53 @@ impl Folded {
     }
 }
 
+/// **A strategy's own position in each instrument of an account**, signed,
+/// as the fold of the account's current epoch (or a real account's whole
+/// history) leaves it: what a paused algo's orders are judged against
+/// (`add-controlroom-algos`). An instrument it holds none of is absent or
+/// zero.
+pub async fn positions(
+    markets: &Shared,
+    venue: &str,
+    alias: &str,
+    strategy: &str,
+) -> Result<BTreeMap<String, Num>, Response> {
+    let folded = folded(markets, venue, alias, None).await?;
+    let (books, _, _) = folded.run(None);
+    Ok(books
+        .get(strategy)
+        .map(|instruments| {
+            instruments
+                .iter()
+                .map(|(ticker, book)| (ticker.clone(), book.size))
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// **When each fill attributed to a strategy was made**, in an account's
+/// epoch (its current one where none is named; a real account's whole
+/// history), with the epoch's number and where it starts and ends: what an
+/// algo's fills are counted from (`add-controlroom-algos`). An opening
+/// holding is no fill.
+pub async fn fill_times(
+    markets: &Shared,
+    venue: &str,
+    alias: &str,
+    strategy: &str,
+    epoch: Option<u32>,
+) -> Result<(Option<u32>, i64, i64, Vec<i64>), Response> {
+    let folded = folded(markets, venue, alias, epoch).await?;
+    let (_, _, attributed) = folded.run(None);
+    let times = attributed
+        .iter()
+        .filter(|a| a.strategy == strategy)
+        .filter(|a| !text(&a.row, "order_id").is_some_and(|id| id.starts_with(OPENING_ORDER)))
+        .map(|a| time_of(&a.row))
+        .collect();
+    Ok((folded.epoch, folded.from, folded.to, times))
+}
+
 async fn version(markets: &Shared, venue: &str, alias: &str) -> Version {
     let Some(bus) = markets.bus.clone() else {
         return Vec::new();
