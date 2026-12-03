@@ -5,7 +5,7 @@
     python3 scripts/lib/backup_conf.py <var/backup.toml> --jobs
 
     # var/backup.toml, machine-local, never committed:
-    rest = "http://<the backup host's tailnet name>:8000"
+    rest = "http://<the backup host's tailnet name>:8100"
     reference = "/path/to/galata-research/var/reference"   # optional
 
 `rest` prints the rest-server's address; `reference` the reference store's

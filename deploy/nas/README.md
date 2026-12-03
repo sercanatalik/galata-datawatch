@@ -45,8 +45,8 @@ Install Tailscale from the NAS's app centre and join the tailnet. In the
 tailnet's access rules:
 
 - the NAS may reach the galata Mac on **4222** (the broker) alone;
-- the galata Mac may reach the NAS on **8000** (rest-server) and, for the
-  research data, SMB.
+- the galata Mac may reach the NAS on **8100** (rest-server; 8000 and 8001
+  are ADM's own web page) and, for the research data, SMB.
 
 ## 3. The images
 

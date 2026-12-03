@@ -1485,7 +1485,7 @@ tailnet (`add-state-backup`; its setup is `deploy/nas/README.md`):
 - **Never backed up**: a tape (rebuilt from the archive), the logs, a token,
   `broker.env`.
 - **Setup on this Mac**, once the NAS is up: `var/backup.toml` names its
-  rest-server (`rest = "http://<nas>:8000"`, and `reference = "<path>"` for
+  rest-server (`rest = "http://<nas>:8100"`, and `reference = "<path>"` for
   the reference store); `gv set` the repositories' password
   (`GALATA_BACKUP_RESTIC_PASSWORD`) and the two rest-server logins
   (`GALATA_BACKUP_REST_RECORDS`, `GALATA_BACKUP_REST_MARKET`); **write the
@@ -1515,7 +1515,7 @@ backup-job`), the tailnet up, and **every galata service stopped**
    mkdir -p var/restore
    printf 'RESTIC_PASSWORD=%s\nRESTIC_REST_PASSWORD=%s\n' "$P" "$R" | \
      container run --rm -i --cpus 2 --memory 2G \
-       -e RESTIC_REPOSITORY=rest:http://<nas>:8000/galata-records \
+       -e RESTIC_REPOSITORY=rest:http://<nas>:8100/galata-records \
        -e RESTIC_REST_USERNAME=records -v "$PWD/var/restore:/restore" \
        galata-backup-job:latest \
        with-secrets RESTIC_PASSWORD RESTIC_REST_PASSWORD -- \

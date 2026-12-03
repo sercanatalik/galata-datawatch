@@ -27,8 +27,9 @@ services:
       # galata-market on its own share, `marketdata-backup`.
       - ${MARKETDATA_BACKUP_SHARE}/galata-market:/data/galata-market
     ports:
-      # On the NAS's tailnet address alone.
-      - "${NAS_TAILNET_ADDRESS}:8000:8000"
+      # On the NAS's tailnet address alone, at 8100: 8000 and 8001 are ADM's
+      # own web page.
+      - "${NAS_TAILNET_ADDRESS}:8100:8000"
 
   galata-backup:
     image: galata-backup:latest
