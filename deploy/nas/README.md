@@ -18,10 +18,10 @@ The backups live in two shares of their own on one Btrfs volume, apart from
 anything a Mac mounts (your home share, the research data):
 
 ```text
-share: galata-backup       NO SMB, AFP or NFS export; no person's account may write it
+share: galata-backup       NO SMB, AFP or NFS export; owned by sercan
   restic/                  rest-server's logins and the galata-records repository
   state/                   galata-backup's live copy
-share: marketdata-backup   NO SMB, AFP or NFS export; no person's account may write it
+share: marketdata-backup   NO SMB, AFP or NFS export; owned by sercan
   galata-market/           the galata-market repository (the archive)
 ```
 
@@ -31,13 +31,10 @@ home share**: a home share is mounted by its owner's Macs, so a backup
 there can be deleted from them.
 
 1. Create the shares `galata-backup` and `marketdata-backup`. In the NAS's
-   file-service settings, export them over **none** of SMB, AFP or NFS, and
-   give no person's account write access.
-2. Create two NAS users with no login and no share access: `galata-rest` and
-   `galata-state`. Make `galata-backup/restic/` and
-   `marketdata-backup/galata-market/` owned by `galata-rest`, and
-   `galata-backup/state/` by `galata-state`, each mode 700. Note their UIDs
-   and GIDs.
+   file-service settings, export them over **none** of SMB, AFP or NFS.
+2. Create `galata-backup/restic/`, `galata-backup/state/` and
+   `marketdata-backup/galata-market/`, each owned by `sercan`, mode 700. Both
+   containers run as `sercan`; note its UID and GID (`id sercan`).
 3. Schedule Btrfs snapshots of both shares daily, kept 30 days. Nothing
    prunes the repositories themselves: every backup is kept, and each
    repository's size is in its status on the Mac.
@@ -69,7 +66,7 @@ docker load -i galata-backup.tar
 Beside `compose.yaml` on the NAS, owner-only:
 
 - `backup_bus_password`: the `backup` identity's broker password,
-  `GALATA_BROKER_PASSWORD_BACKUP` in the Mac's vault, owned by `galata-state`,
+  `GALATA_BROKER_PASSWORD_BACKUP` in the Mac's vault, owned by `sercan`,
   mode 400 (compose hands a file secret over as the file itself, so its
   owner is who can read it). galata-backup reads it with `--password-file`,
   never from its environment. It can only read the
@@ -81,8 +78,7 @@ Beside `compose.yaml` on the NAS, owner-only:
   MARKETDATA_BACKUP_SHARE=/volume1/marketdata-backup
   NAS_TAILNET_ADDRESS=100.x.y.z          # the NAS's tailnet address
   GALATA_BROKER_HOST=<the galata Mac's tailnet name>
-  REST_UID=…  REST_GID=…                 # galata-rest
-  STATE_UID=… STATE_GID=…                # galata-state
+  NAS_UID=…  NAS_GID=…                   # sercan's, from `id sercan`
   ```
 
 Then `docker compose up -d`, and give rest-server one login per backup job:

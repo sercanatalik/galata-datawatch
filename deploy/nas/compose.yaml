@@ -8,14 +8,14 @@
 #
 # They write only into the two backup shares, `galata-backup` (the records'
 # repository, the live copy) and `marketdata-backup` (the archive's
-# repository), neither exported over any file protocol, each service as a NAS
-# user of its own owning only its folders.
+# repository), neither exported over any file protocol. Both services run as
+# the owner's NAS user, `sercan`, who owns the shares' folders.
 
 services:
   rest-server:
     image: restic/rest-server:0.14.0@sha256:d2aff06f47eb38637dff580c3e6bce4af98f386c396a25d32eb6727ec96214a5
     restart: unless-stopped
-    user: "${REST_UID}:${REST_GID}"
+    user: "${NAS_UID}:${NAS_GID}"
     environment:
       # Append-only: a client may add, never delete or overwrite.
       OPTIONS: "--append-only"
@@ -33,7 +33,7 @@ services:
   galata-backup:
     image: galata-backup:latest
     restart: unless-stopped
-    user: "${STATE_UID}:${STATE_GID}"
+    user: "${NAS_UID}:${NAS_GID}"
     command: ["--broker", "nats://${GALATA_BROKER_HOST}:4222", "--out", "/data/state",
               "--password-file", "/run/secrets/backup_bus_password"]
     secrets:
