@@ -41,6 +41,10 @@ RUN cargo build --release --locked -p galata-exec --bin galata-exec --bin galata
  && cp target/release/galata-exec target/release/galata-exec-guard /out/
 
 FROM debian:bookworm-slim
+# The CA roots galata-exec and its guard need to reach the venue over TLS
+# (installed, both panicked: "No CA certificates were loaded from the system").
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
 RUN useradd --uid 10001 --create-home galata \
  && mkdir -p /app/var /app/config && chown -R galata /app
 COPY --from=build /out/galata-markets /usr/local/bin/galata-markets
