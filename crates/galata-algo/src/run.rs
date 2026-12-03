@@ -211,6 +211,16 @@ fn phase_name(phase: Phase) -> &'static str {
 /// Or its strategy changed (`add-hyperliquid-algo-execution`): one run is
 /// one strategy, so a real order's client id, which carries the run, names
 /// the strategy it was placed under.
+/// **Whether an algo's counters may be reported**: each name a galata token,
+/// as the algo's own name is. One that is not refuses the start, naming it.
+fn counters_ok(name: &str, counters: &[String]) -> Result<(), String> {
+    for counter in counters {
+        crate::ids::check(counter)
+            .map_err(|e| format!("{name} declares a counter whose name is refused: {e}"))?;
+    }
+    Ok(())
+}
+
 fn restart_for(
     name: &str,
     (venue, alias): (&str, &str),
@@ -281,7 +291,9 @@ pub async fn run(
     let ids = Ids::new(&name, now_micros()).map_err(|e| e.to_string())?;
     let mut core = Core::new(algo, ids, scope.clone());
     let declared = core.declared().clone();
+    counters_ok(&name, &declared.counters)?;
     let mut report = Writer::new(settings.status.as_deref(), &name, core.run());
+    report.update(|r| r.counters = core.counts().clone());
     tracing::info!(
         algo = name,
         run = core.run(),
@@ -443,7 +455,11 @@ pub async fn run(
         };
         report.update(|r| {
             r.enabled = core.record().is_some_and(|rec| rec.enabled);
+            r.paused = core.paused();
             r.phase = phase_name(core.phase()).into();
+            if r.counters != *core.counts() {
+                r.counters = core.counts().clone();
+            }
         });
         for out in outs {
             match out {
@@ -544,6 +560,7 @@ mod restart_tests {
             scope: Scope::new([Instrument::new("hyperliquid", ticker)]),
             limits: None,
             enabled,
+            paused: false,
         }
     }
 
@@ -597,5 +614,26 @@ mod restart_tests {
         )
         .unwrap();
         assert!(why.contains("strategy of a1 changed to s1"), "{why}");
+    }
+
+    #[test]
+    fn a_counter_whose_name_is_no_galata_token_refuses_the_start() {
+        assert_eq!(
+            counters_ok("a1", &["stops".into(), "stuck_cancels".into()]),
+            Ok(())
+        );
+        let why = counters_ok("a1", &["stops".into(), "take profit".into()]).unwrap_err();
+        assert!(why.contains("a1") && why.contains("take profit"), "{why}");
+    }
+
+    #[test]
+    fn a_pause_does_not_restart_the_runner() {
+        let hype = Scope::new([Instrument::new("hyperliquid", "HYPE")]);
+        let mut paused = record("p1", "HYPE", true);
+        paused.paused = true;
+        assert_eq!(
+            restart_for("a1", ("paper", "p1"), "s1", &hype, &paused),
+            None
+        );
     }
 }

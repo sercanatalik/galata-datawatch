@@ -1120,6 +1120,12 @@ DELETE /v1/paper/accounts/{alias}/orders             every open order           
  "reduce_only": false, "strategy": "basis-carry"}
 ```
 
+- **An account is not reset under an enabled algo**
+  (`add-controlroom-algos`): where an algo's record names the account and is
+  enabled, the reset is refused (409), naming the algo, and the account
+  stays in its epoch. Disable the algo, reset, enable it: its runner then
+  starts from the new epoch's book. An account no algo names resets as
+  before.
 - **The order's id is its `client_order_id`**, a token: a retry names the same
   order and is placed once, and the answer says `"duplicate": true`.
 - **`strategy` defaults to the venue's name** (`hyperliquid`, `derive-xyz`,
@@ -1259,17 +1265,20 @@ logic lives outside this repository. galata-markets keeps **one record per
 algo**: the strategy it places under, the account it trades on (a paper
 account, or a real one galata-exec trades), its number, its scope (the
 instruments it may trade), its limits, the SHA-256 of its token, and whether
-it is enabled.
+it is enabled, and whether it is paused.
 
 ```text
-GET    /v1/algos                                   every record             account grant
-GET    /v1/algos/{name}                            one record               account grant
+GET    /v1/algos                                   every record, each with its status   account grant
+GET    /v1/algos/{name}                            one record, with its status          account grant
 GET    /v1/algos/{name}/changes                    every change, in order   account grant
+GET    /v1/algos/{name}/activity[?epoch=N]         its counts, by period    account grant
 PUT    /v1/algos/{name}  {strategy, venue?, alias, token_sha256, scope, limits?}
                                                    create or change         operator, while disabled
 DELETE /v1/algos/{name}                                                       operator, while disabled
 POST   /v1/algos/{name}/enable                                                controlboard, operator
 POST   /v1/algos/{name}/disable   -> {cancelled, unacknowledged}              controlboard, operator
+POST   /v1/algos/{name}/pause     -> {changed, cancelled, unacknowledged}     controlboard, operator
+POST   /v1/algos/{name}/resume    -> {changed}                                controlboard, operator
 ```
 
 - **A record starts disabled.** A strategy, a paper account and a token's
@@ -1306,6 +1315,75 @@ POST   /v1/algos/{name}/disable   -> {cancelled, unacknowledged}              co
   accepted as `algo:<name>` from the moment the record holds its digest, and
   refused from the moment it does not: **adding, rotating or removing an algo
   never restarts galata-markets**, nor changes its secrets.
+- **A runner says how it stands, and nothing of the book**
+  (`add-controlroom-algos`). Its report, `algo-<name>.json` in the status
+  folder, gives its run and phase, whether its record says enabled and
+  paused, when it last heard the market, its last order's client id and
+  answer, and its last failure. It is written on each change, at most every
+  5 s, and every 10 s though nothing changed, so that a quiet runner and a
+  stopped one read differently. An algo may declare counters of its own
+  events with what it reads (`Declared::with_counters`) and add to one in
+  any callback (`ctx.count`); the report gives each one's count since the
+  run began, and the runner knows none by name. Adding to a counter that
+  was not declared is the algo's failure; a counter's name is a galata
+  token. `ctx.paused()` says whether the record is paused.
+- **The reads give each algo's `status` beside its record**
+  (`add-controlroom-algos`), from the runner's report and its service's
+  start record in the status folder, read at most once a second:
+
+  ```text
+  "status": {
+    "freshness": "fresh" | "stale" | "never",
+    "follows":   "yes" | "no" | "unknown",
+    "written_at_micros", "run", "phase", "enabled", "paused",
+    "last_market_micros",
+    "last_order":   {"client_order_id", "status"} | null,
+    "last_failure": {"at_micros", "what"} | null,
+    "starts": [{"at_micros", "outcome"}, ...]        the newest five
+  }
+  ```
+
+  `freshness` is `stale` once the report is older than `[markets]
+  algo_report_allowance_secs` (30 by default, and more than the 10 s at
+  which a live runner writes one), and `never` where there is no report, in
+  which case only `freshness`, `follows` and `starts` are given. `follows`
+  says whether a fresh report agrees with the record on enabled and on
+  paused: `no` is a switch the runner has not followed yet, `unknown` a
+  report that is not fresh. A report from a runner built before pauses gives
+  `"paused": null`, and `follows` is `unknown` while its record is paused.
+  A status holds no size, price, cash amount or digest: only the fields
+  above are served, whatever a report holds. A write's answer and a kept
+  change hold the record alone.
+- **What an algo did is counted, by period and by epoch**
+  (`add-controlroom-algos`). `GET /v1/algos/{name}/activity` gives, for the
+  last `24h`, `7d` and `30d` of its account's current epoch and for the
+  `epoch` itself:
+
+  ```text
+  {"name", "account", "strategy", "epoch", "as_of_micros",
+   "periods": {"24h": {"from_micros", "fills", "orders_placed",
+                       "orders_refused", "counters": {"<name>": n, ...}},
+               "7d": {...}, "30d": {...}, "epoch": {...}}}
+  ```
+
+  `fills` are those the strategy fold attributes to its strategy, an opening
+  holding never. `orders_placed` are its placements galata-markets accepted,
+  one sent again under the same client id once; `orders_refused` its
+  placements and amendments refused, for whatever rule; a cancellation is
+  neither, and an answer the broker's absence prevented is neither.
+  `counters` are those its runner reports, under the names the algo
+  declared: galata-markets samples each report every 5 s and keeps each
+  increase, a new run counting on from where the last stopped, and a counter
+  the algo no longer declares still given. A period never reaches before the
+  epoch's start, so a reset starts every count again; `?epoch=N` gives an
+  earlier epoch's `epoch` period alone. A real account has no epochs: its
+  `epoch` is `null` and its `epoch` period its whole history. Every value is
+  a count, a period or a time.
+  **Counting begins when galata-markets first starts on a release that keeps
+  it.** A period that starts before then gives `null` for its logged counts,
+  never zero, with `counted_from_micros`, the time counting began; its
+  `fills` are known all the same. The increases are kept in
+  `var/state/algo-activity.jsonl`, appended and never rewritten.
 - **An algo trades its own account under its own strategy, while enabled.**
   It may place, amend, cancel and read only its account's orders placed under
   its strategy; an omitted `strategy` is its own, and another is refused
@@ -1321,13 +1399,32 @@ POST   /v1/algos/{name}/disable   -> {cancelled, unacknowledged}              co
   strategy is cancelled, in the same request; no position is closed and no
   order placed. Every order, amendment and cancellation from a disabled algo
   is refused (403).
+- **Pausing holds it to reducing its position** (`add-controlroom-algos`).
+  A paused algo stays enabled and its runner keeps running, but an order of
+  its own is placed only where it **reduces**: on the side opposite to its
+  strategy's position in that instrument, and no larger than it. An order
+  while flat, on the position's own side, or through it to the other side is
+  refused as paused (403), before its rate is counted; an amendment is judged
+  by the order it would leave; a cancel is never refused. The pause writes
+  the flag first, then cancels each of the strategy's resting orders that
+  does not reduce, in the same request, and answers how many (`cancelled`)
+  and which the broker did not store (`unacknowledged`); it closes no
+  position and places no order. Resuming lifts the flag and places nothing.
+  Only an enabled algo is paused or resumed (409 otherwise); pausing one
+  already paused, or resuming one that is not, changes nothing and answers
+  `"changed": false`. Disabling clears the pause, so an algo enabled again
+  starts unpaused. A record kept before pauses existed reads as not paused.
+  **Each order is judged alone**: two resting sells of a long position's
+  whole size both count as reducing, though together they would turn it
+  short. On a paper account the position is the strategy fold's, read only
+  while the algo is paused; on a real one it is the strategy window's.
 - **Its rate is limited**: `[markets] algo_orders_per_minute` placements and
   amendments in a rolling minute, 60 by default; one more is refused as
   `rate_limited` (429). Cancels are never counted, and one algo never slows
   another.
 - **Every change is kept** on the broker's `ALGO_CHANGES` stream, never
   expired, with the record before and after it, the client that made it, its
-  time, and on a disable how many orders it cancelled. No answer and no change
+  time, and on a disable or a pause how many orders it cancelled. No answer and no change
   carries the digest. The records themselves are the `ALGOS` bucket; only
   galata-markets writes either.
 
@@ -1457,6 +1554,7 @@ var/state/algos.jsonl        each algo record's changes, never its token's diges
 var/state/strategies.jsonl   each strategy override set or cleared
 var/state/watchlist.jsonl    each watchlist entry added or removed
 var/state/exec.jsonl         each execution account halted or resumed
+var/state/algo-activity.jsonl   each algo's orders placed and refused, and its counters' increases
 ```
 
 - **Owner-only, and never created**: `mkdir -m 700 var/state` before

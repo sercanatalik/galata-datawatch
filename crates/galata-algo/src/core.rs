@@ -42,6 +42,10 @@ pub struct Record {
     pub limits: Option<Limits>,
     /// Whether it may trade.
     pub enabled: bool,
+    /// Whether it is paused: it may reduce a position and open or add to
+    /// none (`add-controlroom-algos`). A record from before reads as not.
+    #[serde(default)]
+    pub paused: bool,
 }
 
 fn paper() -> String {
@@ -146,6 +150,8 @@ pub struct Core {
     /// Each signal row's key, its step ahead included, and the newest `asof`
     /// handed.
     handed: BTreeMap<SignalKey, i64>,
+    /// Each declared counter's count since the run began.
+    counts: BTreeMap<String, u64>,
 }
 
 impl std::fmt::Debug for Core {
@@ -163,6 +169,7 @@ impl Core {
     /// start: disabled until the record says otherwise.
     pub fn new(algo: Box<dyn Algo>, ids: Ids, scope: Scope) -> Core {
         let declared = algo.declare(&scope);
+        let counts = declared.counters.iter().map(|c| (c.clone(), 0)).collect();
         Core {
             algo,
             declared,
@@ -174,7 +181,18 @@ impl Core {
             record: None,
             phase: Phase::Disabled,
             handed: BTreeMap::new(),
+            counts,
         }
+    }
+
+    /// Each counter the algo declared, with its count since the run began.
+    pub fn counts(&self) -> &BTreeMap<String, u64> {
+        &self.counts
+    }
+
+    /// Whether its record says paused.
+    pub fn paused(&self) -> bool {
+        self.record.as_ref().is_some_and(|r| r.paused)
     }
 
     /// Its scope, as at the start.
@@ -310,6 +328,8 @@ impl Core {
             intents: Vec::new(),
             terms: &self.terms,
             limits: self.record.as_ref().and_then(|r| r.limits.as_ref()),
+            paused: self.record.as_ref().is_some_and(|r| r.paused),
+            counts: &mut self.counts,
         };
         let algo = &mut *self.algo;
         catch_unwind(AssertUnwindSafe(|| f(algo, &mut ctx))).map_err(|panic| Failure {
@@ -566,7 +586,106 @@ mod tests {
             scope: btc(),
             limits: None,
             enabled,
+            paused: false,
         }
+    }
+
+    /// Counts each quote under `quotes`, and under a name it never declared
+    /// when told to; says whether it read itself as paused.
+    struct Counts {
+        undeclared: bool,
+        paused: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl Algo for Counts {
+        fn declare(&self, scope: &Scope) -> Declared {
+            Declared::market(scope.instruments(), [Kind::Quotes]).with_counters(["stops", "stops"])
+        }
+        fn on_start(&mut self, _ctx: &mut Ctx, _book: &Book) {}
+        fn on_market(&mut self, ctx: &mut Ctx, _envelope: &Envelope) {
+            self.paused.lock().unwrap().push(ctx.paused());
+            ctx.count(if self.undeclared { "trims" } else { "stops" });
+        }
+    }
+
+    fn counting(undeclared: bool) -> (Core, Arc<Mutex<Vec<bool>>>) {
+        let paused = Arc::new(Mutex::new(Vec::new()));
+        let algo = Counts {
+            undeclared,
+            paused: paused.clone(),
+        };
+        let ids = Ids::new("a1", 1_795_900_000_000_000).unwrap();
+        let mut core = Core::new(Box::new(algo), ids, btc());
+        core.handle(Input::Record(Some(record(true))), 0).unwrap();
+        core.handle(Input::Book(Book::default()), 0).unwrap();
+        (core, paused)
+    }
+
+    #[test]
+    fn a_declared_counter_starts_at_zero_and_counts_what_the_algo_adds() {
+        let (mut core, _) = counting(false);
+        assert_eq!(
+            core.counts().iter().collect::<Vec<_>>(),
+            vec![(&"stops".to_string(), &0)],
+            "declared twice, kept once, from zero"
+        );
+        for _ in 0..2 {
+            core.handle(Input::Market(quote("hyperliquid", "BTC")), 1)
+                .unwrap();
+        }
+        assert_eq!(core.counts()["stops"], 2);
+    }
+
+    #[test]
+    fn an_algo_that_declares_no_counter_has_none() {
+        let (core, _) = core(None, false);
+        assert!(core.counts().is_empty());
+    }
+
+    #[test]
+    fn adding_to_an_undeclared_counter_is_the_algos_failure() {
+        let (mut core, _) = counting(true);
+        let failure = core
+            .handle(Input::Market(quote("hyperliquid", "BTC")), 1)
+            .unwrap_err();
+        assert_eq!(failure.callback, "on_market");
+        assert!(failure.message.contains("trims"), "{failure}");
+        assert_eq!(core.counts()["stops"], 0);
+    }
+
+    #[test]
+    fn a_pause_and_a_resume_reach_the_algo_without_a_restart() {
+        let (mut core, seen) = counting(false);
+        let run = core.run().to_string();
+        let mut paused = record(true);
+        paused.paused = true;
+        for record in [record(true), paused, record(true)] {
+            assert!(
+                core.handle(Input::Record(Some(record)), 1)
+                    .unwrap()
+                    .is_empty(),
+                "a pause asks nothing of the runner"
+            );
+            core.handle(Input::Market(quote("hyperliquid", "BTC")), 1)
+                .unwrap();
+        }
+        assert_eq!(*seen.lock().unwrap(), vec![false, true, false]);
+        assert_eq!(core.phase(), Phase::Running);
+        assert_eq!(core.run(), run, "the same run throughout");
+    }
+
+    #[test]
+    fn a_record_from_before_pauses_reads_as_not_paused() {
+        let record: Record = serde_json::from_value(serde_json::json!({
+            "strategy": "s1", "alias": "p1", "enabled": true
+        }))
+        .unwrap();
+        assert!(!record.paused);
+        let paused: Record = serde_json::from_value(serde_json::json!({
+            "strategy": "s1", "alias": "p1", "enabled": true, "paused": true
+        }))
+        .unwrap();
+        assert!(paused.paused);
     }
 
     #[test]

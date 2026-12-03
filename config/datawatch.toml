@@ -473,6 +473,8 @@ aliases = { UBTC = "BTC", UETH = "ETH", USOL = "SOL" }
 #   # How many orders and amendments one algo may send in a rolling minute;
 #   # one more is refused as rate_limited. Cancels are never counted.
 #   algo_orders_per_minute = 60
+#   algo_report_allowance_secs = 30   # how long after its last report an algo's
+#                                     # status still reads fresh; 11 to 3600
 #   # How many days back the newest signals are looked for, and how often the
 #   # cache reads the tape's new signal segments, in seconds.
 #   signals_lookback_days = 7

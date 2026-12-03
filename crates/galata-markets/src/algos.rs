@@ -54,6 +54,7 @@ use axum::{Extension, Json, Router};
 use futures_util::StreamExt;
 use galata_broker::streams::{ALGO_CHANGES_STREAM, ALGOS_BUCKET, algo_changes_subject};
 use galata_wire::paper::Command;
+use galata_wire::{Num, Side};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -195,6 +196,11 @@ pub struct Record {
     pub scope: Vec<ScopeEntry>,
     /// Whether it may trade.
     pub enabled: bool,
+    /// **Whether it is paused** (`add-controlroom-algos`): enabled, and held
+    /// to orders that only reduce a position. A record kept before pauses
+    /// existed reads as not paused; a disabled record is never paused.
+    #[serde(default)]
+    pub paused: bool,
     /// The client that made the last change.
     pub changed_by: String,
     /// When, in micros since the epoch.
@@ -214,6 +220,7 @@ impl Record {
             "limits": self.limits,
             "scope": self.scope,
             "enabled": self.enabled,
+            "paused": self.paused,
             "changed_by": self.changed_by,
             "changed_at": self.changed_at,
         })
@@ -421,6 +428,7 @@ pub fn routes(markets: Shared, grant: AccountGrant) -> Router {
     let reads = Router::new()
         .route("/v1/algos", get(list_route))
         .route("/v1/algos/{name}/changes", get(changes_route))
+        .route("/v1/algos/{name}/activity", get(activity_route))
         .layer(axum::middleware::from_fn_with_state(
             grant,
             require_account_grant,
@@ -433,6 +441,8 @@ pub fn routes(markets: Shared, grant: AccountGrant) -> Router {
         )
         .route("/v1/algos/{name}/enable", post(enable_route))
         .route("/v1/algos/{name}/disable", post(disable_route))
+        .route("/v1/algos/{name}/pause", post(pause_route))
+        .route("/v1/algos/{name}/resume", post(resume_route))
         .with_state(markets);
     reads.merge(one).layer(Extension(grant))
 }
@@ -643,7 +653,7 @@ pub async fn list_route(State(markets): State<Shared>) -> Response {
         .algos
         .all()
         .iter()
-        .map(|(name, record)| record.view(name))
+        .map(|(name, record)| served(&markets, name, record))
         .collect();
     Json(json!({ "algos": algos })).into_response()
 }
@@ -662,9 +672,18 @@ pub async fn one_route(
         return r;
     }
     match markets.algos.record(&name) {
-        Some(record) => Json(record.view(&name)).into_response(),
+        Some(record) => Json(served(&markets, &name, &record)).into_response(),
         None => not_recorded(&name),
     }
+}
+
+/// **A record as the reads serve it**: its view, with its runner's `status`
+/// beside it (`add-controlroom-algos`, `algo-status`), both from one moment.
+/// A write's answer and a kept change hold the view alone.
+fn served(markets: &crate::Markets, name: &str, record: &Record) -> Value {
+    let mut view = record.view(name);
+    view["status"] = crate::algo_status::of(markets, name, record);
+    view
 }
 
 /// `GET /v1/algos/{name}/changes`: every change, in order, deleted records'
@@ -1090,6 +1109,7 @@ async fn put(
         token_sha256: digest,
         scope,
         enabled: false,
+        paused: false,
         changed_by: client.name().to_string(),
         changed_at: at,
     };
@@ -1220,6 +1240,8 @@ async fn switch(
     let at = crate::now_micros();
     let after = Record {
         enabled: enable,
+        // A disabled algo is not paused, so one enabled again starts unpaused.
+        paused: false,
         changed_by: client.name().to_string(),
         changed_at: at,
         ..before.clone()
@@ -1260,6 +1282,341 @@ async fn switch(
         "unacknowledged": unacknowledged,
     }))
     .into_response())
+}
+
+/// `POST /v1/algos/{name}/pause` (`add-controlroom-algos`): the flag first,
+/// then the algo's resting orders that would open or add to a position
+/// cancelled; those that only reduce one left open, and nothing closed.
+pub async fn pause_route(
+    State(markets): State<Shared>,
+    Extension(client): Extension<Client>,
+    Path(name): Path<String>,
+) -> Response {
+    match pause(&markets, &client, &name, true).await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+/// `POST /v1/algos/{name}/resume`: the pause lifted; nothing is placed.
+pub async fn resume_route(
+    State(markets): State<Shared>,
+    Extension(client): Extension<Client>,
+    Path(name): Path<String>,
+) -> Response {
+    match pause(&markets, &client, &name, false).await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+async fn pause(
+    markets: &Shared,
+    client: &Client,
+    name: &str,
+    pause: bool,
+) -> Result<Response, Response> {
+    if !granted(&SWITCH_CLIENTS, client) {
+        return Err(forbidden("algo switches"));
+    }
+    name_ok(name)?;
+    let _one_at_a_time = markets.algos.write.lock().await;
+    let before = markets
+        .algos
+        .record(name)
+        .ok_or_else(|| not_recorded(name))?;
+    if !before.enabled {
+        return Err(refuse(
+            StatusCode::CONFLICT,
+            format!("{name} is disabled: only an enabled algo is paused or resumed"),
+        ));
+    }
+    if before.paused == pause {
+        let state = if pause { "paused" } else { "not paused" };
+        return Ok(Json(json!({
+            "name": name,
+            "paused": pause,
+            "changed": false,
+            "note": format!("{name} is already {state}; nothing changed"),
+        }))
+        .into_response());
+    }
+    let at = crate::now_micros();
+    let after = Record {
+        paused: pause,
+        changed_by: client.name().to_string(),
+        changed_at: at,
+        ..before.clone()
+    };
+    // The flag first: from here an order of the algo's that would add is
+    // refused, so nothing it sends while its orders are read slips past.
+    store(markets, name, Some(&after)).await?;
+    if !pause {
+        keep_change(
+            markets,
+            name,
+            "resume",
+            Some(&before),
+            Some(&after),
+            client.name(),
+            at,
+            json!({}),
+        )
+        .await?;
+        return Ok(Json(json!({ "name": name, "paused": false, "changed": true })).into_response());
+    }
+    let (cancelled, unacknowledged) = cancel_adding(markets, client.name(), name, &after).await;
+    keep_change(
+        markets,
+        name,
+        "pause",
+        Some(&before),
+        Some(&after),
+        client.name(),
+        at,
+        json!({ "cancelled": cancelled, "unacknowledged": unacknowledged }),
+    )
+    .await?;
+    Ok(Json(json!({
+        "name": name,
+        "paused": true,
+        "changed": true,
+        "cancelled": cancelled,
+        "unacknowledged": unacknowledged,
+    }))
+    .into_response())
+}
+
+// ---- an algo's activity -------------------------------------------------------
+
+/// A repeat of an order already stored: marked on its answer, so that it is
+/// counted once.
+#[derive(Debug, Clone, Copy)]
+pub struct Repeat;
+
+/// **Count an algo's order by its answer** (`algo-activity`): a placement
+/// accepted and no repeat is one order placed; a placement or amendment
+/// refused is one refused. An answer that galata-markets could not give (the
+/// broker away) is neither, and a client that is no algo is not counted.
+pub fn count_order(markets: &crate::Markets, who: &Client, placement: bool, answer: &Response) {
+    let Some(name) = algo_of(who) else {
+        return;
+    };
+    let status = answer.status();
+    let placed = if status.is_success() {
+        if !placement || answer.extensions().get::<Repeat>().is_some() {
+            return;
+        }
+        true
+    } else if status.is_client_error() {
+        false
+    } else {
+        return;
+    };
+    markets
+        .algo_activity
+        .order(name, placed, crate::now_micros());
+}
+
+/// The periods an algo's activity is counted for, with each one's length.
+const PERIODS: [(&str, i64); 3] = [
+    ("24h", 86_400_000_000),
+    ("7d", 7 * 86_400_000_000),
+    ("30d", 30 * 86_400_000_000),
+];
+
+/// `GET /v1/algos/{name}/activity[?epoch=N]`, behind the account grant: the
+/// algo's fills, orders placed and refused, and declared counters, for the
+/// last 24 hours, 7 days and 30 days of its account's current epoch and for
+/// the epoch; for an earlier epoch named, that epoch alone.
+pub async fn activity_route(
+    State(markets): State<Shared>,
+    Path(name): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>,
+) -> Response {
+    let answered = async {
+        name_ok(&name)?;
+        let record = markets
+            .algos
+            .record(&name)
+            .ok_or_else(|| not_recorded(&name))?;
+        let asked = match query.get("epoch") {
+            None => None,
+            Some(text) => Some(text.parse::<u32>().map_err(|_| {
+                refuse(
+                    StatusCode::BAD_REQUEST,
+                    format!("`epoch` is a whole number, not {text:?}"),
+                )
+            })?),
+        };
+        let (epoch, from, to, fills) = crate::strategies::fill_times(
+            &markets,
+            &record.venue,
+            &record.alias,
+            &record.strategy,
+            asked,
+        )
+        .await?;
+        let now = crate::now_micros();
+        let end = to.min(now.saturating_add(1));
+        let of = |start: i64| {
+            let fills = fills.iter().filter(|t| **t >= start && **t < end).count();
+            crate::algo_activity::period(&markets.algo_activity, &name, start, end, fills)
+        };
+        let mut periods = serde_json::Map::new();
+        if asked.is_none() {
+            for (label, length) in PERIODS {
+                periods.insert(label.into(), of(from.max(now - length)));
+            }
+        }
+        periods.insert("epoch".into(), of(from));
+        Ok(Json(json!({
+            "name": name,
+            "account": format!("{}/{}", record.venue, record.alias),
+            "strategy": record.strategy,
+            "epoch": epoch,
+            "as_of_micros": now,
+            "periods": periods,
+        }))
+        .into_response())
+    };
+    match answered.await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+// ---- a paused algo ------------------------------------------------------------
+
+/// **Whether an order only reduces a position** (`add-controlroom-algos`):
+/// on the side opposite to what is `held`, signed, and no larger than it.
+/// An order while flat, on the position's own side, or through it to the
+/// other side, opens or adds. Each order is judged alone: several reducing
+/// orders resting together may sum to more than the position.
+pub fn reducing(held: Num, side: Side, size: Num) -> bool {
+    let opposite = !held.is_zero() && held.is_sign_positive() != (side == Side::Bid);
+    opposite && size <= held.abs()
+}
+
+/// The refusal of what a paused algo may not send.
+pub fn paused_refusal(name: &str) -> Response {
+    refuse(
+        StatusCode::FORBIDDEN,
+        format!(
+            "algo {name} is paused: only an order that reduces its position is placed, and \
+             this one would open or add to one"
+        ),
+    )
+}
+
+/// **A paused algo's order or amendment, admitted or refused**: `held` is its
+/// strategy's own position in the instrument as it stands now.
+pub fn while_paused(name: &str, held: Num, side: Side, size: Num) -> Result<(), Response> {
+    if reducing(held, side, size) {
+        Ok(())
+    } else {
+        Err(paused_refusal(name))
+    }
+}
+
+/// **A strategy's own position in one instrument of a paper account**,
+/// signed, from the strategy fold of the account's current epoch; nothing
+/// held where it has traded none of it.
+pub async fn paper_held(
+    markets: &Shared,
+    alias: &str,
+    strategy: &str,
+    ticker: &str,
+) -> Result<Num, Response> {
+    Ok(
+        crate::strategies::positions(markets, PAPER, alias, strategy)
+            .await?
+            .get(ticker)
+            .copied()
+            .unwrap_or_default(),
+    )
+}
+
+/// A side as a row states it.
+fn side_of(row: &Value) -> Option<Side> {
+    match row["side"].as_str()? {
+        "bid" | "buy" => Some(Side::Bid),
+        "ask" | "sell" => Some(Side::Ask),
+        _ => None,
+    }
+}
+
+fn num_of(row: &Value, field: &str) -> Option<Num> {
+    row[field].as_str().and_then(|s| s.parse().ok())
+}
+
+/// **Cancel each resting order of a paused algo that would open or add to a
+/// position**, leaving those that only reduce one: how many the broker
+/// stored, and the ids it did not. An order whose side or size cannot be
+/// read is cancelled, as one that might add.
+async fn cancel_adding(
+    markets: &Shared,
+    by: &str,
+    name: &str,
+    record: &Record,
+) -> (usize, Vec<String>) {
+    if !record.on_paper() {
+        return match crate::exec::cancel_adding(markets, name, record).await {
+            Ok(counts) => counts,
+            Err(why) => {
+                tracing::warn!(
+                    alias = record.alias,
+                    why,
+                    "an algo was paused and its adding orders were not cancelled"
+                );
+                (0, vec![format!("<{why}>")])
+            }
+        };
+    }
+    let unread = |what: &str| (0, vec![format!("<the account's {what} could not be read>")]);
+    let Ok(now) = accounts::now(markets, PAPER, &record.alias).await else {
+        tracing::warn!(
+            alias = record.alias,
+            "an algo was paused and its resting orders could not be read"
+        );
+        return unread("orders");
+    };
+    let rows: Vec<Value> = now["kinds"]["orders"]["rows"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| row["strategy"].as_str() == Some(record.strategy.as_str()))
+        .collect();
+    if rows.is_empty() {
+        return (0, Vec::new());
+    }
+    let Ok(held) =
+        crate::strategies::positions(markets, PAPER, &record.alias, &record.strategy).await
+    else {
+        return unread("positions");
+    };
+    let mut cancelled = 0;
+    let mut unacknowledged = Vec::new();
+    for row in rows {
+        let Some(id) = row["order_id"].as_str().map(str::to_string) else {
+            continue;
+        };
+        let ticker = row["ticker"].as_str().unwrap_or_default();
+        let position = held.get(ticker).copied().unwrap_or_default();
+        let size = num_of(&row, "remaining").or_else(|| num_of(&row, "size"));
+        if let (Some(side), Some(size)) = (side_of(&row), size)
+            && reducing(position, side, size)
+        {
+            continue;
+        }
+        let command = Command::Cancel {
+            order_id: id.clone(),
+        };
+        let message_id = format!("{}:cancel:{id}", record.alias);
+        match crate::paper::publish(markets, by, &record.alias, &message_id, command).await {
+            Ok(_) => cancelled += 1,
+            Err(_) => unacknowledged.push(id),
+        }
+    }
+    (cancelled, unacknowledged)
 }
 
 // ---- an algo's paper orders -------------------------------------------------
@@ -1463,6 +1820,34 @@ async fn cancel_resting(markets: &Shared, by: &str, record: &Record) -> (usize, 
 mod tests {
     use super::*;
 
+    #[test]
+    fn an_order_reduces_only_opposite_to_the_position_and_within_it() {
+        let n = |s: &str| s.parse::<Num>().unwrap();
+        // Long 2: a sell of up to 2 reduces; a buy, or a sell through, does not.
+        assert!(reducing(n("2"), Side::Ask, n("1")));
+        assert!(reducing(n("2"), Side::Ask, n("2")), "closing it whole");
+        assert!(!reducing(n("2"), Side::Ask, n("3")), "through to short");
+        assert!(!reducing(n("2"), Side::Bid, n("1")), "adding");
+        // Short 2: the mirror.
+        assert!(reducing(n("-2"), Side::Bid, n("2")));
+        assert!(!reducing(n("-2"), Side::Bid, n("2.5")));
+        assert!(!reducing(n("-2"), Side::Ask, n("1")));
+        // Flat: every order opens.
+        assert!(!reducing(n("0"), Side::Bid, n("1")));
+        assert!(!reducing(n("0"), Side::Ask, n("1")));
+    }
+
+    #[test]
+    fn a_record_kept_before_pauses_reads_as_not_paused_and_its_view_says_so() {
+        let kept = json!({
+            "strategy": "s1", "alias": "p1", "token_sha256": digest(b"t"),
+            "enabled": true, "changed_by": "operator", "changed_at": 1
+        });
+        let record: Record = serde_json::from_value(kept).unwrap();
+        assert!(!record.paused);
+        assert_eq!(record.view("a1")["paused"], false);
+    }
+
     fn record(strategy: &str, alias: &str, token: &str) -> Record {
         Record {
             strategy: strategy.into(),
@@ -1473,6 +1858,7 @@ mod tests {
             token_sha256: digest(token.as_bytes()),
             scope: Vec::new(),
             enabled: false,
+            paused: false,
             changed_by: "operator".into(),
             changed_at: 0,
         }

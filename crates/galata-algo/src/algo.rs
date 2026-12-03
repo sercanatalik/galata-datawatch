@@ -188,6 +188,10 @@ pub struct Declared {
     pub signal_every: Option<Duration>,
     /// A timer, where it wants one.
     pub timer: Option<Duration>,
+    /// **The counters it keeps of its own events** (`add-controlroom-algos`),
+    /// by name: a stop, a trim, whatever it finds worth counting. The runner
+    /// reports each one's count since the run began and knows none by name.
+    pub counters: Vec<String>,
 }
 
 impl Declared {
@@ -212,6 +216,17 @@ impl Declared {
     /// And a timer.
     pub fn with_timer(mut self, every: Duration) -> Declared {
         self.timer = Some(every);
+        self
+    }
+
+    /// And these counters, each a galata token; a name given twice is kept
+    /// once.
+    pub fn with_counters<'a>(mut self, names: impl IntoIterator<Item = &'a str>) -> Declared {
+        for name in names {
+            if !self.counters.iter().any(|c| c == name) {
+                self.counters.push(name.to_string());
+            }
+        }
         self
     }
 
@@ -362,6 +377,8 @@ pub struct Ctx<'a> {
     pub(crate) intents: Vec<Intent>,
     pub(crate) terms: &'a BTreeMap<Instrument, galata_wire::Instrument>,
     pub(crate) limits: Option<&'a Limits>,
+    pub(crate) paused: bool,
+    pub(crate) counts: &'a mut BTreeMap<String, u64>,
 }
 
 /// **Its record's limits**, in US dollars (`add-hyperliquid-algo-execution`):
@@ -396,6 +413,27 @@ impl Ctx<'_> {
     /// Its record's limits, where it states them: a real account's always do.
     pub fn limits(&self) -> Option<&Limits> {
         self.limits
+    }
+
+    /// **Whether its record says paused** (`add-controlroom-algos`): while it
+    /// does, galata-markets refuses every order that would open or add to a
+    /// position, and takes one that only reduces it. An algo that reads this
+    /// asks for no order it would be refused.
+    pub fn paused(&self) -> bool {
+        self.paused
+    }
+
+    /// **Add one to a counter it declared.**
+    ///
+    /// # Panics
+    ///
+    /// On a name it did not declare, which the runner records as the algo's
+    /// failure: a count nobody declared is a count nobody reads.
+    pub fn count(&mut self, name: &str) {
+        match self.counts.get_mut(name) {
+            Some(count) => *count += 1,
+            None => panic!("the counter {name} was not declared"),
+        }
     }
 
     /// Ask for an order to be placed; its client id, which every later event

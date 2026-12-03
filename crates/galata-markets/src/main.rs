@@ -126,6 +126,7 @@ async fn serve(listen: &str) -> Result<(), String> {
     // newest signals are kept.
     let settings = galata_markets::settings_of(config.markets.as_ref())?;
     markets.algo_orders_per_minute = settings.algo_orders_per_minute;
+    markets.algo_report_allowance_secs = settings.algo_report_allowance_secs;
     // The real accounts galata-exec trades: the only ones an algo's record may
     // name (add-hyperliquid-algo-execution).
     markets.exec_accounts = galata_markets::exec_accounts_of(config.exec.as_ref())?;
@@ -133,6 +134,12 @@ async fn serve(listen: &str) -> Result<(), String> {
     // (add-state-backup): a folder that is not there, or that others can
     // read, refuses the start.
     let state = galata_markets::state::StateLog::open(&settings.state)?;
+    // What each algo did, counted from the first start that keeps it
+    // (add-controlroom-algos).
+    markets.algo_activity = galata_markets::algo_activity::Activity::open(
+        &settings.state,
+        galata_markets::now_micros(),
+    )?;
     // The newest signals, folded from the tape off the request path: the
     // whole lookback now, then what is new every refresh (design D9).
     tokio::spawn(galata_markets::signals::follow(
@@ -189,7 +196,13 @@ async fn serve(listen: &str) -> Result<(), String> {
     }
 
     markets.state = Some(state);
-    let app = service(tokens, Arc::new(markets));
+    let markets = Arc::new(markets);
+    // Each runner's counters, sampled though nobody reads them.
+    tokio::spawn(galata_markets::algo_activity::follow(
+        markets.clone(),
+        galata_markets::algo_activity::SAMPLE_EVERY,
+    ));
+    let app = service(tokens, markets);
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| format!("could not listen on {addr}: {e}"))?;

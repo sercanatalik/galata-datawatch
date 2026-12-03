@@ -1,11 +1,15 @@
 //! **The runner's report**: `algo-<name>.json` in the status folder
-//! (design D13), rewritten whole on each change and at most every 5 s.
+//! (design D13), rewritten whole on each change and at most every 5 s, and
+//! every 10 s whether or not anything changed: **a heartbeat**, so that a
+//! reader can tell a quiet runner from one that has stopped.
 //!
 //! It says whether the algo is enabled and running, when it last heard the
 //! market, its last order's client id and answer, and its last failure. **It
 //! holds no size, price or cash**: the status folder is read by the
-//! deployment's health, and a report is no place for the book.
+//! deployment's health, and a report is no place for the book. Its only
+//! numbers are times and the counts of the counters the algo declared.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -13,6 +17,9 @@ use serde::Serialize;
 
 /// How often the report is written at most.
 pub const EVERY: Duration = Duration::from_secs(5);
+
+/// How often it is written though nothing changed.
+pub const HEARTBEAT: Duration = Duration::from_secs(10);
 
 /// The last order sent, by its id and what galata-markets answered.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -41,6 +48,8 @@ pub struct Report {
     pub run: String,
     /// Whether its record says enabled.
     pub enabled: bool,
+    /// Whether its record says paused.
+    pub paused: bool,
     /// `disabled`, `starting` or `running`.
     pub phase: String,
     /// When it last received market data.
@@ -49,6 +58,8 @@ pub struct Report {
     pub last_order: Option<LastOrder>,
     /// Its last failure.
     pub last_failure: Option<LastFailure>,
+    /// Each counter the algo declared, with its count since the run began.
+    pub counters: BTreeMap<String, u64>,
     /// When the report was written.
     pub written_at_micros: i64,
 }
@@ -71,10 +82,12 @@ impl Writer {
                 name: name.into(),
                 run: run.into(),
                 enabled: false,
+                paused: false,
                 phase: "disabled".into(),
                 last_market_micros: None,
                 last_order: None,
                 last_failure: None,
+                counters: BTreeMap::new(),
                 written_at_micros: 0,
             },
             dirty: true,
@@ -97,10 +110,12 @@ impl Writer {
     }
 
     /// **Write it if it changed** and the last write is [`EVERY`] old, or
-    /// `now` is forced, as a failure is.
+    /// `now` is forced, as a failure is; **and write it unchanged** once the
+    /// last write is [`HEARTBEAT`] old.
     pub fn flush(&mut self, now_micros: i64, force: bool) -> std::io::Result<()> {
         let due = self.written.is_none_or(|w| w.elapsed() >= EVERY);
-        if !self.dirty || !(due || force) {
+        let beat = self.written.is_some_and(|w| w.elapsed() >= HEARTBEAT);
+        if !(beat || self.dirty && (due || force)) {
             return Ok(());
         }
         let Some(path) = &self.path else {
@@ -116,6 +131,14 @@ impl Writer {
         self.written = Some(std::time::Instant::now());
         Ok(())
     }
+
+    /// Make the last write `by` older than it is, for a test of what time does.
+    #[cfg(test)]
+    fn age(&mut self, by: Duration) {
+        self.written = self
+            .written
+            .map(|w| w.checked_sub(by).expect("the clock reaches back"));
+    }
 }
 
 #[cfg(test)]
@@ -129,6 +152,7 @@ mod tests {
         writer.update(|r| {
             r.enabled = true;
             r.phase = "running".into();
+            r.counters.insert("stops".into(), 2);
             r.last_market_micros = Some(5);
             r.last_order = Some(LastOrder {
                 client_order_id: "a1-r7-3".into(),
@@ -140,12 +164,14 @@ mod tests {
         let written: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(written["last_order"]["client_order_id"], "a1-r7-3");
         assert_eq!(written["enabled"], true);
-        // Every number in it is a time.
+        assert_eq!(written["paused"], false);
+        assert_eq!(written["counters"]["stops"], 2);
+        // Every number in it is a time, or a declared counter's count.
         fn numbers(v: &serde_json::Value, at: &str, out: &mut Vec<String>) {
             match v {
                 serde_json::Value::Number(_) => out.push(at.into()),
                 serde_json::Value::Object(m) => {
-                    for (k, v) in m {
+                    for (k, v) in m.iter().filter(|(k, _)| *k != "counters") {
                         numbers(v, k, out);
                     }
                 }
@@ -193,5 +219,32 @@ mod tests {
                 .contains("\"last_market_micros\": 9"),
             "forced"
         );
+    }
+
+    #[test]
+    fn a_quiet_runner_writes_its_report_again_with_a_later_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("algo-a1.json");
+        let mut writer = Writer::new(Some(dir.path()), "a1", "r7");
+        writer.flush(1, false).unwrap();
+        let written = |path: &Path| -> i64 {
+            let text = std::fs::read_to_string(path).unwrap();
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()["written_at_micros"]
+                .as_i64()
+                .unwrap()
+        };
+        assert_eq!(written(&path), 1);
+        writer.age(EVERY);
+        writer.flush(2, false).unwrap();
+        assert_eq!(written(&path), 1, "unchanged, and not yet a heartbeat old");
+        writer.age(HEARTBEAT);
+        writer.flush(3, false).unwrap();
+        assert_eq!(
+            written(&path),
+            3,
+            "nothing changed, and it is written again"
+        );
+        writer.flush(4, false).unwrap();
+        assert_eq!(written(&path), 3, "and not again until the next heartbeat");
     }
 }

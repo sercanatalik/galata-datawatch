@@ -1171,6 +1171,7 @@ async fn two_algos_on_one_coin_each_hold_their_own_book_and_their_orders_never_m
         token_sha256: galata_markets::algos::digest(b"t1"),
         scope: Vec::new(),
         enabled: false,
+        paused: false,
         changed_by: "operator".into(),
         changed_at: t - 10 * DAY,
     };

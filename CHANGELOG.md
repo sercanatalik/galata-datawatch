@@ -26,6 +26,35 @@ break.
 
 ### Added
 
+**An algo can be paused** (`galata-markets`, `galata-algo`, `add-controlroom-algos`)
+
+- `POST /v1/algos/{name}/pause` and `/resume`, for `controlboard` and
+  `operator`. A paused algo stays enabled and may only reduce its position:
+  an order on the side opposite to its strategy's position in the instrument
+  and no larger than it is placed, any other is refused as paused (403), and
+  a cancel is always taken. The pause cancels the algo's resting orders that
+  would open or add to a position and leaves those that reduce one; it closes
+  nothing. Each order is judged alone. Disabling clears the pause. Records
+  gain `paused`, false where a stored record has none; each pause and resume
+  is kept on `ALGO_CHANGES`.
+- `GET /v1/algos` and `GET /v1/algos/{name}` give each algo's `status`: its
+  runner's run, phase, last order and last failure, its service's recent
+  starts, whether the report is `fresh`, `stale` or `never` written, and
+  whether the runner `follows` its record. `[markets]
+  algo_report_allowance_secs` (30) says how old a fresh report may be.
+  `galata_markets::Markets` and `Settings` gain public fields for it.
+- `GET /v1/algos/{name}/activity[?epoch=N]` gives an algo's fills, orders
+  placed, orders refused and declared counters for 24 hours, 7 days, 30 days
+  and its account's epoch. Orders are counted as they are answered and
+  counters sampled from each runner's report, both kept in
+  `var/state/algo-activity.jsonl`; a period reaching before counting began
+  gives `null`, with the time it began.
+- A runner's report, `algo-<name>.json`, gains `paused` and `counters`, and is
+  written every 10 s though nothing changed. An algo declares counters with
+  `Declared::with_counters` and adds to one with `ctx.count`; `ctx.paused()`
+  says whether its record is paused. `galata_algo::core::Record` and
+  `galata_markets::algos::Record` gain a public `paused` field.
+
 **Each asset class's state, every three hours** (`galata-signals macro`, `add-macro-signal`)
 
 - `macro` at horizon `3h` gives `crypto`, `equities`, `commodities`, `bonds`
@@ -500,6 +529,12 @@ break.
 - `Status::left`, absent from the snapshot while it is empty.
 
 ### Changed
+
+**A paper account is not reset under an enabled algo** (`galata-markets`, `add-controlroom-algos`)
+
+- `POST /v1/paper/accounts/{alias}/reset` answers 409, naming the algo, while
+  an algo whose record names the account is enabled: disable it first. An
+  account no algo names, or whose algo is disabled, resets as before.
 
 **An algo's instrument terms are read again until read** (`retry-algo-terms`).
 The runner read each declared instrument's terms once, one after another,

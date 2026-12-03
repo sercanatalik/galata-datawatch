@@ -14,6 +14,8 @@
 
 pub mod access;
 pub mod accounts;
+pub mod algo_activity;
+pub mod algo_status;
 pub mod algos;
 pub mod backup;
 pub mod exec;
@@ -99,6 +101,14 @@ pub struct Markets {
     /// How many placements and amendments one algo may make in a minute
     /// (`[markets] algo_orders_per_minute`, design D10).
     pub algo_orders_per_minute: u32,
+    /// How long after its last report a runner's status still reads fresh
+    /// (`[markets] algo_report_allowance_secs`, `add-controlroom-algos`).
+    pub algo_report_allowance_secs: u64,
+    /// Each algo's runner report and start record, as last read.
+    pub algo_status: algo_status::Cache,
+    /// What each algo did, counted (`add-controlroom-algos`); counting
+    /// nothing until a log is opened.
+    pub algo_activity: algo_activity::Activity,
     /// The newest signals, folded from the tape (`add-algo-runner`, design D9).
     pub signals: signals::Signals,
     /// The real accounts galata-exec trades, by venue, from `[exec.<venue>]
@@ -144,6 +154,9 @@ impl Markets {
             assets: galata_book::assets::Assets::default(),
             algos: algos::Registry::default(),
             algo_orders_per_minute: algos::ORDERS_PER_MINUTE,
+            algo_report_allowance_secs: algo_status::ALLOWANCE_SECS,
+            algo_status: algo_status::Cache::default(),
+            algo_activity: algo_activity::Activity::default(),
             signals: signals::Signals::default(),
             exec_accounts: BTreeMap::new(),
             routed: exec::Routed::default(),
@@ -217,6 +230,10 @@ pub struct Settings {
     /// How many placements and amendments one algo may make in a minute
     /// (design D10).
     pub algo_orders_per_minute: u32,
+    /// How long after its last report a runner's status still reads fresh,
+    /// in seconds (`add-controlroom-algos`): longer than the 10 s at which a
+    /// live runner writes one.
+    pub algo_report_allowance_secs: u64,
     /// How many days back the newest signals are looked for (design D9).
     pub signals_lookback_days: u32,
     /// How often the signals cache reads the tape's new segments, in seconds.
@@ -231,6 +248,7 @@ impl Default for Settings {
     fn default() -> Settings {
         Settings {
             algo_orders_per_minute: algos::ORDERS_PER_MINUTE,
+            algo_report_allowance_secs: algo_status::ALLOWANCE_SECS,
             signals_lookback_days: 7,
             signals_refresh_secs: 30,
             state: std::path::PathBuf::from("var/state"),
@@ -259,6 +277,9 @@ pub fn settings_of(table: Option<&toml::Table>) -> Result<Settings, String> {
             "algo_orders_per_minute" => {
                 settings.algo_orders_per_minute = whole(key, value, 1, 6_000)? as u32;
             }
+            "algo_report_allowance_secs" => {
+                settings.algo_report_allowance_secs = whole(key, value, 11, 3_600)? as u64;
+            }
             "signals_lookback_days" => {
                 settings.signals_lookback_days = whole(key, value, 1, 90)? as u32;
             }
@@ -277,8 +298,8 @@ pub fn settings_of(table: Option<&toml::Table>) -> Result<Settings, String> {
             other => {
                 return Err(format!(
                     "[markets] {other} is not a setting galata-markets reads; it reads \
-                     algo_orders_per_minute, signals_lookback_days, signals_refresh_secs and \
-                     state"
+                     algo_orders_per_minute, algo_report_allowance_secs, \
+                     signals_lookback_days, signals_refresh_secs and state"
                 ));
             }
         }
@@ -484,6 +505,7 @@ mod tests {
                 token_sha256: algos::digest(b"algo-token-a1"),
                 scope: Vec::new(),
                 enabled: false,
+                paused: false,
                 changed_by: "operator".into(),
                 changed_at: 0,
             }),
@@ -561,6 +583,7 @@ mod tests {
                 token_sha256: algos::digest(b"algo-token-a1"),
                 scope: Vec::new(),
                 enabled: false,
+                paused: false,
                 changed_by: "operator".into(),
                 changed_at: 0,
             }),
@@ -645,6 +668,16 @@ mod tests {
     fn the_markets_settings_default_and_are_read_strictly() {
         assert_eq!(settings_of(None).unwrap(), Settings::default());
         assert_eq!(Settings::default().algo_orders_per_minute, 60);
+        assert_eq!(Settings::default().algo_report_allowance_secs, 30);
+        let allowance = |text: &str| {
+            let table: toml::Table = toml::from_str(text).unwrap();
+            settings_of(Some(&table)).map(|s| s.algo_report_allowance_secs)
+        };
+        assert_eq!(allowance("algo_report_allowance_secs = 45"), Ok(45));
+        assert!(
+            allowance("algo_report_allowance_secs = 10").is_err(),
+            "no longer than a runner's own interval"
+        );
         assert_eq!(Settings::default().signals_lookback_days, 7);
         assert_eq!(Settings::default().signals_refresh_secs, 30);
         let table: toml::Table = toml::from_str(
