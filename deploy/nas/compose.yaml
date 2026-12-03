@@ -6,8 +6,10 @@
 #                  snapshots and can remove none
 #   galata-backup  the live copy of the broker's authoritative state
 #
-# Both write only into the `galata-backup` share, which is exported over no
-# file protocol, each as a NAS user of its own owning only its folder.
+# They write only into the two backup shares, `galata-backup` (the records'
+# repository, the live copy) and `marketdata-backup` (the archive's
+# repository), neither exported over any file protocol, each service as a NAS
+# user of its own owning only its folders.
 
 services:
   rest-server:
@@ -20,7 +22,10 @@ services:
       # Its logins, one per backup job (`create_user` in the container).
       PASSWORD_FILE: /data/.htpasswd
     volumes:
+      # galata-records, and rest-server's logins, on `galata-backup`.
       - ${BACKUP_SHARE}/restic:/data
+      # galata-market on its own share, `marketdata-backup`.
+      - ${MARKETDATA_BACKUP_SHARE}/galata-market:/data/galata-market
     ports:
       # On the NAS's tailnet address alone.
       - "${NAS_TAILNET_ADDRESS}:8000:8000"

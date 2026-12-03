@@ -12,30 +12,35 @@ on the tailnet, running Docker, with a Btrfs volume. Two services run here:
 Nothing here can read a backup: the repositories are encrypted on the Mac,
 and their password lives in the Mac's vault and the owner's recovery kit.
 
-## 1. Two shares, kept apart
+## 1. Two backup shares, never mounted
 
-The NAS may also hold the research data. Keep the two in separate shares on
-one Btrfs volume:
+The backups live in two shares of their own on one Btrfs volume, apart from
+anything a Mac mounts (your home share, the research data):
 
 ```text
-share: marketdata      SMB on the tailnet, read-write for the Macs
-share: galata-backup   NO SMB, AFP or NFS export; no person's account may write it
-  restic/   rest-server's repositories
-  state/    galata-backup's copy
+share: galata-backup       NO SMB, AFP or NFS export; no person's account may write it
+  restic/                  rest-server's logins and the galata-records repository
+  state/                   galata-backup's live copy
+share: marketdata-backup   NO SMB, AFP or NFS export; no person's account may write it
+  galata-market/           the galata-market repository (the archive)
 ```
 
-Whatever a Mac mounts over SMB it can delete. The `galata-backup` share is
-reached from the Mac only through rest-server's append-only API.
+Whatever a Mac mounts over SMB it can delete. Both shares are reached from
+the Mac only through rest-server's append-only API. **Not a folder in a
+home share**: a home share is mounted by its owner's Macs, so a backup
+there can be deleted from them.
 
-1. Create the share `galata-backup`. In the NAS's file-service settings,
-   export it over **none** of SMB, AFP or NFS.
+1. Create the shares `galata-backup` and `marketdata-backup`. In the NAS's
+   file-service settings, export them over **none** of SMB, AFP or NFS, and
+   give no person's account write access.
 2. Create two NAS users with no login and no share access: `galata-rest` and
-   `galata-state`. Make `restic/` owned by `galata-rest` and `state/` by
-   `galata-state`, each mode 700. Note their UIDs and GIDs.
-3. Schedule Btrfs snapshots of the share daily, kept 30 days, and the
-   `marketdata` share's the same when it moves here. Nothing prunes the
-   repositories themselves: every backup is kept, and each repository's size
-   is in its status on the Mac.
+   `galata-state`. Make `galata-backup/restic/` and
+   `marketdata-backup/galata-market/` owned by `galata-rest`, and
+   `galata-backup/state/` by `galata-state`, each mode 700. Note their UIDs
+   and GIDs.
+3. Schedule Btrfs snapshots of both shares daily, kept 30 days. Nothing
+   prunes the repositories themselves: every backup is kept, and each
+   repository's size is in its status on the Mac.
 
 ## 2. Tailscale and the tailnet rules
 
@@ -73,6 +78,7 @@ Beside `compose.yaml` on the NAS, owner-only:
 
   ```sh
   BACKUP_SHARE=/volume1/galata-backup
+  MARKETDATA_BACKUP_SHARE=/volume1/marketdata-backup
   NAS_TAILNET_ADDRESS=100.x.y.z          # the NAS's tailnet address
   GALATA_BROKER_HOST=<the galata Mac's tailnet name>
   REST_UID=…  REST_GID=…                 # galata-rest
