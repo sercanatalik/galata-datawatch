@@ -245,11 +245,13 @@ pub async fn apply(client: &AdminClient) -> Vec<Applied> {
 pub const BACKUP_CONSUMER: &str = "backup";
 
 /// The streams the backup host follows.
-pub const BACKED_UP: [&str; 4] = [
+pub const BACKED_UP: [&str; 5] = [
     ALGOS_STREAM,
     STRATEGIES_STREAM,
     WATCHLIST_STREAM,
     ALGO_CHANGES_STREAM,
+    // The execution halts (add-hyperliquid-algo-execution).
+    EXEC_STREAM,
 ];
 
 /// The backup consumer's settings: every message from the first, each
@@ -653,14 +655,20 @@ mod tests {
     }
 
     #[test]
-    fn the_backup_host_follows_the_four_authoritative_streams_from_the_first_message() {
+    fn the_backup_host_follows_the_five_authoritative_streams_from_the_first_message() {
         let names: Vec<&str> = table().iter().map(|s| s.name).collect();
         for stream in BACKED_UP {
             assert!(names.contains(&stream), "{stream} is declared");
         }
         assert_eq!(
             BACKED_UP,
-            ["KV_ALGOS", "KV_STRATEGIES", "KV_WATCHLIST", "ALGO_CHANGES"]
+            [
+                "KV_ALGOS",
+                "KV_STRATEGIES",
+                "KV_WATCHLIST",
+                "ALGO_CHANGES",
+                "KV_EXEC"
+            ]
         );
         let c = backup_consumer();
         assert_eq!(c.durable_name.as_deref(), Some("backup"));

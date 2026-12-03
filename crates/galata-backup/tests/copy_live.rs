@@ -8,7 +8,9 @@ mod support;
 use std::time::Duration;
 
 use galata_backup::{Copied, copy, file_of};
-use galata_broker::streams::{self, STRATEGIES_BUCKET, STRATEGIES_STREAM};
+use galata_broker::streams::{
+    self, EXEC_BUCKET, EXEC_STREAM, STRATEGIES_BUCKET, STRATEGIES_STREAM,
+};
 use galata_broker::{
     BUS_ADMIN, BUS_ADMIN_INBOX, GALATA_BACKUP, GALATA_BACKUP_INBOX, GALATA_MARKETS,
     GALATA_MARKETS_INBOX,
@@ -96,4 +98,41 @@ async fn changes_made_while_it_is_stopped_arrive_once_each_in_order() {
     let copied = lines(&path);
     assert_eq!(copied.len(), 5, "{copied:?}");
     assert_eq!(copied[4].subject, "$KV.STRATEGIES.k4");
+}
+
+/// The execution halts are copied too (add-hyperliquid-algo-execution, task
+/// 4.3): a halt galata-markets writes reaches the backup host's file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_halt_is_copied() {
+    let broker = Broker::start();
+    let admin = as_identity(&broker, BUS_ADMIN, BUS_ADMIN_INBOX).await;
+    streams::apply(&admin).await;
+    streams::apply_consumers(&admin).await;
+    let markets = as_identity(&broker, GALATA_MARKETS, GALATA_MARKETS_INBOX).await;
+    async_nats::jetstream::new(markets)
+        .get_key_value(EXEC_BUCKET)
+        .await
+        .unwrap()
+        .put(
+            "hyperliquid.main_s1",
+            r#"{"halted":true,"by":"operator","at":1}"#.into(),
+        )
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = file_of(dir.path(), EXEC_STREAM);
+    let backup = as_identity(&broker, GALATA_BACKUP, GALATA_BACKUP_INBOX).await;
+    let run = tokio::spawn(copy(backup, EXEC_STREAM, dir.path().to_path_buf()));
+    for _ in 0..100 {
+        if !lines(&path).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    run.abort();
+    let copied = lines(&path);
+    assert_eq!(copied.len(), 1, "{copied:?}");
+    assert_eq!(copied[0].subject, "$KV.EXEC.hyperliquid.main_s1");
+    assert_eq!(copied[0].operation, "put");
+    assert_eq!(copied[0].payload["halted"], true);
 }

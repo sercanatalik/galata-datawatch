@@ -53,7 +53,7 @@ async fn an_unacknowledged_change_is_counted_and_an_acknowledgement_clears_it() 
         .unwrap();
     read(&js, &watch).await;
     let lags = watch.lags().expect("the consumers are read");
-    assert_eq!(lags.len(), 4, "{lags:?}");
+    assert_eq!(lags.len(), 5, "{lags:?}");
     let strategies = lags.iter().find(|l| l.stream == STRATEGIES_STREAM).unwrap();
     assert_eq!(strategies.unacknowledged, 1);
     assert!(strategies.behind_since_micros.is_some());

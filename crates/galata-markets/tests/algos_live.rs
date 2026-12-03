@@ -1616,6 +1616,23 @@ async fn real_orders_come_from_their_algo_alone_and_pass_the_checks() {
         .op("POST", "/v1/exec/hyperliquid/main_s2/resume", None)
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    // Each kept in the state folder before the bucket was written
+    // (add-state-backup), so a broker rebuilt from it keeps the halt.
+    let kept = galata_markets::state::read(&rig._dir.path().join("state"), "EXEC").unwrap();
+    let halts: Vec<(&str, bool)> = kept
+        .iter()
+        .map(|l| {
+            let v = l.value.as_ref().expect("a halt or a resume");
+            (l.key.as_str(), v["halted"].as_bool().unwrap())
+        })
+        .collect();
+    assert_eq!(
+        halts,
+        vec![
+            ("hyperliquid.main_s2", true),
+            ("hyperliquid.main_s2", false)
+        ]
+    );
 
     // Disabling a1 cancels its strategy's orders through galata-exec.
     let before = commands(&rig).await.len();

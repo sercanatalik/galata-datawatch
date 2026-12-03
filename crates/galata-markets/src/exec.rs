@@ -583,16 +583,26 @@ async fn set_halt(
         )
     })?;
     let value = json!({"halted": halted, "by": who.name(), "at": crate::now_micros()});
-    jetstream::new(bus)
-        .get_key_value(EXEC_BUCKET)
-        .await
-        .map_err(|e| refuse(StatusCode::SERVICE_UNAVAILABLE, format!("the halts: {e}")))?
-        .put(
-            format!("{venue}.{alias}"),
-            serde_json::to_vec(&value).expect("serialises").into(),
-        )
-        .await
-        .map_err(|e| refuse(StatusCode::SERVICE_UNAVAILABLE, format!("not halted: {e}")))?;
+    let bytes = serde_json::to_vec(&value).expect("serialises");
+    let key = format!("{venue}.{alias}");
+    // Kept on the host first: a halt not recorded is not made
+    // (`add-state-backup`), so a broker rebuilt from the state folder keeps it.
+    let seq = crate::state::before(markets, EXEC_BUCKET, &key, Some(&bytes), who.name())
+        .map_err(|e| refuse(StatusCode::SERVICE_UNAVAILABLE, e))?;
+    let written = async {
+        jetstream::new(bus)
+            .get_key_value(EXEC_BUCKET)
+            .await
+            .map_err(|e| format!("the halts: {e}"))?
+            .put(key.as_str(), bytes.into())
+            .await
+            .map_err(|e| format!("not halted: {e}"))
+    }
+    .await;
+    if let Err(e) = written {
+        crate::state::failed(markets, EXEC_BUCKET, &key, seq, who.name());
+        return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, e));
+    }
     Ok(Json(json!({"venue": venue, "alias": alias, "halted": halted})).into_response())
 }
 

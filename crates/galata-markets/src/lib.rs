@@ -15,8 +15,8 @@
 pub mod access;
 pub mod accounts;
 pub mod algos;
-pub mod exec;
 pub mod backup;
+pub mod exec;
 pub mod fill;
 pub mod health;
 pub mod history;

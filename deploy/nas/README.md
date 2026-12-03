@@ -92,8 +92,8 @@ Those two passwords go into the Mac's vault (`GALATA_BACKUP_REST_RECORDS`,
 ## 5. Checking it
 
 - `docker compose logs galata-backup` says it is copying; `state/` fills with
-  `kv_algos.jsonl`, `kv_strategies.jsonl`, `kv_watchlist.jsonl` and
-  `algo_changes.jsonl`.
+  `kv_algos.jsonl`, `kv_strategies.jsonl`, `kv_watchlist.jsonl`,
+  `algo_changes.jsonl` and `kv_exec.jsonl`.
 - From the Mac, a `restic forget` against either repository is refused: the
   server is append-only.
 - galata-markets' `/v1/health` reads how far the copy is from the broker, and

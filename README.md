@@ -1438,7 +1438,7 @@ no mismatched coin and no hand fill, says the account is what galata says it is.
 ### The state folder
 
 galata-markets keeps **every change to the buckets it alone writes** (`ALGOS`,
-`STRATEGIES`, `WATCHLIST`) in `var/state`, one JSON line per change, written
+`STRATEGIES`, `WATCHLIST`, and `EXEC`, the execution halts) in `var/state`, one JSON line per change, written
 and synced **before** the bucket and before the client is answered
 (`add-state-backup`). A change it cannot record is refused, and the bucket is
 left as it was.
@@ -1447,6 +1447,7 @@ left as it was.
 var/state/algos.jsonl        each algo record's changes, never its token's digest
 var/state/strategies.jsonl   each strategy override set or cleared
 var/state/watchlist.jsonl    each watchlist entry added or removed
+var/state/exec.jsonl         each execution account halted or resumed
 ```
 
 - **Owner-only, and never created**: `mkdir -m 700 var/state` before
@@ -1473,7 +1474,7 @@ tailnet (`add-state-backup`; its setup is `deploy/nas/README.md`):
 | the ledger record, the paper journal, `var/state`, this machine's configuration | restic repository `galata-records` | hourly at :05 |
 | the capture archive | restic repository `galata-market` | hourly at :35 |
 | galata-research's reference store, where `var/backup.toml` names it | `galata-market`, tagged `reference` | daily at 04:50 |
-| every change to `ALGOS`, `STRATEGIES`, `WATCHLIST` and `ALGO_CHANGES` | the NAS's `state/` folder, by galata-backup | within a minute |
+| every change to `ALGOS`, `STRATEGIES`, `WATCHLIST`, `EXEC` and `ALGO_CHANGES` | the NAS's `state/` folder, by galata-backup | within a minute |
 | a restore of both repositories, used | `var/status/restore-test.json` | Sundays at 03:10 |
 
 - **Encrypted here, append-only there.** restic encrypts on this Mac; the
@@ -1541,7 +1542,7 @@ backup-job`), the tailnet up, and **every galata service stopped**
    var/archive`. The tape is rebuilt from it by the jobs lane
    (`rebuild-one-day`, or `galata-tape-rebuild <venue> <from> <to>`).
 3. **The broker.** Start `nats` on an empty volume, then `markets`: it
-   rebuilds `ALGOS`, `STRATEGIES` and `WATCHLIST` from `var/state` and says
+   rebuilds `ALGOS`, `STRATEGIES`, `WATCHLIST` and `EXEC` from `var/state` and says
    so (`markets/state-rebuilt`). **Replace every algo's token**
    (`scripts/algo-token.sh <name>`): no token's digest is backed up.
 4. **The last hour.** The hourly snapshot can be up to an hour behind; the
@@ -1935,7 +1936,7 @@ scripts/install-services.sh --status                     # CONTAINER: state, ima
   Nothing else reads it: it is **a cache of what the archive, the ledger and
   `var/state` hold**, so removing it (`container volume rm galata-nats-store`,
   with the broker stopped) costs the window and nothing else. The buckets
-  galata-markets alone writes (`ALGOS`, `STRATEGIES`, `WATCHLIST`) are kept in
+  galata-markets alone writes (`ALGOS`, `STRATEGIES`, `WATCHLIST`, `EXEC`) are kept in
   `var/state` too, and galata-markets rebuilds them from it on an empty volume
   (see "The state folder"). The algo records' change log, `ALGO_CHANGES`, is
   not rebuilt: after a removal `GET /v1/algos/{name}/changes` starts empty,
