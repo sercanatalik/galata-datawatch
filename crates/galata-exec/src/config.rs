@@ -10,7 +10,7 @@
 //! agent_key_var = "GALATA_EXEC_HL_AGENT_KEY"
 //! agent_key_warn_days = 14
 //! exec_share = 0.25              # with the ledger's and capture's, at most 1
-//! guard_key_var = "GALATA_EXEC_GUARD_HL_AGENT_KEY"
+//! guard_key_var = "GALATA_EXEC_HL_AGENT_KEY"   # the same wallet, or one of its own
 //! heartbeat_stale_secs = 20      # the guard cancels past this
 //! action_cap_share = 0.9         # new orders stop at this share of the venue's daily cap
 //! ```
@@ -52,7 +52,8 @@ pub struct ExecVenue {
     pub agent_key_warn_days: u32,
     /// galata-exec's share of the venue's request budget.
     pub exec_share: f64,
-    /// The variable holding the guard's own API wallet key.
+    /// The variable holding the API wallet key the guard signs its cancels
+    /// with: galata-exec's own, or a wallet of its own.
     pub guard_key_var: String,
     /// How old galata-exec's heartbeat may be before the guard cancels.
     #[serde(default = "stale_secs")]
@@ -226,14 +227,6 @@ impl ExecVenue {
                 "above 0, at most 1",
             ));
         }
-        if self.agent_key_var == self.guard_key_var {
-            return Err(ExecConfigError::Shape {
-                venue: v(),
-                detail: "agent_key_var and guard_key_var name one variable: the guard signs with \
-                         an API wallet of its own"
-                    .into(),
-            });
-        }
         if self.accounts.is_empty() {
             return Err(ExecConfigError::Shape {
                 venue: v(),
@@ -395,13 +388,21 @@ guard_key_var = "GUARD_KEY"
     }
 
     #[test]
-    fn an_unknown_key_and_a_shared_wallet_are_refused() {
+    fn an_unknown_key_is_refused() {
         assert!(exec(&format!("{GOOD}surprise = 1\n")).is_err());
-        let e = exec(&GOOD.replace(
+    }
+
+    #[test]
+    fn one_api_wallet_may_sign_for_galata_exec_and_the_guard() {
+        // The owner's decision (2026-12-03): one API wallet for both. Each
+        // program takes its nonces from the clock, so the two collide only
+        // within one millisecond, and the guard signs only once galata-exec's
+        // heartbeat has stopped; a collision is one refused request.
+        let one = exec(&GOOD.replace(
             r#"guard_key_var = "GUARD_KEY""#,
             r#"guard_key_var = "EXEC_KEY""#,
         ))
-        .unwrap_err();
-        assert!(e.to_string().contains("of its own"), "{e}");
+        .unwrap();
+        assert_eq!(one.agent_key_var, one.guard_key_var);
     }
 }
