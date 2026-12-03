@@ -278,12 +278,29 @@ fn held_state(state: Option<&str>) -> bool {
     matches!(state, Some("live" | "stale" | "closed"))
 }
 
-/// **Candles waiting on a quiet market** (`judge-quiet-candles-as-held`): each
-/// `candles` pair not yet delivering whose instrument's `quotes` pair is held.
-/// A candle is pushed on a trade, so a thin market between trades has no bar
-/// on a connection that is working; its quotes, on the same socket, show the
-/// venue is serving it. A status that states no pair's state excuses none.
-fn quiet_candles(pairs: &[PairView]) -> u64 {
+/// How recently a pair not yet delivering on this connection must have
+/// delivered on an earlier one to be judged quiet rather than missing: two
+/// of the capture's connections, which it hands over every five or six
+/// minutes.
+pub const QUIET_DELIVERED_SECS: i64 = 10 * 60;
+
+/// **Pairs waiting on a quiet market**: each pair not yet delivering on this
+/// connection that is excused, counted once.
+///
+/// - Candles whose instrument's `quotes` pair is held
+///   (`judge-quiet-candles-as-held`). A candle is pushed on a trade, so a
+///   thin market between trades has no bar on a connection that is working;
+///   its quotes, on the same socket, show the venue is serving it.
+/// - Any pair that delivered on an earlier connection within
+///   [`QUIET_DELIVERED_SECS`]. A quote is pushed when the best price moves,
+///   and Hyperliquid's thin markets (GBP, 30Y) have gone more than the grace
+///   without one after a handover while every pair delivered within two
+///   connections (measured 2026-12-03). A pair that never delivered, or not
+///   for ten minutes, is still missing.
+///
+/// A status that states no pair's state excuses none; one that states no
+/// connection age excuses nothing by what an earlier connection delivered.
+fn quiet_pairs(pairs: &[PairView], connected_at: Option<i64>, observed: i64) -> u64 {
     let quotes_held = |ticker: &str| {
         pairs.iter().any(|q| {
             q.ticker.as_deref() == Some(ticker)
@@ -291,12 +308,16 @@ fn quiet_candles(pairs: &[PairView]) -> u64 {
                 && held_state(q.state.as_deref())
         })
     };
+    let delivered_before = |p: &PairView| {
+        matches!((p.last_recv_micros, connected_at), (Some(recv), Some(connected))
+            if recv < connected && observed - recv <= QUIET_DELIVERED_SECS * SECOND)
+    };
     pairs
         .iter()
+        .filter(|p| matches!(p.state.as_deref(), Some("notsubscribed" | "not_subscribed")))
         .filter(|p| {
-            p.series.as_deref() == Some("candles")
-                && matches!(p.state.as_deref(), Some("notsubscribed" | "not_subscribed"))
-                && p.ticker.as_deref().is_some_and(quotes_held)
+            (p.series.as_deref() == Some("candles") && p.ticker.as_deref().is_some_and(quotes_held))
+                || delivered_before(p)
         })
         .count() as u64
 }
@@ -468,8 +489,16 @@ fn capture(venue: &str, status: Option<&serde_json::Value>, now: i64) -> (String
         Some(None) => false,
         Some(Some(age)) => i64::try_from(age).is_ok_and(|age| age > SUBSCRIBE_GRACE_SECS),
     };
+    // When this connection opened, where the capture states its age.
+    let connected_at = match view.session_age_secs {
+        Some(Some(age)) => i64::try_from(age)
+            .ok()
+            .and_then(|age| age.checked_mul(SECOND))
+            .map(|age| observed - age),
+        _ => None,
+    };
     if let (Some(held), Some(declared)) = (view.subs_held, view.subs_declared)
-        && held + quiet_candles(&view.pairs) < declared
+        && held + quiet_pairs(&view.pairs, connected_at, observed) < declared
         && started_settled
         && connection_settled
     {
@@ -1572,6 +1601,57 @@ mod tests {
             ],
             "live"
         )));
+    }
+
+    #[test]
+    fn a_quiet_pair_that_delivered_on_an_earlier_connection_waits() {
+        // 2026-12-03: GBP's and 30Y's quotes unmoved for more than the grace
+        // after a handover, every pair delivering within two connections.
+        let observed = T - 2 * S;
+        let quotes_last = |recv: Option<i64>| {
+            let mut status = quiet(
+                [
+                    ("quotes", "notsubscribed"),
+                    ("candles", "live"),
+                    ("funding", "live"),
+                ],
+                "live",
+            );
+            if let Some(recv) = recv {
+                status["pairs"][3]["last_recv_micros"] = json!(recv);
+            }
+            status
+        };
+        assert!(
+            !short(quotes_last(Some(observed - 5 * 60 * S))),
+            "delivered on the connection before"
+        );
+        assert!(
+            !short(quotes_last(Some(observed - QUIET_DELIVERED_SECS * S))),
+            "at the window exactly"
+        );
+        assert!(
+            short(quotes_last(Some(observed - (QUIET_DELIVERED_SECS + 1) * S))),
+            "silent for longer than two connections"
+        );
+        assert!(short(quotes_last(None)), "never delivered");
+        // Quotes and candles both quiet: each excused by its own delivery.
+        let mut both = quiet(
+            [
+                ("quotes", "notsubscribed"),
+                ("candles", "notsubscribed"),
+                ("funding", "live"),
+            ],
+            "live",
+        );
+        both["pairs"][3]["last_recv_micros"] = json!(observed - 5 * 60 * S);
+        both["pairs"][4]["last_recv_micros"] = json!(observed - 6 * 60 * S);
+        assert!(!short(both));
+        // A capture that states no connection age: nothing is excused by
+        // what an earlier connection delivered.
+        let mut ageless = quotes_last(Some(observed - 5 * 60 * S));
+        ageless.as_object_mut().unwrap().remove("session_age_secs");
+        assert!(short(ageless));
     }
 
     #[test]
