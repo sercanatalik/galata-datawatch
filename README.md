@@ -1569,6 +1569,9 @@ curl -s -H "Authorization: Bearer $TOKEN" \
 # the next hour's jump probability, BTC and ETH
 curl -s -H "Authorization: Bearer $TOKEN" \
   "http://<tailnet>:8780/v1/signals/latest?signal=jump_risk&horizon=1h&h=1"
+# each asset class's state: -1, 0 or +1 (crypto, equities, commodities, bonds, usd)
+curl -s -H "Authorization: Bearer $TOKEN" \
+  "http://<tailnet>:8780/v1/signals/latest?signal=macro&horizon=3h&measure=state"
 ```
 
 - **One row per measure, instrument or pair, and step ahead `h`**: the
@@ -1666,7 +1669,7 @@ whose flows only call the release binaries as subprocesses.
 | `judge-the-record` | `galata-watch`, which writes its report to `var/status/watch.json` | hourly at :05 |
 | `rebuild-one-day` | `galata-tape-rebuild --replace <venue> <date>` | on demand, for backfills |
 | `derive-the-covariance` | `galata-quant-signals varcov`: the EWMA covariance, computed and committed in Rust | :15 and :45 |
-| `derive-the-signals` | `galata-signals carry`, `jumps`, `liquidity`, `basis`, `flow`, `moments`, `cascade`, `leadlag`, `activity`, `realvol` and `jump_risk`, each then `galata-signals-commit` when it wrote rows; not `varcov`, whose writer is `derive-the-covariance`, nor `backtest`, which reads `varcov`'s horizons | :15 and :45 |
+| `derive-the-signals` | `galata-signals carry`, `jumps`, `liquidity`, `basis`, `flow`, `moments`, `cascade`, `leadlag`, `activity`, `realvol`, `macro` and `jump_risk`, each then `galata-signals-commit` when it wrote rows; not `varcov`, whose writer is `derive-the-covariance`, nor `backtest`, which reads `varcov`'s horizons | :15 and :45 |
 
 **The record's judge reports where its report can be read.** On every run,
 `galata-watch` writes `watch.json` to the status folder:
@@ -1746,6 +1749,16 @@ cd py && CEREYAN_HOME=~/.cereyan-galata uv run cereyan serve . --no-open
   over the next week by HARQ on its daily realized variance from hourly bars,
   and stores the forecast's own out-of-sample loss beside yesterday's RV's and
   the 30-day mean's.
+  `galata-signals macro` states each declared asset class (crypto, equities,
+  commodities, bonds, usd) as negative, neutral or positive at each
+  three-hour close in UTC (`add-macro-signal`), written by the :45 run after
+  it. A class's change is the weighted log change of its markets' oracle
+  prices over 3 and 24 hours, a yield or a dollars-per-unit quote inverted,
+  so `bonds` reads in price direction and `usd` as the dollar's strength;
+  `score = 0.7 × r24/θ24 + 0.3 × r3/θ3` and the state leaves 0 at ±1
+  (`[macro.3h]` in `signals.toml`: 1% a day, 0.5% for `usd`). A class with a
+  market that has no oracle print at one of the three times is absent,
+  naming it. Its markets off the main dex are pinned in `config/datawatch.toml`.
   `galata-signals leadlag` measures whether BTC's mid moves before each other
   instrument's (shifted Hayashi–Yoshida, to ±30 s). `galata-signals activity`
   judges each hour's trading against the same hour on the same kind of day.

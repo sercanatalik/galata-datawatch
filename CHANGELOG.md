@@ -26,6 +26,23 @@ break.
 
 ### Added
 
+**Each asset class's state, every three hours** (`galata-signals macro`, `add-macro-signal`)
+
+- `macro` at horizon `3h` gives `crypto`, `equities`, `commodities`, `bonds`
+  and `usd` each an `r3`, an `r24`, a `score` and a `state` of -1, 0 or +1,
+  from the oracle prices of the Hyperliquid perps `[macro.3h]` declares for
+  it. The 24-hour change carries 70% of the score and the last three hours
+  30%, each divided by its own threshold first.
+- `bonds` is in price direction (the `para` dex's `10Y` and `30Y` yields
+  inverted, with `TLT`), and `usd` is a DXY-weighted proxy of EUR, JPY and
+  GBP that reads +1 when the dollar is stronger.
+- A class with a market that has no oracle print in the 15 minutes before the
+  asof, or before 3 or 24 hours earlier, is written absent, naming the market
+  and the time. Served through `/v1/signals/latest` with the class as the
+  instrument.
+- `config/datawatch.toml` pins the markets it reads off the main dex, so the
+  signal does not depend on the shared watchlist.
+
 **Candles of a sampled series** (`workspace-option-panels-and-charts`)
 
 - `GET /v1/candles` takes `series=mark` or `series=iv`, and builds the bars
