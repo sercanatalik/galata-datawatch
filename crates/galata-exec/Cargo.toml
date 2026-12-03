@@ -13,7 +13,7 @@ galata-wire = { version = "0.1.0", path = "../galata-wire" }
 galata-broker = { version = "0.1.0", path = "../galata-broker" }
 # The deployment's document, the secrets, and the ledger's bindings and
 # fingerprints: the sub-accounts are resolved as the ledger bound them.
-galata-datawatch = { version = "0.1.0", path = "../galata-datawatch", default-features = false, features = ["ledger", "hyperliquid"] }
+galata-datawatch = { version = "0.1.0", path = "../galata-datawatch", default-features = false, features = ["ledger", "hyperliquid", "derive-xyz"] }
 toml.workspace = true
 async-nats.workspace = true
 futures-util.workspace = true
