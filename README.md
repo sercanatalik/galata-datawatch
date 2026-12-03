@@ -1495,7 +1495,7 @@ tailnet (`add-state-backup`; its setup is `deploy/nas/README.md`):
   backup:records backup:market backup:restore-test`.
 - **Watched by health**: `backup:<repo>/stale` (no success within twice the
   cadence plus an hour), `backup:copy/behind/<stream>` (a change unacknowledged
-  for ten minutes) and `backup:restore-test/failed` or `/stale`.
+  for ten minutes, once the NAS has read at all: until then it is not deployed) and `backup:restore-test/failed` or `/stale`.
 - **An archive run that a compaction overlapped fails**, naming it, and the
   next hour's run is the retry: a lock is not seen across containers, so the
   run compares the archive's files before and after instead.

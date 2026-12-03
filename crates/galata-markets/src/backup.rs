@@ -5,8 +5,10 @@
 //! A bucket is behind from the first poll that finds a change unacknowledged
 //! **and** its acknowledgements not moving since; an acknowledgement that
 //! moves starts the count again, so a copy that keeps up under a steady flow
-//! of changes is never said to be behind. Where no `backup` consumer exists
-//! the backup host is not deployed, and nothing is judged.
+//! of changes is never said to be behind. Where no `backup` consumer exists,
+//! or none has ever handed the backup host a change, the backup host is not
+//! deployed, and nothing is judged: the broker makes the consumers at its
+//! start whether or not a backup host will ever read them.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -82,6 +84,7 @@ fn advance(
 pub async fn read(js: &async_nats::jetstream::Context, watch: &CopyWatch) {
     let now = crate::now_micros();
     let mut all = Vec::new();
+    let mut ever_read = false;
     for stream in BACKED_UP {
         let Ok(handle) = js.get_stream(stream).await else {
             continue;
@@ -89,6 +92,7 @@ pub async fn read(js: &async_nats::jetstream::Context, watch: &CopyWatch) {
         let Ok(info) = handle.consumer_info(BACKUP_CONSUMER).await else {
             continue;
         };
+        ever_read |= info.delivered.stream_sequence > 0;
         let unacknowledged = info.num_pending + info.num_ack_pending as u64;
         all.push(advance(
             watch.previous(stream).as_ref(),
@@ -98,7 +102,7 @@ pub async fn read(js: &async_nats::jetstream::Context, watch: &CopyWatch) {
             now,
         ));
     }
-    watch.set((!all.is_empty()).then_some(all));
+    watch.set((ever_read && !all.is_empty()).then_some(all));
 }
 
 /// Follow the consumers for as long as galata-markets runs.

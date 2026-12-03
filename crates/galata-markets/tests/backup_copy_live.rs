@@ -2,7 +2,8 @@
 //! `nats-server` running the generated table (`add-state-backup`, task 5.1):
 //! galata-markets reads the `backup` consumers with its own identity; a
 //! change unacknowledged is counted, and an acknowledgement clears it. Where
-//! no `backup` consumer exists, nothing is judged.
+//! no `backup` consumer exists, or the backup host has never read one, nothing
+//! is judged.
 
 #[path = "../../galata-broker/tests/support/mod.rs"]
 mod support;
@@ -51,12 +52,14 @@ async fn an_unacknowledged_change_is_counted_and_an_acknowledgement_clears_it() 
         .put("hyperliquid.main.1", r#"{"strategy":"trend"}"#.into())
         .await
         .unwrap();
+    // The consumers exist and a change waits, but no backup host has ever
+    // read: it is not deployed, and nothing is judged.
     read(&js, &watch).await;
-    let lags = watch.lags().expect("the consumers are read");
-    assert_eq!(lags.len(), 5, "{lags:?}");
-    let strategies = lags.iter().find(|l| l.stream == STRATEGIES_STREAM).unwrap();
-    assert_eq!(strategies.unacknowledged, 1);
-    assert!(strategies.behind_since_micros.is_some());
+    assert_eq!(
+        watch.lags(),
+        None,
+        "a backup host not deployed is not behind"
+    );
 
     // The backup host copies it and acknowledges.
     let backup = as_identity(&broker, GALATA_BACKUP, GALATA_BACKUP_INBOX).await;
@@ -68,14 +71,38 @@ async fn an_unacknowledged_change_is_counted_and_an_acknowledgement_clears_it() 
             .get_consumer(BACKUP_CONSUMER)
             .await
             .unwrap();
-    let mut batch = consumer.fetch().max_messages(10).messages().await.unwrap();
-    let message = tokio::time::timeout(Duration::from_secs(3), batch.next())
+    let copy_one = || async {
+        let mut batch = consumer.fetch().max_messages(10).messages().await.unwrap();
+        let message = tokio::time::timeout(Duration::from_secs(3), batch.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        message.double_ack().await.unwrap();
+    };
+    copy_one().await;
+    read(&js, &watch).await;
+    let lags = watch.lags().expect("the backup host has read: judged");
+    assert_eq!(lags.len(), 5, "{lags:?}");
+    let strategies = lags.iter().find(|l| l.stream == STRATEGIES_STREAM).unwrap();
+    assert_eq!(strategies.unacknowledged, 0);
+    assert_eq!(strategies.behind_since_micros, None);
+
+    // Deployed, a change not yet copied is counted, on every stream.
+    js.get_key_value(STRATEGIES_BUCKET)
         .await
         .unwrap()
-        .unwrap()
+        .put("hyperliquid.main.2", r#"{"strategy":"carry"}"#.into())
+        .await
         .unwrap();
-    message.double_ack().await.unwrap();
+    read(&js, &watch).await;
+    let lags = watch.lags().unwrap();
+    let strategies = lags.iter().find(|l| l.stream == STRATEGIES_STREAM).unwrap();
+    assert_eq!(strategies.unacknowledged, 1);
+    assert!(strategies.behind_since_micros.is_some());
 
+    // Copied: cleared.
+    copy_one().await;
     read(&js, &watch).await;
     let lags = watch.lags().unwrap();
     let strategies = lags.iter().find(|l| l.stream == STRATEGIES_STREAM).unwrap();
