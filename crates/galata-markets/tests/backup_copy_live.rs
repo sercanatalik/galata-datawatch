@@ -89,6 +89,7 @@ async fn an_unacknowledged_change_is_counted_and_an_acknowledgement_clears_it() 
     assert_eq!(strategies.behind_since_micros, None);
 
     // Deployed, a change not yet copied is counted, on every stream.
+    let written = galata_markets::now_micros();
     js.get_key_value(STRATEGIES_BUCKET)
         .await
         .unwrap()
@@ -100,6 +101,20 @@ async fn an_unacknowledged_change_is_counted_and_an_acknowledgement_clears_it() 
     let strategies = lags.iter().find(|l| l.stream == STRATEGIES_STREAM).unwrap();
     assert_eq!(strategies.unacknowledged, 1);
     assert!(strategies.behind_since_micros.is_some());
+
+    // galata-markets restarts with the change still uncopied: a watch that
+    // remembers nothing counts from when the change was written, read from
+    // the broker, not from the restart (2026-12-03).
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let restarted = CopyWatch::default();
+    read(&js, &restarted).await;
+    let lags = restarted.lags().unwrap();
+    let strategies = lags.iter().find(|l| l.stream == STRATEGIES_STREAM).unwrap();
+    let since = strategies.behind_since_micros.expect("still behind");
+    assert!(
+        (written - 1_000_000..written + 1_000_000).contains(&since),
+        "behind since {since}, the change written at {written}: counted from the restart"
+    );
 
     // Copied: cleared.
     copy_one().await;

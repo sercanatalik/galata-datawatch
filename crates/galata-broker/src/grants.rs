@@ -311,6 +311,12 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
         "$JS.API.STREAM.MSG.GET.{}",
         crate::streams::STRATEGY_WINDOW_STREAM
     ));
+    // Each backed-up stream's oldest change the live copy has not
+    // acknowledged, read by sequence for when it was written
+    // (`add-state-backup`): streams galata-markets already writes.
+    for stream in crate::streams::BACKED_UP {
+        markets.push(format!("$JS.API.STREAM.MSG.GET.{stream}"));
+    }
     grants.push(Grant {
         identity: GALATA_MARKETS.into(),
         publish: markets,
