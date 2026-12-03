@@ -266,7 +266,7 @@ fn may_hold(group: &RowGroupMetaData, index: usize, prune: &Prune<'_>) -> bool {
 }
 
 fn builder(path: &Path) -> Result<ParquetRecordBatchReaderBuilder<File>, SegmentError> {
-    let file = File::open(path).map_err(|source| SegmentError::Write {
+    let file = File::open(path).map_err(|source| SegmentError::Open {
         path: path.to_path_buf(),
         source,
     })?;

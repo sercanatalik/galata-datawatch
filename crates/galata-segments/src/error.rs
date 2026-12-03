@@ -31,6 +31,15 @@ pub enum SegmentError {
         #[source]
         source: std::io::Error,
     },
+    /// A segment that was listed could not be opened or stated for reading.
+    #[error("could not open {path}: {source}")]
+    Open {
+        /// The file.
+        path: PathBuf,
+        /// The underlying cause.
+        #[source]
+        source: std::io::Error,
+    },
     /// A write or a sync failed.
     #[error("could not write {path}: {source}")]
     Write {
@@ -101,4 +110,13 @@ pub enum SegmentError {
         /// The other.
         b: crate::cursor::Variant,
     },
+}
+
+impl SegmentError {
+    /// **A listed segment that was gone when it was opened**: replaced between
+    /// the listing and the read (a rebuild, a compaction). Both commit what
+    /// replaces it first, so listing the partition again finds its rows.
+    pub fn is_vanished(&self) -> bool {
+        matches!(self, SegmentError::Open { source, .. } if source.kind() == std::io::ErrorKind::NotFound)
+    }
 }

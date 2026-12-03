@@ -260,7 +260,7 @@ impl LabelCache {
     /// A segment's venue, from the cache if the file is unchanged.
     fn venue(&self, path: &Path) -> Result<String, ReadError> {
         let meta = std::fs::metadata(path).map_err(|source| {
-            ReadError::Segment(galata_segments::SegmentError::Write {
+            ReadError::Segment(galata_segments::SegmentError::Open {
                 path: path.to_path_buf(),
                 source,
             })
@@ -371,6 +371,11 @@ pub struct Window {
     pub ticker: Option<String>,
 }
 
+/// How many times a read starts over when a segment it listed was replaced
+/// before it was opened. One rebuild replaces a partition's segments once; a
+/// third miss is no longer that.
+const VANISHED_ATTEMPTS: u32 = 3;
+
 /// The bounded reader.
 #[derive(Debug)]
 pub struct Reader {
@@ -392,7 +397,18 @@ impl Reader {
         labels: &LabelCache,
     ) -> Result<Reader, ReadError> {
         let root = root.into();
-        let bound = Bound::of_cached(&root, scopes, labels)?;
+        // The bound reads the newest segment of each scope, which a rebuild
+        // can replace as it is read: asked again, as `view` does.
+        let mut attempt = 1;
+        let bound = loop {
+            match Bound::of_cached(&root, scopes, labels) {
+                Ok(bound) => break bound,
+                Err(ReadError::Segment(e)) if e.is_vanished() && attempt < VANISHED_ATTEMPTS => {
+                    attempt += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        };
         Ok(Reader { root, bound })
     }
 
@@ -416,7 +432,47 @@ impl Reader {
 
         let mut out = Vec::new();
         for partition in self.partitions_for(window) {
-            for (cursor, path) in galata_segments::list_segments(&partition) {
+            // **A segment replaced mid-read is read again, never failed.**
+            // The partition's listing is taken once, and a long read (a day
+            // of candles) can still be opening its segments when a rebuild
+            // replaces them. A rebuild commits what replaces them before
+            // removing them, so the partition is listed and read again from
+            // the start, its first attempt's rows dropped.
+            out.extend(self.view_partition(&partition, window, galata_segments::list_segments)?);
+        }
+        Ok(out)
+    }
+
+    /// One partition's rows, read again from a fresh listing while a segment
+    /// it listed has vanished. `list` is the listing, so a test can hand the
+    /// first attempt the one a compaction then made stale.
+    fn view_partition(
+        &self,
+        partition: &Path,
+        window: &Window,
+        mut list: impl FnMut(&Path) -> Vec<(galata_segments::Cursor, PathBuf)>,
+    ) -> Result<Vec<RecordBatch>, ReadError> {
+        let mut attempt = 1;
+        loop {
+            match self.view_listed(list(partition), window) {
+                Err(ReadError::Segment(e)) if e.is_vanished() && attempt < VANISHED_ATTEMPTS => {
+                    attempt += 1;
+                }
+                read => return read,
+            }
+        }
+    }
+
+    /// The rows of the listed segments that the window selects and the bound
+    /// permits.
+    fn view_listed(
+        &self,
+        listed: Vec<(galata_segments::Cursor, PathBuf)>,
+        window: &Window,
+    ) -> Result<Vec<RecordBatch>, ReadError> {
+        let mut out = Vec::new();
+        {
+            for (cursor, path) in listed {
                 // **Opened once.** Its venue label and its row groups come from
                 // the one footer read; asking for the label and then reading
                 // the segment parsed every footer twice.
@@ -761,6 +817,84 @@ mod tests {
         };
         assert_eq!(seqs(&earlier.view(window.clone()).unwrap()), vec![1]);
         assert_eq!(seqs(&reader.view(window).unwrap()), vec![1, 2]);
+    }
+
+    /// A day of quotes in two segments, then the listing a long read took of
+    /// it, then a rebuild replacing both as `galata-tape-rebuild` does: the
+    /// replacement committed first, then what it replaced removed. The listing
+    /// now names two files that are gone.
+    fn compacted_under_a_listing() -> (
+        tempfile::TempDir,
+        Reader,
+        Window,
+        PathBuf,
+        Vec<(galata_segments::Cursor, PathBuf)>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tape = Tape::open(dir.path());
+        tape.take(row(1, "hyperliquid", Some(100 * DAY)));
+        tape.commit().unwrap();
+        tape.take(row(2, "hyperliquid", Some(100 * DAY + 5_000)));
+        tape.commit().unwrap();
+        let reader = Reader::open(dir.path(), &["kind=quotes"]).unwrap();
+        let window = Window {
+            kind: galata_wire::Kind::Quotes,
+            from_micros: 100 * DAY,
+            to_micros: 101 * DAY,
+            ticker: None,
+        };
+        let partition = reader.partitions_for(&window).into_iter().next().unwrap();
+        let stale = galata_segments::list_segments(&partition);
+        assert_eq!(stale.len(), 2, "two segments before the rebuild");
+        let mut rebuilt = Tape::open(dir.path());
+        rebuilt.take(row(1, "hyperliquid", Some(100 * DAY)));
+        rebuilt.take(row(2, "hyperliquid", Some(100 * DAY + 5_000)));
+        let written = rebuilt.commit().unwrap();
+        for (_, old) in &stale {
+            if !written.contains(old) {
+                std::fs::remove_file(old).unwrap();
+            }
+        }
+        assert_eq!(galata_segments::list_segments(&partition).len(), 1);
+        (dir, reader, window, partition, stale)
+    }
+
+    #[test]
+    fn a_segment_replaced_mid_read_is_read_again_from_a_fresh_listing() {
+        // 2026-12-02/03: the watcher's market update failed hourly with "could
+        // not write …parquet: No such file", a read racing a replacement.
+        let (_dir, reader, window, partition, stale) = compacted_under_a_listing();
+        let mut first = Some(stale);
+        let rows = reader
+            .view_partition(&partition, &window, |p| {
+                first
+                    .take()
+                    .unwrap_or_else(|| galata_segments::list_segments(p))
+            })
+            .unwrap();
+        assert_eq!(seqs(&rows), vec![1, 2], "every row, once");
+    }
+
+    #[test]
+    fn a_segment_that_stays_gone_is_refused_as_an_open_not_a_write() {
+        let (_dir, reader, window, partition, stale) = compacted_under_a_listing();
+        let mut asked = 0;
+        let e = reader
+            .view_partition(&partition, &window, |_| {
+                asked += 1;
+                stale.clone()
+            })
+            .unwrap_err();
+        assert_eq!(asked, VANISHED_ATTEMPTS, "asked again, then refused");
+        assert!(
+            matches!(&e, ReadError::Segment(s) if s.is_vanished()),
+            "{e}"
+        );
+        let text = e.to_string();
+        assert!(
+            text.contains("could not open") && !text.contains("could not write"),
+            "{text}"
+        );
     }
 
     #[test]
