@@ -1753,11 +1753,12 @@ cd py && CEREYAN_HOME=~/.cereyan-galata uv run cereyan serve . --no-open
   commodities, bonds, usd) as negative, neutral or positive at each
   three-hour close in UTC (`add-macro-signal`), written by the :45 run after
   it. A class's change is the weighted log change of its markets' oracle
-  prices over 3 and 24 hours, a bond price or a dollars-per-unit quote inverted,
-  so `bonds` reads in yield direction (+1 is yields up, bond prices down) and
-  `usd` as the dollar's strength;
+  prices over 3 and 24 hours, a dollars-per-unit quote inverted so `usd` reads
+  as the dollar's strength. `bonds` is in basis points of yield, +1 being
+  yields up and -1 yields down (bond prices up): a yield's change is its
+  difference, and TLT's price change is inverted and scaled by its duration;
   `score = 0.7 × r24/θ24 + 0.3 × r3/θ3` and the state leaves 0 at ±1
-  (`[macro.3h]` in `signals.toml`: 1% a day, 0.5% for `usd`). A class with a
+  (`[macro.3h]` in `signals.toml`: 1% a day, 0.5% for `usd`, 4 bp for `bonds`). A class with a
   market that has no oracle print at one of the three times is absent,
   naming it. Its markets off the main dex are pinned in `config/datawatch.toml`.
   `galata-signals leadlag` measures whether BTC's mid moves before each other

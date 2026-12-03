@@ -5,9 +5,14 @@ at each three-hour close in UTC:
 
 - `r3` and `r24`, the class's change over the last 3 and 24 hours: the
   weighted sum of its markets' **log changes in the oracle price**, a market
-  declared `invert` negated. A bond price is inverted so `bonds` reads in
-  yield direction (yields up is +1); a quote in dollars per unit is inverted
-  so `usd` reads as the dollar's strength. A log change makes both exact, and weights add;
+  declared `invert` negated. A quote in dollars per unit is inverted so `usd`
+  reads as the dollar's strength. A log change makes that exact, and weights
+  add;
+- a market declared `change = "difference"` counts by how far its oracle
+  moved, not by what share, and any market's change is multiplied by its
+  `scale`. `bonds` is so declared **in basis points of yield**, yields up
+  being +1: a yield in percent differenced and scaled by 100, a bond price's
+  log change inverted and scaled by what its duration makes of it;
 - `score = w24 × r24 / θ24 + w3 × r3 / θ3`. Each change is divided by its own
   threshold first: a 3-hour move is about √(3/24) the size of a 24-hour one,
   so blended raw it would not register;
@@ -49,6 +54,8 @@ PERIOD_US = 3 * HOUR_US
 WINDOWS = {"r3": 3 * HOUR_US, "r24": 24 * HOUR_US}
 #: A mark's partition is its venue time's date, a moment before its receipt.
 PARTITION_SLACK_US = 60_000_000
+#: How a market's change is taken from its two oracle prices.
+CHANGES = {"log": lambda now, then: math.log(now / then), "difference": lambda now, then: now - then}
 
 
 @dataclass(frozen=True)
@@ -59,6 +66,10 @@ class Market:
     dex: str
     invert: bool
     weight: float
+    #: "log": ln(now / then). "difference": now − then, for a yield in percent.
+    change: str = "log"
+    #: What the change is multiplied by, to put a class's markets in one unit.
+    scale: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -123,9 +134,13 @@ def _class(name: str, body: dict) -> Class:
         raise ValueError(f"macro class {name}: a weight for every market or for none")
     if not all(_positive(m["weight"]) for m in weighted):
         raise ValueError(f"macro class {name}: weights must be positive")
+    if not all(m.get("change", "log") in CHANGES for m in declared):
+        raise ValueError(f"macro class {name}: a market's change is one of {', '.join(CHANGES)}")
+    if not all(_positive(m.get("scale", 1.0)) for m in declared):
+        raise ValueError(f"macro class {name}: scales must be positive")
     total = sum(m["weight"] for m in weighted) if weighted else float(len(declared))
     markets = tuple(
-        Market(ticker=m["ticker"], dex=m.get("dex", "main"), invert=bool(m.get("invert", False)), weight=(m["weight"] if weighted else 1.0) / total)
+        Market(ticker=m["ticker"], dex=m.get("dex", "main"), invert=bool(m.get("invert", False)), weight=(m["weight"] if weighted else 1.0) / total, change=m.get("change", "log"), scale=float(m.get("scale", 1.0)))  # fmt: skip
         for m in declared
     )
     return Class(name=name, threshold=float(body["threshold"]), markets=markets)
@@ -191,19 +206,22 @@ def _rows(declared: Declared, c: Class, asof: int, now: dict, then: dict, run: R
     """One class's four measures at `asof`."""
     # Each market's own change per window, where it has a price at both ends.
     own = {
-        measure: {m.ticker: (-1 if m.invert else 1) * math.log(now[m.ticker] / then[measure][m.ticker]) for m in c.markets if m.ticker in now and m.ticker in then[measure]}
+        measure: {
+            m.ticker: (-1 if m.invert else 1) * m.scale * CHANGES[m.change](now[m.ticker], then[measure][m.ticker])
+            for m in c.markets
+            if m.ticker in now and m.ticker in then[measure]
+        }
         for measure in WINDOWS
     }
     thresholds = {"r24": c.threshold, "r3": c.threshold * declared.ratio}
     params = {
         "price": "oracle",
-        "change": "log",
         "blend": declared.blend,
         "threshold_24h": thresholds["r24"],
         "threshold_3h": thresholds["r3"],
         "stale_minutes": declared.stale_us / 60_000_000,
         "markets": [
-            {"ticker": m.ticker, "dex": m.dex, "weight": m.weight, "invert": m.invert, "r3": own["r3"].get(m.ticker), "r24": own["r24"].get(m.ticker)}
+            {"ticker": m.ticker, "dex": m.dex, "weight": m.weight, "invert": m.invert, "change": m.change, "scale": m.scale, "r3": own["r3"].get(m.ticker), "r24": own["r24"].get(m.ticker)}
             for m in c.markets
         ],
     }
