@@ -113,6 +113,30 @@ instruments = [
   #   lists `xyz:CL` and `xyz:BRENTOIL` and no WTIOIL;
   # - AN UNLISTED COIN MAKES THE VENUE HANG UP every subscription on its
   #   socket. The watchlist checks an add against the venue's listing first.
+  #
+  # THE MACRO SIGNAL'S MARKETS (`add-macro-signal`, `[macro.3h]` in
+  # py/signals/signals.toml), pinned so that a class is not silenced by an
+  # edit of the watchlist and so that none of them enters the Telegram market
+  # update or the move alerts. BTC and ETH above are its crypto class. The
+  # signal reads their ORACLE price from the marks, so a market that barely
+  # trades (`para:30Y`) serves. Checked against the venue's listings on
+  # 2026-12-03: each is listed active on the dex named here, and wherever one
+  # of these tickers is listed on another dex it is delisted there. THE TAPE
+  # KEEPS THE BARE TICKER, so a ticker followed on two dexes would be read as
+  # one series: check again before pinning or watching another dex's market.
+  # A market the watchlist also holds is followed once.
+  { ticker = "SP500", dex = "xyz" },
+  { ticker = "XYZ100", dex = "xyz" },
+  { ticker = "CL", dex = "xyz" },
+  { ticker = "GOLD", dex = "xyz" },
+  # The 20+ year Treasury ETF, and the three currencies of the dollar proxy.
+  { ticker = "TLT", dex = "xyz" },
+  { ticker = "EUR", dex = "xyz" },
+  { ticker = "JPY", dex = "xyz" },
+  { ticker = "GBP", dex = "xyz" },
+  # The `para` dex: Treasury yields, quoted in percent.
+  { ticker = "10Y", dex = "para" },
+  { ticker = "30Y", dex = "para" },
 ]
 
 # A CHAIN VENUE IS NOT DECLARED HERE EITHER, AND ITS PROVIDER IS A SECRET.

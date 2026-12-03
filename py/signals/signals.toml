@@ -106,3 +106,67 @@ sourced = true
 sizes = false
 hours = 72
 calendar_days = 7
+
+[macro.3h]
+# Each asset class's state every three hours: -1, 0 or +1 (`add-macro-signal`).
+# The classes, markets, weights and thresholds are the operator's, chosen on
+# 2026-12-03. Nothing is fitted, and every market is read on its ORACLE price,
+# never a trade bar, a mid or a mark: `para:30Y` trades a few times a day.
+#
+#   score = 0.7 × r24 / θ24 + 0.3 × r3 / θ3      state: -1 at ≤ -1, +1 at ≥ +1
+#
+# r3 and r24 are the class's log changes over 3 and 24 hours; θ24 is the
+# class's `threshold` and θ3 = `threshold_3h_ratio` × θ24. 0.35 is √(3/24):
+# what a 3-hour move is against a 24-hour one, so the last three hours count
+# and the day still carries 70%.
+#
+# `ticker` is the tape's bare ticker; `dex` is stated for the reader and the
+# row, and capture pins each one in config/datawatch.toml. `invert` negates a
+# market's change. A class with a market that has no oracle print in the
+# `stale_minutes` before the asof, or before 3 or 24 hours earlier, is written
+# absent, naming it: no class is computed from the markets it happens to have.
+blend = { r24 = 0.7, r3 = 0.3 }
+threshold_3h_ratio = 0.35
+stale_minutes = 15
+
+[macro.3h.classes.crypto]
+# The two majors. HYPE is one venue's token and is left out.
+threshold = 0.01
+markets = [{ ticker = "BTC" }, { ticker = "ETH" }]
+
+[macro.3h.classes.equities]
+# The indices only: the single names are not the market.
+threshold = 0.01
+markets = [{ ticker = "SP500", dex = "xyz" }, { ticker = "XYZ100", dex = "xyz" }]
+
+[macro.3h.classes.commodities]
+# Oil up and gold up do not mean the same thing; one class for now.
+threshold = 0.01
+markets = [{ ticker = "CL", dex = "xyz" }, { ticker = "GOLD", dex = "xyz" }]
+
+[macro.3h.classes.bonds]
+# IN PRICE DIRECTION: +1 is bonds up, yields down. 10Y and 30Y are quoted as
+# yields in percent, so they are inverted; TLT (the 20+ year Treasury ETF) is
+# a price. 1% of a 5% yield is about 5 bp, and 1% of TLT about 6 bp of long
+# yield, so one threshold serves all three. TLT and 30Y move together: the
+# long end is two of three equal markets, accepted for now.
+threshold = 0.01
+markets = [
+  { ticker = "10Y", dex = "para", invert = true },
+  { ticker = "30Y", dex = "para", invert = true },
+  { ticker = "TLT", dex = "xyz" },
+]
+
+[macro.3h.classes.usd]
+# THE DOLLAR'S STRENGTH, a DXY-style proxy and not DXY: +1 is a stronger
+# dollar, with no risk-on or risk-off sign in it. The weights are DXY's own
+# for the three of its six currencies the venue lists (83.1% of the index),
+# normalised by the calculator to 0.693, 0.164 and 0.143. EUR and GBP are
+# quoted in dollars per unit, so they are inverted; JPY is yen per dollar.
+# A 1% day is rare for a currency basket: half the threshold.
+threshold = 0.005
+markets = [
+  { ticker = "EUR", dex = "xyz", invert = true, weight = 57.6 },
+  { ticker = "JPY", dex = "xyz", weight = 13.6 },
+  { ticker = "GBP", dex = "xyz", invert = true, weight = 11.9 },
+]
