@@ -20,7 +20,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use galata_wire::Envelope;
 use serde::Deserialize;
 
-use crate::algo::{Algo, Book, Ctx, Declared, Instrument, Intent, Scope, SignalRow};
+use crate::algo::{Algo, Book, Ctx, Declared, Instrument, Intent, Limits, Scope, SignalRow};
 use crate::ids::Ids;
 
 /// An algo's record, as much of it as the runner reads: never the digest.
@@ -37,6 +37,9 @@ pub struct Record {
     /// The instruments it may trade; none where the record names none.
     #[serde(default)]
     pub scope: Scope,
+    /// Its limits, which a real account's record always states.
+    #[serde(default)]
+    pub limits: Option<Limits>,
     /// Whether it may trade.
     pub enabled: bool,
 }
@@ -306,6 +309,7 @@ impl Core {
             ids: &mut self.ids,
             intents: Vec::new(),
             terms: &self.terms,
+            limits: self.record.as_ref().and_then(|r| r.limits.as_ref()),
         };
         let algo = &mut *self.algo;
         catch_unwind(AssertUnwindSafe(|| f(algo, &mut ctx))).map_err(|panic| Failure {
@@ -560,8 +564,47 @@ mod tests {
             venue: "paper".into(),
             alias: "p1".into(),
             scope: btc(),
+            limits: None,
             enabled,
         }
+    }
+
+    #[test]
+    fn an_algo_reads_its_records_limits_and_paper_has_none() {
+        use crate::algo::Algo;
+        use std::sync::{Arc, Mutex};
+        /// Says what limits it was handed at its start.
+        struct Reads(Arc<Mutex<Vec<Option<Limits>>>>);
+        impl Algo for Reads {
+            fn declare(&self, scope: &Scope) -> Declared {
+                Declared::market(scope.instruments(), [])
+            }
+            fn on_start(&mut self, ctx: &mut Ctx, _book: &Book) {
+                self.0.lock().unwrap().push(ctx.limits().copied());
+            }
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let ids = Ids::new("a1", 1_795_900_000_000_000).unwrap();
+        let mut core = Core::new(Box::new(Reads(seen.clone())), ids, btc());
+        core.handle(Input::Record(Some(record(true))), 0).unwrap();
+        core.handle(Input::Book(Book::default()), 0).unwrap();
+        // Disabled, moved to a real account, and enabled again: a record
+        // changes only while disabled. Its limits as galata-markets keeps
+        // them, decimal strings.
+        core.handle(Input::Record(Some(record(false))), 1).unwrap();
+        let real: Record = serde_json::from_value(serde_json::json!({
+            "strategy": "s1", "venue": "hyperliquid", "alias": "main_s1", "enabled": true,
+            "limits": {"order_usd": "15", "instrument_usd": "60", "gross_usd": "120"}
+        }))
+        .unwrap();
+        core.handle(Input::Record(Some(real)), 1).unwrap();
+        core.handle(Input::Book(Book::default()), 1).unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0], None, "paper");
+        let limits = seen.last().copied().flatten().expect("the real record's");
+        assert_eq!(limits.order_usd, "15".parse().unwrap());
+        assert_eq!(limits.instrument_usd, "60".parse().unwrap());
+        assert_eq!(limits.gross_usd, "120".parse().unwrap());
     }
 
     fn btc() -> Scope {

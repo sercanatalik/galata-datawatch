@@ -542,6 +542,7 @@ mod restart_tests {
             venue: "paper".into(),
             alias: alias.into(),
             scope: Scope::new([Instrument::new("hyperliquid", ticker)]),
+            limits: None,
             enabled,
         }
     }

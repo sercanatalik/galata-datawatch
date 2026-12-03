@@ -361,6 +361,21 @@ pub struct Ctx<'a> {
     pub(crate) ids: &'a mut crate::ids::Ids,
     pub(crate) intents: Vec<Intent>,
     pub(crate) terms: &'a BTreeMap<Instrument, galata_wire::Instrument>,
+    pub(crate) limits: Option<&'a Limits>,
+}
+
+/// **Its record's limits**, in US dollars (`add-hyperliquid-algo-execution`):
+/// what galata-markets and galata-exec refuse an order beyond, on a real
+/// account. An algo may size by them, so that it trades within them rather
+/// than be refused. A paper record has none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct Limits {
+    /// The most one order may be worth, reducing ones included.
+    pub order_usd: Num,
+    /// The most its position in one instrument may be worth.
+    pub instrument_usd: Num,
+    /// The most its positions together may be worth.
+    pub gross_usd: Num,
 }
 
 impl Ctx<'_> {
@@ -376,6 +391,11 @@ impl Ctx<'_> {
     /// instrument it did not declare, or whose terms are not yet known.
     pub fn terms(&self, venue: &str, ticker: &str) -> Option<&galata_wire::Instrument> {
         self.terms.get(&Instrument::new(venue, ticker))
+    }
+
+    /// Its record's limits, where it states them: a real account's always do.
+    pub fn limits(&self) -> Option<&Limits> {
+        self.limits
     }
 
     /// Ask for an order to be placed; its client id, which every later event
