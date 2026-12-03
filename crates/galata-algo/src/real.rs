@@ -105,6 +105,121 @@ pub fn open_orders(venue: &str, alias: &str, name: &str, o: &OpenOrders) -> Opti
     )
 }
 
+/// Now, in milliseconds since the epoch.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// How long an order gone from its open-order set waits for the fill that
+/// took it before it is said cancelled: the ledger states fills and order sets
+/// apart, in either order.
+pub const GRACE_MS: u64 = 10_000;
+
+/// **Each order's life, as a paper account tells it.** A real account's window
+/// states complete open-order sets; an algo written for paper learns of its
+/// orders from `OrderUpdate`s (`open` once resting, `filled`, `cancelled`). So
+/// the runner tells them from the sets: an order that appears is `open`; one
+/// that goes is `filled` once its fills cover what it had left, and
+/// `cancelled` where none have [`GRACE_MS`] after it went — a cancel by the
+/// algo, by the guard, or from the venue's own interface alike. An order
+/// filled whole before any set shows it resting is told by its fills alone.
+#[derive(Debug, Default)]
+pub struct Lifecycle {
+    /// Each resting order, by the venue's order id: as last stated, and what
+    /// it had left when it first appeared, which its fills must cover.
+    open: std::collections::BTreeMap<String, (galata_wire::Order, galata_wire::Num)>,
+    /// Each order gone from the set and not yet told: as last stated, what it
+    /// first had left, and when it went.
+    gone: std::collections::BTreeMap<String, (galata_wire::Order, galata_wire::Num, u64)>,
+    /// What has filled of each order, by the venue's order id.
+    filled: std::collections::BTreeMap<String, galata_wire::Num>,
+    /// Where they are told.
+    account: Option<(String, String)>,
+}
+
+impl Lifecycle {
+    /// The updates a new open-order set makes: `open` for each order new to
+    /// it. Each order it no longer holds waits for its fills.
+    pub fn orders(&mut self, set: &Envelope, now_ms: u64) -> Vec<Envelope> {
+        let Event::StateSet(rows) = &set.event else {
+            return Vec::new();
+        };
+        if let (Some(venue), Some(alias)) = (set.venue(), set.account()) {
+            self.account = Some((venue.as_str().to_string(), alias.as_str().to_string()));
+        }
+        let now: std::collections::BTreeMap<String, galata_wire::Order> = rows
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                Event::Order(o) => Some((o.order_id.clone(), o.clone())),
+                _ => None,
+            })
+            .collect();
+        let mut out = Vec::new();
+        let mut before = std::mem::take(&mut self.open);
+        for (id, order) in now {
+            let first = match before.remove(&id) {
+                Some((_, first)) => first,
+                None => {
+                    // What it shows left already counts any fill before now.
+                    self.gone.remove(&id);
+                    self.filled.remove(&id);
+                    out.extend(self.told(&order, "open", now_ms));
+                    order.remaining.or(order.size).unwrap_or_default()
+                }
+            };
+            self.open.insert(id, (order, first));
+        }
+        for (id, (order, first)) in before {
+            self.gone.insert(id, (order, first, now_ms));
+        }
+        out.extend(self.due(now_ms));
+        out
+    }
+
+    /// A fill of one of its orders: `filled` where the order has gone and its
+    /// fills now cover what it had left.
+    pub fn fill(&mut self, fill: &Envelope, now_ms: u64) -> Vec<Envelope> {
+        let Event::Fill(f) = &fill.event else {
+            return Vec::new();
+        };
+        *self.filled.entry(f.order_id.clone()).or_default() += f.size;
+        self.due(now_ms)
+    }
+
+    /// The orders gone that can be told now: filled ones at once, the rest
+    /// once [`GRACE_MS`] has passed with no fill covering them.
+    pub fn due(&mut self, now_ms: u64) -> Vec<Envelope> {
+        let mut out = Vec::new();
+        let ids: Vec<String> = self.gone.keys().cloned().collect();
+        for id in ids {
+            let (_, first, went) = &self.gone[&id];
+            let filled = self.filled.get(&id).copied().unwrap_or_default();
+            let status = if filled > galata_wire::Num::ZERO && filled >= *first {
+                "filled"
+            } else if now_ms.saturating_sub(*went) >= GRACE_MS {
+                "cancelled"
+            } else {
+                continue;
+            };
+            let (order, _, _) = self.gone.remove(&id).expect("listed");
+            self.filled.remove(&id);
+            out.extend(self.told(&order, status, now_ms));
+        }
+        out
+    }
+
+    fn told(&self, order: &galata_wire::Order, status: &str, now_ms: u64) -> Option<Envelope> {
+        let (venue, alias) = self.account.as_ref()?;
+        let mut update = order.clone();
+        update.status = Some(status.to_string());
+        envelope(venue, alias, now_ms, Event::OrderUpdate(update))
+    }
+}
+
 /// A refusal, as the algo hears it: the runner's own id, or `cancel_all`.
 pub fn refused(name: &str, r: &Refusal) -> (String, String) {
     let id = r
@@ -217,5 +332,106 @@ mod tests {
             at_ms: 1,
         };
         assert_eq!(refused("a1", &all).0, "cancel_all");
+    }
+    /// The set of `a1`'s orders resting now, each `(order id, what it has left)`.
+    fn set(orders: &[(&str, &str)]) -> Envelope {
+        let o = OpenOrders {
+            as_of_ms: 1,
+            orders: orders
+                .iter()
+                .map(|(id, left)| OpenOrder {
+                    coin: "ETH".into(),
+                    side: Side::Bid,
+                    cloid: cloid(),
+                    order_id: (*id).into(),
+                    remaining: Some(n(left)),
+                    price: Some(n("1000")),
+                })
+                .collect(),
+        };
+        open_orders("hyperliquid", "main_s1", "a1", &o).unwrap()
+    }
+
+    fn filled(id: &str, size: &str) -> Envelope {
+        let f = StrategyFill {
+            coin: "ETH".into(),
+            side: Side::Bid,
+            size: n(size),
+            price: n("1000"),
+            cloid: cloid(),
+            order_id: id.into(),
+            trade_id: format!("t-{id}-{size}"),
+            time_ms: 5,
+            fee: None,
+        };
+        fill("hyperliquid", "main_s1", &f).unwrap()
+    }
+
+    /// Each update told: the order's runner id, its venue id and its status.
+    fn told(updates: Vec<Envelope>) -> Vec<(String, String, String)> {
+        updates
+            .into_iter()
+            .map(|e| match e.event {
+                Event::OrderUpdate(o) => (
+                    o.client_id.unwrap_or_default(),
+                    o.order_id,
+                    o.status.unwrap_or_default(),
+                ),
+                other => panic!("not an order update: {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_order_that_appears_is_open_once_named_by_the_runners_id() {
+        let mut life = Lifecycle::default();
+        let open = told(life.orders(&set(&[("9", "2")]), 0));
+        assert_eq!(open, vec![("a1-abc-41".into(), "9".into(), "open".into())]);
+        assert!(life.orders(&set(&[("9", "2")]), 1).is_empty(), "told once");
+    }
+
+    #[test]
+    fn an_order_its_fills_cover_is_filled_whichever_comes_first() {
+        // The fill, then the set without it.
+        let mut life = Lifecycle::default();
+        life.orders(&set(&[("9", "2")]), 0);
+        assert!(life.fill(&filled("9", "2"), 1).is_empty(), "still resting");
+        assert_eq!(told(life.orders(&set(&[]), 2))[0].2, "filled");
+        // The set without it, then the fill, within the grace.
+        let mut life = Lifecycle::default();
+        life.orders(&set(&[("9", "2")]), 0);
+        assert!(life.orders(&set(&[]), 1).is_empty(), "waits for its fills");
+        assert_eq!(told(life.fill(&filled("9", "2"), 2))[0].2, "filled");
+        assert!(life.due(GRACE_MS * 2).is_empty(), "told once");
+    }
+
+    #[test]
+    fn an_order_gone_with_no_fill_is_cancelled_once_its_grace_has_passed() {
+        // 2026-12-03: an order cancelled from the venue's own interface.
+        let mut life = Lifecycle::default();
+        life.orders(&set(&[("9", "2"), ("10", "1")]), 0);
+        assert!(life.orders(&set(&[("10", "1")]), 1_000).is_empty());
+        assert!(
+            life.due(1_000 + GRACE_MS - 1).is_empty(),
+            "within its grace"
+        );
+        assert_eq!(
+            told(life.due(1_000 + GRACE_MS)),
+            vec![("a1-abc-41".into(), "9".into(), "cancelled".into())]
+        );
+        assert!(life.due(1_000 + GRACE_MS * 3).is_empty(), "told once");
+    }
+
+    #[test]
+    fn a_partly_filled_order_then_cancelled_is_cancelled() {
+        let mut life = Lifecycle::default();
+        life.orders(&set(&[("9", "2")]), 0);
+        life.fill(&filled("9", "1"), 1);
+        assert!(
+            life.orders(&set(&[("9", "1")]), 2).is_empty(),
+            "still resting, half left"
+        );
+        assert!(life.orders(&set(&[]), 3).is_empty());
+        assert_eq!(told(life.due(3 + GRACE_MS))[0].2, "cancelled");
     }
 }
