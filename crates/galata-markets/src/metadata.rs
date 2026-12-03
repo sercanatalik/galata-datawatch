@@ -227,7 +227,7 @@ pub fn instruments(
 
 /// **Each instrument's newest reference row as of `at`**, from the tape.
 pub fn references(root: &Path, at: i64) -> Result<Vec<(String, String, Instrument)>, Refusal> {
-    let batches = match Reader::open(root, &["kind=instruments"]) {
+    let batches = match crate::tape::open(root, &["kind=instruments"]) {
         Ok(reader) => reader
             .view(Window {
                 kind: Kind::Instruments,
@@ -428,7 +428,7 @@ pub fn held(root: &Path, venue: &str, ticker: &str) -> Result<Held, Refusal> {
     let mut held = Held::default();
     for kind in [Kind::Quotes, Kind::Funding, Kind::Marks, Kind::Candles] {
         let scope = format!("kind={}", kind.as_str());
-        let reader = match Reader::open(root, &[scope.as_str()]) {
+        let reader = match crate::tape::open(root, &[scope.as_str()]) {
             Ok(reader) => reader,
             Err(ReadError::NoFrontier { .. }) => continue,
             Err(e) => return Err(Refusal::Unreadable(e.to_string())),

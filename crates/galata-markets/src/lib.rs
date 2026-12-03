@@ -32,6 +32,7 @@ pub mod spot;
 pub mod state;
 pub mod status;
 pub mod strategies;
+pub mod tape;
 pub mod watchlist;
 
 use std::collections::{BTreeMap, BTreeSet};

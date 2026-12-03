@@ -3,7 +3,7 @@
 //! One dataset for one venue over a venue-time window, as an Arrow IPC stream
 //! in the tape's own columns: prices and sizes stay `Decimal128(38, 18)`, so
 //! nothing on the way rounds them. Each answer is read through a
-//! [`Reader`] opened for it, so it holds
+//! [`Reader`](galata_datawatch::tape::Reader) opened for it, so it holds
 //! nothing past what the tape has durably written, and it says where that is:
 //! the schema's metadata carries `galata.bound.<venue>`, the stream position
 //! a client continues the live stream after.
@@ -31,7 +31,7 @@ use arrow::record_batch::RecordBatch;
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use galata_datawatch::tape::{ReadError, Reader, Window, schema_for};
+use galata_datawatch::tape::{ReadError, Window, schema_for};
 use galata_wire::Kind;
 use serde::Deserialize;
 
@@ -208,7 +208,7 @@ pub fn read(root: &Path, kind: Kind, query: &TapeQuery, limits: Limits) -> Resul
         schema_for(kind).ok_or_else(|| Refusal::Unreadable(format!("{kind} has no schema")))?;
 
     let scope = format!("kind={}", kind.as_str());
-    let (bound, read) = match Reader::open(root, &[scope.as_str()]) {
+    let (bound, read) = match crate::tape::open(root, &[scope.as_str()]) {
         Ok(reader) => {
             let bound = reader.bound().of_venue(&query.venue);
             let batches = reader

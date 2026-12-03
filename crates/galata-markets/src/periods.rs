@@ -24,7 +24,7 @@ use axum::extract::{Query, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use galata_datawatch::tape::bars::{self, Bar, Period, SCALE, Sources};
-use galata_datawatch::tape::{ReadError, Reader, Window};
+use galata_datawatch::tape::{ReadError, Window};
 use galata_wire::Kind;
 use serde::Deserialize;
 
@@ -275,7 +275,7 @@ pub fn sources(
     from: i64,
     to: i64,
 ) -> Result<(Option<i64>, Sources), Refusal> {
-    match Reader::open(root, &["kind=candles"]) {
+    match crate::tape::open(root, &["kind=candles"]) {
         Ok(reader) => {
             let mut sources = Sources::default();
             let mut day = from - from.rem_euclid(DAY);
@@ -312,7 +312,7 @@ pub fn sampled_sources(
     now: i64,
 ) -> Result<(Option<i64>, Sources), Refusal> {
     let scope = format!("kind={}", series.kind().as_str());
-    match Reader::open(root, &[scope.as_str()]) {
+    match crate::tape::open(root, &[scope.as_str()]) {
         Ok(reader) => {
             let mut sources = Sources::default();
             let mut day = from - from.rem_euclid(DAY);
@@ -358,7 +358,7 @@ pub fn gaps_of(
     from: i64,
     to: i64,
 ) -> Result<Vec<(i64, i64)>, Refusal> {
-    let reader = match Reader::open(root, &["kind=gaps"]) {
+    let reader = match crate::tape::open(root, &["kind=gaps"]) {
         Ok(reader) => reader,
         Err(ReadError::NoFrontier { .. }) => return Ok(Vec::new()),
         Err(e) => return Err(Refusal::Unreadable(e.to_string())),
