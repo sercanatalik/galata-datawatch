@@ -45,6 +45,7 @@ fi
 
 # file <TAB> the line, trimmed <TAB> why it cannot delete the record
 IFS= read -r -d '' ALLOWED <<'LIST' || true
+crates/galata-backup/src/restore.rs	let _ = std::fs::remove_dir_all(scratch);	the restore test's own scratch folder inside its container (/tmp/restore-test), holding restored copies; the record is never mounted into that container
 crates/galata-segments/src/compact.rs	std::fs::remove_file(path).map_err(|source| SegmentError::Write {	compaction: an original after the merged replacement holding it is durable, or a contained segment whose every row is proven in its container (proven_duplicates); a closed day, or with --closed-hours one of today's hours that ended 5 min before the run, never a segment ending after that cutoff (compact-closed-hours)
 crates/galata-segments/src/writer.rs	let _ = std::fs::remove_file(&self.temp_path);	a segment writer's own temporary file, dropped unfinished; never a committed name
 crates/galata-segments/src/writer.rs	let _ = std::fs::remove_file(&temp);	write_file's own temporary, after a failed write; never the committed file

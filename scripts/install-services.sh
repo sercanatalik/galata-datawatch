@@ -41,6 +41,8 @@ source "$ROOT/scripts/lib/container-tools.sh"
 # else freshly installed.
 VAULT_BIN="$(vault_bin_dir)"
 TEMPLATE="$ROOT/deploy/launchd/com.galata.service.plist.in"
+# The periodic jobs' (add-state-backup): run on a schedule, never kept alive.
+JOB_TEMPLATE="$ROOT/deploy/launchd/com.galata.job.plist.in"
 AGENTS="$HOME/Library/LaunchAgents"
 DOMAIN="gui/$(id -u)"
 
@@ -63,6 +65,7 @@ label_of() {
         capture:*) echo "com.galata.capture.${1#capture:}" ;;
         ledger:*) echo "com.galata.ledger.${1#ledger:}" ;;
         algo:*) echo "com.galata.algo.${1#algo:}" ;;
+        backup:*) echo "com.galata.backup.${1#backup:}" ;;
         *) echo "com.galata.$1" ;;
     esac
 }
@@ -192,11 +195,12 @@ vet_programs() {  # the programs a service's start would exec
         capture:*) said="$("$ROOT/scripts/run-service.sh" --check capture "${spec#capture:}" 2>/dev/null)" ;;
         ledger:*) said="$("$ROOT/scripts/run-service.sh" --check ledger "${spec#ledger:}" 2>/dev/null)" ;;
         algo:*) said="$("$ROOT/scripts/run-service.sh" --check algo "${spec#algo:}" 2>/dev/null)" ;;
+        backup:*) said="$("$ROOT/scripts/run-service.sh" --check backup "${spec#backup:}" 2>/dev/null)" ;;
     esac
     if [[ "$said" == ready:* ]]; then set -- $said; echo "$2"; fi
     case "$spec" in
         # The two a secret-holding start runs before the service itself.
-        nats|markets|risk|paper|capture:*|ledger:*|algo:*)
+        nats|markets|risk|paper|capture:*|ledger:*|algo:*|backup:*)
             echo "$ROOT/target/release/galata-token-expiry"
             echo "$VAULT_BIN/gv" ;;
     esac
@@ -211,7 +215,7 @@ if [[ "${1:-}" == --status ]]; then
     printf '%-34s %-10s %s\n' LABEL "PID/EXIT" MANAGED
     launchctl list | awk '$3 ~ /^com\.galata\./ {print $1, $2, $3}' | sort -k3 | while read -r pid status label; do
         case "$label" in
-            com.galata.nats|com.galata.flows|com.galata.markets|com.galata.risk|com.galata.paper|com.galata.capture.*|com.galata.ledger.*|com.galata.algo.*) managed=yes ;;
+            com.galata.nats|com.galata.flows|com.galata.markets|com.galata.risk|com.galata.paper|com.galata.capture.*|com.galata.ledger.*|com.galata.algo.*|com.galata.backup.*) managed=yes ;;
             com.galata.vault) managed="NO — the vault is no longer a service here; --uninstall vault removes it" ;;
             *) managed="NO — not rendered by this installer" ;;
         esac
@@ -230,6 +234,7 @@ if [[ "${1:-}" == --status ]]; then
             com.galata.capture.*) args=(capture "${label#com.galata.capture.}") ;;
             com.galata.ledger.*) args=(ledger "${label#com.galata.ledger.}") ;;
             com.galata.algo.*) args=(algo "${label#com.galata.algo.}") ;;
+            com.galata.backup.*) args=(backup "${label#com.galata.backup.}") ;;
             com.galata.nats|com.galata.flows|com.galata.markets|com.galata.risk|com.galata.paper) args=("${label#com.galata.}") ;;
             *) continue ;;
         esac
@@ -393,7 +398,10 @@ for spec in "${services[@]}"; do
                   [[ "$arg" =~ ^[a-z0-9-]+$ ]] || refuse "venue must be a token, got '$arg'" ;;
         algo:*) service=algo; arg="${spec#algo:}"; label="com.galata.algo.$arg"
                 [[ "$arg" =~ ^[A-Za-z0-9_-]{1,40}$ ]] || refuse "an algo's name is a token of at most 40, got '$arg'" ;;
-        *) refuse "unknown service '$spec' (nats, capture:<venue>, ledger:<venue>, flows, markets, risk, paper, algo:<name>)" ;;
+        backup:*) service=backup; arg="${spec#backup:}"; label="com.galata.backup.$arg"
+                  [[ "$arg" == records || "$arg" == market || "$arg" == reference || "$arg" == restore-test ]] \
+                      || refuse "a backup is records, market, reference or restore-test, got '$arg'" ;;
+        *) refuse "unknown service '$spec' (nats, capture:<venue>, ledger:<venue>, flows, markets, risk, paper, algo:<name>, backup:<records|market|reference|restore-test>)" ;;
     esac
     plist="$AGENTS/$label.plist"
 
@@ -408,7 +416,7 @@ for spec in "${services[@]}"; do
         # In a container of its own: its image, and a line stating its
         # limits. Installing one without either would load an agent that is
         # refused at every attempt.
-        nats|capture|ledger|flows|markets|risk|paper|algo)
+        nats|capture|ledger|flows|markets|risk|paper|algo|backup)
             said="$(container_limits "$spec" 2>&1)" || refuse "$said"
             said="$(limits_fit 2>&1)" || refuse "$said"
             ctool="$(container_tool 2>&1)" || refuse "$ctool"
@@ -419,7 +427,7 @@ for spec in "${services[@]}"; do
 
     # The four that hold a secret read it through their own vault token.
     # (Not `;;&` in the case above: macOS's bash is 3.2.)
-    if [[ "$service" == capture || "$service" == ledger || "$service" == nats || "$service" == markets || "$service" == risk || "$service" == paper || "$service" == algo ]]; then
+    if [[ "$service" == capture || "$service" == ledger || "$service" == nats || "$service" == markets || "$service" == risk || "$service" == paper || "$service" == algo || "$service" == backup ]]; then
         [[ -x "$ROOT/target/release/galata-token-expiry" ]] \
             || refuse "no galata-token-expiry — cargo build --release -p galata-datawatch-vault first"
         said="$(gv_tool 2>&1)" || refuse "$said"
@@ -427,8 +435,23 @@ for spec in "${services[@]}"; do
 
     mkdir -p "$AGENTS" "$ROOT/var/logs"
     log="$ROOT/var/logs/${label#com.galata.}.log"
-    sed -e "s|@LABEL@|$label|g" -e "s|@REPO@|$ROOT|g" -e "s|@SERVICE@|$service|g" \
-        -e "s|@ARG@|$arg|g" -e "s|@LOG@|$log|g" "$TEMPLATE" > "$plist"
+    if [[ "$service" == backup ]]; then
+        # Its schedule (design D4): the records and the archive hourly, apart
+        # so they never run together; the reference store daily.
+        case "$arg" in
+            records) schedule='    <dict><key>Minute</key><integer>5</integer></dict>' ;;
+            market) schedule='    <dict><key>Minute</key><integer>35</integer></dict>' ;;
+            reference) schedule='    <dict><key>Hour</key><integer>4</integer><key>Minute</key><integer>50</integer></dict>' ;;
+            # The restore test weekly, Sunday 03:10, clear of every backup.
+            restore-test) schedule='    <dict><key>Weekday</key><integer>0</integer><key>Hour</key><integer>3</integer><key>Minute</key><integer>10</integer></dict>' ;;
+        esac
+        [[ -f "$JOB_TEMPLATE" ]] || refuse "no template at $JOB_TEMPLATE"
+        sed -e "s|@LABEL@|$label|g" -e "s|@REPO@|$ROOT|g" -e "s|@SERVICE@|$service|g" \
+            -e "s|@ARG@|$arg|g" -e "s|@LOG@|$log|g" -e "s|@SCHEDULE@|$schedule|" "$JOB_TEMPLATE" > "$plist"
+    else
+        sed -e "s|@LABEL@|$label|g" -e "s|@REPO@|$ROOT|g" -e "s|@SERVICE@|$service|g" \
+            -e "s|@ARG@|$arg|g" -e "s|@LOG@|$log|g" "$TEMPLATE" > "$plist"
+    fi
     # An empty @ARG@ would hand the service an empty argument; drop that line.
     [[ -z "$arg" ]] && sed -i '' '/<string><\/string>/d' "$plist"
     plutil -lint "$plist" >/dev/null || refuse "rendered plist does not parse: $plist"

@@ -67,6 +67,7 @@ allowed() {
         galata-risk/src/main.rs)                              ;; # galata-risk's bus password and markets token, to the connections (add-risk-controls)
         galata-paper/src/main.rs)                             ;; # galata-paper's bus password, to the connection (add-paper-trading)
         galata-algo/src/run.rs)                               ;; # an algo's bus password and markets token, to the connections (add-algo-runner)
+        galata-backup/src/job.rs)                             ;; # the repositories' password and the rest-server login, into restic's environment, to the backup host (add-state-backup)
         galata-datawatch-vault/src/lib.rs)                    ;; # the vault's answer, into the loader
         *) return 1 ;;
     esac

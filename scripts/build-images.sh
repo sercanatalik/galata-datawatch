@@ -5,11 +5,15 @@
 #   build-images.sh [--dirty] [image ...]
 #
 #   images: datawatch  nats  flows  markets     (default: all four)
+#           backup  backup-job                   (named only: the backups')
 #
 #   datawatch   capture, the ledger and the maintenance binaries
 #   nats        the broker, with the door its passwords enter by
 #   flows       the scheduling lane and the binaries its flows spawn
 #   markets     galata-markets, the one door for market data
+#   backup      galata-backup, for the backup host: linux/amd64, not this Mac's
+#               platform (add-state-backup)
+#   backup-job  restic and galata-backup-run: this Mac's backups, by launchd
 #
 # **An image is built from a tree someone can name.** Each is labelled with
 # `git describe` (org.galata.source-tree), which `install-services.sh
@@ -94,14 +98,19 @@ for image in "${images[@]}"; do
         nats) file=deploy/container/Containerfile.nats ;;
         flows) file=deploy/container/Containerfile.flows ;;
         markets) file=deploy/container/Containerfile.markets ;;
-        *) refuse "unknown image '$image' (datawatch, nats, flows, markets)" ;;
+        backup) file=deploy/container/Containerfile.backup ;;
+        backup-job) file=deploy/container/Containerfile.backup-job ;;
+        *) refuse "unknown image '$image' (datawatch, nats, flows, markets, backup, backup-job)" ;;
     esac
+    # The backup host's image is built for its platform, not this Mac's.
+    PLATFORM_ARGS=()
+    [[ "$image" == backup ]] && PLATFORM_ARGS=(--platform linux/amd64)
     [[ -f "$file" ]] || refuse "no $file"
     RESEARCH_ARGS=()
     [[ "$image" == flows ]] && research_bundle
     echo "building galata-$image:latest from $tree"
     built=0
-    "$tool" build -t "galata-$image:latest" -f "$file" \
+    "$tool" build -t "galata-$image:latest" -f "$file" "${PLATFORM_ARGS[@]+"${PLATFORM_ARGS[@]}"}" \
         --build-arg "SOURCE_TREE=$tree" "${RESEARCH_ARGS[@]+"${RESEARCH_ARGS[@]}"}" --cpus "$cpus" --memory "$memory" . && built=1
     rm -f "$ROOT/build/galata-research.bundle"
     (( built )) || refuse "galata-$image did not build"

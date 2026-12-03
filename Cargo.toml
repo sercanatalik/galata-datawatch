@@ -30,6 +30,9 @@ members = [
     # Not published: the algo runner, a library a private repository builds
     # its algos' binary and image from (`add-algo-runner`).
     "crates/galata-algo",
+    # Not published: the backup host's live copy of the broker's
+    # authoritative state (add-state-backup).
+    "crates/galata-backup",
 ]
 
 # Declared once, and taken once — every member says `license.workspace = true`.
