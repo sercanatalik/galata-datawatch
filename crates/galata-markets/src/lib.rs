@@ -105,6 +105,10 @@ pub struct Markets {
     /// accounts` (`add-hyperliquid-algo-execution`): the only real accounts an
     /// algo's record may name.
     pub exec_accounts: BTreeMap<String, BTreeSet<String>>,
+    /// The instrument of each order routed to galata-exec lately, by client
+    /// id: a cancel names the order alone, and one placed a moment ago is
+    /// not in the strategy's window yet.
+    pub routed: exec::Routed,
     /// Where every change to the broker's authoritative buckets is kept
     /// (`add-state-backup`); `None` where none is open, as in a test.
     pub state: Option<state::StateLog>,
@@ -142,6 +146,7 @@ impl Markets {
             algo_orders_per_minute: algos::ORDERS_PER_MINUTE,
             signals: signals::Signals::default(),
             exec_accounts: BTreeMap::new(),
+            routed: exec::Routed::default(),
             state: None,
             state_sync: None,
             backup_copy: backup::CopyWatch::default(),

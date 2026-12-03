@@ -1542,6 +1542,28 @@ async fn real_orders_come_from_their_algo_alone_and_pass_the_checks() {
     .await;
     assert_eq!(status, StatusCode::ACCEPTED, "post-only crosses nothing");
 
+    // Cancelled at once, before any window states it: sent as it was routed
+    // (2026-12-03: refused, and the order left resting). One never placed is
+    // still refused.
+    let (status, body) = rig
+        .ask("DELETE", &format!("{path}/a1-r1-5"), Who::Token(A1), None)
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let cancel = commands(&rig)
+        .await
+        .into_iter()
+        .rev()
+        .find(|c| c["command"] == "cancel");
+    assert_eq!(
+        cancel.as_ref().map(|c| c["ticker"].clone()),
+        Some(json!("BTC")),
+        "{cancel:?}"
+    );
+    let (status, body) = rig
+        .ask("DELETE", &format!("{path}/a1-r1-99"), Who::Token(A1), None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
     // A mismatched coin stops new orders, never a cancel.
     reports(&rig, &["BTC"], now_ms());
     let (status, body) = refused("a1-r1-6", "buy", "1", "99", json!({})).await;

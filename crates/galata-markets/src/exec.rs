@@ -369,6 +369,9 @@ pub async fn place_route(
         });
         let v = view(&markets, &venue, &alias, &strategy).await;
         checks::check(&command, &strategy, limits(&record).as_ref(), &v).map_err(refused)?;
+        if let Command::Place(p) = &command {
+            markets.routed.routed(&p.cloid, &p.ticker, p.dex.as_deref());
+        }
         publish(
             &markets,
             &message(&venue, &alias, &name, &strategy, command)?,
@@ -377,6 +380,39 @@ pub async fn place_route(
     };
     match placed.await {
         Ok(r) | Err(r) => r,
+    }
+}
+
+/// How many routed orders are remembered: far more than an algo places
+/// before its window shows them.
+const ROUTED_KEPT: usize = 4_096;
+
+/// **The instrument of each order routed lately**, by its venue client id,
+/// oldest first and at most [`ROUTED_KEPT`]: what a cancel of an order not
+/// yet in its strategy's window is sent with.
+#[derive(Debug, Clone, Default)]
+pub struct Routed(std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<RoutedOrder>>>);
+
+/// One routed order: its client id, ticker and dex.
+type RoutedOrder = (String, Ticker, Option<String>);
+
+impl Routed {
+    /// An order routed: its client id, ticker and dex.
+    pub fn routed(&self, cloid: &str, ticker: &Ticker, dex: Option<&str>) {
+        let mut kept = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if kept.len() >= ROUTED_KEPT {
+            kept.pop_front();
+        }
+        kept.push_back((cloid.to_string(), ticker.clone(), dex.map(str::to_string)));
+    }
+
+    /// The ticker and dex an order was routed with, where it was lately.
+    pub fn of(&self, cloid: &str) -> Option<(Ticker, Option<String>)> {
+        let kept = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        kept.iter()
+            .rev()
+            .find(|(c, ..)| c == cloid)
+            .map(|(_, t, d)| (t.clone(), d.clone()))
     }
 }
 
@@ -485,8 +521,15 @@ pub async fn cancel_route(
         let cloid = AlgoId::from_runner_id(number, &client_order_id)
             .map_err(|e| invalid(e.to_string()))?
             .to_cloid();
-        let order = open_order(&markets, &venue, &alias, &record.strategy, &cloid).await?;
-        let (ticker, dex) = ticker_of(&order.coin)?;
+        // From the window, or, for an order placed a moment ago and not in
+        // it yet, as it was routed: the client id carries the algo's number,
+        // so it is the algo's own either way (2026-12-03: punter's cancels of
+        // orders it had just placed were refused, and the orders left resting).
+        let (ticker, dex) =
+            match open_order(&markets, &venue, &alias, &record.strategy, &cloid).await {
+                Ok(order) => ticker_of(&order.coin)?,
+                Err(refusal) => markets.routed.of(&cloid).ok_or(refusal)?,
+            };
         let command = Command::Cancel { cloid, ticker, dex };
         publish(
             &markets,
