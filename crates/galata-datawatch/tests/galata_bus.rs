@@ -175,14 +175,17 @@ fn it_applies_the_streams_and_then_is_the_server() {
         vec![
             "ACCOUNTS",
             "ALGO_CHANGES",
+            "EXEC_ORDERS",
             "KV_ALGOS",
+            "KV_EXEC",
             "KV_STRATEGIES",
             "KV_WATCHLIST",
             "LISTINGS",
             "MARKETS",
             "PAPER_ORDERS",
             "RISK",
-            "STATUS"
+            "STATUS",
+            "STRATEGY_WINDOW"
         ]
     );
 
