@@ -33,7 +33,8 @@ break.
   from the oracle prices of the Hyperliquid perps `[macro.3h]` declares for
   it. The 24-hour change carries 70% of the score and the last three hours
   30%, each divided by its own threshold first.
-- `bonds` is in basis points of yield at a threshold of 4 bp: +1 is yields
+- `bonds` is in basis points of yield at a threshold of 2.8 bp, so a day's
+  move of 4 bp alone leaves neutral: +1 is yields
   up and -1 yields down, bond prices up (the `para` dex's `10Y` and `30Y`
   yields differenced, with `TLT`'s price change inverted and scaled by an
   estimated duration), and `usd` is a DXY-weighted proxy of EUR, JPY and

@@ -116,7 +116,7 @@ def the_committed_declaration_loads():
         declared = macro.Declared.declared(tomllib.load(fh)["macro"]["3h"])
     classes = {c.name: c for c in declared.classes}
     assert list(classes) == ["crypto", "equities", "commodities", "bonds", "usd"]
-    assert {n: c.threshold for n, c in classes.items()} == {"crypto": 0.01, "equities": 0.01, "commodities": 0.01, "bonds": 4.0, "usd": 0.005}
+    assert {n: c.threshold for n, c in classes.items()} == {"crypto": 0.01, "equities": 0.01, "commodities": 0.01, "bonds": 2.8, "usd": 0.005}
     assert {n: [m.ticker for m in c.markets] for n, c in classes.items()} == {
         "crypto": ["BTC", "ETH"],
         "equities": ["SP500", "XYZ100"],
