@@ -100,3 +100,22 @@ Those two passwords go into the Mac's vault (`GALATA_BACKUP_REST_RECORDS`,
   server is append-only.
 - galata-markets' `/v1/health` reads how far the copy is from the broker, and
   says so when it falls behind.
+
+## 6. Stopping and starting again
+
+`sudo docker compose stop` stops both. To start them again, recreate them:
+
+```sh
+sudo docker compose up -d --force-recreate
+sudo docker port deploy-rest-server-1     # 8000/tcp -> <the NAS's tailnet address>:8100
+```
+
+Not `docker compose start`: on 2026-12-03 it brought galata-backup back but
+left rest-server with no published port, so nothing answered on 8100 until
+it was recreated. Recreating changes nothing kept: the repositories, the
+logins and the live copy are on the shares. From the Mac, rest-server
+answers `401` to an unauthenticated request when it is up:
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' http://<the NAS's tailnet address>:8100/
+```
