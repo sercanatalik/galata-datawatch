@@ -290,3 +290,64 @@ async fn an_empty_broker_is_rebuilt_from_the_files_and_a_cleared_key_stays_absen
             .is_some()
     );
 }
+
+/// **A lost broker volume reuses no algo number** (add-hyperliquid-algo-
+/// execution, task 4.4): the state folder kept records 1 to 3, 3 deleted;
+/// on a new broker, where `ALGO_CHANGES` is empty, the next record is 4.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_broker_gives_no_number_the_state_folder_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    owner_only(dir.path());
+    let log = StateLog::open(dir.path()).unwrap();
+    for (name, number) in [("a1", 1), ("a2", 2), ("a3", 3)] {
+        log.change(
+            ALGOS_BUCKET,
+            name,
+            Some(
+                json!({"strategy": format!("s{number}"), "alias": format!("p{number}"),
+                "enabled": false, "number": number, "scope": [],
+                "changed_by": "operator", "changed_at": 1}),
+            ),
+            "operator",
+        )
+        .unwrap();
+    }
+    log.change(ALGOS_BUCKET, "a3", None, "operator").unwrap();
+
+    let broker = ready().await;
+    let client = markets_client(&broker).await;
+    let synced = state::sync(&client, &log).await;
+    assert_eq!(synced.rebuilt[ALGOS_BUCKET], 2, "a1 and a2");
+    let mut markets = Markets::over(dir.path().join("tape"));
+    markets.state = Some(log);
+    markets.bus = Some(client.clone());
+    // A real account galata-exec trades: no paper account need exist.
+    markets
+        .exec_accounts
+        .entry("hyperliquid".into())
+        .or_default()
+        .insert("main_s2".into());
+    tokio::spawn(galata_markets::algos::follow(
+        client.clone(),
+        markets.algos.clone(),
+    ));
+    for _ in 0..100 {
+        if markets.algos.all().len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let app = service(Tokens::from_source(&Stand).unwrap(), Arc::new(markets));
+    let (status, body) = ask(
+        &app,
+        "PUT",
+        "/v1/algos/a4",
+        json!({"strategy": "s4", "venue": "hyperliquid", "alias": "main_s2", "token_sha256": "00".repeat(32), "scope": []}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(
+        body["number"], 4,
+        "3 was a3's, deleted before the volume was lost: {body}"
+    );
+}

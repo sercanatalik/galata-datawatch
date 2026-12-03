@@ -117,6 +117,17 @@ required() {
             while read -r name; do printf 'ledger:%s\t%s\n' "$venue" "$name"; done <<< "$names"
         fi
     done < <(python3 "$ROOT/scripts/lib/ledger_vars.py" "$CONFIG" --venues 2>/dev/null)
+    # galata-exec and its guard, per venue [exec] declares
+    # (add-hyperliquid-algo-execution).
+    while read -r venue; do
+        [[ -n "$venue" ]] || continue
+        for role in exec guard; do
+            local service="exec:$venue"; [[ "$role" == guard ]] && service="exec-guard:$venue"
+            if names="$(python3 "$ROOT/scripts/lib/exec_vars.py" "$CONFIG" "$venue" "$role" 2>/dev/null)"; then
+                while read -r name; do printf '%s\t%s\n' "$service" "$name"; done <<< "$names"
+            fi
+        done
+    done < <(python3 "$ROOT/scripts/lib/exec_vars.py" "$CONFIG" --venues 2>/dev/null)
 }
 
 # Each name once, in the order first asked for.

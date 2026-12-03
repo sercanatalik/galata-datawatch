@@ -4,6 +4,12 @@
 //! meet an earlier run's, and nothing is stored to make them so. A retry of an
 //! order carries the id it was first sent with, and galata-markets answers it
 //! as a repeat.
+//!
+//! On a real account the same id travels to the venue as an [`AlgoId`]
+//! (`algo-client-ids`), which galata-markets derives from it and the algo's
+//! number; it lives in galata-wire so every reader of venue orders decodes it.
+
+pub use galata_wire::algo_id::AlgoId;
 
 /// The longest name an algo may have: with a run of at most 7 characters and
 /// a sequence, its ids stay a galata token, at most 64.

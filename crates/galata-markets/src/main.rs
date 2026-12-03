@@ -126,6 +126,9 @@ async fn serve(listen: &str) -> Result<(), String> {
     // newest signals are kept.
     let settings = galata_markets::settings_of(config.markets.as_ref())?;
     markets.algo_orders_per_minute = settings.algo_orders_per_minute;
+    // The real accounts galata-exec trades: the only ones an algo's record may
+    // name (add-hyperliquid-algo-execution).
+    markets.exec_accounts = galata_markets::exec_accounts_of(config.exec.as_ref())?;
     // Every change to the broker's authoritative buckets, kept on the host
     // (add-state-backup): a folder that is not there, or that others can
     // read, refuses the start.

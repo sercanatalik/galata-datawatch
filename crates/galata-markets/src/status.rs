@@ -311,6 +311,7 @@ pub(crate) mod tests {
             events_secs: None,
             paper: None,
             algo_records: None,
+            execs: Vec::new(),
             state_sync: None,
             ..Default::default()
         };

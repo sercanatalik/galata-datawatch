@@ -1256,15 +1256,17 @@ are synthetic.
 An algo is a strategy written as code and run by the algo runner
 (`galata-algo`, `add-algo-runner`), each in a container of its own. Its
 logic lives outside this repository. galata-markets keeps **one record per
-algo**: the strategy it places under, the paper account it trades on, its
-scope (the instruments it may trade), the SHA-256 of its token, and whether
+algo**: the strategy it places under, the account it trades on (a paper
+account, or a real one galata-exec trades), its number, its scope (the
+instruments it may trade), its limits, the SHA-256 of its token, and whether
 it is enabled.
 
 ```text
 GET    /v1/algos                                   every record             account grant
 GET    /v1/algos/{name}                            one record               account grant
 GET    /v1/algos/{name}/changes                    every change, in order   account grant
-PUT    /v1/algos/{name}  {strategy, alias, token_sha256, scope}   create or change   operator, while disabled
+PUT    /v1/algos/{name}  {strategy, venue?, alias, token_sha256, scope, limits?}
+                                                   create or change         operator, while disabled
 DELETE /v1/algos/{name}                                                       operator, while disabled
 POST   /v1/algos/{name}/enable                                                controlboard, operator
 POST   /v1/algos/{name}/disable   -> {cancelled, unacknowledged}              controlboard, operator
@@ -1273,6 +1275,21 @@ POST   /v1/algos/{name}/disable   -> {cancelled, unacknowledged}              co
 - **A record starts disabled.** A strategy, a paper account and a token's
   digest each belong to one algo (409, naming the holder); the account must
   exist (422). A name is a token of at most 40 characters.
+- **Its account is `{venue, alias}`** (`add-hyperliquid-algo-execution`):
+  `venue` is `paper` where absent, and a record kept before accounts named a
+  venue reads as `paper`. A real account must be one `[exec.<venue>]
+  accounts` names (422 otherwise), and **several algos may share it**; its
+  scope holds that venue's instruments alone. Answers give `venue`, `alias`
+  and `account` (`<venue>/<alias>`).
+- **Each record has a number**, 1 to 65535, given once and never reused,
+  deleted records' included: a real order's venue client id carries it
+  (`galata_wire::algo_id`), so every order and fill names its algo for good.
+  Numbers and their history are read from `ALGO_CHANGES` and from
+  `var/state/algos.jsonl` both, so a lost broker volume gives no number again.
+- **An algo on a real account is enabled only with limits**:
+  `"limits": {"order_usd": "...", "instrument_usd": "...", "gross_usd": "..."}`,
+  each a positive decimal string of US dollars; enabling without all three is
+  refused (409, naming the missing one).
 - **An algo's scope is the instruments it may trade** (`add-algo-scope`):
   `"scope": [{"venue": "hyperliquid", "ticker": "HYPE"}, ...]`, each a venue
   that takes paper orders and galata's ticker, with `"dex"` where the venue
@@ -1314,10 +1331,116 @@ POST   /v1/algos/{name}/disable   -> {cancelled, unacknowledged}              co
   carries the digest. The records themselves are the `ALGOS` bucket; only
   galata-markets writes either.
 
+### Real algo orders
+
+An algo whose record names a real account (`add-hyperliquid-algo-execution`)
+places through these routes, and only on its own record's account, while
+enabled; every other client is refused (403). A command that passes is
+published to `exec.orders.<venue>.<alias>`, which only galata-exec reads,
+and answered `202` once the broker stored it; what became of it arrives on
+the strategy window (`strategies.<venue>.<alias>.<strategy>.>`).
+
+```text
+POST   /v1/exec/{venue}/{alias}/orders                     {client_order_id, ticker, dex?, side, size, price,
+                                                            time_in_force? (gtc|ioc|alo), reduce_only?}
+PATCH  /v1/exec/{venue}/{alias}/orders/{client_order_id}   {price, size}
+DELETE /v1/exec/{venue}/{alias}/orders/{client_order_id}
+DELETE /v1/exec/{venue}/{alias}/orders                     every open order of its strategy
+POST   /v1/exec/{venue}/{alias}/halt | resume              operator
+```
+
+- **The client id is derived**: the runner's `<name>-<run>-<seq>` and the
+  algo's number make the venue's `cloid` (`galata_wire::algo_id`).
+- **Checked before it is published, and again by galata-exec before it is
+  signed** (`galata_wire::exec::checks`): the record's three limits;
+  reduce-only against the strategy's own position, never sent to the venue;
+  no order crossing another strategy's resting order on the account (post-only
+  excepted); and no new order on a coin whose strategies do not sum to the
+  venue's position, while the ledger's stream is down or its fills lost,
+  before galata-exec has rebuilt the window, or while galata-exec's heartbeat
+  is stale. Cancels pass all of these. A refusal is `409`, naming the check.
+- **A halt** cancels every open order on the account and takes nothing but
+  cancels until resumed; it survives restarts. **Disabling** an algo on a real
+  account cancels its strategy's orders through galata-exec.
+
+### galata-exec: real orders on a sub-account
+
+galata-exec is **the one process that holds a venue trading key**
+(`add-hyperliquid-algo-execution`). It reads only `exec.orders.<venue>.<alias>`,
+which galata-markets alone publishes, and signs only orders, amendments,
+cancels and the venue's cancel deadline, always naming a sub-account
+(`vaultAddress`): it cannot act on the master, move funds or change leverage.
+Its guard, `galata-exec-guard`, signs with an API wallet of its own and only
+cancels: while galata-exec's heartbeat is more than `heartbeat_stale_secs`
+old, it cancels every open order on the accounts.
+
+```text
+algo runners --> galata-markets (checks) --exec.orders--> galata-exec (checks again, signs)
+                                                              |  vaultAddress = the sub-account
+ledger's account window --> galata-exec --strategies.<v>.<a>.<s>.*--> runners, galata-markets
+galata-exec-guard: heartbeat stale --> cancel every open order on the sub-account
+```
+
+**Setting it up, once** (on the venue, with the master's own key):
+
+1. A sub-account of the master the ledger declares. The ledger binds it at its
+   next discovery as `<master>_s<n>`; nothing is configured by address.
+   Keep it for algos alone: a hand order on it is a fill no algo placed, and
+   stops new orders on its coin until undone.
+2. Two API wallets approved by the master, one for galata-exec and one for
+   the guard, each used by nothing else (nonces are per signer), each valid
+   up to 180 days. Each key into the vault, typed:
+   `gv set GALATA_EXEC_HL_AGENT_KEY --env galata-datawatch/mainnet`, and the
+   guard's likewise.
+3. Fund the sub-account by hand. galata-exec never moves funds. A unified
+   account holds its USDC as a spot balance; galata-exec reads margin there.
+
+**Configuration**, in the machine's overlay only:
+
+```toml
+[exec.hyperliquid]
+network = "mainnet"
+allow_mainnet = true           # mainnet is refused without it
+master = "main"                # the ledger's declared master
+accounts = ["main_s1"]         # sub-accounts alone; never the master
+agent_key_var = "GALATA_EXEC_HL_AGENT_KEY"
+guard_key_var = "GALATA_EXEC_GUARD_HL_AGENT_KEY"
+exec_share = 0.25              # capture's walk_share + ledger_share + this <= 1
+# agent_key_warn_days = 14, heartbeat_stale_secs = 20, action_cap_share = 0.9
+```
+
+Then the two lines in `var/containers.conf`, their tokens
+(`scripts/mint-service-tokens.sh exec-hyperliquid exec-guard-hyperliquid`),
+and `scripts/install-services.sh exec:hyperliquid exec-guard:hyperliquid`.
+
+**At each start** galata-exec refuses, naming why, an unbound or vanished
+sub-account, the master, an API wallet the master has not approved or that
+has expired, and mainnet without its switch. It then cancels every order an
+earlier run left, rebuilds each strategy's window from the venue's own fill
+history (an account past the 10,000 fills the venue keeps is left unbuilt and
+takes no new order), and asks for the venue's cancel deadline: refused until
+the sub-account has traded $1M (`design/measured.md`, 2026-12-02), and set,
+renewed every 20 s, from when the venue accepts it.
+
+**What protects resting orders when it stops**: its start cancel, the guard,
+and the venue deadline once allowed. **A Mac that is off is covered by none**
+until the venue deadline is in place: cancel from the venue's own interface,
+and keep per-algo limits small until then.
+
+**Halting and rolling back**: `POST /v1/exec/hyperliquid/<alias>/halt`
+(operator) cancels every algo order on the account and takes nothing new but
+cancels, across restarts, until `/resume`. To roll back: halt, disable the
+algos, uninstall `exec:hyperliquid` (the guard cancels anything left), and
+move the algos' records back to paper. Nothing in the ledger, the strategy
+drill-down or paper trading depends on galata-exec running.
+
+**Small size first.** A new algo on a real account starts with limits sized to
+lose little, and post-only orders, until a week of clean reconciliation,
+no mismatched coin and no hand fill, says the account is what galata says it is.
 ### The state folder
 
 galata-markets keeps **every change to the buckets it alone writes** (`ALGOS`,
-`STRATEGIES`, `WATCHLIST`) in `var/state`, one JSON line per change, written
+`STRATEGIES`, `WATCHLIST`, and `EXEC`, the execution halts) in `var/state`, one JSON line per change, written
 and synced **before** the bucket and before the client is answered
 (`add-state-backup`). A change it cannot record is refused, and the bucket is
 left as it was.
@@ -1326,6 +1449,7 @@ left as it was.
 var/state/algos.jsonl        each algo record's changes, never its token's digest
 var/state/strategies.jsonl   each strategy override set or cleared
 var/state/watchlist.jsonl    each watchlist entry added or removed
+var/state/exec.jsonl         each execution account halted or resumed
 ```
 
 - **Owner-only, and never created**: `mkdir -m 700 var/state` before
@@ -1352,7 +1476,7 @@ tailnet (`add-state-backup`; its setup is `deploy/nas/README.md`):
 | the ledger record, the paper journal, `var/state`, this machine's configuration | restic repository `galata-records` | hourly at :05 |
 | the capture archive | restic repository `galata-market` | hourly at :35 |
 | galata-research's reference store, where `var/backup.toml` names it | `galata-market`, tagged `reference` | daily at 04:50 |
-| every change to `ALGOS`, `STRATEGIES`, `WATCHLIST` and `ALGO_CHANGES` | the NAS's `state/` folder, by galata-backup | within a minute |
+| every change to `ALGOS`, `STRATEGIES`, `WATCHLIST`, `EXEC` and `ALGO_CHANGES` | the NAS's `state/` folder, by galata-backup | within a minute |
 | a restore of both repositories, used | `var/status/restore-test.json` | Sundays at 03:10 |
 
 - **Encrypted here, append-only there.** restic encrypts on this Mac; the
@@ -1420,7 +1544,7 @@ backup-job`), the tailnet up, and **every galata service stopped**
    var/archive`. The tape is rebuilt from it by the jobs lane
    (`rebuild-one-day`, or `galata-tape-rebuild <venue> <from> <to>`).
 3. **The broker.** Start `nats` on an empty volume, then `markets`: it
-   rebuilds `ALGOS`, `STRATEGIES` and `WATCHLIST` from `var/state` and says
+   rebuilds `ALGOS`, `STRATEGIES`, `WATCHLIST` and `EXEC` from `var/state` and says
    so (`markets/state-rebuilt`). **Replace every algo's token**
    (`scripts/algo-token.sh <name>`): no token's digest is backed up.
 4. **The last hour.** The hourly snapshot can be up to an hour behind; the
@@ -1814,11 +1938,12 @@ scripts/install-services.sh --status                     # CONTAINER: state, ima
   Nothing else reads it: it is **a cache of what the archive, the ledger and
   `var/state` hold**, so removing it (`container volume rm galata-nats-store`,
   with the broker stopped) costs the window and nothing else. The buckets
-  galata-markets alone writes (`ALGOS`, `STRATEGIES`, `WATCHLIST`) are kept in
+  galata-markets alone writes (`ALGOS`, `STRATEGIES`, `WATCHLIST`, `EXEC`) are kept in
   `var/state` too, and galata-markets rebuilds them from it on an empty volume
   (see "The state folder"). The algo records' change log, `ALGO_CHANGES`, is
   not rebuilt: after a removal `GET /v1/algos/{name}/changes` starts empty,
-  and `var/state/algos.jsonl` holds the same changes. `config/nats-server.conf` caps the volume, and the
+  and `var/state/algos.jsonl` holds the same changes; algo numbers and old
+  client ids are read from it too, so none is given again. `config/nats-server.conf` caps the volume, and the
   cap must exceed the streams' byte caps together. The container runs
   `galata-bus`, which applies the stream table once the server answers and is
   the server meanwhile.
@@ -1854,6 +1979,7 @@ scripts/install-services.sh --status                     # CONTAINER: state, ima
   scripts/algo-token.sh <name>                    # its token into the vault; prints only its SHA-256
   # create its paper account, then, as the operator:
   #   PUT /v1/algos/<name> {"strategy": ..., "alias": ..., "token_sha256": ...}
+  #   (a real account adds "venue": ... and "limits": {...})
   echo 'algo:<name>    1     256M' >> var/containers.conf
   scripts/mint-service-tokens.sh algo-<name>      # its read token: the algos password and its own token
   scripts/install-services.sh algo:<name>         # it starts disabled; enable it from the desk

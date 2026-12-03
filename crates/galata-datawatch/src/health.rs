@@ -94,6 +94,9 @@ pub struct Reports {
     /// Whether galata-markets follows the algo records, where it is on the bus
     /// (`add-algo-runner`): an algo's token and switch are read from them.
     pub algo_records: Option<AlgoRecords>,
+    /// Each venue galata-exec trades (`add-hyperliquid-algo-execution`): its
+    /// report and its guard's, where written.
+    pub execs: Vec<ExecReports>,
     /// What galata-markets' start made of its state folder, where it has one
     /// (`add-state-backup`): seeded, rebuilt, differing, or failed.
     pub state_sync: Option<serde_json::Value>,
@@ -136,6 +139,24 @@ pub fn backup_cadence_secs(repo: &str) -> i64 {
         _ => 3_600,
     }
 }
+
+/// One venue's galata-exec and guard reports.
+#[derive(Debug, Clone, Default)]
+pub struct ExecReports {
+    /// The venue.
+    pub venue: String,
+    /// `exec-<venue>.json`, where it exists.
+    pub exec: Option<serde_json::Value>,
+    /// `exec-guard-<venue>.json`, where it exists.
+    pub guard: Option<serde_json::Value>,
+}
+
+/// How old galata-exec's or its guard's report may be: both rewrite it every
+/// five seconds.
+pub const EXEC_REPORT_SECS: i64 = 60;
+
+/// How long a hand fill on an algo account, or a guard's cancel, stays said.
+pub const EXEC_RECENT_SECS: i64 = 86_400;
 
 /// How galata-markets follows the algo records (`add-algo-runner`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -798,6 +819,165 @@ fn algo_records(records: AlgoRecords, now: i64) -> Judged {
     judged
 }
 
+/// **galata-exec of one venue** (`service-health`, "galata-exec's state is
+/// judged" and "Distrust of an algo account is judged").
+fn exec(reports: &ExecReports, now: i64) -> (String, Judged) {
+    let venue = &reports.venue;
+    let service = format!("exec:{venue}");
+    let ms = |v: &serde_json::Value| v.as_i64().map(|m| m * 1_000);
+    let beat = reports.exec.as_ref().and_then(|r| ms(&r["heartbeat_ms"]));
+    let mut judged = Judged::at(beat);
+    if beat.is_none_or(|b| now - b > EXEC_REPORT_SECS * SECOND) {
+        judged.say(
+            State::Down,
+            format!("{service}/not-reporting"),
+            "not-reporting",
+            match beat {
+                Some(b) => format!("galata-exec last said it was alive at {}", time_of(b)),
+                None => "galata-exec has written no report".into(),
+            },
+            format!("a heartbeat within {EXEC_REPORT_SECS} s"),
+            beat,
+        );
+        return (service, judged);
+    }
+    let report = reports.exec.as_ref().expect("a heartbeat");
+    if report["wallet_warn"] == true {
+        let until = ms(&report["wallet_valid_until_ms"]);
+        judged.say(
+            State::Warning,
+            format!("{service}/wallet-expiring"),
+            "wallet-expiring",
+            format!(
+                "galata-exec's API wallet expires at {}",
+                until.map_or("an unstated time".into(), time_of)
+            ),
+            "a wallet approved again before it expires".into(),
+            until,
+        );
+    }
+    for (alias, a) in report["accounts"].as_object().into_iter().flatten() {
+        if a["halted"] == true {
+            let at = a["halted_at_micros"].as_i64();
+            judged.say(
+                State::Warning,
+                format!("{service}/halted/{alias}"),
+                "halted",
+                format!(
+                    "{alias} is halted, by {} at {}: its algo orders are cancelled and none is taken",
+                    a["halted_by"].as_str().unwrap_or("an unstated client"),
+                    at.map_or("an unstated time".into(), time_of)
+                ),
+                "trading, or resumed by the operator".into(),
+                at,
+            );
+        }
+        if let Some(until) = ms(&a["deadline_until_ms"])
+            && until < now
+        {
+            judged.say(
+                State::Warning,
+                format!("{service}/deadline-lapsed/{alias}"),
+                "deadline-lapsed",
+                format!(
+                    "{alias}'s venue deadline fell due at {} and was not renewed",
+                    time_of(until)
+                ),
+                "renewed every 20 s".into(),
+                Some(until),
+            );
+        }
+        if a["window_rebuilt"] == false && !a["window_unbuilt"].is_null() {
+            judged.say(
+                State::Warning,
+                format!("{service}/unbuilt/{alias}"),
+                "unbuilt",
+                format!(
+                    "{alias}'s strategy window is not rebuilt: {}",
+                    a["window_unbuilt"].as_str().unwrap_or_default()
+                ),
+                "rebuilt at galata-exec's start; new orders are refused until it is".into(),
+                None,
+            );
+        }
+        for coin in a["mismatched"].as_array().into_iter().flatten() {
+            let coin = coin.as_str().unwrap_or_default();
+            judged.say(
+                State::Warning,
+                format!("{service}/mismatched/{alias}/{coin}"),
+                "mismatched",
+                format!("on {alias}, the algos' {coin} positions do not sum to the venue's"),
+                "the sum of the strategies' positions equal to the venue's; new orders on it are refused until then".into(),
+                None,
+            );
+        }
+        for (coin, at) in a["no_algo_fills"].as_object().into_iter().flatten() {
+            let Some(at) = ms(at) else { continue };
+            if now - at > EXEC_RECENT_SECS * SECOND {
+                continue;
+            }
+            judged.say(
+                State::Warning,
+                format!("{service}/no-algo-fill/{alias}/{coin}"),
+                "no-algo-fill",
+                format!(
+                    "a fill on {alias} in {coin} at {} is no algo's",
+                    time_of(at)
+                ),
+                "every fill on an algo account placed by an algo".into(),
+                Some(at),
+            );
+        }
+    }
+    (service, judged)
+}
+
+/// **The guard of one venue's galata-exec**: reporting, and whether it has
+/// had to cancel.
+fn exec_guard(reports: &ExecReports, now: i64) -> (String, Judged) {
+    let service = format!("exec-guard:{}", reports.venue);
+    let checked = reports
+        .guard
+        .as_ref()
+        .and_then(|r| r["checked_ms"].as_i64())
+        .map(|m| m * 1_000);
+    let mut judged = Judged::at(checked);
+    if checked.is_none_or(|c| now - c > EXEC_REPORT_SECS * SECOND) {
+        judged.say(
+            State::Down,
+            format!("{service}/not-reporting"),
+            "not-reporting",
+            match checked {
+                Some(c) => format!("the guard last checked at {}", time_of(c)),
+                None => "the guard has written no report".into(),
+            },
+            format!("a check within {EXEC_REPORT_SECS} s"),
+            checked,
+        );
+        return (service, judged);
+    }
+    let guard = reports.guard.as_ref().expect("checked");
+    if let Some(cancelled) = guard["last_cancelled"].as_array()
+        && let (Some(at), Some(n)) = (
+            cancelled.first().and_then(|v| v.as_i64()),
+            cancelled.get(1).and_then(|v| v.as_u64()),
+        )
+        && now - at * 1_000 <= EXEC_RECENT_SECS * SECOND
+    {
+        judged.say(
+            State::Warning,
+            format!("{service}/cancelled"),
+            "cancelled",
+            format!(
+                "galata-exec's heartbeat stopped, and the guard cancelled {n} orders at {}",
+                time_of(at * 1_000)
+            ),
+            "galata-exec alive, and nothing for the guard to cancel".into(),
+            Some(at * 1_000),
+        );
+    }
+    (service, judged)
+}
 /// **galata-markets' state folder against the broker's buckets**
 /// (`bus-state-export`): a start that could not compare them, buckets rebuilt
 /// from the folder, and each key the two disagree on.
@@ -971,6 +1151,12 @@ pub fn judge(reports: &Reports, now_micros: i64) -> Judgement {
     if let Some(records) = reports.algo_records {
         judged.insert("markets".into(), algo_records(records, now));
     }
+    for exec_reports in &reports.execs {
+        let (service, j) = exec(exec_reports, now);
+        judged.insert(service, j);
+        let (service, j) = exec_guard(exec_reports, now);
+        judged.insert(service, j);
+    }
     if let Some(sync) = &reports.state_sync {
         let markets = judged
             .entry("markets".into())
@@ -1069,6 +1255,7 @@ mod tests {
             events_secs: Some(300),
             paper: None,
             algo_records: None,
+            execs: Vec::new(),
             state_sync: None,
             backups: Vec::new(),
             backup_copy: None,
@@ -1664,6 +1851,101 @@ mod tests {
         assert_eq!(service(&judged, "ledger:derive-xyz").state, State::Warning);
         let as_json = serde_json::to_value(&judged).unwrap();
         assert_eq!(as_json["state"], "down");
+    }
+
+    fn exec_reports(exec: serde_json::Value, guard: serde_json::Value) -> Reports {
+        Reports {
+            execs: vec![ExecReports {
+                venue: "hyperliquid".into(),
+                exec: Some(exec),
+                guard: Some(guard),
+            }],
+            ..Reports::default()
+        }
+    }
+
+    fn findings_of(judgement: &Judgement, service: &str) -> Vec<String> {
+        judgement
+            .services
+            .iter()
+            .find(|s| s.service == service)
+            .map(|s| s.findings.iter().map(|f| f.id.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn galata_exec_halted_mismatched_and_a_hand_fill_are_each_said() {
+        let now_ms = T / 1_000;
+        let reports = exec_reports(
+            json!({
+                "heartbeat_ms": now_ms - 3_000,
+                "wallet_warn": true, "wallet_valid_until_ms": now_ms + 86_400_000 * 9,
+                "accounts": {"main_s1": {
+                    "halted": true, "halted_by": "operator", "halted_at_micros": T - 60 * S,
+                    "deadline_until_ms": now_ms - 30_000,
+                    "window_rebuilt": true, "mismatched": ["BTC"],
+                    "no_algo_fills": {"ETH": now_ms - 60_000, "SOL": now_ms - 3 * 86_400_000},
+                }},
+            }),
+            json!({"checked_ms": now_ms - 2_000, "last_cancelled": null}),
+        );
+        let j = judge(&reports, T);
+        let exec = findings_of(&j, "exec:hyperliquid");
+        for id in [
+            "exec:hyperliquid/halted/main_s1",
+            "exec:hyperliquid/wallet-expiring",
+            "exec:hyperliquid/deadline-lapsed/main_s1",
+            "exec:hyperliquid/mismatched/main_s1/BTC",
+            "exec:hyperliquid/no-algo-fill/main_s1/ETH",
+        ] {
+            assert!(exec.contains(&id.to_string()), "{id} in {exec:?}");
+        }
+        assert!(
+            !exec.iter().any(|f| f.contains("SOL")),
+            "three days old: no longer said"
+        );
+        let halted = j
+            .services
+            .iter()
+            .find(|s| s.service == "exec:hyperliquid")
+            .unwrap();
+        let text = serde_json::to_string(halted).unwrap();
+        assert!(text.contains("by operator"), "{text}");
+        assert!(findings_of(&j, "exec-guard:hyperliquid").is_empty());
+    }
+
+    #[test]
+    fn a_silent_galata_exec_and_a_guard_that_cancelled_are_said() {
+        let now_ms = T / 1_000;
+        let reports = exec_reports(
+            json!({"heartbeat_ms": now_ms - 120_000, "accounts": {}}),
+            json!({"checked_ms": now_ms - 1_000, "last_cancelled": [now_ms - 90_000, 3]}),
+        );
+        let j = judge(&reports, T);
+        assert_eq!(
+            findings_of(&j, "exec:hyperliquid"),
+            vec!["exec:hyperliquid/not-reporting"]
+        );
+        assert_eq!(
+            findings_of(&j, "exec-guard:hyperliquid"),
+            vec!["exec-guard:hyperliquid/cancelled"]
+        );
+        let none = exec_reports(json!(null), json!(null));
+        let j = judge(
+            &Reports {
+                execs: vec![ExecReports {
+                    venue: "hyperliquid".into(),
+                    exec: None,
+                    guard: None,
+                }],
+                ..none
+            },
+            T,
+        );
+        assert_eq!(
+            findings_of(&j, "exec-guard:hyperliquid"),
+            vec!["exec-guard:hyperliquid/not-reporting"]
+        );
     }
 
     #[test]

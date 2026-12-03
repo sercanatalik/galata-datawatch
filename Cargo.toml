@@ -30,6 +30,9 @@ members = [
     # Not published: the algo runner, a library a private repository builds
     # its algos' binary and image from (`add-algo-runner`).
     "crates/galata-algo",
+    # Not published: the one process that holds a venue trading key and sends
+    # algos' orders to real accounts (add-hyperliquid-algo-execution).
+    "crates/galata-exec",
     # Not published: the backup host's live copy of the broker's
     # authoritative state (add-state-backup).
     "crates/galata-backup",
@@ -96,6 +99,9 @@ sha2 = "0.10"
 # lockfile at this version, through galata-vault's `age`.
 k256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 sha3 = "0.10"
+# MessagePack, as Hyperliquid hashes an action before it is signed
+# (galata-exec): maps keyed by field name, in the venue's field order.
+rmp-serde = "1.3"
 serde = { version = "1", features = ["derive"] }
 # `raw_value` is load-bearing, not a convenience: a normaliser peeks at a
 # frame's channel and takes its `data` as a borrowed span, then types that span

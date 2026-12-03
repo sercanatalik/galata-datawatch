@@ -4,16 +4,23 @@
 //!   GET    /v1/algos                          every record       account grant
 //!   GET    /v1/algos/{name}                   one record         account grant
 //!   GET    /v1/algos/{name}/changes           its changes        account grant
-//!   PUT    /v1/algos/{name}  {strategy, alias, token_sha256}     operator, while disabled
+//!   PUT    /v1/algos/{name}  {strategy, venue?, alias, token_sha256, scope?, limits?}
+//!                                                                operator, while disabled
 //!   DELETE /v1/algos/{name}                                      operator, while disabled
 //!   POST   /v1/algos/{name}/enable                               controlboard, operator
 //!   POST   /v1/algos/{name}/disable   -> {cancelled: n}          controlboard, operator
 //! ```
 //!
 //! **One record per algo** in the `ALGOS` bucket: the strategy it trades
-//! under, the paper account it trades on, the SHA-256 of its galata-markets
-//! token, and whether it is enabled. A strategy, an account and a digest each
-//! belong to one algo. A new record is disabled.
+//! under, the account it trades on (a paper account, or a real one galata-exec
+//! trades), its number, the SHA-256 of its galata-markets token, its limits,
+//! and whether it is enabled. A strategy, a paper account and a digest each
+//! belong to one algo; a real account may be shared by several
+//! (`add-hyperliquid-algo-execution`). A new record is disabled.
+//!
+//! **An algo's number** is given once and never reused, deleted records'
+//! included, so the venue client ids it placed (`galata_wire::algo_id`) name
+//! it for good.
 //!
 //! **Every change is kept** on `algos.changes.<name>` (`ALGO_CHANGES`), never
 //! expired, with the record before and after it, who made it and when. No
@@ -104,13 +111,82 @@ pub fn normalised(mut scope: Vec<ScopeEntry>) -> Vec<ScopeEntry> {
     scope
 }
 
+/// The venue a record names when it names none: one kept before accounts
+/// named a venue is on a paper account.
+fn paper_venue() -> String {
+    PAPER.to_string()
+}
+
+/// **The most an algo on a real account may trade**, each in US dollars as a
+/// decimal string (money is text): one order's worth, its position's worth in
+/// one instrument, and its positions' worth together.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    /// The most one order may be worth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_usd: Option<String>,
+    /// The most its position in one instrument may be worth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument_usd: Option<String>,
+    /// The most its positions together may be worth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gross_usd: Option<String>,
+}
+
+impl Limits {
+    /// Each limit by its name, as a refusal names it.
+    fn named(&self) -> [(&'static str, &Option<String>); 3] {
+        [
+            ("order_usd", &self.order_usd),
+            ("instrument_usd", &self.instrument_usd),
+            ("gross_usd", &self.gross_usd),
+        ]
+    }
+
+    /// The first limit not stated, by name.
+    pub fn missing(&self) -> Option<&'static str> {
+        self.named()
+            .into_iter()
+            .find(|(_, v)| v.is_none())
+            .map(|(n, _)| n)
+    }
+
+    /// Each stated limit a positive decimal written as text, or the refusal
+    /// naming the first that is not.
+    fn check(&self) -> Result<(), Response> {
+        for (name, value) in self.named() {
+            let Some(value) = value else { continue };
+            let ok = rust_decimal::Decimal::from_str_exact(value)
+                .is_ok_and(|d| d > rust_decimal::Decimal::ZERO);
+            if !ok {
+                return Err(invalid(format!(
+                    "the limit {name} {value:?} is not a positive decimal number of US dollars"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// One algo's record, as the bucket holds it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
     /// The strategy every order it places is under.
     pub strategy: String,
-    /// The paper account it trades on, by alias.
+    /// The venue of the account it trades on: `paper`, or a venue galata-exec
+    /// trades. A record kept before accounts named a venue reads as `paper`.
+    #[serde(default = "paper_venue")]
+    pub venue: String,
+    /// The account it trades on, by alias.
     pub alias: String,
+    /// Its number, given once and never reused; `None` on a record kept
+    /// before numbers existed and not changed since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<u16>,
+    /// The most it may trade; required to enable it on a real account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<Limits>,
     /// The SHA-256 of its galata-markets token, lowercase hex.
     pub token_sha256: String,
     /// The instruments it may trade, possibly none. A record kept before
@@ -131,12 +207,23 @@ impl Record {
         json!({
             "name": name,
             "strategy": self.strategy,
+            "venue": self.venue,
             "alias": self.alias,
+            "account": format!("{}/{}", self.venue, self.alias),
+            "number": self.number,
+            "limits": self.limits,
             "scope": self.scope,
             "enabled": self.enabled,
             "changed_by": self.changed_by,
             "changed_at": self.changed_at,
         })
+    }
+}
+
+impl Record {
+    /// Whether it trades a paper account.
+    pub fn on_paper(&self) -> bool {
+        self.venue == PAPER
     }
 }
 
@@ -592,36 +679,7 @@ pub async fn changes_route(State(markets): State<Shared>, Path(name): Path<Strin
             "galata-markets is not connected to the bus",
         );
     };
-    let read = async {
-        let consumer = jetstream::new(bus)
-            .get_stream(ALGO_CHANGES_STREAM)
-            .await
-            .map_err(|e| e.to_string())?
-            .create_consumer(OrderedConfig {
-                filter_subject: algo_changes_subject(&name),
-                deliver_policy: DeliverPolicy::All,
-                ..Default::default()
-            })
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut pending = consumer.cached_info().num_pending;
-        let mut changes = Vec::new();
-        if pending == 0 {
-            return Ok::<_, String>(changes);
-        }
-        let mut messages = consumer.messages().await.map_err(|e| e.to_string())?;
-        while pending > 0 {
-            let Some(message) = messages.next().await else {
-                break;
-            };
-            let message = message.map_err(|e| e.to_string())?;
-            if let Ok(change) = serde_json::from_slice::<Value>(&message.payload) {
-                changes.push(change);
-            }
-            pending = message.info().map(|i| i.pending).unwrap_or(0);
-        }
-        Ok(changes)
-    };
+    let read = read_changes(bus, algo_changes_subject(&name));
     match tokio::time::timeout(Duration::from_secs(10), read).await {
         Ok(Ok(changes)) => Json(json!({ "name": name, "changes": changes })).into_response(),
         Ok(Err(e)) => refuse(
@@ -635,13 +693,272 @@ pub async fn changes_route(State(markets): State<Shared>, Path(name): Path<Strin
     }
 }
 
+/// **Every change kept under `filter`**, in order, from `ALGO_CHANGES`.
+async fn read_changes(bus: async_nats::Client, filter: String) -> Result<Vec<Value>, String> {
+    let consumer = jetstream::new(bus)
+        .get_stream(ALGO_CHANGES_STREAM)
+        .await
+        .map_err(|e| e.to_string())?
+        .create_consumer(OrderedConfig {
+            filter_subject: filter,
+            deliver_policy: DeliverPolicy::All,
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut pending = consumer.cached_info().num_pending;
+    let mut changes = Vec::new();
+    if pending == 0 {
+        return Ok(changes);
+    }
+    let mut messages = consumer.messages().await.map_err(|e| e.to_string())?;
+    while pending > 0 {
+        let Some(message) = messages.next().await else {
+            break;
+        };
+        let message = message.map_err(|e| e.to_string())?;
+        if let Ok(change) = serde_json::from_slice::<Value>(&message.payload) {
+            changes.push(change);
+        }
+        pending = message.info().map(|i| i.pending).unwrap_or(0);
+    }
+    Ok(changes)
+}
+
+/// The highest number any record ever held, in `changes` (each change's
+/// record before and after it) and in `records` as they stand.
+pub fn highest_number<'a>(changes: &[Value], records: impl IntoIterator<Item = &'a Record>) -> u16 {
+    let kept = changes
+        .iter()
+        .flat_map(|c| [&c["before"]["number"], &c["after"]["number"]])
+        .filter_map(Value::as_u64);
+    let held = records.into_iter().filter_map(|r| r.number).map(u64::from);
+    kept.chain(held)
+        .max()
+        .map(|n| u16::try_from(n).unwrap_or(u16::MAX))
+        .unwrap_or(0)
+}
+
+/// One number's changes in order: when, and the algo and strategy from then
+/// on, or `None` from its deletion.
+type Timeline = Vec<(i64, Option<(String, String)>)>;
+
+/// **Each algo number's strategies over time** (`algo-client-ids`), from the
+/// registry's kept changes, deleted records' included: what a real order's
+/// client id decodes to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Numbers {
+    /// Per number, each change in order: when, and the algo and strategy from
+    /// then on, or `None` from its deletion.
+    by: BTreeMap<u16, Timeline>,
+}
+
+impl Numbers {
+    /// From changes as `ALGO_CHANGES` keeps them, in order.
+    pub fn from_changes(changes: &[Value]) -> Numbers {
+        let mut by: BTreeMap<u16, Timeline> = BTreeMap::new();
+        for change in changes {
+            let at = change["at"].as_i64().unwrap_or(0);
+            let name = change["name"].as_str().unwrap_or_default().to_string();
+            let after = &change["after"];
+            let number = after["number"]
+                .as_u64()
+                .or_else(|| change["before"]["number"].as_u64())
+                .and_then(|n| u16::try_from(n).ok());
+            let Some(number) = number else { continue };
+            let held = after["strategy"]
+                .as_str()
+                .map(|strategy| (name, strategy.to_string()));
+            by.entry(number).or_default().push((at, held));
+        }
+        Numbers { by }
+    }
+
+    /// **Two sources' numbers as one**: each number's history from whichever
+    /// holds it from earlier. `ALGO_CHANGES` normally; the state folder where
+    /// the broker's volume was lost and the stream began again after it.
+    pub fn merged(self, other: Numbers) -> Numbers {
+        let mut by = self.by;
+        for (number, theirs) in other.by {
+            let earlier = match by.get(&number) {
+                Some(ours) => theirs.first().map(|t| t.0) < ours.first().map(|o| o.0),
+                None => true,
+            };
+            if earlier {
+                by.insert(number, theirs);
+            }
+        }
+        Numbers { by }
+    }
+
+    /// **The algo and strategy a client id was placed by**: one that bears
+    /// the mark, whose number a record held, and whose run started while that
+    /// record existed, under the strategy it held then. Anything else is no
+    /// algo's (design D3).
+    pub fn of(&self, cloid: &str) -> Option<(String, String)> {
+        let id = galata_wire::algo_id::AlgoId::decode(cloid)?;
+        let timeline = self.by.get(&id.number)?;
+        let started = i64::from(id.run) * 1_000_000;
+        // The run's second, not its micro: a run started in the second its
+        // record was created is that record's.
+        let created = timeline.first()?.0 / 1_000_000 * 1_000_000;
+        if started < created {
+            return None;
+        }
+        timeline
+            .iter()
+            .rev()
+            .find(|(at, _)| *at / 1_000_000 * 1_000_000 <= started)
+            .and_then(|(_, held)| held.clone())
+    }
+}
+
+/// **The state folder's algo record lines as `ALGO_CHANGES` changes**
+/// (`add-state-backup`): each applied line with the record before it, so a
+/// deletion still names the number it removed. Aborted lines are left out.
+pub fn changes_from_lines(lines: &[crate::state::Line]) -> Vec<Value> {
+    let aborted: std::collections::BTreeSet<u64> = lines.iter().filter_map(|l| l.aborted).collect();
+    let mut last: HashMap<&str, Value> = HashMap::new();
+    let mut changes = Vec::new();
+    for line in lines {
+        if line.aborted.is_some() || aborted.contains(&line.seq) {
+            continue;
+        }
+        let after = line.value.clone().unwrap_or(Value::Null);
+        let before = last.insert(&line.key, after.clone()).unwrap_or(Value::Null);
+        changes.push(json!({
+            "name": line.key,
+            "at": line.at_micros,
+            "before": before,
+            "after": after,
+        }));
+    }
+    changes
+}
+
+/// The algo record changes the state folder keeps, where one is open.
+fn kept_changes(markets: &Shared) -> Result<Vec<Value>, Response> {
+    let Some(log) = &markets.state else {
+        return Ok(Vec::new());
+    };
+    crate::state::read(log.dir(), ALGOS_BUCKET)
+        .map(|lines| changes_from_lines(&lines))
+        .map_err(|e| {
+            refuse(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("the state folder's algo changes could not be read: {e}"),
+            )
+        })
+}
+
+/// **Every algo number's timeline**, read from the kept changes: the
+/// broker's, and the state folder's (`add-state-backup`), which outlive a lost
+/// broker volume.
+pub async fn numbers(markets: &Shared) -> Result<Numbers, Response> {
+    let bus = markets.bus.clone().ok_or_else(|| {
+        refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "galata-markets is not connected to the bus",
+        )
+    })?;
+    let changes = tokio::time::timeout(
+        Duration::from_secs(10),
+        read_changes(bus, algo_changes_subject(">")),
+    )
+    .await
+    .map_err(|_| {
+        refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the algo changes could not be read in time",
+        )
+    })?
+    .map_err(|e| {
+        refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("the algo changes could not be read: {e}"),
+        )
+    })?;
+    let kept = kept_changes(markets)?;
+    Ok(Numbers::from_changes(&changes).merged(Numbers::from_changes(&kept)))
+}
+
+/// **The number a new record is given**: one above every number a record
+/// ever held, deleted records' included, read from the kept changes, the
+/// broker's and the state folder's (a lost broker volume loses the first);
+/// refused once none is left.
+async fn next_number(markets: &Shared) -> Result<u16, Response> {
+    let bus = markets.bus.clone().ok_or_else(|| {
+        refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "galata-markets is not connected to the bus",
+        )
+    })?;
+    let changes = tokio::time::timeout(
+        Duration::from_secs(10),
+        read_changes(bus, algo_changes_subject(">")),
+    )
+    .await
+    .map_err(|_| {
+        refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the algo changes could not be read in time: no number can be given",
+        )
+    })?
+    .map_err(|e| {
+        refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("the algo changes could not be read: no number can be given: {e}"),
+        )
+    })?;
+    let mut changes = changes;
+    changes.extend(kept_changes(markets)?);
+    let records = markets.algos.all();
+    let highest = highest_number(&changes, records.values());
+    highest.checked_add(1).ok_or_else(|| {
+        refuse(
+            StatusCode::CONFLICT,
+            "every algo number up to 65535 has been given: no record can be created",
+        )
+    })
+}
+
+/// **A scope on a real account**: each entry on the account's own venue,
+/// with a ticker galata takes and a dex that is a token; sorted, each once.
+pub fn real_scope_ok(venue: &str, scope: Vec<ScopeEntry>) -> Result<Vec<ScopeEntry>, Response> {
+    for entry in &scope {
+        if entry.venue != venue {
+            return Err(invalid(format!(
+                "the scope's {} is not on {venue}: an algo on a {venue} account trades {venue} \
+                 alone",
+                entry.label()
+            )));
+        }
+        if galata_wire::Ticker::new(entry.ticker.clone()).is_err() {
+            return Err(invalid(format!(
+                "the scope's {} names a ticker galata does not take",
+                entry.label()
+            )));
+        }
+        if let Some(dex) = &entry.dex {
+            token("the scope's dex", dex)?;
+        }
+    }
+    Ok(normalised(scope))
+}
+
 /// The body of a create or change.
 #[derive(Debug, Deserialize)]
 pub struct PutBody {
     /// The strategy.
     pub strategy: String,
-    /// The paper account's alias.
+    /// The account's venue: `paper` where absent.
+    #[serde(default = "paper_venue")]
+    pub venue: String,
+    /// The account's alias.
     pub alias: String,
+    /// The most it may trade; none where absent.
+    #[serde(default)]
+    pub limits: Option<Limits>,
     /// The SHA-256 of the algo's token, lowercase hex.
     pub token_sha256: String,
     /// The instruments it may trade; none where absent.
@@ -673,8 +990,17 @@ async fn put(
     }
     name_ok(name)?;
     token("the strategy", &body.strategy)?;
+    token("the venue", &body.venue)?;
     token("the alias", &body.alias)?;
-    let scope = scope_ok(body.scope)?;
+    let on_paper = body.venue == PAPER;
+    let scope = if on_paper {
+        scope_ok(body.scope)?
+    } else {
+        real_scope_ok(&body.venue, body.scope)?
+    };
+    if let Some(limits) = &body.limits {
+        limits.check()?;
+    }
     let digest = body.token_sha256.to_ascii_lowercase();
     if digest.len() != 64 || !digest.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(invalid(
@@ -697,7 +1023,8 @@ async fn put(
                 format!("the strategy {} is held by {other}", body.strategy),
             ));
         }
-        if record.alias == body.alias {
+        // A paper account is one algo's; a real one may be shared.
+        if on_paper && record.on_paper() && record.alias == body.alias {
             return Err(refuse(
                 StatusCode::CONFLICT,
                 format!("paper/{} is held by {other}", body.alias),
@@ -710,15 +1037,30 @@ async fn put(
             ));
         }
     }
-    let epochs = accounts::epochs(markets, &body.alias)
-        .await
-        .map_err(IntoResponse::into_response)?;
-    if epochs.is_empty() {
+    if on_paper {
+        let epochs = accounts::epochs(markets, &body.alias)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        if epochs.is_empty() {
+            return Err(refuse(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("paper/{} does not exist: create it first", body.alias),
+            ));
+        }
+    } else if !markets.executes(&body.venue, &body.alias) {
         return Err(refuse(
             StatusCode::UNPROCESSABLE_ENTITY,
-            format!("paper/{} does not exist: create it first", body.alias),
+            format!(
+                "galata-exec does not trade {}/{}: an algo's real account must be one \
+                 [exec.{}] accounts names",
+                body.venue, body.alias, body.venue
+            ),
         ));
     }
+    let number = match before.as_ref().and_then(|r| r.number) {
+        Some(n) => n,
+        None => next_number(markets).await?,
+    };
     // Each instrument of its scope followed before the record is kept
     // (design D3): one the watchlist refuses refuses the change.
     for entry in &scope {
@@ -741,7 +1083,10 @@ async fn put(
     let at = crate::now_micros();
     let record = Record {
         strategy: body.strategy,
+        venue: body.venue,
         alias: body.alias,
+        number: Some(number),
+        limits: body.limits,
         token_sha256: digest,
         scope,
         enabled: false,
@@ -859,6 +1204,19 @@ async fn switch(
         }))
         .into_response());
     }
+    if enable && !before.on_paper() {
+        let missing = before.limits.clone().unwrap_or_default().missing();
+        if let Some(limit) = missing {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                format!(
+                    "{name} trades {}/{} and states no {limit} limit: an algo on a real \
+                     account is enabled only with all three limits",
+                    before.venue, before.alias
+                ),
+            ));
+        }
+    }
     let at = crate::now_micros();
     let after = Record {
         enabled: enable,
@@ -929,10 +1287,13 @@ pub fn admitted(
     if !record.enabled {
         return Err(disabled());
     }
-    if record.alias != alias {
+    if !record.on_paper() || record.alias != alias {
         return Err(refuse(
             StatusCode::FORBIDDEN,
-            format!("algo {name} trades on paper/{} alone", record.alias),
+            format!(
+                "algo {name} trades on {}/{} alone",
+                record.venue, record.alias
+            ),
         ));
     }
     Ok(Some(record))
@@ -1049,6 +1410,30 @@ pub async fn resting(
 /// **Cancel each resting order of the algo**, through the paper order
 /// stream: how many the broker stored, and the ids it did not.
 async fn cancel_resting(markets: &Shared, by: &str, record: &Record) -> (usize, Vec<String>) {
+    if !record.on_paper() {
+        // A real account's orders are cancelled through galata-exec, by
+        // strategy, leaving every other algo's on the account
+        // (`add-hyperliquid-algo-execution`): as many as the window says are
+        // open.
+        let name = markets
+            .algos
+            .all()
+            .into_iter()
+            .find(|(_, r)| r.strategy == record.strategy)
+            .map(|(n, _)| n)
+            .unwrap_or_default();
+        return match crate::exec::cancel_strategy(markets, &name, record).await {
+            Ok(n) => (n, Vec::new()),
+            Err(why) => {
+                tracing::warn!(
+                    alias = record.alias,
+                    why,
+                    "an algo was disabled and its cancel was not stored"
+                );
+                (0, vec![format!("<{why}>")])
+            }
+        };
+    }
     let ids = match resting(markets, &record.alias, &record.strategy).await {
         Ok(ids) => ids,
         Err(_) => {
@@ -1081,7 +1466,10 @@ mod tests {
     fn record(strategy: &str, alias: &str, token: &str) -> Record {
         Record {
             strategy: strategy.into(),
+            venue: PAPER.into(),
             alias: alias.into(),
+            number: Some(1),
+            limits: None,
             token_sha256: digest(token.as_bytes()),
             scope: Vec::new(),
             enabled: false,
@@ -1223,6 +1611,192 @@ mod tests {
             registry.admit("a1", t0 + MINUTE_MICROS + 1, 3),
             "a minute on, the first has left the window"
         );
+    }
+
+    #[test]
+    fn a_client_id_names_the_algo_and_strategy_its_run_was_under() {
+        use galata_wire::algo_id::AlgoId;
+        let s = 1_000_000_i64;
+        let changes = vec![
+            json!({"name": "a1", "at": 100 * s, "before": null,
+                   "after": {"number": 7, "strategy": "s1"}}),
+            json!({"name": "a1", "at": 200 * s, "before": {"number": 7, "strategy": "s1"},
+                   "after": {"number": 7, "strategy": "s2"}}),
+            json!({"name": "a1", "at": 300 * s, "before": {"number": 7, "strategy": "s2"},
+                   "after": null}),
+        ];
+        let numbers = Numbers::from_changes(&changes);
+        let cloid = |run: u32| {
+            AlgoId {
+                number: 7,
+                run,
+                seq: 1,
+            }
+            .to_cloid()
+        };
+        let held = |name: &str, strategy: &str| Some((name.to_string(), strategy.to_string()));
+        assert_eq!(numbers.of(&cloid(150)), held("a1", "s1"));
+        assert_eq!(
+            numbers.of(&cloid(100)),
+            held("a1", "s1"),
+            "the creation's second"
+        );
+        assert_eq!(numbers.of(&cloid(250)), held("a1", "s2"));
+        assert_eq!(numbers.of(&cloid(99)), None, "before the record existed");
+        assert_eq!(numbers.of(&cloid(350)), None, "after it was deleted");
+        assert_eq!(
+            numbers.of(&AlgoId {
+                number: 8,
+                run: 150,
+                seq: 1
+            }
+            .to_cloid()),
+            None,
+            "a number no record held"
+        );
+        assert_eq!(numbers.of("0x00000000000000000000000000000abc"), None);
+    }
+
+    fn line(seq: u64, key: &str, value: Option<Value>, at: i64) -> crate::state::Line {
+        crate::state::Line {
+            seq,
+            key: key.into(),
+            value,
+            client: "operator".into(),
+            at_micros: at,
+            seeded: false,
+            aborted: None,
+        }
+    }
+
+    #[test]
+    fn the_state_folder_keeps_the_numbers_a_lost_broker_volume_took_with_it() {
+        let lines = vec![
+            line(
+                1,
+                "a1",
+                Some(json!({"strategy": "s1", "number": 1})),
+                1_000_000,
+            ),
+            line(
+                2,
+                "a2",
+                Some(json!({"strategy": "s2", "number": 2})),
+                2_000_000,
+            ),
+            line(
+                3,
+                "a3",
+                Some(json!({"strategy": "s3", "number": 3})),
+                3_000_000,
+            ),
+            line(4, "a3", None, 4_000_000),
+            // A change the bucket refused, and its abort: neither counts.
+            line(
+                5,
+                "a4",
+                Some(json!({"strategy": "s4", "number": 9})),
+                5_000_000,
+            ),
+            crate::state::Line {
+                aborted: Some(5),
+                ..line(6, "a4", None, 5_000_001)
+            },
+        ];
+        let kept = changes_from_lines(&lines);
+        assert_eq!(kept.len(), 4);
+        // ALGO_CHANGES empty after the loss; the records rebuilt are 1 and 2.
+        let mut one = record("s1", "p1", "t");
+        one.number = Some(1);
+        let mut two = record("s2", "p2", "t");
+        two.number = Some(2);
+        assert_eq!(
+            highest_number(&kept, [&one, &two]),
+            3,
+            "the deleted 3 counts"
+        );
+
+        // Its old orders still name it, from the state folder's history,
+        // while the restarted stream holds only what came after.
+        let cloid = |number| {
+            galata_wire::algo_id::AlgoId {
+                number,
+                run: 3,
+                seq: 1,
+            }
+            .to_cloid()
+        };
+        let restarted = vec![json!({
+            "name": "a1", "at": 10_000_000,
+            "before": {"strategy": "s1", "number": 1},
+            "after": {"strategy": "s9", "number": 1},
+        })];
+        let numbers = Numbers::from_changes(&restarted).merged(Numbers::from_changes(&kept));
+        assert_eq!(numbers.of(&cloid(3)), Some(("a3".into(), "s3".into())));
+        assert_eq!(numbers.of(&cloid(1)), Some(("a1".into(), "s1".into())));
+        assert_eq!(
+            numbers.of(&cloid(9)),
+            None,
+            "an aborted record held nothing"
+        );
+    }
+
+    #[test]
+    fn the_next_number_is_above_every_number_ever_held() {
+        let changes = vec![
+            json!({"before": null, "after": {"number": 1}}),
+            json!({"before": {"number": 4}, "after": null}),
+            json!({"before": null, "after": {"name": "old", "number": null}}),
+        ];
+        let mut held = record("s1", "p1", "t");
+        held.number = Some(2);
+        assert_eq!(highest_number(&changes, [&held]), 4, "a deleted 4 counts");
+        assert_eq!(highest_number(&[], std::iter::empty()), 0);
+    }
+
+    #[test]
+    fn limits_name_the_first_missing_and_refuse_what_is_not_a_positive_decimal() {
+        let none = Limits::default();
+        assert_eq!(none.missing(), Some("order_usd"));
+        let two = Limits {
+            order_usd: Some("100".into()),
+            instrument_usd: None,
+            gross_usd: Some("1000.50".into()),
+        };
+        assert_eq!(two.missing(), Some("instrument_usd"));
+        assert!(two.check().is_ok());
+        for bad in ["-5", "0", "1e3", "ten", ""] {
+            let l = Limits {
+                order_usd: Some(bad.into()),
+                ..Limits::default()
+            };
+            assert!(l.check().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_real_scope_holds_its_venue_alone() {
+        assert!(real_scope_ok("hyperliquid", vec![entry("hyperliquid", "BTC")]).is_ok());
+        let refused = real_scope_ok(
+            "hyperliquid",
+            vec![entry("derive-xyz", "HYPE-20261225-40-C")],
+        )
+        .unwrap_err();
+        assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    #[test]
+    fn a_record_without_a_venue_is_on_paper_and_its_view_names_the_account() {
+        let old = json!({
+            "strategy": "s1", "alias": "p1", "token_sha256": digest(b"t"),
+            "enabled": false, "changed_by": "operator", "changed_at": 0,
+        });
+        let read: Record = serde_json::from_value(old).unwrap();
+        assert!(read.on_paper());
+        assert_eq!(read.number, None);
+        let view = read.view("a1");
+        assert_eq!(view["account"], "paper/p1");
+        assert_eq!(view["alias"], "p1");
     }
 
     #[test]

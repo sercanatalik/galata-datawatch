@@ -1,0 +1,36 @@
+[package]
+name = "galata-exec"
+version.workspace = true
+description = "The one process that holds a venue trading key: signs and sends algos' orders to real sub-accounts, every order through galata-markets"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+galata-wire = { version = "0.1.0", path = "../galata-wire" }
+galata-broker = { version = "0.1.0", path = "../galata-broker" }
+# The deployment's document, the secrets, and the ledger's bindings and
+# fingerprints: the sub-accounts are resolved as the ledger bound them.
+galata-datawatch = { version = "0.1.0", path = "../galata-datawatch", default-features = false, features = ["ledger", "hyperliquid"] }
+toml.workspace = true
+async-nats.workspace = true
+futures-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+rust_decimal.workspace = true
+# A start time for the account window's replay, as the broker takes one.
+time = "0.3"
+reqwest = { workspace = true }
+rustls.workspace = true
+tokio = { workspace = true }
+k256.workspace = true
+sha3.workspace = true
+rmp-serde.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

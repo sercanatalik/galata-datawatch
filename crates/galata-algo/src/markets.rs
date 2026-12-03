@@ -105,16 +105,30 @@ impl Markets {
     /// answer with the same body.
     pub async fn send(
         &self,
+        venue: &str,
         alias: &str,
         strategy: &str,
         intent: &Intent,
     ) -> Result<Answer, String> {
+        if venue != galata_broker::PAPER_VENUE
+            && let Intent::Place { order, .. } = intent
+            && order.pricing == Pricing::Market
+        {
+            // The venue takes a limit alone: a market order is a limit at its
+            // worst price, which the algo states.
+            return Ok(Answer::Refused {
+                status: 422,
+                reason: "a market order on a real account names its worst price: send a limit, \
+                         ioc"
+                .into(),
+            });
+        }
         let mut last = String::new();
         for attempt in 0..TRIES {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
             }
-            match self.send_once(alias, strategy, intent).await {
+            match self.send_once(venue, alias, strategy, intent).await {
                 Ok(answer) => return Ok(answer),
                 Err(e) => last = e,
             }
@@ -126,18 +140,26 @@ impl Markets {
 
     async fn send_once(
         &self,
+        venue: &str,
         alias: &str,
         strategy: &str,
         intent: &Intent,
     ) -> Result<Answer, String> {
-        let orders = format!("/v1/paper/accounts/{alias}/orders");
+        let real = venue != galata_broker::PAPER_VENUE;
+        let orders = if real {
+            format!("/v1/exec/{venue}/{alias}/orders")
+        } else {
+            format!("/v1/paper/accounts/{alias}/orders")
+        };
         let request = match intent {
             Intent::Place {
                 client_order_id,
                 order,
-            } => self
-                .request(reqwest::Method::POST, &orders)
-                .json(&order_body(client_order_id, order, strategy)),
+            } => self.request(reqwest::Method::POST, &orders).json(&if real {
+                exec_body(client_order_id, order, strategy)
+            } else {
+                order_body(client_order_id, order, strategy)
+            }),
             Intent::Amend {
                 client_order_id,
                 price,
@@ -259,6 +281,32 @@ fn reason(body: &Value, status: StatusCode) -> String {
         .unwrap_or_else(|| format!("galata-markets answered {status}"))
 }
 
+/// **An order on a real account as galata-markets takes it**
+/// (`add-hyperliquid-algo-execution`): always a limit, the dex apart.
+pub fn exec_body(client_order_id: &str, order: &Order, strategy: &str) -> Value {
+    let price = match order.pricing {
+        Pricing::Limit(price) => price.to_string(),
+        Pricing::Market => String::new(),
+    };
+    json!({
+        "client_order_id": client_order_id,
+        "ticker": order.instrument.ticker,
+        "side": match order.side {
+            galata_wire::Side::Bid => "buy",
+            galata_wire::Side::Ask => "sell",
+        },
+        "size": order.size.to_string(),
+        "price": price,
+        "time_in_force": match order.time_in_force {
+            TimeInForce::Gtc => "gtc",
+            TimeInForce::Ioc => "ioc",
+            TimeInForce::Alo => "alo",
+        },
+        "reduce_only": order.reduce_only,
+        "strategy": strategy,
+    })
+}
+
 /// **An order as galata-markets takes it**, under the record's strategy.
 pub fn order_body(client_order_id: &str, order: &Order, strategy: &str) -> Value {
     let (kind, limit_price) = match order.pricing {
@@ -279,6 +327,7 @@ pub fn order_body(client_order_id: &str, order: &Order, strategy: &str) -> Value
         "time_in_force": match order.time_in_force {
             TimeInForce::Gtc => "gtc",
             TimeInForce::Ioc => "ioc",
+            TimeInForce::Alo => "alo",
         },
         "reduce_only": order.reduce_only,
         "strategy": strategy,
@@ -353,7 +402,7 @@ mod tests {
             client_order_id: "a1-x-1".into(),
             order: Order::limit_buy("hyperliquid", "BTC", n("0.05"), n("900")),
         };
-        let answer = markets.send("p1", "s1", &intent).await.unwrap();
+        let answer = markets.send("paper", "p1", "s1", &intent).await.unwrap();
         assert_eq!(answer, Answer::Accepted { duplicate: true });
         assert_eq!(seen.lock().unwrap().ids, vec!["a1-x-1", "a1-x-1"]);
     }

@@ -1,0 +1,11 @@
+{
+  "response": {
+    "data": {
+      "statuses": [
+        "success"
+      ]
+    },
+    "type": "cancel"
+  },
+  "status": "ok"
+}

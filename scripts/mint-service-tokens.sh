@@ -67,6 +67,9 @@ known=(nats markets risk paper)
 for venue in $capture_venues; do known+=("capture-$venue"); done
 for venue in $ledger_venues; do known+=("ledger-$venue"); done
 for algo in $algos; do known+=("algo-$algo"); done
+# galata-exec and its guard, per venue [exec] declares (add-hyperliquid-algo-execution).
+exec_venues="$(python3 "$ROOT/scripts/lib/exec_vars.py" "$CONFIG" --venues 2>/dev/null || true)"
+for venue in $exec_venues; do known+=("exec-$venue" "exec-guard-$venue"); done
 # The backup jobs, where var/backup.toml names the backup host (add-state-backup).
 backups="$(python3 "$ROOT/scripts/lib/backup_conf.py" "$ROOT/var/backup.toml" --jobs 2>/dev/null || true)"
 for job in $backups; do known+=("backup-$job"); done
@@ -192,6 +195,19 @@ for venue in $ledger_venues; do
         # shellcheck disable=SC2086  # one name per line, none with spaces
         mint "ledger-$venue" $names
     fi
+done
+
+# galata-exec and its guard, per venue: each its own API wallet's key, the
+# master's address and the fingerprint key; galata-exec its bus password too.
+# Neither token can read the other's key (add-hyperliquid-algo-execution).
+for venue in $exec_venues; do
+    for role in exec guard; do
+        if names="$(python3 "$ROOT/scripts/lib/exec_vars.py" "$CONFIG" "$venue" "$role")"; then
+            service="exec-$venue"; [[ "$role" == guard ]] && service="exec-guard-$venue"
+            # shellcheck disable=SC2086  # one name per line, none with spaces
+            mint "$service" $names
+        fi
+    done
 done
 
 echo "expire on $(date -v+365d +%Y-%m-%d 2>/dev/null || date -d '+365 days' +%Y-%m-%d) — re-run this before then"

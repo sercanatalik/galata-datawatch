@@ -16,6 +16,8 @@
 //! # What is here
 //!
 //! ```text
+//!   algo_id    AlgoId                       a real algo order's client id
+//!   exec       Message · Command           a real algo order, for galata-exec
 //!   identity   Venue · Ticker · Market · Account   validated once, at construction
 //!   dataset    Series · Kind · Addressing   what may be declared, what is written
 //!   event      Envelope · Event · Gap       two clocks, and a stream position
@@ -27,8 +29,10 @@
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+pub mod algo_id;
 pub mod dataset;
 pub mod event;
+pub mod exec;
 pub mod identity;
 pub mod paper;
 pub mod token;

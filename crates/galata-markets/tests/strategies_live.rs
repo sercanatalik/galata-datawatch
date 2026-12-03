@@ -1120,3 +1120,174 @@ async fn one_strategy_keeps_the_paper_accounts_own_position_and_realised_pnl() {
 fn now_micros() -> i64 {
     galata_markets::now_micros()
 }
+
+// ---- add-hyperliquid-algo-execution ------------------------------------------------
+
+fn algo_fill(order: &str, side: &str, direction: &str, size: &str, price: &str) -> Event {
+    Event::Fill(
+        serde_json::from_value(json!({
+            "market": "BTC", "side": side, "price": price, "size": size,
+            "direction": direction, "fee": "1.5", "fee_token": "USDC",
+            "order_id": order, "trade_id": format!("t{order}"),
+        }))
+        .unwrap(),
+    )
+}
+
+/// One kept change creating an algo's record with its number, as
+/// galata-markets keeps it.
+async fn kept(rig: &Rig, name: &str, number: u16, strategy: &str, at: i64) {
+    let change = json!({
+        "name": name, "action": "create", "before": null,
+        "after": {"name": name, "strategy": strategy, "venue": "hyperliquid",
+                  "alias": "main", "number": number},
+        "by": "operator", "at": at,
+    });
+    async_nats::jetstream::new(rig.markets.bus.clone().unwrap())
+        .publish(
+            galata_broker::streams::algo_changes_subject(name),
+            serde_json::to_vec(&change).unwrap().into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .expect("kept");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_algos_on_one_coin_each_hold_their_own_book_and_their_orders_never_move() {
+    use galata_wire::algo_id::AlgoId;
+    const DAY: i64 = 86_400_000_000;
+    let rig = rig().await;
+    let t = now();
+    kept(&rig, "a1", 7, "s1", t - 10 * DAY).await;
+    kept(&rig, "a2", 8, "s2", t - 10 * DAY).await;
+    let mut record = galata_markets::algos::Record {
+        strategy: "s1".into(),
+        venue: "hyperliquid".into(),
+        alias: "main".into(),
+        number: Some(7),
+        limits: None,
+        token_sha256: galata_markets::algos::digest(b"t1"),
+        scope: Vec::new(),
+        enabled: false,
+        changed_by: "operator".into(),
+        changed_at: t - 10 * DAY,
+    };
+    rig.markets.algos.take("a1", Some(record.clone()));
+    record.strategy = "s2".into();
+    record.number = Some(8);
+    record.token_sha256 = galata_markets::algos::digest(b"t2");
+    rig.markets.algos.take("a2", Some(record));
+
+    let run = u32::try_from((t - 5 * DAY) / 1_000_000).unwrap();
+    let cid = |number: u16, seq: u64| AlgoId { number, run, seq }.to_cloid();
+    let broker = &rig._broker;
+    // s1 buys 2 at 90,000 and sells 1 at 92,000 (2,000 realised); s2 sells
+    // 1.5 at 91,000. The account nets to -0.5.
+    ledger(broker, t - 4 * DAY, real_order("601", Some(&cid(7, 1)))).await;
+    ledger(
+        broker,
+        t - 4 * DAY,
+        algo_fill("601", "bid", "Open Long", "2", "90000"),
+    )
+    .await;
+    ledger(broker, t - 3 * DAY, real_order("602", Some(&cid(8, 1)))).await;
+    ledger(
+        broker,
+        t - 3 * DAY,
+        algo_fill("602", "ask", "Open Short", "1.5", "91000"),
+    )
+    .await;
+    ledger(broker, t - 2 * DAY, real_order("603", Some(&cid(7, 2)))).await;
+    ledger(
+        broker,
+        t - 2 * DAY,
+        algo_fill("603", "ask", "Close Long", "1", "92000"),
+    )
+    .await;
+    ledger(broker, t, btc_held("-0.5")).await;
+
+    let all = rig
+        .until("/v1/strategies/hyperliquid/main", "watcher", |s, b| {
+            s == StatusCode::OK && strategy(b, "s2").is_some()
+        })
+        .await;
+    assert_eq!(strategy(&all, "s1").unwrap()["realised"], "2000", "{all}");
+    assert_eq!(strategy(&all, "s2").unwrap()["realised"], "0", "{all}");
+    // Each pays its own fills' fees: s1 two fills, s2 one.
+    assert_eq!(strategy(&all, "s1").unwrap()["fees"], "3", "{all}");
+    assert_eq!(strategy(&all, "s2").unwrap()["fees"], "1.5", "{all}");
+    assert!(
+        strategy(&all, "hyperliquid").is_none(),
+        "no order is unattributed: {all}"
+    );
+    assert!(
+        strategy(&all, "opening").is_none(),
+        "the fills explain the account: {all}"
+    );
+
+    // An algo's order, by id or by client id, is never moved; nor is anything
+    // moved to or from an algo's strategy.
+    let (status, body) = rig
+        .ask(
+            "PUT",
+            "/v1/strategies/hyperliquid/main/orders/601",
+            "operator",
+            Some(json!({"strategy": "manual"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("a1's order"),
+        "{body}"
+    );
+    let (status, body) = rig
+        .ask(
+            "PUT",
+            &format!("/v1/strategies/hyperliquid/main/client-ids/{}", cid(8, 1)),
+            "operator",
+            Some(json!({"strategy": "manual"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("a2's order"),
+        "{body}"
+    );
+    let (status, body) = rig
+        .ask(
+            "POST",
+            "/v1/strategies/hyperliquid/main/rename",
+            "operator",
+            Some(json!({"from": "s1", "to": "renamed"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("a1"), "{body}");
+
+    // A deleted algo's old fills still name it.
+    async_nats::jetstream::new(rig.markets.bus.clone().unwrap())
+        .publish(
+            galata_broker::streams::algo_changes_subject("a2"),
+            serde_json::to_vec(&json!({
+                "name": "a2", "action": "delete",
+                "before": {"strategy": "s2", "number": 8}, "after": null,
+                "by": "operator", "at": t - DAY,
+            }))
+            .unwrap()
+            .into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    rig.markets.algos.take("a2", None);
+    ledger(broker, t + 1, btc_held("-0.5")).await;
+    let after = rig
+        .until("/v1/strategies/hyperliquid/main", "watcher", |s, _| {
+            s == StatusCode::OK
+        })
+        .await;
+    assert!(strategy(&after, "s2").is_some(), "{after}");
+}

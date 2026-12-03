@@ -39,3 +39,6 @@ axum = "0.8"
 # nats-server (tests/runner_live.rs).
 galata-markets = { path = "../galata-markets" }
 galata-paper = { path = "../galata-paper" }
+# Two algos on one real account end to end: galata-exec against its
+# stand-in venue (tests/runner_real_live.rs).
+galata-exec = { path = "../galata-exec" }

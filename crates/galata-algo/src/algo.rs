@@ -256,6 +256,10 @@ pub enum TimeInForce {
     Gtc,
     /// Filled at once as far as it can be, the rest cancelled.
     Ioc,
+    /// Post-only: refused rather than crossing the book. On a real account,
+    /// the one way to rest an order that may face another algo's
+    /// (`algo-pretrade-checks`); paper trading does not take it.
+    Alo,
 }
 
 /// **An order an algo asks for.** Its strategy and account are the algo's

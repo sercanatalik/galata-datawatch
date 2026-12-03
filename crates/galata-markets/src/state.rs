@@ -2,7 +2,7 @@
 //! `add-state-backup`).
 //!
 //! ```text
-//!   a change to ALGOS / STRATEGIES / WATCHLIST
+//!   a change to ALGOS / STRATEGIES / WATCHLIST / EXEC
 //!     1. one line appended to var/state/<bucket>.jsonl, fsynced
 //!     2. the bucket written
 //!     3. the client answered          (a failed 2 appends an `aborted` line)
@@ -26,12 +26,18 @@ use std::time::Duration;
 
 use async_nats::jetstream::{self, kv};
 use futures_util::StreamExt;
-use galata_broker::streams::{ALGOS_BUCKET, STRATEGIES_BUCKET, WATCHLIST_BUCKET};
+use galata_broker::streams::{ALGOS_BUCKET, EXEC_BUCKET, STRATEGIES_BUCKET, WATCHLIST_BUCKET};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// The buckets whose every change is kept here.
-pub const BUCKETS: [&str; 3] = [ALGOS_BUCKET, STRATEGIES_BUCKET, WATCHLIST_BUCKET];
+/// The buckets whose every change is kept here; `EXEC`, the execution halts
+/// (`add-hyperliquid-algo-execution`), so a halt outlives the broker's volume.
+pub const BUCKETS: [&str; 4] = [
+    ALGOS_BUCKET,
+    STRATEGIES_BUCKET,
+    WATCHLIST_BUCKET,
+    EXEC_BUCKET,
+];
 
 /// The field of an algo record that never reaches a line.
 const DIGEST: &str = "token_sha256";

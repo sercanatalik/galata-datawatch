@@ -512,6 +512,53 @@ fn client_ids(updates: &[Row]) -> BTreeMap<String, String> {
     held
 }
 
+/// **Each order an algo placed on a real account**, by order id: the algo and
+/// the strategy its client id decodes to. None on a paper account, whose
+/// orders carry the strategy they were placed with.
+async fn algo_orders(
+    markets: &Shared,
+    venue: &str,
+    client_of: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, (String, String)>, Response> {
+    let marked = |cid: &String| galata_wire::algo_id::AlgoId::decode(cid).is_some();
+    if venue == crate::accounts::PAPER || !client_of.values().any(marked) {
+        return Ok(BTreeMap::new());
+    }
+    let numbers = crate::algos::numbers(markets).await?;
+    Ok(client_of
+        .iter()
+        .filter_map(|(order_id, cid)| numbers.of(cid).map(|held| (order_id.clone(), held)))
+        .collect())
+}
+
+/// **The refusal of a move touching an algo's order**
+/// (`strategy-attribution`, "An algo's order cannot be moved").
+fn an_algos_order(order_id: &str, algo: &str) -> Response {
+    refuse(
+        StatusCode::CONFLICT,
+        format!("{order_id} is {algo}'s order: an algo's order is never moved"),
+    )
+}
+
+/// **The refusal of a move to, or a rename of, a strategy an algo holds**:
+/// its book is its own orders alone.
+fn held_by_an_algo(markets: &Shared, strategy: &str) -> Result<(), Response> {
+    match markets
+        .algos
+        .all()
+        .into_iter()
+        .find(|(_, record)| record.strategy == strategy)
+    {
+        Some((algo, _)) => Err(refuse(
+            StatusCode::CONFLICT,
+            format!(
+                "{strategy} is algo {algo}'s strategy: no order is moved to or from it by hand"
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Each order's placed strategy, from its updates.
 fn placed(updates: &[Row]) -> BTreeMap<String, String> {
     let mut placed = BTreeMap::new();
@@ -1256,6 +1303,8 @@ pub struct Folded {
     labels: Labels,
     placed: BTreeMap<String, String>,
     client_of: BTreeMap<String, String>,
+    /// Each real order an algo placed: its algo and strategy.
+    algo_of: BTreeMap<String, (String, String)>,
     /// Each order's strategy now: every order with an update or a fill,
     /// never a settlement or an opening holding.
     orders: BTreeMap<String, String>,
@@ -1377,8 +1426,15 @@ async fn folded(
     };
     let store = bucket(markets).await?;
     let labels = overrides(&store, venue, alias).await?;
-    let placed = placed(&rows.updates);
+    let mut placed = placed(&rows.updates);
     let client_of = client_ids(&rows.updates);
+    // **An algo's real order is its algo's strategy** (`algo-client-ids`):
+    // below an override, above what it was placed with, decoded from its
+    // client id against every number the registry ever gave.
+    let algo_of = algo_orders(markets, venue, &client_of).await?;
+    for (order_id, (_, strategy)) in &algo_of {
+        placed.insert(order_id.clone(), strategy.clone());
+    }
     let (mut openings_at, mut openings_unknown, mut unresolved) =
         (BTreeMap::new(), BTreeSet::new(), BTreeSet::new());
     if span.is_none() {
@@ -1440,6 +1496,7 @@ async fn folded(
         labels,
         placed,
         client_of,
+        algo_of,
         orders,
         openings: openings_at,
         openings_unknown,
@@ -1781,6 +1838,7 @@ pub async fn move_route(
         attributed(&markets, client, &venue, &alias)?;
         token("the order id", &order_id)?;
         strategy_name(&body.strategy)?;
+        held_by_an_algo(&markets, &body.strategy)?;
         let f = folded(&markets, &venue, &alias, None).await?;
         let Some(from) = f.orders.get(&order_id) else {
             return Err(refuse(
@@ -1788,6 +1846,9 @@ pub async fn move_route(
                 format!("no order {order_id} on {venue}/{alias}"),
             ));
         };
+        if let Some((algo, _)) = f.algo_of.get(&order_id) {
+            return Err(an_algos_order(&order_id, algo));
+        }
         let store = bucket(&markets).await?;
         store_override(
             &markets,
@@ -1865,6 +1926,12 @@ pub async fn client_id_route(
         attributed(&markets, client, &venue, &alias)?;
         client_id(&venue, &cid)?;
         strategy_name(&body.strategy)?;
+        held_by_an_algo(&markets, &body.strategy)?;
+        if galata_wire::algo_id::AlgoId::decode(&cid).is_some()
+            && let Some((algo, _)) = crate::algos::numbers(&markets).await?.of(&cid)
+        {
+            return Err(an_algos_order(&cid, &algo));
+        }
         let store = bucket(&markets).await?;
         let labels = overrides(&store, &venue, &alias).await?;
         let from = labels
@@ -2057,6 +2124,7 @@ pub async fn move_many_route(
     let answer = async {
         attributed(&markets, client, &venue, &alias)?;
         strategy_name(&body.strategy)?;
+        held_by_an_algo(&markets, &body.strategy)?;
         let f = folded(&markets, &venue, &alias, None).await?;
         let mut moving = Vec::new();
         for id in &body.order_ids {
@@ -2067,6 +2135,9 @@ pub async fn move_many_route(
                     format!("no order {id} on {venue}/{alias}; no order was moved"),
                 ));
             };
+            if let Some((algo, _)) = f.algo_of.get(id) {
+                return Err(an_algos_order(id, algo));
+            }
             moving.push(Moving {
                 key: key(&venue, &alias, id),
                 name: id.clone(),
@@ -2100,6 +2171,8 @@ pub async fn rename_route(
     let answer = async {
         attributed(&markets, client, &venue, &alias)?;
         strategy_name(&body.to)?;
+        held_by_an_algo(&markets, &body.from)?;
+        held_by_an_algo(&markets, &body.to)?;
         let f = folded(&markets, &venue, &alias, None).await?;
         let mut moving: Vec<Moving> = f
             .orders
@@ -2347,6 +2420,20 @@ mod tests {
             effective("3", &overrides, &placed, "hyperliquid"),
             "hyperliquid"
         );
+    }
+
+    #[test]
+    fn an_algo_id_sits_below_an_override_and_above_the_placed_strategy() {
+        // As `folded` composes them: the algo's strategy laid over what the
+        // order was placed with, the overrides above both.
+        let mut placed = BTreeMap::from([("1".to_string(), "hyperliquid".to_string())]);
+        placed.insert("1".to_string(), "s1".to_string());
+        assert_eq!(
+            effective("1", &BTreeMap::new(), &placed, "hyperliquid"),
+            "s1"
+        );
+        let moved = BTreeMap::from([("1".to_string(), "manual".to_string())]);
+        assert_eq!(effective("1", &moved, &placed, "hyperliquid"), "manual");
     }
 
     #[test]

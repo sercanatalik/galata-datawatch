@@ -1,0 +1,4 @@
+{
+  "response": "Cannot set scheduled cancel time until enough volume traded. Required: $1000000. Traded: $0.",
+  "status": "err"
+}

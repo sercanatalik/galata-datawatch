@@ -366,6 +366,52 @@ line="$(GALATA_VAULT_BIN="$scratch/vault-bin" GALATA_CONTAINER_BIN="$stubs/up/co
 [[ "$line" == *"REFUSED"*"no CPU or memory limit for ledger:hyperliquid"* ]] \
     || say "the ledger, with no line in containers.conf, is not refused by its name and the missing limit: $line"
 
+# galata-exec and its guard (add-hyperliquid-algo-execution): each from the
+# markets image, the status folder and the ledger's record read-only, each
+# with its own secrets, and neither with the other's key.
+cat >> "$scratch/var/datawatch.overlay.toml" <<'EXEC'
+
+[exec.hyperliquid]
+network = "mainnet"
+allow_mainnet = true
+master = "main"
+accounts = ["main_s1"]
+agent_key_var = "GALATA_EXEC_HL_AGENT_KEY"
+exec_share = 0.25
+guard_key_var = "GALATA_EXEC_GUARD_HL_AGENT_KEY"
+EXEC
+for t in exec-hyperliquid exec-guard-hyperliquid; do
+    cp "$scratch/var/tokens/capture-hyperliquid.gvt" "$scratch/var/tokens/$t.gvt"
+    chmod 600 "$scratch/var/tokens/$t.gvt"
+done
+printf 'exec:hyperliquid        1     256M\nexec-guard:hyperliquid  1     256M\n' > "$scratch/containers.conf"
+for role in exec exec-guard; do
+    line="$(GALATA_VAULT_BIN="$scratch/vault-bin" GALATA_CONTAINER_BIN="$stubs/up/container" \
+            GALATA_CONTAINERS_CONF="$scratch/containers.conf" \
+            /bin/bash "$scratch/scripts/run-service.sh" --check "$role" hyperliquid 2>&1 || true)"
+    if [[ "$role" == exec ]]; then
+        held="GALATA_EXEC_HL_AGENT_KEY GALATA_LEDGER_ADDRESS_MAIN GALATA_LEDGER_FINGERPRINT_KEY GALATA_BROKER_PASSWORD_EXEC"
+        other="GALATA_EXEC_GUARD_HL_AGENT_KEY"
+    else
+        held="GALATA_EXEC_GUARD_HL_AGENT_KEY GALATA_LEDGER_ADDRESS_MAIN GALATA_LEDGER_FINGERPRINT_KEY"
+        other="GALATA_EXEC_HL_AGENT_KEY "
+    fi
+    if [[ "$line" != ready:* ]]; then
+        say "galata-$role, listed in containers.conf, does not check as ready: $line"
+        continue
+    fi
+    has() { [[ "$line" == *"$1"* ]] || say "galata-$role's container line lacks '$1': $2"; }
+    has "hand-secrets.sh $held -- " "its secrets, and no other, are handed over standard input"
+    has " with-secrets $held -- galata-$role hyperliquid" "the image's entrypoint receives the names, then becomes galata-$role"
+    has " run --rm --name galata-$role-hyperliquid --cpus 1 --memory 256M " "it runs under its own name with its line's limits"
+    has " -v $scratch/var/status:/app/var/status " "it is given the status folder"
+    has "source=$scratch/var/ledger,target=/app/var/ledger,readonly" "it is given the ledger's record, read-only"
+    [[ "$line" == *"$other"* ]] && say "galata-$role is given the other's API wallet key"
+    [[ "$line" == *"/var/archive"* || "$line" == *"/var/tape:"* || "$line" == *" -v $scratch/var/ledger:"* ]] \
+        && say "galata-$role is given a root that is not its own, or the ledger's record writable"
+done
+: > "$scratch/containers.conf"
+
 # The broker: reached by the host's tailnet name, so published — on the
 # tailnet address when the tailnet is up, and not started at all when it is
 # down.

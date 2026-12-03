@@ -357,7 +357,7 @@ service="${1:-}"
 # The name a start is recorded under: the service as var/containers.conf
 # names it, `capture:<venue>` and `ledger:<venue>` with their venue.
 case "$service" in
-    capture|ledger|algo|backup) RECORD_AS="$service${2:+:$2}" ;;
+    capture|ledger|algo|exec|exec-guard|backup) RECORD_AS="$service${2:+:$2}" ;;
     ?*) RECORD_AS="$service" ;;
 esac
 case "$service" in
@@ -606,6 +606,35 @@ case "$service" in
             "${CONTAINER_RUN[@]}" with-secrets "${secrets[@]}" -- \
             galata-algos --algo "$name" --markets "http://$tailnet:$MARKETS_PORT"
         ;;
+    exec|exec-guard)
+        # galata-exec, the one process holding a venue trading key, and its
+        # guard, which cancels its account's orders when its heartbeat stops
+        # (add-hyperliquid-algo-execution). Each in a container of its own,
+        # from the markets image. The status folder, for its report (and,
+        # for the guard, galata-exec's heartbeat); the ledger's record
+        # **read-only**, for the bindings its sub-accounts are resolved by;
+        # nothing else. Its secrets, named by [exec.<venue>]
+        # (scripts/lib/exec_vars.py), on standard input, through its own
+        # token: no other container is given its key.
+        venue="${2:-}"
+        [[ "$venue" =~ ^[a-z0-9-]+$ ]] || refuse "usage: run-service.sh $service <venue>"
+        use_config
+        role=exec; [[ "$service" == exec-guard ]] && role=guard
+        names="$(python3 "$ROOT/scripts/lib/exec_vars.py" "$GALATA_CONFIG" "$venue" "$role")" \
+            || refuse "$GALATA_CONFIG declares no [exec.$venue] for galata-$service to trade"
+        only=()
+        secrets=()
+        while IFS= read -r name; do only+=(--only "$name"); secrets+=("$name"); done <<< "$names"
+        root_mounts paths.status
+        mounts=("${ROOT_MOUNTS[@]}")
+        root_mounts_readonly ledger.root
+        mounts+=("${ROOT_MOUNTS[@]}")
+        config_mount "$(container_name "$service:$venue")"
+        in_container "$service:$venue" "$MARKETS_IMAGE" -i "${mounts[@]}" "${CONFIG_MOUNT[@]}"
+        from_vault "$service-$venue" "${only[@]}" -- \
+            /bin/bash "$ROOT/scripts/lib/hand-secrets.sh" "${secrets[@]}" -- \
+            "${CONTAINER_RUN[@]}" with-secrets "${secrets[@]}" -- "galata-$service" "$venue"
+        ;;
     backup)
         # One backup job (add-state-backup, design D4 and D5): restic and
         # galata-backup-run, from the backup-job image, against the backup
@@ -669,6 +698,6 @@ case "$service" in
             galata-backup-run "$repo" --root /app --status /app/var/status
         ;;
     *)
-        refuse "usage: run-service.sh [--check] nats | capture <venue> | ledger <venue> | flows | markets | risk | paper | algo <name> | backup <records|market|reference|restore-test>"
+        refuse "usage: run-service.sh [--check] nats | capture <venue> | ledger <venue> | flows | markets | risk | paper | algo <name> | exec <venue> | exec-guard <venue> | backup <records|market|reference|restore-test>"
         ;;
 esac
