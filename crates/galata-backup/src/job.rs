@@ -241,6 +241,27 @@ pub(crate) fn restic(
     }
 }
 
+/// restic's exit code for a repository that does not exist (restic 0.17 and
+/// later).
+const NO_REPOSITORY: i32 = 10;
+
+/// **Whether the repository exists**, told apart from not reaching it. Only a
+/// repository restic says is not there is made; a backup host that does not
+/// answer is said as that, never as a repository that could not be made
+/// (2026-12-03: a stopped NAS read as "the repository could not be made").
+fn repository_exists(restic_bin: &Path, env: &[(&'static str, String)]) -> Result<bool, String> {
+    let out = Command::new(restic_bin)
+        .args(["cat", "config"])
+        .envs(env.iter().map(|(k, v)| (*k, v.as_str())))
+        .output()
+        .map_err(|e| format!("restic could not be run: {e}"))?;
+    match out.status.code() {
+        Some(0) => Ok(true),
+        Some(NO_REPOSITORY) => Ok(false),
+        _ => Err(format!("the repository could not be read: {}", said(&out))),
+    }
+}
+
 /// **One run**: the repository made where it has none yet, the paths backed
 /// up (the archive refused when a compaction overlapped it), and the
 /// repository's size read.
@@ -258,7 +279,7 @@ pub fn run(repo: Repo, root: &Path, restic_bin: &Path) -> Result<(String, Option
         ));
     }
     let env = restic_env(repo);
-    if restic(restic_bin, &["cat", "config"], &env).is_err() {
+    if !repository_exists(restic_bin, &env)? {
         restic(restic_bin, &["init"], &env)
             .map_err(|e| format!("the repository could not be made: {e}"))?;
     }
@@ -366,6 +387,50 @@ mod tests {
         let out = "{\"message_type\":\"status\"}\n{\"message_type\":\"summary\",\"snapshot_id\":\"abc123\"}\n";
         assert_eq!(snapshot_of(out).as_deref(), Some("abc123"));
         assert_eq!(snapshot_of("{}"), None);
+    }
+
+    /// A stand-in restic that exits with `code`, saying `said` on stderr.
+    fn restic_exiting(dir: &Path, code: i32, said: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(format!("restic-{code}"));
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\necho '{said}' >&2\nexit {code}\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn only_a_repository_restic_says_is_missing_is_made() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(
+            repository_exists(&restic_exiting(d.path(), 0, ""), &[]),
+            Ok(true)
+        );
+        assert_eq!(
+            repository_exists(
+                &restic_exiting(d.path(), NO_REPOSITORY, "Fatal: repository does not exist"),
+                &[]
+            ),
+            Ok(false)
+        );
+        // A backup host that does not answer: said as that, and nothing made.
+        let unreachable = repository_exists(
+            &restic_exiting(
+                d.path(),
+                1,
+                "Fatal: unable to open repository: dial tcp: i/o timeout",
+            ),
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            unreachable.starts_with("the repository could not be read"),
+            "{unreachable}"
+        );
+        assert!(unreachable.contains("i/o timeout"), "{unreachable}");
     }
 
     #[test]
