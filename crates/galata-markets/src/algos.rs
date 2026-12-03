@@ -774,6 +774,23 @@ impl Numbers {
         Numbers { by }
     }
 
+    /// **Two sources' numbers as one**: each number's history from whichever
+    /// holds it from earlier. `ALGO_CHANGES` normally; the state folder where
+    /// the broker's volume was lost and the stream began again after it.
+    pub fn merged(self, other: Numbers) -> Numbers {
+        let mut by = self.by;
+        for (number, theirs) in other.by {
+            let earlier = match by.get(&number) {
+                Some(ours) => theirs.first().map(|t| t.0) < ours.first().map(|o| o.0),
+                None => true,
+            };
+            if earlier {
+                by.insert(number, theirs);
+            }
+        }
+        Numbers { by }
+    }
+
     /// **The algo and strategy a client id was placed by**: one that bears
     /// the mark, whose number a record held, and whose run started while that
     /// record existed, under the strategy it held then. Anything else is no
@@ -796,7 +813,47 @@ impl Numbers {
     }
 }
 
-/// **Every algo number's timeline**, read from the kept changes.
+/// **The state folder's algo record lines as `ALGO_CHANGES` changes**
+/// (`add-state-backup`): each applied line with the record before it, so a
+/// deletion still names the number it removed. Aborted lines are left out.
+pub fn changes_from_lines(lines: &[crate::state::Line]) -> Vec<Value> {
+    let aborted: std::collections::BTreeSet<u64> = lines.iter().filter_map(|l| l.aborted).collect();
+    let mut last: HashMap<&str, Value> = HashMap::new();
+    let mut changes = Vec::new();
+    for line in lines {
+        if line.aborted.is_some() || aborted.contains(&line.seq) {
+            continue;
+        }
+        let after = line.value.clone().unwrap_or(Value::Null);
+        let before = last.insert(&line.key, after.clone()).unwrap_or(Value::Null);
+        changes.push(json!({
+            "name": line.key,
+            "at": line.at_micros,
+            "before": before,
+            "after": after,
+        }));
+    }
+    changes
+}
+
+/// The algo record changes the state folder keeps, where one is open.
+fn kept_changes(markets: &Shared) -> Result<Vec<Value>, Response> {
+    let Some(log) = &markets.state else {
+        return Ok(Vec::new());
+    };
+    crate::state::read(log.dir(), ALGOS_BUCKET)
+        .map(|lines| changes_from_lines(&lines))
+        .map_err(|e| {
+            refuse(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("the state folder's algo changes could not be read: {e}"),
+            )
+        })
+}
+
+/// **Every algo number's timeline**, read from the kept changes: the
+/// broker's, and the state folder's (`add-state-backup`), which outlive a lost
+/// broker volume.
 pub async fn numbers(markets: &Shared) -> Result<Numbers, Response> {
     let bus = markets.bus.clone().ok_or_else(|| {
         refuse(
@@ -821,12 +878,14 @@ pub async fn numbers(markets: &Shared) -> Result<Numbers, Response> {
             format!("the algo changes could not be read: {e}"),
         )
     })?;
-    Ok(Numbers::from_changes(&changes))
+    let kept = kept_changes(markets)?;
+    Ok(Numbers::from_changes(&changes).merged(Numbers::from_changes(&kept)))
 }
 
 /// **The number a new record is given**: one above every number a record
-/// ever held, deleted records' included, read from the kept changes; refused
-/// once none is left.
+/// ever held, deleted records' included, read from the kept changes, the
+/// broker's and the state folder's (a lost broker volume loses the first);
+/// refused once none is left.
 async fn next_number(markets: &Shared) -> Result<u16, Response> {
     let bus = markets.bus.clone().ok_or_else(|| {
         refuse(
@@ -851,6 +910,8 @@ async fn next_number(markets: &Shared) -> Result<u16, Response> {
             format!("the algo changes could not be read: no number can be given: {e}"),
         )
     })?;
+    let mut changes = changes;
+    changes.extend(kept_changes(markets)?);
     let records = markets.algos.all();
     let highest = highest_number(&changes, records.values());
     highest.checked_add(1).ok_or_else(|| {
@@ -1594,6 +1655,90 @@ mod tests {
             "a number no record held"
         );
         assert_eq!(numbers.of("0x00000000000000000000000000000abc"), None);
+    }
+
+    fn line(seq: u64, key: &str, value: Option<Value>, at: i64) -> crate::state::Line {
+        crate::state::Line {
+            seq,
+            key: key.into(),
+            value,
+            client: "operator".into(),
+            at_micros: at,
+            seeded: false,
+            aborted: None,
+        }
+    }
+
+    #[test]
+    fn the_state_folder_keeps_the_numbers_a_lost_broker_volume_took_with_it() {
+        let lines = vec![
+            line(
+                1,
+                "a1",
+                Some(json!({"strategy": "s1", "number": 1})),
+                1_000_000,
+            ),
+            line(
+                2,
+                "a2",
+                Some(json!({"strategy": "s2", "number": 2})),
+                2_000_000,
+            ),
+            line(
+                3,
+                "a3",
+                Some(json!({"strategy": "s3", "number": 3})),
+                3_000_000,
+            ),
+            line(4, "a3", None, 4_000_000),
+            // A change the bucket refused, and its abort: neither counts.
+            line(
+                5,
+                "a4",
+                Some(json!({"strategy": "s4", "number": 9})),
+                5_000_000,
+            ),
+            crate::state::Line {
+                aborted: Some(5),
+                ..line(6, "a4", None, 5_000_001)
+            },
+        ];
+        let kept = changes_from_lines(&lines);
+        assert_eq!(kept.len(), 4);
+        // ALGO_CHANGES empty after the loss; the records rebuilt are 1 and 2.
+        let mut one = record("s1", "p1", "t");
+        one.number = Some(1);
+        let mut two = record("s2", "p2", "t");
+        two.number = Some(2);
+        assert_eq!(
+            highest_number(&kept, [&one, &two]),
+            3,
+            "the deleted 3 counts"
+        );
+
+        // Its old orders still name it, from the state folder's history,
+        // while the restarted stream holds only what came after.
+        let cloid = |number| {
+            galata_wire::algo_id::AlgoId {
+                number,
+                run: 3,
+                seq: 1,
+            }
+            .to_cloid()
+        };
+        let restarted = vec![json!({
+            "name": "a1", "at": 10_000_000,
+            "before": {"strategy": "s1", "number": 1},
+            "after": {"strategy": "s9", "number": 1},
+        })];
+        let numbers = Numbers::from_changes(&restarted).merged(Numbers::from_changes(&kept));
+        assert_eq!(numbers.of(&cloid(3)), Some(("a3".into(), "s3".into())));
+        assert_eq!(numbers.of(&cloid(1)), Some(("a1".into(), "s1".into())));
+        assert_eq!(
+            numbers.of(&cloid(9)),
+            None,
+            "an aborted record held nothing"
+        );
     }
 
     #[test]

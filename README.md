@@ -1284,6 +1284,8 @@ POST   /v1/algos/{name}/disable   -> {cancelled, unacknowledged}              co
 - **Each record has a number**, 1 to 65535, given once and never reused,
   deleted records' included: a real order's venue client id carries it
   (`galata_wire::algo_id`), so every order and fill names its algo for good.
+  Numbers and their history are read from `ALGO_CHANGES` and from
+  `var/state/algos.jsonl` both, so a lost broker volume gives no number again.
 - **An algo on a real account is enabled only with limits**:
   `"limits": {"order_usd": "...", "instrument_usd": "...", "gross_usd": "..."}`,
   each a positive decimal string of US dollars; enabling without all three is
@@ -1940,7 +1942,8 @@ scripts/install-services.sh --status                     # CONTAINER: state, ima
   `var/state` too, and galata-markets rebuilds them from it on an empty volume
   (see "The state folder"). The algo records' change log, `ALGO_CHANGES`, is
   not rebuilt: after a removal `GET /v1/algos/{name}/changes` starts empty,
-  and `var/state/algos.jsonl` holds the same changes. `config/nats-server.conf` caps the volume, and the
+  and `var/state/algos.jsonl` holds the same changes; algo numbers and old
+  client ids are read from it too, so none is given again. `config/nats-server.conf` caps the volume, and the
   cap must exceed the streams' byte caps together. The container runs
   `galata-bus`, which applies the stream table once the server answers and is
   the server meanwhile.
