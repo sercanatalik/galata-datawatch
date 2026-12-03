@@ -543,32 +543,42 @@ async fn store(markets: &Shared, name: &str, record: Option<&Record>) -> Result<
             format!("the record of {name} was not written: {e}"),
         )
     };
-    match record {
-        Some(record) => {
-            let bytes = axum::body::Bytes::from(serde_json::to_vec(record).expect("serialises"));
-            let revision = bucket
-                .entry(name)
-                .await
-                .map_err(|e| failed(e.to_string()))?
-                .filter(|e| e.operation == kv::Operation::Put)
-                .map(|e| e.revision);
-            match revision {
-                Some(r) => bucket
-                    .update(name, bytes, r)
+    let bytes = record.map(|r| serde_json::to_vec(r).expect("serialises"));
+    // Kept on the host first: a change not recorded is not made
+    // (`add-state-backup`).
+    let by = record.map_or("operator", |r| r.changed_by.as_str());
+    let seq = crate::state::before(markets, ALGOS_BUCKET, name, bytes.as_deref(), by)
+        .map_err(|e| refuse(StatusCode::SERVICE_UNAVAILABLE, e))?;
+    let written = async {
+        match bytes {
+            Some(bytes) => {
+                let bytes = axum::body::Bytes::from(bytes);
+                let revision = bucket
+                    .entry(name)
                     .await
-                    .map(|_| ())
-                    .map_err(|e| failed(e.to_string()))?,
-                None => bucket
-                    .put(name, bytes)
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| failed(e.to_string()))?,
+                    .map_err(|e| e.to_string())?
+                    .filter(|e| e.operation == kv::Operation::Put)
+                    .map(|e| e.revision);
+                match revision {
+                    Some(r) => bucket
+                        .update(name, bytes, r)
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string()),
+                    None => bucket
+                        .put(name, bytes)
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string()),
+                }
             }
+            None => bucket.delete(name).await.map_err(|e| e.to_string()),
         }
-        None => bucket
-            .delete(name)
-            .await
-            .map_err(|e| failed(e.to_string()))?,
+    }
+    .await;
+    if let Err(e) = written {
+        crate::state::failed(markets, ALGOS_BUCKET, name, seq, by);
+        return Err(failed(e));
     }
     markets.algos.take(name, record.cloned());
     Ok(())

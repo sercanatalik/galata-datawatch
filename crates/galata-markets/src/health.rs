@@ -124,6 +124,26 @@ pub fn reports(markets: &crate::Markets) -> Reports {
                 guard: document(folder, &format!("exec-guard-{venue}.json")),
             })
             .collect(),
+        // What the start made of the state folder (add-state-backup).
+        state_sync: markets
+            .state_sync
+            .as_ref()
+            .and_then(|s| serde_json::to_value(s).ok()),
+        // Each backup job's report, the live copy's lag and the restore
+        // test's report (add-state-backup).
+        backups: std::fs::read_dir(folder)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().to_string();
+                (name.starts_with("backup-") && name.ends_with(".json"))
+                    .then(|| document(folder, &name))
+                    .flatten()
+            })
+            .collect(),
+        backup_copy: markets.backup_copy.lags(),
+        restore_test: document(folder, galata_datawatch::health::RESTORE_TEST_REPORT),
     }
 }
 
@@ -269,6 +289,32 @@ mod tests {
             .map(String::as_str)
             .collect();
         assert_eq!(keys, vec!["at_micros", "services", "state"]);
+    }
+
+    #[tokio::test]
+    async fn a_stale_backup_and_a_failed_restore_test_in_the_folder_are_judged() {
+        let (dir, markets) = deployment();
+        let status = dir.path().join("status");
+        let now = crate::now_micros();
+        std::fs::write(
+            status.join("backup-records.json"),
+            serde_json::json!({"repo": "records", "repository": "galata-records",
+                "last_success_micros": now - 4 * 3_600_000_000_i64,
+                "last_failure": [now - 60_000_000, "restic exited 1: the backup host did not answer"],
+                "written_micros": now - 60_000_000})
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            status.join("restore-test.json"),
+            serde_json::json!({"ran_micros": now - 3_600_000_000_i64, "ok": false,
+                "failed_step": "read the ledger record", "why": "no record"})
+            .to_string(),
+        )
+        .unwrap();
+        let (_, body) = ask(markets, "/v1/health", None).await;
+        assert!(body.contains("backup:records/stale"), "{body}");
+        assert!(body.contains("backup:restore-test/failed"), "{body}");
     }
 
     #[tokio::test]

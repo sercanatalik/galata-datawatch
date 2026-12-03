@@ -222,6 +222,15 @@ async fn rig_with(rate: u32) -> Rig {
     let status = dir.path().join("status");
     std::fs::create_dir_all(&status).unwrap();
     markets.health.status = status;
+    // The state folder (add-state-backup): every record and watchlist change
+    // these tests make is kept there too.
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    markets.state = Some(galata_markets::state::StateLog::open(&state).unwrap());
     markets.listings = Listings::default();
     tokio::spawn(galata_markets::watchlist::follow_listings(
         bus.clone(),
@@ -468,6 +477,20 @@ async fn a_record_names_one_strategy_and_one_account_and_starts_disabled() {
     // Created, disabled, and its answer holds no digest.
     let (status, body) = rig.record("a1", "s1", "p1", A1).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
+    // Kept in the state folder: one line for the record, without its digest.
+    let state = rig._dir.path().join("state");
+    let algos = galata_markets::state::read(&state, "ALGOS").unwrap();
+    assert_eq!(algos.len(), 1, "{algos:?}");
+    assert_eq!(algos[0].key, "a1");
+    assert!(
+        algos[0]
+            .value
+            .as_ref()
+            .unwrap()
+            .get("token_sha256")
+            .is_none()
+    );
+
     assert_eq!(body["enabled"], false);
     assert!(!body.to_string().contains(&digest(A1.as_bytes())));
     let (_, one) = rig.op("GET", "/v1/algos/a1", None).await;
@@ -935,6 +958,10 @@ async fn a_scope_is_kept_and_its_instruments_followed_and_an_unlisted_one_refuse
     );
     rig.until("/v1/watchlist", |_, b| b.to_string().contains("\"SOL\""))
         .await;
+    // The add is kept in the state folder too: one line, SOL's.
+    let watched = galata_markets::state::read(&rig._dir.path().join("state"), "WATCHLIST").unwrap();
+    assert_eq!(watched.len(), 1, "{watched:?}");
+    assert!(watched[0].key.ends_with("SOL"), "{watched:?}");
 
     // An instrument the venue does not list refuses the change, and no
     // record is kept.

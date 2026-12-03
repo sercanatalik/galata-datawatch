@@ -76,6 +76,8 @@ service_image() {
         # the one line of var/algos.image. **No default**, so a deployment
         # that names none can never start an algo by accident.
         algo:*) printf '%s' "${GALATA_ALGOS_IMAGE:-$(algos_image_file)}" ;;
+        # The backup jobs: restic and galata-backup-run (add-state-backup).
+        backup:*) printf '%s' "${GALATA_BACKUP_JOB_IMAGE:-galata-backup-job:latest}" ;;
         *) printf '%s' "${GALATA_DATAWATCH_IMAGE:-galata-datawatch:latest}" ;;
     esac
 }
@@ -263,6 +265,7 @@ container_name() {
         algo:*) printf 'galata-algo-%s' "${1#algo:}" ;;
         exec:*) printf 'galata-exec-%s' "${1#exec:}" ;;
         exec-guard:*) printf 'galata-exec-guard-%s' "${1#exec-guard:}" ;;
+        backup:*) printf 'galata-backup-%s' "${1#backup:}" ;;
         *) printf 'galata-%s' "$1" ;;
     esac
 }

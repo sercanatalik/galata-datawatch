@@ -60,6 +60,11 @@
 #           guard (add-hyperliquid-algo-execution): a strategy window per
 #           shared account and a short-lived order queue; 256M each, proposed
 #           until measured. Stated only where [exec.<venue>] is.
+#   backup:<records|market|reference>
+#           one backup run (add-state-backup): restic against the backup
+#           host's append-only rest-server, started by launchd on its
+#           schedule and gone when it ends. The archive's run is the
+#           largest: restic holds its index of the repository in memory.
 #   reserve the memory of the containers outside this repository, counted
 #           toward the total and starting nothing: a start whose stated
 #           memory, every line here together, exceeds this machine's is
@@ -74,6 +79,13 @@ risk                   1     256M
 paper                  1     512M
 ledger:hyperliquid     1     512M
 ledger:derive-xyz      1     512M
+backup:records         1     512M
+backup:market          1     1G
+# The weekly restore test: restic, a throwaway broker and one day's tape
+# rebuild at once.
+backup:restore-test    2     2G
+# Where var/backup.toml names a reference store:
+#backup:reference      1     512M
 # The vault's container (1G), the watcher's two (1G each) and the image
 # builder while it runs (12G).
 reserve                -     15G

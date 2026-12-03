@@ -56,10 +56,10 @@ pub mod watchlist;
 pub use account::{AccountPublisher, Acknowledged, JetStreamPublisher};
 pub use encode::{DecodeError, EncodeError, decode, encode};
 pub use grants::{
-    BUS_ADMIN, BUS_ADMIN_INBOX, GALATA_ALGOS, GALATA_ALGOS_INBOX, GALATA_EXEC, GALATA_EXEC_INBOX,
-    GALATA_MARKETS, GALATA_MARKETS_INBOX, GALATA_PAPER, GALATA_PAPER_INBOX, GALATA_RISK,
-    GALATA_RISK_INBOX, Grant, Grants, PAPER_VENUE, ROOTS, capture_inbox, ledger_identity,
-    ledger_inbox, password_var, to_nats_config,
+    BUS_ADMIN, BUS_ADMIN_INBOX, GALATA_ALGOS, GALATA_ALGOS_INBOX, GALATA_BACKUP,
+    GALATA_BACKUP_INBOX, GALATA_EXEC, GALATA_EXEC_INBOX, GALATA_MARKETS, GALATA_MARKETS_INBOX,
+    GALATA_PAPER, GALATA_PAPER_INBOX, GALATA_RISK, GALATA_RISK_INBOX, Grant, Grants, PAPER_VENUE,
+    ROOTS, capture_inbox, ledger_identity, ledger_inbox, password_var, to_nats_config,
 };
 pub use identity::BrokerIdentity;
 pub use publisher::{ConnectRefusal, NatsPublisher, NullPublisher, PublishError, Publisher};

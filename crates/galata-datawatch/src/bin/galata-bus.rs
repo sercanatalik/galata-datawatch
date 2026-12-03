@@ -183,6 +183,16 @@ async fn apply(url: &str, password: &str) -> ExitCode {
             }
         }
     }
+    // The backup host's consumers (add-state-backup), once the streams are.
+    for (stream, made) in streams::apply_consumers(&client).await {
+        match made {
+            Ok(()) => tracing::info!(stream, "the backup consumer applied"),
+            Err(reason) => {
+                failed += 1;
+                tracing::error!(stream, "the backup consumer not applied: {reason}");
+            }
+        }
+    }
     if failed == 0 {
         ExitCode::SUCCESS
     } else {

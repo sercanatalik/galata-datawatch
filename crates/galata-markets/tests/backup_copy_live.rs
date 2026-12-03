@@ -1,0 +1,84 @@
+//! How far the backup host's live copy is behind, read from a real
+//! `nats-server` running the generated table (`add-state-backup`, task 5.1):
+//! galata-markets reads the `backup` consumers with its own identity; a
+//! change unacknowledged is counted, and an acknowledgement clears it. Where
+//! no `backup` consumer exists, nothing is judged.
+
+#[path = "../../galata-broker/tests/support/mod.rs"]
+mod support;
+
+use std::time::Duration;
+
+use futures_util::StreamExt;
+use galata_broker::streams::{self, BACKUP_CONSUMER, STRATEGIES_BUCKET, STRATEGIES_STREAM};
+use galata_broker::{
+    BUS_ADMIN, BUS_ADMIN_INBOX, GALATA_BACKUP, GALATA_BACKUP_INBOX, GALATA_MARKETS,
+    GALATA_MARKETS_INBOX,
+};
+use galata_markets::backup::{CopyWatch, read};
+use support::{Broker, connect_with};
+
+async fn as_identity(broker: &Broker, identity: &str, inbox: &str) -> async_nats::Client {
+    connect_with(
+        broker,
+        identity,
+        async_nats::ConnectOptions::new()
+            .custom_inbox_prefix(inbox)
+            .request_timeout(Some(Duration::from_secs(2))),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn an_unacknowledged_change_is_counted_and_an_acknowledgement_clears_it() {
+    let broker = Broker::start();
+    let admin = as_identity(&broker, BUS_ADMIN, BUS_ADMIN_INBOX).await;
+    streams::apply(&admin).await;
+    let markets = as_identity(&broker, GALATA_MARKETS, GALATA_MARKETS_INBOX).await;
+    let js = async_nats::jetstream::new(markets.clone());
+
+    // No backup consumer yet: the backup host is not deployed.
+    let watch = CopyWatch::default();
+    read(&js, &watch).await;
+    assert_eq!(watch.lags(), None);
+
+    for (stream, made) in streams::apply_consumers(&admin).await {
+        assert!(made.is_ok(), "{stream}: {made:?}");
+    }
+    js.get_key_value(STRATEGIES_BUCKET)
+        .await
+        .unwrap()
+        .put("hyperliquid.main.1", r#"{"strategy":"trend"}"#.into())
+        .await
+        .unwrap();
+    read(&js, &watch).await;
+    let lags = watch.lags().expect("the consumers are read");
+    assert_eq!(lags.len(), 4, "{lags:?}");
+    let strategies = lags.iter().find(|l| l.stream == STRATEGIES_STREAM).unwrap();
+    assert_eq!(strategies.unacknowledged, 1);
+    assert!(strategies.behind_since_micros.is_some());
+
+    // The backup host copies it and acknowledges.
+    let backup = as_identity(&broker, GALATA_BACKUP, GALATA_BACKUP_INBOX).await;
+    let consumer: async_nats::jetstream::consumer::PullConsumer =
+        async_nats::jetstream::new(backup)
+            .get_stream(STRATEGIES_STREAM)
+            .await
+            .unwrap()
+            .get_consumer(BACKUP_CONSUMER)
+            .await
+            .unwrap();
+    let mut batch = consumer.fetch().max_messages(10).messages().await.unwrap();
+    let message = tokio::time::timeout(Duration::from_secs(3), batch.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    message.double_ack().await.unwrap();
+
+    read(&js, &watch).await;
+    let lags = watch.lags().unwrap();
+    let strategies = lags.iter().find(|l| l.stream == STRATEGIES_STREAM).unwrap();
+    assert_eq!(strategies.unacknowledged, 0);
+    assert_eq!(strategies.behind_since_micros, None);
+}

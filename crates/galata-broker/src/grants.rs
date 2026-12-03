@@ -196,6 +196,17 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
             admin.push(format!("$JS.API.STREAM.{verb}.{}", stream.name));
         }
     }
+    // And the backup host's durable consumers (`add-state-backup`, design
+    // D3): created and read by name, on the streams they follow alone.
+    let consumer = crate::streams::BACKUP_CONSUMER;
+    for stream in crate::streams::BACKED_UP {
+        admin.push(format!("$JS.API.CONSUMER.CREATE.{stream}.{consumer}"));
+        admin.push(format!("$JS.API.CONSUMER.CREATE.{stream}.{consumer}.>"));
+        admin.push(format!(
+            "$JS.API.CONSUMER.DURABLE.CREATE.{stream}.{consumer}"
+        ));
+        admin.push(format!("$JS.API.CONSUMER.INFO.{stream}.{consumer}"));
+    }
     grants.push(Grant {
         identity: BUS_ADMIN.into(),
         publish: admin,
@@ -355,6 +366,23 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
         publish: exec,
         subscribe: vec![format!("{GALATA_EXEC_INBOX}.>")],
     });
+    // **The backup host** (`add-state-backup`, design D3): it fetches from
+    // and acknowledges the durable consumers the broker's start made for it,
+    // and nothing else — no data subject, no key, no consumer of its own, no
+    // other stream. It hears only its own inbox.
+    let mut backup = Vec::new();
+    let consumer = crate::streams::BACKUP_CONSUMER;
+    for stream in crate::streams::BACKED_UP {
+        backup.push(format!("$JS.API.STREAM.INFO.{stream}"));
+        backup.push(format!("$JS.API.CONSUMER.INFO.{stream}.{consumer}"));
+        backup.push(format!("$JS.API.CONSUMER.MSG.NEXT.{stream}.{consumer}"));
+        backup.push(format!("$JS.ACK.{stream}.{consumer}.>"));
+    }
+    grants.push(Grant {
+        identity: GALATA_BACKUP.into(),
+        publish: backup,
+        subscribe: vec![format!("{GALATA_BACKUP_INBOX}.>")],
+    });
     Grants(grants)
 }
 
@@ -456,6 +484,13 @@ pub const GALATA_EXEC: &str = "exec";
 /// The inbox prefix [`GALATA_EXEC`] connects with, and the only one it may
 /// hear on.
 pub const GALATA_EXEC_INBOX: &str = "_INBOX_EXEC";
+/// The backup host's identity (`add-state-backup`): it may only fetch from and
+/// acknowledge its own consumers.
+pub const GALATA_BACKUP: &str = "backup";
+
+/// The inbox prefix [`GALATA_BACKUP`] connects with, and the only one it may
+/// hear on.
+pub const GALATA_BACKUP_INBOX: &str = "_INBOX_BACKUP";
 
 /// galata-risk's identity (`add-risk-controls`): the one publisher of `risk.>`.
 pub const GALATA_RISK: &str = "risk";
@@ -722,8 +757,9 @@ mod tests {
             admin
                 .publish
                 .iter()
-                .all(|s| s.starts_with("$JS.API.STREAM.")),
-            "it publishes no data: {:?}",
+                .all(|s| s.starts_with("$JS.API.STREAM.")
+                    || s.starts_with("$JS.API.CONSUMER.") && s.contains(".backup")),
+            "it publishes no data, and makes the backup consumers alone: {:?}",
             admin.publish
         );
         assert!(
@@ -904,6 +940,7 @@ mod tests {
                 || grant.identity == GALATA_PAPER
                 || grant.identity == GALATA_ALGOS
                 || grant.identity == GALATA_EXEC
+                || grant.identity == GALATA_BACKUP
                 || grant.identity.starts_with("datawatch-")
             {
                 continue;
@@ -1034,6 +1071,25 @@ mod tests {
                 grant.identity
             );
         }
+    }
+
+    #[test]
+    fn the_backup_host_fetches_and_acknowledges_its_own_consumers_alone() {
+        let grants = table(&["hyperliquid"], &["hyperliquid"]);
+        let backup = grants.iter().find(|g| g.identity == GALATA_BACKUP).unwrap();
+        for subject in &backup.publish {
+            assert!(subject.starts_with('$'), "no data subject: {subject}");
+            assert!(
+                subject.ends_with(".backup")
+                    || subject.contains(".backup.")
+                    || subject.starts_with("$JS.API.STREAM.INFO."),
+                "its own consumer, or a stream's info: {subject}"
+            );
+            for forbidden in ["CREATE", "DELETE", "UPDATE", "PURGE", "$KV.", "DIRECT"] {
+                assert!(!subject.contains(forbidden), "{subject}");
+            }
+        }
+        assert_eq!(backup.subscribe, vec![format!("{GALATA_BACKUP_INBOX}.>")]);
     }
 
     #[test]

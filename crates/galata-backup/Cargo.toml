@@ -1,0 +1,42 @@
+[package]
+name = "galata-backup"
+version.workspace = true
+description = "The backup host's live copy of the broker's authoritative state: each change fetched, written, synced, then acknowledged"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# The Mac's backup job, galata-backup-run, which reads its secrets through
+# galata-datawatch's one door. Off for the backup host's image, which needs
+# none of galata-datawatch.
+default = ["job"]
+job = ["dep:galata-datawatch", "dep:galata-markets", "dep:galata-segments", "dep:toml"]
+
+[[bin]]
+name = "galata-backup-run"
+required-features = ["job"]
+
+[[bin]]
+name = "galata-restore-test"
+required-features = ["job"]
+
+[dependencies]
+galata-datawatch = { version = "0.1.0", path = "../galata-datawatch", optional = true }
+galata-markets = { version = "0.1.0", path = "../galata-markets", optional = true }
+galata-segments = { version = "0.1.0", path = "../galata-segments", optional = true }
+toml = { workspace = true, optional = true }
+galata-broker = { version = "0.1.0", path = "../galata-broker" }
+async-nats.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+arrow.workspace = true

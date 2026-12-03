@@ -97,6 +97,47 @@ pub struct Reports {
     /// Each venue galata-exec trades (`add-hyperliquid-algo-execution`): its
     /// report and its guard's, where written.
     pub execs: Vec<ExecReports>,
+    /// What galata-markets' start made of its state folder, where it has one
+    /// (`add-state-backup`): seeded, rebuilt, differing, or failed.
+    pub state_sync: Option<serde_json::Value>,
+    /// Each backup job's latest report, `backup-<repo>.json`, as the status
+    /// folder holds them (`add-state-backup`).
+    pub backups: Vec<serde_json::Value>,
+    /// How far the backup host's live copy is behind, per bucket or stream,
+    /// where galata-markets reads the broker (`add-state-backup`).
+    pub backup_copy: Option<Vec<CopyLag>>,
+    /// The restore test's latest report, `restore-test.json`, where one has
+    /// been written (`add-state-backup`).
+    pub restore_test: Option<serde_json::Value>,
+}
+
+/// One of the live copy's consumers, as the broker records it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CopyLag {
+    /// The bucket's or stream's name.
+    pub stream: String,
+    /// Changes not yet acknowledged.
+    pub unacknowledged: u64,
+    /// Since when some have stood unacknowledged, as galata-markets has seen.
+    pub behind_since_micros: Option<i64>,
+}
+
+/// How long the live copy may hold a change unacknowledged before it is said.
+pub const COPY_ALLOWANCE_SECS: i64 = 10 * 60;
+
+/// How old the latest restore test may be before it is said.
+pub const RESTORE_TEST_ALLOWANCE_SECS: i64 = 8 * 86_400;
+
+/// The restore test's report's file name in the status folder.
+pub const RESTORE_TEST_REPORT: &str = "restore-test.json";
+
+/// A backup's cadence, in seconds, by its job's name: the archive and the
+/// records hourly, the reference store daily.
+pub fn backup_cadence_secs(repo: &str) -> i64 {
+    match repo {
+        "reference" => 86_400,
+        _ => 3_600,
+    }
 }
 
 /// One venue's galata-exec and guard reports.
@@ -937,6 +978,154 @@ fn exec_guard(reports: &ExecReports, now: i64) -> (String, Judged) {
     }
     (service, judged)
 }
+/// **galata-markets' state folder against the broker's buckets**
+/// (`bus-state-export`): a start that could not compare them, buckets rebuilt
+/// from the folder, and each key the two disagree on.
+fn state_sync(sync: &serde_json::Value, judged: &mut Judged) {
+    if let Some(why) = sync["failed"].as_str() {
+        judged.say(
+            State::Warning,
+            "markets/state-unsynced".into(),
+            "state-unsynced",
+            format!("galata-markets could not compare its state folder with the buckets at its start: {why}"),
+            "compared at each start".into(),
+            None,
+        );
+    }
+    if let Some(rebuilt) = sync["rebuilt"].as_object()
+        && !rebuilt.is_empty()
+    {
+        judged.say(
+            State::Warning,
+            "markets/state-rebuilt".into(),
+            "state-rebuilt",
+            format!(
+                "the broker's buckets were empty and were rebuilt from the state folder ({}); \
+                 no algo token is accepted until the operator replaces each",
+                rebuilt
+                    .iter()
+                    .map(|(b, n)| format!("{b} {n}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            "each algo's token replaced after a rebuild".into(),
+            None,
+        );
+    }
+    for key in sync["differing"].as_array().into_iter().flatten() {
+        let key = key.as_str().unwrap_or_default();
+        judged.say(
+            State::Warning,
+            format!("markets/state-differs/{key}"),
+            "state-differs",
+            format!("{key} holds one value in the broker's bucket and another in the state folder; neither is overwritten"),
+            "the bucket and the state folder alike".into(),
+            None,
+        );
+    }
+}
+
+/// **A backup job's report** (`offsite-backup`): its last success older than
+/// twice its cadence plus an hour, or none, is a finding naming the last
+/// success and the last failure.
+fn backup(report: &serde_json::Value, now: i64) -> (String, Judged) {
+    let repo = report["repo"].as_str().unwrap_or("unknown").to_string();
+    let service = format!("backup:{repo}");
+    let repository = report["repository"].as_str().unwrap_or(&repo).to_string();
+    let written = report["written_micros"].as_i64();
+    let success = report["last_success_micros"].as_i64();
+    let mut judged = Judged::at(written);
+    let allowance = 2 * backup_cadence_secs(&repo) + 3_600;
+    let failure = report["last_failure"]
+        .as_array()
+        .and_then(|f| Some((f.first()?.as_i64()?, f.get(1)?.as_str()?.to_string())));
+    let last_failure = match &failure {
+        Some((at, why)) => format!("; last failure {}s ago: {why}", (now - at) / SECOND),
+        None => String::new(),
+    };
+    let stale = match success {
+        Some(at) => (now - at >= allowance * SECOND).then(|| {
+            format!(
+                "{repository}'s last backup succeeded {}s ago{last_failure}",
+                (now - at) / SECOND
+            )
+        }),
+        None => Some(format!(
+            "{repository} has never been backed up{last_failure}"
+        )),
+    };
+    if let Some(observed) = stale {
+        judged.say(
+            State::Down,
+            format!("{service}/stale"),
+            "backup-stale",
+            observed,
+            format!("a successful backup within {}s", allowance),
+            success.or(written),
+        );
+    }
+    (service, judged)
+}
+
+/// **The live copy on the backup host**: a bucket or stream with changes
+/// unacknowledged for longer than [`COPY_ALLOWANCE_SECS`].
+fn backup_copy(lags: &[CopyLag], now: i64) -> Judged {
+    let mut judged = Judged::at(None);
+    for lag in lags {
+        let Some(since) = lag.behind_since_micros else {
+            continue;
+        };
+        if lag.unacknowledged > 0 && now - since > COPY_ALLOWANCE_SECS * SECOND {
+            judged.say(
+                State::Down,
+                format!("backup:copy/behind/{}", lag.stream),
+                "backup-copy-behind",
+                format!(
+                    "the backup host's copy of {} has {} change(s) unacknowledged for {}s",
+                    lag.stream,
+                    lag.unacknowledged,
+                    (now - since) / SECOND
+                ),
+                format!("each change copied within {COPY_ALLOWANCE_SECS}s"),
+                Some(since),
+            );
+        }
+    }
+    judged
+}
+
+/// **The restore test**: its latest run failed, naming the step, or ran more
+/// than [`RESTORE_TEST_ALLOWANCE_SECS`] ago.
+fn restore_test(report: &serde_json::Value, now: i64) -> Judged {
+    let ran = report["ran_micros"].as_i64();
+    let mut judged = Judged::at(ran);
+    if report["ok"].as_bool() != Some(true) {
+        let step = report["failed_step"].as_str().unwrap_or("unknown");
+        let why = report["why"].as_str().unwrap_or("");
+        judged.say(
+            State::Warning,
+            "backup:restore-test/failed".into(),
+            "restore-test-failed",
+            format!("the latest restore test failed at {step}: {why}"),
+            "the latest restore test passed".into(),
+            ran,
+        );
+    }
+    if ran.is_none_or(|at| now - at > RESTORE_TEST_ALLOWANCE_SECS * SECOND) {
+        judged.say(
+            State::Warning,
+            "backup:restore-test/stale".into(),
+            "restore-test-stale",
+            match ran {
+                Some(at) => format!("the latest restore test ran {}s ago", (now - at) / SECOND),
+                None => "the restore test's report states no run".into(),
+            },
+            format!("a restore test within {RESTORE_TEST_ALLOWANCE_SECS}s"),
+            ran,
+        );
+    }
+    judged
+}
 
 /// Judge the deployment at `now_micros`.
 pub fn judge(reports: &Reports, now_micros: i64) -> Judgement {
@@ -967,6 +1156,22 @@ pub fn judge(reports: &Reports, now_micros: i64) -> Judgement {
         judged.insert(service, j);
         let (service, j) = exec_guard(exec_reports, now);
         judged.insert(service, j);
+    }
+    if let Some(sync) = &reports.state_sync {
+        let markets = judged
+            .entry("markets".into())
+            .or_insert_with(|| Judged::at(None));
+        state_sync(sync, markets);
+    }
+    for report in &reports.backups {
+        let (service, j) = backup(report, now);
+        judged.insert(service, j);
+    }
+    if let Some(lags) = &reports.backup_copy {
+        judged.insert("backup:copy".into(), backup_copy(lags, now));
+    }
+    if let Some(report) = &reports.restore_test {
+        judged.insert("backup:restore-test".into(), restore_test(report, now));
     }
     for document in &reports.starts {
         starts(document, now, &mut judged);
@@ -1051,6 +1256,10 @@ mod tests {
             paper: None,
             algo_records: None,
             execs: Vec::new(),
+            state_sync: None,
+            backups: Vec::new(),
+            backup_copy: None,
+            restore_test: None,
         }
     }
 
@@ -1740,6 +1949,46 @@ mod tests {
     }
 
     #[test]
+    fn a_rebuild_and_a_difference_of_the_state_folder_are_said() {
+        let reports = Reports {
+            state_sync: Some(json!({
+                "seeded": {}, "rebuilt": {"ALGOS": 2, "STRATEGIES": 40},
+                "differing": ["STRATEGIES/hyperliquid.main.7"], "failed": null,
+            })),
+            ..Reports::default()
+        };
+        let j = judge(&reports, T);
+        let markets = j.services.iter().find(|s| s.service == "markets").unwrap();
+        let ids: Vec<&str> = markets.findings.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "markets/state-differs/STRATEGIES/hyperliquid.main.7",
+                "markets/state-rebuilt"
+            ]
+        );
+        assert!(
+            markets.findings[1].observed.contains("token"),
+            "{:?}",
+            markets.findings[1]
+        );
+        let quiet = Reports {
+            state_sync: Some(
+                json!({"seeded": {"ALGOS": 1}, "rebuilt": {}, "differing": [], "failed": null}),
+            ),
+            ..Reports::default()
+        };
+        let j = judge(&quiet, T);
+        assert!(
+            j.services
+                .iter()
+                .find(|s| s.service == "markets")
+                .is_none_or(|m| m.findings.is_empty()),
+            "a seed says nothing"
+        );
+    }
+
+    #[test]
     fn galata_markets_is_said_when_it_does_not_follow_the_algo_records() {
         let mut reports = Reports {
             algo_records: Some(AlgoRecords {
@@ -1815,5 +2064,131 @@ mod tests {
                 .any(|s| s.service == "paper"),
             "not deployed"
         );
+    }
+
+    fn ids_of(judged: &Judgement, service: &str) -> Vec<String> {
+        judged
+            .services
+            .iter()
+            .filter(|s| s.service == service)
+            .flat_map(|s| s.findings.iter().map(|f| f.id.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn a_backup_host_unreachable_for_three_hours_is_a_finding_naming_the_failure() {
+        let mut reports = well();
+        reports.backups = vec![json!({
+            "repo": "records", "repository": "galata-records",
+            "last_success_micros": T - 3 * 3_600 * S, "snapshot": "s",
+            "last_failure": [T - 300 * S, "restic exited 1: the backup host did not answer"],
+            "written_micros": T - 300 * S
+        })];
+        let judged = judge(&reports, T);
+        assert_eq!(
+            ids_of(&judged, "backup:records"),
+            vec!["backup:records/stale"]
+        );
+        let finding = &judged
+            .services
+            .iter()
+            .find(|s| s.service == "backup:records")
+            .unwrap()
+            .findings[0];
+        assert!(
+            finding.observed.contains("galata-records") && finding.observed.contains("10800s ago"),
+            "{}",
+            finding.observed
+        );
+        assert!(
+            finding.observed.contains("did not answer"),
+            "{}",
+            finding.observed
+        );
+        assert_eq!(finding.since_micros, Some(T - 3 * 3_600 * S));
+
+        // Two hours: within twice the cadence plus an hour.
+        reports.backups[0]["last_success_micros"] = json!(T - 2 * 3_600 * S);
+        assert!(ids_of(&judge(&reports, T), "backup:records").is_empty());
+        // The reference store is daily: a day old is well.
+        reports.backups[0]["repo"] = json!("reference");
+        reports.backups[0]["last_success_micros"] = json!(T - 86_400 * S);
+        assert!(ids_of(&judge(&reports, T), "backup:reference").is_empty());
+    }
+
+    #[test]
+    fn a_backup_never_succeeded_is_a_finding() {
+        let mut reports = well();
+        reports.backups = vec![json!({"repo": "market", "repository": "galata-market",
+            "last_failure": [T - S, "nothing to back up"], "written_micros": T - S})];
+        assert_eq!(
+            ids_of(&judge(&reports, T), "backup:market"),
+            vec!["backup:market/stale"]
+        );
+    }
+
+    #[test]
+    fn the_live_copy_behind_for_fifteen_minutes_is_a_finding_naming_how_long() {
+        let mut reports = well();
+        reports.backup_copy = Some(vec![
+            CopyLag {
+                stream: "KV_STRATEGIES".into(),
+                unacknowledged: 1,
+                behind_since_micros: Some(T - 900 * S),
+            },
+            CopyLag {
+                stream: "KV_ALGOS".into(),
+                unacknowledged: 2,
+                behind_since_micros: Some(T - 60 * S),
+            },
+            CopyLag {
+                stream: "KV_WATCHLIST".into(),
+                unacknowledged: 0,
+                behind_since_micros: None,
+            },
+        ]);
+        let judged = judge(&reports, T);
+        assert_eq!(
+            ids_of(&judged, "backup:copy"),
+            vec!["backup:copy/behind/KV_STRATEGIES"]
+        );
+        let finding = &judged
+            .services
+            .iter()
+            .find(|s| s.service == "backup:copy")
+            .unwrap()
+            .findings[0];
+        assert!(finding.observed.contains("900s"), "{}", finding.observed);
+    }
+
+    #[test]
+    fn a_failed_restore_test_names_its_step_and_an_old_one_is_said() {
+        let mut reports = well();
+        reports.restore_test = Some(json!({"ran_micros": T - 3_600 * S, "ok": false,
+            "failed_step": "rebuild the buckets", "why": "KV_ALGOS: 3 keys, expected 4"}));
+        let judged = judge(&reports, T);
+        assert_eq!(
+            ids_of(&judged, "backup:restore-test"),
+            vec!["backup:restore-test/failed"]
+        );
+        let finding = &judged
+            .services
+            .iter()
+            .find(|s| s.service == "backup:restore-test")
+            .unwrap()
+            .findings[0];
+        assert!(
+            finding.observed.contains("rebuild the buckets"),
+            "{}",
+            finding.observed
+        );
+
+        reports.restore_test = Some(json!({"ran_micros": T - 9 * 86_400 * S, "ok": true}));
+        assert_eq!(
+            ids_of(&judge(&reports, T), "backup:restore-test"),
+            vec!["backup:restore-test/stale"]
+        );
+        reports.restore_test = Some(json!({"ran_micros": T - 86_400 * S, "ok": true}));
+        assert!(ids_of(&judge(&reports, T), "backup:restore-test").is_empty());
     }
 }

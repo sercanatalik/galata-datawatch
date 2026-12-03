@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  One periodic galata job, for launchd (add-state-backup): a backup, or the
+  restore test.
+
+  A TEMPLATE, never loaded as it stands: @LABEL@, @REPO@, @SERVICE@, @ARG@,
+  @LOG@ and @SCHEDULE@ are rendered by scripts/install-services.sh into
+  ~/Library/LaunchAgents/@LABEL@.plist, which is untracked.
+
+  It runs scripts/run-service.sh, which gives it its own secrets and nobody
+  else's, at each time @SCHEDULE@ states, and is not restarted when it
+  exits: the next scheduled run is its retry, and its report says when it
+  last succeeded. NO SECRET GOES HERE.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>@LABEL@</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>@REPO@/scripts/run-service.sh</string>
+        <string>@SERVICE@</string>
+        <string>@ARG@</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>@REPO@</string>
+    <key>StartCalendarInterval</key>
+@SCHEDULE@
+    <key>StandardOutPath</key>
+    <string>@LOG@</string>
+    <key>StandardErrorPath</key>
+    <string>@LOG@</string>
+</dict>
+</plist>

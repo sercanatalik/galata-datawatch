@@ -1751,6 +1751,7 @@ pub async fn fills_route(
 /// Store one order's override: `strategy` `None` clears it, leaving the
 /// marker that keeps who cleared it, from what, and when.
 async fn store_override(
+    markets: &Shared,
     store: &kv::Store,
     key: &str,
     strategy: Option<&str>,
@@ -1764,6 +1765,28 @@ async fn store_override(
         at: crate::now_micros(),
     };
     let bytes = axum::body::Bytes::from(serde_json::to_vec(&value).expect("serialises"));
+    // Kept on the host first: a change not recorded is not made
+    // (`add-state-backup`). A cleared override is a deleted key.
+    let seq = crate::state::before(
+        markets,
+        STRATEGIES_BUCKET,
+        key,
+        strategy.is_some().then_some(&bytes[..]),
+        by,
+    )?;
+    let written = write_override(store, key, strategy, bytes).await;
+    if written.is_err() {
+        crate::state::failed(markets, STRATEGIES_BUCKET, key, seq, by);
+    }
+    written
+}
+
+async fn write_override(
+    store: &kv::Store,
+    key: &str,
+    strategy: Option<&str>,
+    bytes: axum::body::Bytes,
+) -> Result<(), String> {
     // Compare-and-set on the key's revision, once retried (design D2).
     for _ in 0..2 {
         let revision = store
@@ -1828,6 +1851,7 @@ pub async fn move_route(
         }
         let store = bucket(&markets).await?;
         store_override(
+            &markets,
             &store,
             &key(&venue, &alias, &order_id),
             Some(&body.strategy),
@@ -1874,7 +1898,7 @@ pub async fn clear_route(
                     .into_response(),
             );
         }
-        store_override(&store, &key, None, from, client)
+        store_override(&markets, &store, &key, None, from, client)
             .await
             .map_err(conflict)?;
         // Without its own override: its client id's, else as placed, else
@@ -1916,6 +1940,7 @@ pub async fn client_id_route(
             .cloned()
             .unwrap_or_else(|| venue.clone());
         store_override(
+            &markets,
             &store,
             &client_key(&venue, &alias, &cid),
             Some(&body.strategy),
@@ -1949,6 +1974,7 @@ pub async fn clear_client_id_route(
             return Ok(Json(json!({"client_id": cid, "cleared": false})).into_response());
         };
         store_override(
+            &markets,
             &store,
             &client_key(&venue, &alias, &cid),
             None,
@@ -1992,6 +2018,7 @@ pub async fn move_opening_route(
         let from = opening_of(&f, &venue, &alias, &ticker)?;
         let store = bucket(&markets).await?;
         store_override(
+            &markets,
             &store,
             &opening_key(&venue, &alias, &ticker),
             Some(&body.strategy),
@@ -2029,6 +2056,7 @@ pub async fn clear_opening_route(
         }
         let store = bucket(&markets).await?;
         store_override(
+            &markets,
             &store,
             &opening_key(&venue, &alias, &ticker),
             None,
@@ -2068,7 +2096,7 @@ async fn move_all(markets: &Shared, client: &str, moving: Vec<Moving>, to: &str)
     };
     let (mut moved, mut not_moved) = (Vec::new(), Vec::new());
     for m in moving {
-        match store_override(&store, &m.key, Some(to), &m.from, client).await {
+        match store_override(markets, &store, &m.key, Some(to), &m.from, client).await {
             Ok(()) => moved.push(m.name),
             Err(why) => not_moved.push(json!({"order_id": m.name, "why": why})),
         }

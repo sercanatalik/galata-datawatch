@@ -349,6 +349,8 @@ mod tests {
                 paper: None,
                 algo_records: None,
                 execs: Vec::new(),
+                state_sync: None,
+                ..Default::default()
             };
             serde_json::to_string(&crate::health::judge(&reports, now))
                 .unwrap()

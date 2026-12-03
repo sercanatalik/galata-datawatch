@@ -33,6 +33,9 @@ members = [
     # Not published: the one process that holds a venue trading key and sends
     # algos' orders to real accounts (add-hyperliquid-algo-execution).
     "crates/galata-exec",
+    # Not published: the backup host's live copy of the broker's
+    # authoritative state (add-state-backup).
+    "crates/galata-backup",
 ]
 
 # Declared once, and taken once — every member says `license.workspace = true`.

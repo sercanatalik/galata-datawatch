@@ -740,10 +740,28 @@ pub async fn add(markets: &Shared, ask: &Ask, client: &str, now: i64) -> Result<
     }
     let value = serde_json::to_vec(&entry)
         .map_err(|_| Refusal::Invalid("the entry could not be written".into()))?;
-    store
-        .put(&key, value.into())
-        .await
-        .map_err(|e| Refusal::Unavailable(format!("the watchlist could not be written: {e}")))?;
+    // Kept on the host first: a change not recorded is not made
+    // (`add-state-backup`).
+    let seq = crate::state::before(
+        markets,
+        galata_broker::streams::WATCHLIST_BUCKET,
+        &key,
+        Some(&value),
+        client,
+    )
+    .map_err(Refusal::Unavailable)?;
+    if let Err(e) = store.put(&key, value.into()).await {
+        crate::state::failed(
+            markets,
+            galata_broker::streams::WATCHLIST_BUCKET,
+            &key,
+            seq,
+            client,
+        );
+        return Err(Refusal::Unavailable(format!(
+            "the watchlist could not be written: {e}"
+        )));
+    }
     tracing::info!(key, client, "added to the watchlist");
     Ok(Added::New(entry))
 }
@@ -801,7 +819,13 @@ pub async fn remove_route(
         }
     };
     if held {
+        let bucket = galata_broker::streams::WATCHLIST_BUCKET;
+        let seq = match crate::state::before(&markets, bucket, &key, None, client) {
+            Ok(seq) => seq,
+            Err(e) => return Refusal::Unavailable(e).into_response(),
+        };
         if let Err(e) = store.delete(&key).await {
+            crate::state::failed(&markets, bucket, &key, seq, client);
             return Refusal::Unavailable(format!("the watchlist could not be written: {e}"))
                 .into_response();
         }

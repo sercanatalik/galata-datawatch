@@ -129,6 +129,10 @@ async fn serve(listen: &str) -> Result<(), String> {
     // The real accounts galata-exec trades: the only ones an algo's record may
     // name (add-hyperliquid-algo-execution).
     markets.exec_accounts = galata_markets::exec_accounts_of(config.exec.as_ref())?;
+    // Every change to the broker's authoritative buckets, kept on the host
+    // (add-state-backup): a folder that is not there, or that others can
+    // read, refuses the start.
+    let state = galata_markets::state::StateLog::open(&settings.state)?;
     // The newest signals, folded from the tape off the request path: the
     // whole lookback now, then what is new every refresh (design D9).
     tokio::spawn(galata_markets::signals::follow(
@@ -166,6 +170,17 @@ async fn serve(listen: &str) -> Result<(), String> {
                 client.clone(),
                 markets.algos.clone(),
             ));
+            // The state folder and the buckets, made one before anything is
+            // served: seeded at the first start, rebuilt on an empty broker,
+            // compared otherwise (add-state-backup).
+            let synced = galata_markets::state::sync(&client, &state).await;
+            tracing::info!(sync = ?synced, "the state folder and the buckets");
+            markets.state_sync = Some(synced);
+            // How far the backup host's live copy is behind (add-state-backup).
+            tokio::spawn(galata_markets::backup::follow(
+                client.clone(),
+                markets.backup_copy.clone(),
+            ));
             markets.bus = Some(client);
         }
         None => tracing::warn!(
@@ -173,6 +188,7 @@ async fn serve(listen: &str) -> Result<(), String> {
         ),
     }
 
+    markets.state = Some(state);
     let app = service(tokens, Arc::new(markets));
     let listener = tokio::net::TcpListener::bind(addr)
         .await
