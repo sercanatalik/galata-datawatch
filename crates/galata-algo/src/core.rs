@@ -57,6 +57,35 @@ fn paper() -> String {
 /// `asof`, and each is handed.
 type SignalKey = (String, String, String, String, Option<String>, Option<i64>);
 
+/// **How far through the touch a real market order may fill**: 0.5%.
+pub const MARKET_REACH: &str = "0.005";
+
+fn market_reach() -> galata_wire::Num {
+    MARKET_REACH.parse().expect("a decimal")
+}
+
+/// The nearest valid price at or above (`up`) or at or below `price`: on
+/// the tick grid and within the instrument's significant figures.
+fn valid_price(
+    terms: &galata_wire::Instrument,
+    price: galata_wire::Num,
+    up: bool,
+) -> Option<galata_wire::Num> {
+    if terms.tick_size <= galata_wire::Num::ZERO || price <= galata_wire::Num::ZERO {
+        return None;
+    }
+    let mut step = terms.tick_size;
+    for _ in 0..24 {
+        let units = price / step;
+        let rounded = if up { units.ceil() } else { units.floor() } * step;
+        if terms.price_is_valid(rounded) {
+            return Some(rounded.normalize());
+        }
+        step *= galata_wire::Num::TEN;
+    }
+    None
+}
+
 /// What the core is handed.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Input {
@@ -143,6 +172,9 @@ pub struct Core {
     placed: HashMap<String, (Option<String>, String)>,
     /// Each declared instrument's latest terms (design D1).
     terms: BTreeMap<Instrument, galata_wire::Instrument>,
+    /// Each instrument's newest touch, (bid, ask), from its quotes: the
+    /// worst price a market order on a real account is sent at.
+    touch: BTreeMap<Instrument, (galata_wire::Num, galata_wire::Num)>,
     placed_order: VecDeque<String>,
     ids: Ids,
     record: Option<Record>,
@@ -176,6 +208,7 @@ impl Core {
             scope,
             placed: HashMap::new(),
             terms: BTreeMap::new(),
+            touch: BTreeMap::new(),
             placed_order: VecDeque::new(),
             ids,
             record: None,
@@ -225,6 +258,16 @@ impl Core {
     pub fn handle(&mut self, input: Input, now_micros: i64) -> Result<Vec<Out>, Failure> {
         // Terms are kept in every phase, whatever kinds the algo declared:
         // they are read when needed, not handed (design D1).
+        if let Input::Market(envelope) = &input
+            && let galata_wire::Event::Quote(q) = &envelope.event
+            && let (Some(venue), Some(ticker), Some(bid), Some(ask)) =
+                (envelope.venue(), envelope.ticker(), q.bid_px, q.ask_px)
+            && bid > galata_wire::Num::ZERO
+            && ask >= bid
+        {
+            self.touch
+                .insert(Instrument::new(venue.as_str(), ticker.as_str()), (bid, ask));
+        }
         if let Input::Market(envelope) = &input
             && let galata_wire::Event::Instrument(terms) = &envelope.event
             && let (Some(venue), Some(ticker)) = (envelope.venue(), envelope.ticker())
@@ -344,7 +387,10 @@ impl Core {
             return Ok(Vec::new());
         };
         let mut outs = Vec::new();
-        for intent in ctx.intents {
+        for mut intent in ctx.intents {
+            if record.venue != galata_broker::PAPER_VENUE {
+                self.priced_for_the_venue(&mut intent);
+            }
             if let Some(reason) = self.out_of_scope(&intent) {
                 let client_order_id = match &intent {
                     Intent::Place {
@@ -379,6 +425,41 @@ impl Core {
             });
         }
         Ok(outs)
+    }
+
+    /// **A market order on a real account, sent as the venue takes it**: a
+    /// limit at its worst price, immediate or cancel, [`MARKET_REACH`]
+    /// through its instrument's newest touch and rounded outward to a valid
+    /// price. galata-markets refuses a real market order that names no worst
+    /// price; on 2026-12-03 every stop-loss an algo sent was refused so, and
+    /// the position it closed stayed open. With no touch or terms yet it is left
+    /// as it is, and refused as before.
+    fn priced_for_the_venue(&self, intent: &mut Intent) {
+        let Intent::Place { order, .. } = intent else {
+            return;
+        };
+        if order.pricing != crate::algo::Pricing::Market {
+            return;
+        }
+        let (Some((bid, ask)), Some(terms)) = (
+            self.touch.get(&order.instrument),
+            self.terms.get(&order.instrument),
+        ) else {
+            return;
+        };
+        let reach = market_reach();
+        let worst = match order.side {
+            galata_wire::Side::Bid => {
+                valid_price(terms, *ask * (galata_wire::Num::ONE + reach), true)
+            }
+            galata_wire::Side::Ask => {
+                valid_price(terms, *bid * (galata_wire::Num::ONE - reach), false)
+            }
+        };
+        if let Some(worst) = worst {
+            order.pricing = crate::algo::Pricing::Limit(worst);
+            order.time_in_force = crate::algo::TimeInForce::Ioc;
+        }
     }
 
     /// **Why an intent is outside the scope**, where it is (design D6): a
@@ -515,6 +596,82 @@ mod tests {
             "observed_at": 1,
         }))
         .unwrap()
+    }
+
+    /// Sends a market sell and a market buy of BTC on each quote.
+    struct Closer;
+
+    impl Algo for Closer {
+        fn declare(&self, scope: &Scope) -> Declared {
+            Declared::market(scope.instruments(), [galata_wire::Kind::Quotes])
+        }
+        fn on_start(&mut self, _ctx: &mut Ctx, _book: &Book) {}
+        fn on_market(&mut self, ctx: &mut Ctx, _envelope: &Envelope) {
+            ctx.place(crate::algo::Order::market_sell(
+                "hyperliquid",
+                "BTC",
+                n("0.01"),
+            ));
+            ctx.place(crate::algo::Order::market_buy(
+                "hyperliquid",
+                "BTC",
+                n("0.01"),
+            ));
+        }
+    }
+
+    /// The pricing and time in force of each order a quote made it send.
+    fn sent_on_quote(record: Record) -> Vec<(crate::algo::Pricing, crate::algo::TimeInForce)> {
+        let ids = Ids::new("a1", 1_795_900_000_000_000).unwrap();
+        let mut core = Core::new(Box::new(Closer), ids, btc());
+        core.handle(
+            Input::Terms(Instrument::new("hyperliquid", "BTC"), terms("0.001")),
+            0,
+        )
+        .unwrap();
+        core.handle(Input::Record(Some(record)), 0).unwrap();
+        core.handle(Input::Book(Book::default()), 0).unwrap();
+        core.handle(Input::Market(quote("hyperliquid", "BTC")), 0)
+            .unwrap()
+            .into_iter()
+            .filter_map(|out| match out {
+                Out::Send {
+                    intent: Intent::Place { order, .. },
+                    ..
+                } => Some((order.pricing, order.time_in_force)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_real_market_order_is_sent_as_a_limit_ioc_through_the_touch() {
+        // 2026-12-03: an algo's stop-losses, market orders, were refused on a
+        // real account for naming no worst price.
+        use crate::algo::{Pricing, TimeInForce};
+        let real: Record = serde_json::from_value(serde_json::json!({
+            "strategy": "s1", "venue": "hyperliquid", "alias": "main_s1", "enabled": true,
+            "scope": [{"venue": "hyperliquid", "ticker": "BTC"}],
+            "limits": {"order_usd": "15", "instrument_usd": "60", "gross_usd": "200"}
+        }))
+        .unwrap();
+        // The touch is 1000 / 1001: a sell at 1000 x 0.995 = 995, a buy at
+        // 1001 x 1.005 = 1006.005, rounded outward to the whole tick, 1007.
+        assert_eq!(
+            sent_on_quote(real),
+            vec![
+                (Pricing::Limit(n("995")), TimeInForce::Ioc),
+                (Pricing::Limit(n("1007")), TimeInForce::Ioc),
+            ]
+        );
+        // On paper a market order stays one: paper fills it at the touch.
+        assert_eq!(
+            sent_on_quote(record(true)),
+            vec![
+                (Pricing::Market, TimeInForce::Ioc),
+                (Pricing::Market, TimeInForce::Ioc),
+            ]
+        );
     }
 
     /// Records the BTC size step it reads on each quote.

@@ -569,7 +569,7 @@ pub async fn cancel_route(
             .to_cloid();
         // From the window, or, for an order placed a moment ago and not in
         // it yet, as it was routed: the client id carries the algo's number,
-        // so it is the algo's own either way (2026-12-03: punter's cancels of
+        // so it is the algo's own either way (2026-12-03: an algo's cancels of
         // orders it had just placed were refused, and the orders left resting).
         let (ticker, dex) =
             match open_order(&markets, &venue, &alias, &record.strategy, &cloid).await {
