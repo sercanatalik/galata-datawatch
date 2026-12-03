@@ -91,7 +91,11 @@ pub fn open_orders(venue: &str, alias: &str, name: &str, o: &OpenOrders) -> Opti
             serde_json::from_value(json!({
                 "dex": dex, "market": market, "side": o.side, "order_id": o.order_id,
                 "client_id": runner_id(name, &o.cloid), "order_type": "Limit",
-                "remaining": o.remaining, "limit_price": o.price,
+                // The window states what it has left, not what it was placed
+                // with: its size is that, so an algo started while it rests
+                // finds it (one with no size is passed over) and counts no
+                // fill that is not there.
+                "size": o.remaining, "remaining": o.remaining, "limit_price": o.price,
             }))
             .ok()
             .map(Event::Order)
@@ -303,6 +307,10 @@ mod tests {
             panic!("an order")
         };
         assert_eq!(order.client_id.as_deref(), Some("a1-abc-41"));
+        // Its size is what it has left: an algo started while it rests finds
+        // it, and counts no fill.
+        assert_eq!(order.size, order.remaining);
+        assert!(order.size.is_some());
         let empty = OpenOrders {
             as_of_ms: 2,
             orders: Vec::new(),
