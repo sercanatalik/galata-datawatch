@@ -50,7 +50,39 @@ pub enum Outcome {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Assets(pub BTreeMap<String, (u32, u32)>);
 
+/// **Every open order on `sub`, on every dex `assets` lists.** Hyperliquid
+/// answers `openOrders` for the main dex alone unless asked for another by
+/// name, so each is asked: on 2026-12-03 every cancel, the halt's included,
+/// missed an algo's `xyz` orders, which rested until cancelled by hand.
+pub async fn open_orders<V: Venue>(
+    venue: &V,
+    sub: crate::sign::Address,
+    assets: &Assets,
+) -> Result<Vec<Value>, String> {
+    let mut all = Vec::new();
+    for dex in assets.dexes() {
+        let mut ask = json!({"type": "openOrders", "user": sub.text()});
+        if !dex.is_empty() {
+            ask["dex"] = json!(dex);
+        }
+        let open = venue.info(ask).await.map_err(|e| e.to_string())?;
+        all.extend(open.as_array().into_iter().flatten().cloned());
+    }
+    Ok(all)
+}
+
 impl Assets {
+    /// **Every dex it lists**: the main one (`""`), then each named one, as
+    /// its coins name them (`xyz:XYZ100`).
+    pub fn dexes(&self) -> Vec<String> {
+        let named: BTreeSet<String> = self
+            .0
+            .keys()
+            .filter_map(|coin| coin.split_once(':').map(|(dex, _)| dex.to_string()))
+            .collect();
+        std::iter::once(String::new()).chain(named).collect()
+    }
+
     /// Read the main dex and each named dex.
     pub async fn load<V: Venue>(venue: &V, dexes: &[String]) -> Result<Assets, String> {
         let mut out = BTreeMap::new();
@@ -524,22 +556,23 @@ impl<V: Venue> Exec<V> {
         }
     }
 
+    /// Every open order on `alias`'s sub-account, on every dex it trades.
+    async fn open_on(&self, sub: Address) -> Result<Vec<Value>, String> {
+        open_orders(&self.venue, sub, &self.assets).await
+    }
+
     /// **Cancel each open order on `alias` that `which` picks**, by its
     /// client id where it has one; how many, as the venue answered.
     async fn cancel_open(&mut self, alias: &str, which: impl Fn(Option<&str>) -> bool) -> Outcome {
         let Some(sub) = self.sub(alias) else {
             return Outcome::Refused(format!("`{alias}` is not an execution account"));
         };
-        let open = match self
-            .venue
-            .info(json!({"type": "openOrders", "user": sub.text()}))
-            .await
-        {
+        let open = match self.open_on(sub).await {
             Ok(open) => open,
-            Err(e) => return Outcome::Failed(e.to_string()),
+            Err(e) => return Outcome::Failed(e),
         };
         let mut cancels = Vec::new();
-        for o in open.as_array().into_iter().flatten() {
+        for o in &open {
             if !which(o["cloid"].as_str()) {
                 continue;
             }
@@ -572,12 +605,8 @@ impl<V: Venue> Exec<V> {
             let sub = self.sub(&alias).expect("listed");
             let mut clean = false;
             for _ in 0..5 {
-                let open = self
-                    .venue
-                    .info(json!({"type": "openOrders", "user": sub.text()}))
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if open.as_array().is_none_or(Vec::is_empty) {
+                let open = self.open_on(sub).await?;
+                if open.is_empty() {
                     clean = true;
                     break;
                 }
@@ -853,6 +882,22 @@ mod tests {
         e.start_cancel().await.unwrap();
         assert!(v.open_on(SUB).is_empty());
         assert!(e.report.accounts["main_s1"].started_clean);
+    }
+
+    #[tokio::test]
+    async fn orders_on_the_xyz_dex_are_cancelled_as_the_main_dexs_are() {
+        // 2026-12-03: an algo's xyz orders rested through every cancel, the
+        // halt's included; the venue lists a dex's orders only when asked.
+        let v = Standin::default();
+        v.rest(SUB, Some(&cloid(7, 1)));
+        v.rest_xyz(SUB, Some(&cloid(7, 2)));
+        let mut e = exec(&v).await;
+        e.start_cancel().await.unwrap();
+        assert!(v.open_on(SUB).is_empty(), "the start cancel, on both dexes");
+        v.rest(SUB, Some(&cloid(7, 3)));
+        v.rest_xyz(SUB, Some(&cloid(8, 4)));
+        e.set_halt("main_s1", true).await;
+        assert!(v.open_on(SUB).is_empty(), "the halt, on both dexes");
     }
 
     #[tokio::test]

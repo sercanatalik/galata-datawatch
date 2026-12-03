@@ -8,7 +8,7 @@
 //! [`Canceller`] builds cancels alone.
 
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::accounts::Resolved;
 use crate::exec::Assets;
@@ -94,21 +94,16 @@ impl<V: Venue> Guard<V> {
         }
         let mut cancelled = 0;
         for (alias, sub) in self.accounts.0.clone() {
-            let open = match self
-                .venue
-                .info(json!({"type": "openOrders", "user": sub.text()}))
-                .await
-            {
+            // On every dex the account trades, not the main one alone.
+            let open = match crate::exec::open_orders(&self.venue, sub, &self.assets).await {
                 Ok(open) => open,
                 Err(e) => {
-                    self.report.last_failure = Some((now_ms, e.to_string()));
+                    self.report.last_failure = Some((now_ms, e));
                     continue;
                 }
             };
             let cancels: Vec<CancelOne> = open
-                .as_array()
-                .into_iter()
-                .flatten()
+                .iter()
                 .filter_map(|o| {
                     let (a, _) = self.assets.of(o["coin"].as_str()?)?;
                     Some(CancelOne {
@@ -185,6 +180,29 @@ mod tests {
         let sent = v.with(|s| s.sent.clone());
         assert!(sent.iter().all(|b| b["action"]["type"] == "cancel"));
         assert!(sent.iter().all(|b| b["vaultAddress"] == SUB));
+    }
+
+    #[tokio::test]
+    async fn a_stale_heartbeat_cancels_the_xyz_dexs_orders_too() {
+        let v = Standin::default();
+        v.rest(SUB, None);
+        v.rest_xyz(SUB, None);
+        let accounts = Resolved(BTreeMap::from([(
+            "main_s1".to_string(),
+            Address::parse(SUB).unwrap(),
+        )]));
+        let assets = Assets::load(&v, &["xyz".to_string()]).await.unwrap();
+        let signer = Signer::new(ApiKey::parse(&"cd".repeat(32)).unwrap(), Network::Mainnet);
+        let mut g = Guard::new(
+            "hyperliquid",
+            v.clone(),
+            Canceller::new(signer),
+            accounts,
+            assets,
+            20,
+        );
+        assert_eq!(g.check(None, 1).await, 2, "both dexes");
+        assert!(v.open_on(SUB).is_empty());
     }
 
     #[tokio::test]

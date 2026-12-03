@@ -11,6 +11,22 @@ use serde_json::{Value, json};
 
 use crate::venue::{Venue, VenueError};
 
+/// The coin of an asset the stand-in lists: BTC and ETH on the main dex,
+/// `xyz:XYZ100` on `xyz`, the second dex `perpDexs` names
+/// (`100000 + 1 x 10000 + 0`).
+fn coin_of(asset: u32) -> &'static str {
+    match asset {
+        1 => "ETH",
+        110_000 => "xyz:XYZ100",
+        _ => "BTC",
+    }
+}
+
+/// The dex a coin is on: `""` for the main one.
+fn dex_of(coin: &str) -> &str {
+    coin.split_once(':').map_or("", |(dex, _)| dex)
+}
+
 /// One resting order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resting {
@@ -60,13 +76,22 @@ impl Standin {
 
     /// Rest an order on `sub` as if an earlier run had placed it.
     pub fn rest(&self, sub: &str, cloid: Option<&str>) -> u64 {
+        self.rest_on(sub, cloid, 0)
+    }
+
+    /// The same, on the `xyz` dex (`xyz:XYZ100`).
+    pub fn rest_xyz(&self, sub: &str, cloid: Option<&str>) -> u64 {
+        self.rest_on(sub, cloid, 110_000)
+    }
+
+    fn rest_on(&self, sub: &str, cloid: Option<&str>, asset: u32) -> u64 {
         self.with(|s| {
             s.next_oid += 1;
             let oid = 1_000 + s.next_oid;
             s.open.entry(sub.to_string()).or_default().push(Resting {
                 oid,
                 cloid: cloid.map(str::to_string),
-                asset: 0,
+                asset,
             });
             oid
         })
@@ -107,14 +132,19 @@ impl Venue for Standin {
                     .map(|(a, n, until)| json!({"address": a, "name": n, "validUntil": until}))
                     .collect(),
             ),
-            "openOrders" => Value::Array(
-                s.open
-                    .get(&user)
-                    .into_iter()
-                    .flatten()
-                    .map(|o| json!({"oid": o.oid, "cloid": o.cloid, "coin": "BTC"}))
-                    .collect(),
-            ),
+            "openOrders" => {
+                // As the venue answers: one dex, the main one unless named.
+                let dex = body["dex"].as_str().unwrap_or_default();
+                Value::Array(
+                    s.open
+                        .get(&user)
+                        .into_iter()
+                        .flatten()
+                        .filter(|o| dex_of(coin_of(o.asset)) == dex)
+                        .map(|o| json!({"oid": o.oid, "cloid": o.cloid, "coin": coin_of(o.asset)}))
+                        .collect(),
+                )
+            }
             "userAbstraction" => json!(s.modes.get(&user).cloned().unwrap_or("default".into())),
             "spotClearinghouseState" => json!({"balances": [{
                 "coin": "USDC",
