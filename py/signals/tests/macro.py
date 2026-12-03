@@ -31,8 +31,12 @@ def _table(**classes):
 TABLE = _table(
     crypto={"threshold": 0.01, "markets": [{"ticker": "BTC"}, {"ticker": "ETH"}]},
     bonds={
-        "threshold": 0.01,
-        "markets": [{"ticker": "10Y", "dex": "para", "invert": True}, {"ticker": "30Y", "dex": "para", "invert": True}, {"ticker": "TLT", "dex": "xyz"}],
+        "threshold": 4.0,
+        "markets": [
+            {"ticker": "10Y", "dex": "para", "change": "difference", "scale": 100},
+            {"ticker": "30Y", "dex": "para", "change": "difference", "scale": 100},
+            {"ticker": "TLT", "dex": "xyz", "invert": True, "scale": 606},
+        ],
     },
     usd={
         "threshold": 0.005,
@@ -112,7 +116,7 @@ def the_committed_declaration_loads():
         declared = macro.Declared.declared(tomllib.load(fh)["macro"]["3h"])
     classes = {c.name: c for c in declared.classes}
     assert list(classes) == ["crypto", "equities", "commodities", "bonds", "usd"]
-    assert {n: c.threshold for n, c in classes.items()} == {"crypto": 0.01, "equities": 0.01, "commodities": 0.01, "bonds": 0.01, "usd": 0.005}
+    assert {n: c.threshold for n, c in classes.items()} == {"crypto": 0.01, "equities": 0.01, "commodities": 0.01, "bonds": 4.0, "usd": 0.005}
     assert {n: [m.ticker for m in c.markets] for n, c in classes.items()} == {
         "crypto": ["BTC", "ETH"],
         "equities": ["SP500", "XYZ100"],
@@ -120,7 +124,7 @@ def the_committed_declaration_loads():
         "bonds": ["10Y", "30Y", "TLT"],
         "usd": ["EUR", "JPY", "GBP"],
     }
-    assert [m.ticker for c in declared.classes for m in c.markets if m.invert] == ["10Y", "30Y", "EUR", "GBP"]
+    assert [m.ticker for c in declared.classes for m in c.markets if m.invert] == ["TLT", "EUR", "GBP"]
     assert [round(m.weight, 3) for m in classes["usd"].markets] == [0.693, 0.164, 0.143]
     assert (declared.blend, declared.ratio, declared.stale_us) == ({"r3": 0.3, "r24": 0.7}, 0.35, 15 * MIN)
 
@@ -177,13 +181,15 @@ def a_time_at_midnight_reads_the_day_before(tmp_path):
 # The changes.
 
 
-def a_yield_that_rose_is_a_fall(record, tmp_path):
+def a_yield_that_rose_is_a_rise(record, tmp_path):
     record[T3] = {**FLAT, "10Y": 5.000, "30Y": 5.000}
     record[A] = {**FLAT, "10Y": 5.050, "30Y": 5.000}
     got = _got(tmp_path, "bonds")
-    assert got["r3"]["value"] == pytest.approx(-math.log(5.050 / 5.000) / 3)
+    # 5 bp on one of three equal markets, whatever the yield's level.
+    assert got["r3"]["value"] == pytest.approx(5.0 / 3)
     own = {m["ticker"]: m for m in json.loads(got["r3"]["params"])["markets"]}
-    assert own["10Y"]["r3"] == pytest.approx(-0.00995, abs=1e-5) and own["TLT"]["r3"] == 0.0
+    assert own["10Y"]["r3"] == pytest.approx(5.0) and own["TLT"]["r3"] == 0.0
+    assert (own["10Y"]["change"], own["10Y"]["scale"], own["TLT"]["change"], own["TLT"]["scale"]) == ("difference", 100.0, "log", 606.0)
 
 
 def a_class_is_the_weighted_change_of_its_markets(record, tmp_path):
@@ -216,12 +222,21 @@ def the_state_weighs_the_day_more(record, tmp_path, r24, r3, score, state):
     assert got["state"]["value"] == state
 
 
-def the_yields_rising_across_the_curve_are_bonds_down(record, tmp_path):
-    record[A] = _moved(_10Y=1.5, _30Y=1.5, TLT=-1.5)
-    record[T3] = dict(record[A])  # no 3-hour change
+@pytest.mark.parametrize(("bp", "state"), [(6.0, 1.0), (-6.0, -1.0), (-4.0, 0.0), (3.0, 0.0)])
+def the_bonds_are_in_basis_points_of_yield(record, tmp_path, bp, state):
+    # Both yields by `bp` over the day and TLT by what its scale makes the same, with no 3-hour change.
+    record[A] = {**FLAT, "10Y": 100.0 + bp / 100, "30Y": 100.0 + bp / 100, "TLT": 100.0 * math.exp(-bp / 606)}
+    record[T3] = dict(record[A])
     got = _got(tmp_path, "bonds")
-    assert got["r24"]["value"] == pytest.approx(-0.015) and got["r3"]["value"] == pytest.approx(0.0)
-    assert got["score"]["value"] == pytest.approx(-1.05) and got["state"]["value"] == -1.0
+    assert got["r24"]["value"] == pytest.approx(bp) and got["r3"]["value"] == pytest.approx(0.0)
+    # The day alone leaves neutral at 4 / 0.7, about 5.7 bp.
+    assert got["score"]["value"] == pytest.approx(0.7 * bp / 4) and got["state"]["value"] == state
+
+
+@pytest.mark.parametrize(("market", "said"), [({"change": "ratio"}, "a market's change is one of log, difference"), ({"scale": 0}, "scales must be positive")])
+def a_change_or_scale_that_cannot_be_computed_is_refused(market, said):
+    with pytest.raises(ValueError, match=f"macro class one: {said}"):
+        macro.Declared.declared(_table(one={"threshold": 0.01, "markets": [{"ticker": "BTC", **market}]}))
 
 
 def a_falling_euro_is_a_stronger_dollar(record, tmp_path):
@@ -270,7 +285,7 @@ def a_state_can_be_recomputed_from_its_own_row(record, tmp_path):
     record[T3] = {**FLAT, "EUR": 99.0}
     got = _got(tmp_path, "usd")
     p = json.loads(got["state"]["params"])
-    assert (p["price"], p["change"], p["stale_minutes"]) == ("oracle", "log", 15)
+    assert (p["price"], p["stale_minutes"]) == ("oracle", 15)
     assert [(m["ticker"], m["dex"], m["invert"]) for m in p["markets"]] == [("EUR", "xyz", True), ("JPY", "xyz", False), ("GBP", "xyz", True)]
     r = {w: sum(m["weight"] * m[w] for m in p["markets"]) for w in ("r3", "r24")}
     score = p["blend"]["r24"] * r["r24"] / p["threshold_24h"] + p["blend"]["r3"] * r["r3"] / p["threshold_3h"]
