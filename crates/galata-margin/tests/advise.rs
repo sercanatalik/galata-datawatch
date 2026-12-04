@@ -27,8 +27,8 @@ funding_hours = 168
 venue_cap_pct = 100
 
 [margin.accounts]
-derive-xyz = ["owner_s3"]
-hyperliquid = ["main"]
+derive-xyz = ["purse_s3"]
+hyperliquid = ["acct"]
 "#;
 
 /// A test key, never anyone's.
@@ -48,12 +48,12 @@ fold_relative_tolerance = 0.00002
 ledger_share = 0.25
 fingerprint_key_var = "GALATA_LEDGER_FINGERPRINT_KEY"
 
-[ledger.account.main]
+[ledger.account.acct]
 venue = "hyperliquid"
 address_var = "GALATA_LEDGER_HL_MAIN"
 dexes = ["", "xyz"]
 
-[ledger.account.owner]
+[ledger.account.purse]
 venue = "derive-xyz"
 address_var = "GALATA_LEDGER_DERIVE_WALLET"
 session_key_var = "GALATA_LEDGER_DERIVE_SESSION_KEY"
@@ -82,9 +82,9 @@ fn advise(config: &std::path::Path, extra: &[&str]) -> (i32, String) {
             "--hedge-size",
             "-0.47",
             "--derive",
-            "owner_s3",
+            "purse_s3",
             "--hyperliquid",
-            "main",
+            "acct",
         ])
         .args(extra)
         .env_clear()
@@ -210,8 +210,8 @@ fn a_session_key_that_can_move_funds_stops_advice_before_any_account_is_read() {
         option_price: Decimal::from(2100),
         hedge: None,
         hedge_size: "-0.47".parse().unwrap(),
-        derive_account: "owner_s3".into(),
-        hyperliquid_account: "main".into(),
+        derive_account: "purse_s3".into(),
+        hyperliquid_account: "acct".into(),
     };
     let clock = || 1_795_800_000_000_000_i64;
     let refused = tokio::runtime::Builder::new_current_thread()

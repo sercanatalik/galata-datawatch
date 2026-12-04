@@ -326,7 +326,7 @@ impl TokenNotice {
 
 /// Judge a token expiring at `expires_at` against `now` (both Unix seconds).
 ///
-/// **The clock is the caller's.** Only `galata-token-expiry`'s `main` reads
+/// **The clock is the caller's.** Only `galata-token-expiry`'s `acct` reads
 /// one, so this can be asked at any instant a test names.
 pub fn token_notice(expires_at: i64, now: i64) -> TokenNotice {
     let left = expires_at - now;

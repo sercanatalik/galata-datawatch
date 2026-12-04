@@ -235,10 +235,10 @@ other client's valid token is refused with `403`, which names no account.
 ```sh
 T="Authorization: Bearer $GALATA_MARKETS_TOKEN_WATCHER"
 
-# The accounts held: hyperliquid main, and each Derive subaccount by alias.
+# The accounts held: hyperliquid acct, and each Derive subaccount by alias.
 curl -sH "$T" "$M/v1/accounts"
 
-# main's state now: positions, margin, balances, open orders, …
+# example's state now: positions, margin, balances, open orders, …
 curl -sH "$T" "$M/v1/accounts/hyperliquid/example/now"
 
 # example_derive_s3's fills over a day.

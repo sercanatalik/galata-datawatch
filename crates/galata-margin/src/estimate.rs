@@ -273,7 +273,7 @@ mod tests {
 
     fn hyperliquid(at: i64) -> HyperliquidState {
         HyperliquidState {
-            account: "main".into(),
+            account: "acct".into(),
             mode: AccountMode::PortfolioMargin,
             positions: vec![HlPosition {
                 dex: "xyz".into(),
@@ -300,7 +300,7 @@ mod tests {
 
     fn derive(at: i64) -> DeriveState {
         DeriveState {
-            account: "owner_s3".into(),
+            account: "purse_s3".into(),
             margin_type: Some("PM2".into()),
             initial_margin: Some(d("5000")),
             maintenance_margin: Some(d("6000")),

@@ -317,7 +317,7 @@ mod tests {
             time_ms: 5,
             fee: Some(n("0.1")),
         };
-        let e = fill("hyperliquid", "main_s1", &f).unwrap();
+        let e = fill("hyperliquid", "acct_s1", &f).unwrap();
         let Event::Fill(fill) = e.event else {
             panic!("a fill")
         };
@@ -336,7 +336,7 @@ mod tests {
                 entry_price: n("91000"),
             }],
         };
-        let Event::StateSet(set) = positions("hyperliquid", "main_s1", &p).unwrap().event else {
+        let Event::StateSet(set) = positions("hyperliquid", "acct_s1", &p).unwrap().event else {
             panic!("a set")
         };
         assert_eq!(set.kind, Kind::Positions);
@@ -352,7 +352,7 @@ mod tests {
                 price: Some(n("95000")),
             }],
         };
-        let Event::StateSet(set) = open_orders("hyperliquid", "main_s1", "a1", &o)
+        let Event::StateSet(set) = open_orders("hyperliquid", "acct_s1", "a1", &o)
             .unwrap()
             .event
         else {
@@ -371,7 +371,7 @@ mod tests {
             orders: Vec::new(),
         };
         assert!(
-            open_orders("hyperliquid", "main_s1", "a1", &empty).is_some(),
+            open_orders("hyperliquid", "acct_s1", "a1", &empty).is_some(),
             "an empty set is a set"
         );
     }
@@ -412,7 +412,7 @@ mod tests {
                 })
                 .collect(),
         };
-        open_orders("hyperliquid", "main_s1", "a1", &o).unwrap()
+        open_orders("hyperliquid", "acct_s1", "a1", &o).unwrap()
     }
 
     fn filled(id: &str, size: &str) -> Envelope {
@@ -427,7 +427,7 @@ mod tests {
             time_ms: 5,
             fee: None,
         };
-        fill("hyperliquid", "main_s1", &f).unwrap()
+        fill("hyperliquid", "acct_s1", &f).unwrap()
     }
 
     /// Each update told: the order's runner id, its venue id and its status.
@@ -489,7 +489,7 @@ mod tests {
         // Its fill bore the venue's order id alone, which no update had
         // named to the algo, and the stop was never heard to have closed.
         let mut life = Lifecycle::default();
-        let before = life.before_fill("hyperliquid", "main_s1", "a1", &stated("9", "1"), 1_000);
+        let before = life.before_fill("hyperliquid", "acct_s1", "a1", &stated("9", "1"), 1_000);
         assert_eq!(
             told(before.into_iter().collect()),
             vec![("a1-abc-41".into(), "9".into(), "open".into())],
@@ -498,7 +498,7 @@ mod tests {
         assert!(life.fill(&filled("9", "1"), 1_000).is_empty());
         // A second fill of it names nothing again, and restarts its wait.
         assert!(
-            life.before_fill("hyperliquid", "main_s1", "a1", &stated("9", "1"), 5_000)
+            life.before_fill("hyperliquid", "acct_s1", "a1", &stated("9", "1"), 5_000)
                 .is_none()
         );
         assert!(
@@ -518,14 +518,14 @@ mod tests {
         let mut life = Lifecycle::default();
         life.orders(&set(&[("9", "2")]), 0);
         assert!(
-            life.before_fill("hyperliquid", "main_s1", "a1", &stated("9", "1"), 1)
+            life.before_fill("hyperliquid", "acct_s1", "a1", &stated("9", "1"), 1)
                 .is_none()
         );
         // Filled in part before any set shows what is left resting: open at
         // its fill, then the set's, and no `filled` while it rests.
         let mut life = Lifecycle::default();
         assert!(
-            life.before_fill("hyperliquid", "main_s1", "a1", &stated("8", "1"), 1)
+            life.before_fill("hyperliquid", "acct_s1", "a1", &stated("8", "1"), 1)
                 .is_some()
         );
         life.fill(&filled("8", "1"), 1);
@@ -539,7 +539,7 @@ mod tests {
         let mut f = stated("9", "1");
         f.cloid = String::new();
         assert!(
-            life.before_fill("hyperliquid", "main_s1", "a1", &f, 1)
+            life.before_fill("hyperliquid", "acct_s1", "a1", &f, 1)
                 .is_none()
         );
     }

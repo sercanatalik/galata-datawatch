@@ -649,17 +649,17 @@ async fn a_paper_account_is_hidden_from_a_client_without_paper_reads_and_a_reset
 
 // ---- attribute-real-accounts -------------------------------------------------------
 
-/// The ledger publishing one of `hyperliquid/main`'s messages, acknowledged.
+/// The ledger publishing one of `hyperliquid/acct`'s messages, acknowledged.
 async fn ledger(broker: &Broker, at: i64, event: Event) {
     let js = async_nats::jetstream::new(connect(broker, TEST_LEDGER).await);
     let envelope = Envelope::for_account(
         Venue::new("hyperliquid").unwrap(),
-        galata_wire::Account::new("main").unwrap(),
+        galata_wire::Account::new("acct").unwrap(),
         Some(at),
         at,
         event,
     );
-    let subject = format!("accounts.hyperliquid.main.{}", envelope.kind().as_str());
+    let subject = format!("accounts.hyperliquid.acct.{}", envelope.kind().as_str());
     js.publish(subject, galata_broker::encode(&envelope).unwrap().into())
         .await
         .unwrap()
@@ -716,7 +716,7 @@ async fn a_real_account_is_attributed_from_its_opening_holding_by_client_id_and_
     let (status, body) = rig
         .ask(
             "PUT",
-            &format!("/v1/strategies/hyperliquid/main/client-ids/{cid}"),
+            &format!("/v1/strategies/hyperliquid/acct/client-ids/{cid}"),
             "operator",
             Some(json!({"strategy": "trend"})),
         )
@@ -725,7 +725,7 @@ async fn a_real_account_is_attributed_from_its_opening_holding_by_client_id_and_
     let (status, _) = rig
         .ask(
             "PUT",
-            "/v1/strategies/hyperliquid/main/client-ids/abc",
+            "/v1/strategies/hyperliquid/acct/client-ids/abc",
             "operator",
             Some(json!({"strategy": "trend"})),
         )
@@ -767,7 +767,7 @@ async fn a_real_account_is_attributed_from_its_opening_holding_by_client_id_and_
     ledger(broker, t, btc_held("1.75")).await;
 
     let all = rig
-        .until("/v1/strategies/hyperliquid/main", "watcher", |s, b| {
+        .until("/v1/strategies/hyperliquid/acct", "watcher", |s, b| {
             s == StatusCode::OK && strategy(b, "opening").is_some()
         })
         .await;
@@ -782,7 +782,7 @@ async fn a_real_account_is_attributed_from_its_opening_holding_by_client_id_and_
     let week = rig
         .ask(
             "GET",
-            "/v1/strategies/hyperliquid/main?period=7d",
+            "/v1/strategies/hyperliquid/acct?period=7d",
             "watcher",
             None,
         )
@@ -799,7 +799,7 @@ async fn a_real_account_is_attributed_from_its_opening_holding_by_client_id_and_
     let opening = rig
         .ask(
             "GET",
-            "/v1/strategies/hyperliquid/main/opening",
+            "/v1/strategies/hyperliquid/acct/opening",
             "watcher",
             None,
         )
@@ -818,7 +818,7 @@ async fn a_real_account_is_attributed_from_its_opening_holding_by_client_id_and_
         let one = rig
             .ask(
                 "GET",
-                &format!("/v1/strategies/hyperliquid/main/{name}"),
+                &format!("/v1/strategies/hyperliquid/acct/{name}"),
                 "watcher",
                 None,
             )
@@ -832,7 +832,7 @@ async fn a_real_account_is_attributed_from_its_opening_holding_by_client_id_and_
     let (status, _) = rig
         .ask(
             "PUT",
-            "/v1/strategies/hyperliquid/main/openings/BTC",
+            "/v1/strategies/hyperliquid/acct/openings/BTC",
             "watcher",
             Some(json!({"strategy": "carry"})),
         )
@@ -842,7 +842,7 @@ async fn a_real_account_is_attributed_from_its_opening_holding_by_client_id_and_
     let (status, body) = rig
         .ask(
             "PUT",
-            "/v1/strategies/hyperliquid/main/openings/BTC",
+            "/v1/strategies/hyperliquid/acct/openings/BTC",
             "operator",
             Some(json!({"strategy": "carry"})),
         )
@@ -853,7 +853,7 @@ async fn a_real_account_is_attributed_from_its_opening_holding_by_client_id_and_
         "{body}"
     );
     let moved = rig
-        .until("/v1/strategies/hyperliquid/main", "watcher", |_, b| {
+        .until("/v1/strategies/hyperliquid/acct", "watcher", |_, b| {
             strategy(b, "carry").is_some()
         })
         .await;
@@ -861,7 +861,7 @@ async fn a_real_account_is_attributed_from_its_opening_holding_by_client_id_and_
     let history = rig
         .ask(
             "GET",
-            "/v1/strategies/hyperliquid/main/openings/BTC/history",
+            "/v1/strategies/hyperliquid/acct/openings/BTC/history",
             "watcher",
             None,
         )
@@ -871,7 +871,7 @@ async fn a_real_account_is_attributed_from_its_opening_holding_by_client_id_and_
     let (status, body) = rig
         .ask(
             "DELETE",
-            "/v1/strategies/hyperliquid/main/openings/BTC",
+            "/v1/strategies/hyperliquid/acct/openings/BTC",
             "operator",
             None,
         )
@@ -881,7 +881,7 @@ async fn a_real_account_is_attributed_from_its_opening_holding_by_client_id_and_
         (StatusCode::OK, &json!(true)),
         "{body}"
     );
-    rig.until("/v1/strategies/hyperliquid/main", "watcher", |_, b| {
+    rig.until("/v1/strategies/hyperliquid/acct", "watcher", |_, b| {
         strategy(b, "opening").is_some() && strategy(b, "carry").is_none()
     })
     .await;
@@ -890,14 +890,14 @@ async fn a_real_account_is_attributed_from_its_opening_holding_by_client_id_and_
     let (status, _) = rig
         .ask(
             "PUT",
-            "/v1/strategies/hyperliquid/main/orders/505",
+            "/v1/strategies/hyperliquid/acct/orders/505",
             "operator",
             Some(json!({"strategy": "momentum"})),
         )
         .await;
     assert_eq!(status, StatusCode::OK);
     let after = rig
-        .until("/v1/strategies/hyperliquid/main", "watcher", |_, b| {
+        .until("/v1/strategies/hyperliquid/acct", "watcher", |_, b| {
             strategy(b, "momentum").is_some()
         })
         .await;
@@ -912,7 +912,7 @@ async fn a_real_account_is_attributed_from_its_opening_holding_by_client_id_and_
         let (status, _) = rig
             .ask(
                 "GET",
-                &format!("/v1/strategies/hyperliquid/main{path}"),
+                &format!("/v1/strategies/hyperliquid/acct{path}"),
                 "watcher",
                 None,
             )
@@ -923,7 +923,7 @@ async fn a_real_account_is_attributed_from_its_opening_holding_by_client_id_and_
     // The cache follows this account alone (design D5): a read again, or
     // another account's snapshot, reads nothing; a fill, an override or a
     // changed position here reads the history again.
-    let path = "/v1/strategies/hyperliquid/main";
+    let path = "/v1/strategies/hyperliquid/acct";
     let reads = || rig.markets.strategies.reads();
     rig.ask("GET", path, "watcher", None).await;
     let before = reads();
@@ -956,7 +956,7 @@ async fn a_real_account_is_attributed_from_its_opening_holding_by_client_id_and_
     assert_eq!(reads(), before + 2, "a new fill");
     rig.ask(
         "PUT",
-        "/v1/strategies/hyperliquid/main/orders/506",
+        "/v1/strategies/hyperliquid/acct/orders/506",
         "operator",
         Some(json!({"strategy": "trend"})),
     )
@@ -969,7 +969,7 @@ async fn a_real_account_is_attributed_from_its_opening_holding_by_client_id_and_
     let (status, body) = rig
         .ask(
             "POST",
-            "/v1/strategies/hyperliquid/main/rename",
+            "/v1/strategies/hyperliquid/acct/rename",
             "operator",
             Some(json!({"from": "opening", "to": "legacy"})),
         )
@@ -1000,7 +1000,7 @@ async fn a_derive_perpetual_is_stated_under_its_underlying_as_the_books_risk_nam
     let on = |event: Event| {
         Envelope::for_account(
             Venue::new("derive-xyz").unwrap(),
-            galata_wire::Account::new("main_s1").unwrap(),
+            galata_wire::Account::new("acct_s1").unwrap(),
             Some(t),
             t,
             event,
@@ -1025,14 +1025,14 @@ async fn a_derive_perpetual_is_stated_under_its_underlying_as_the_books_risk_nam
     );
     for event in [Event::Fill(fill), held] {
         let envelope = on(event);
-        let subject = format!("accounts.derive-xyz.main_s1.{}", envelope.kind().as_str());
+        let subject = format!("accounts.derive-xyz.acct_s1.{}", envelope.kind().as_str());
         js.publish(subject, galata_broker::encode(&envelope).unwrap().into())
             .await
             .unwrap()
             .await
             .expect("stored");
     }
-    let path = "/v1/strategies/derive-xyz/main_s1/derive-xyz";
+    let path = "/v1/strategies/derive-xyz/acct_s1/derive-xyz";
     let body = rig
         .until(path, "watcher", |s, b| {
             s == StatusCode::OK && b["instruments"][0]["exposure"].get("BTC").is_some()
@@ -1140,7 +1140,7 @@ async fn kept(rig: &Rig, name: &str, number: u16, strategy: &str, at: i64) {
     let change = json!({
         "name": name, "action": "create", "before": null,
         "after": {"name": name, "strategy": strategy, "venue": "hyperliquid",
-                  "alias": "main", "number": number},
+                  "alias": "acct", "number": number},
         "by": "operator", "at": at,
     });
     async_nats::jetstream::new(rig.markets.bus.clone().unwrap())
@@ -1165,7 +1165,7 @@ async fn two_algos_on_one_coin_each_hold_their_own_book_and_their_orders_never_m
     let mut record = galata_markets::algos::Record {
         strategy: "s1".into(),
         venue: "hyperliquid".into(),
-        alias: "main".into(),
+        alias: "acct".into(),
         number: Some(7),
         limits: None,
         token_sha256: galata_markets::algos::digest(b"t1"),
@@ -1211,7 +1211,7 @@ async fn two_algos_on_one_coin_each_hold_their_own_book_and_their_orders_never_m
     ledger(broker, t, btc_held("-0.5")).await;
 
     let all = rig
-        .until("/v1/strategies/hyperliquid/main", "watcher", |s, b| {
+        .until("/v1/strategies/hyperliquid/acct", "watcher", |s, b| {
             s == StatusCode::OK && strategy(b, "s2").is_some()
         })
         .await;
@@ -1234,7 +1234,7 @@ async fn two_algos_on_one_coin_each_hold_their_own_book_and_their_orders_never_m
     let (status, body) = rig
         .ask(
             "PUT",
-            "/v1/strategies/hyperliquid/main/orders/601",
+            "/v1/strategies/hyperliquid/acct/orders/601",
             "operator",
             Some(json!({"strategy": "manual"})),
         )
@@ -1247,7 +1247,7 @@ async fn two_algos_on_one_coin_each_hold_their_own_book_and_their_orders_never_m
     let (status, body) = rig
         .ask(
             "PUT",
-            &format!("/v1/strategies/hyperliquid/main/client-ids/{}", cid(8, 1)),
+            &format!("/v1/strategies/hyperliquid/acct/client-ids/{}", cid(8, 1)),
             "operator",
             Some(json!({"strategy": "manual"})),
         )
@@ -1260,7 +1260,7 @@ async fn two_algos_on_one_coin_each_hold_their_own_book_and_their_orders_never_m
     let (status, body) = rig
         .ask(
             "POST",
-            "/v1/strategies/hyperliquid/main/rename",
+            "/v1/strategies/hyperliquid/acct/rename",
             "operator",
             Some(json!({"from": "s1", "to": "renamed"})),
         )
@@ -1287,7 +1287,7 @@ async fn two_algos_on_one_coin_each_hold_their_own_book_and_their_orders_never_m
     rig.markets.algos.take("a2", None);
     ledger(broker, t + 1, btc_held("-0.5")).await;
     let after = rig
-        .until("/v1/strategies/hyperliquid/main", "watcher", |s, _| {
+        .until("/v1/strategies/hyperliquid/acct", "watcher", |s, _| {
             s == StatusCode::OK
         })
         .await;

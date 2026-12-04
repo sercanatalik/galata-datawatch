@@ -498,35 +498,35 @@ mod tests {
         let dir = root();
         let rows = vec![
             // An old pass: both dexes held positions.
-            envelope("hyperliquid", "main", 100, margin(None, "50")),
-            envelope("hyperliquid", "main", 100, position(None, "BTC", "-0.5")),
-            envelope("hyperliquid", "main", 101, margin(Some("xyz"), "30")),
+            envelope("hyperliquid", "acct", 100, margin(None, "50")),
+            envelope("hyperliquid", "acct", 100, position(None, "BTC", "-0.5")),
+            envelope("hyperliquid", "acct", 101, margin(Some("xyz"), "30")),
             envelope(
                 "hyperliquid",
-                "main",
+                "acct",
                 101,
                 position(Some("xyz"), "GOLD", "2"),
             ),
             // The newest pass: the main dex is flat, xyz still holds GOLD.
-            envelope("hyperliquid", "main", 200, margin(None, "0")),
-            envelope("hyperliquid", "main", 203, margin(Some("xyz"), "31")),
+            envelope("hyperliquid", "acct", 200, margin(None, "0")),
+            envelope("hyperliquid", "acct", 203, margin(Some("xyz"), "31")),
             envelope(
                 "hyperliquid",
-                "main",
+                "acct",
                 203,
                 position(Some("xyz"), "GOLD", "2.5"),
             ),
-            envelope("hyperliquid", "main", 100, balance("USDC", "900", None)),
-            envelope("hyperliquid", "main", 201, balance("USDC", "1000", None)),
+            envelope("hyperliquid", "acct", 100, balance("USDC", "900", None)),
+            envelope("hyperliquid", "acct", 201, balance("USDC", "1000", None)),
             envelope(
                 "hyperliquid",
-                "main",
+                "acct",
                 201,
                 balance("HYPE", "10", Some("0.65")),
             ),
             envelope(
                 "hyperliquid",
-                "main",
+                "acct",
                 202,
                 Event::PortfolioMargin(PortfolioMargin {
                     enabled: Some(true),
@@ -534,8 +534,8 @@ mod tests {
                 }),
             ),
         ];
-        project::write(dir.path(), "hyperliquid", "main", &rows).unwrap();
-        let state = read_hyperliquid(dir.path(), "main").unwrap();
+        project::write(dir.path(), "hyperliquid", "acct", &rows).unwrap();
+        let state = read_hyperliquid(dir.path(), "acct").unwrap();
         assert_eq!(state.mode, AccountMode::PortfolioMargin);
         assert_eq!(state.pm.dex_maintenance[""], d("0"));
         assert_eq!(state.pm.dex_maintenance["xyz"], d("31"));
@@ -557,7 +557,7 @@ mod tests {
         let state = |recv, im: &str| {
             envelope(
                 "derive-xyz",
-                "owner_s3",
+                "purse_s3",
                 recv,
                 Event::MarginState(MarginState {
                     margin_type: Some("PM2".into()),
@@ -576,7 +576,7 @@ mod tests {
         let put = |recv, amount: &str| {
             envelope(
                 "derive-xyz",
-                "owner_s3",
+                "purse_s3",
                 recv,
                 Event::PositionState(PositionState {
                     instrument: "BTC-20261225-60000-P".into(),
@@ -600,7 +600,7 @@ mod tests {
         let usdc = |recv| {
             envelope(
                 "derive-xyz",
-                "owner_s3",
+                "purse_s3",
                 recv,
                 Event::Collateral(Collateral {
                     asset: "USDC".into(),
@@ -626,13 +626,13 @@ mod tests {
         project::write_kinds(
             dir.path(),
             "derive-xyz",
-            "owner_s3",
+            "purse_s3",
             &rows,
             &project::WALLET_PROJECTED,
             None,
         )
         .unwrap();
-        let s = read_derive(dir.path(), "owner_s3").unwrap();
+        let s = read_derive(dir.path(), "purse_s3").unwrap();
         assert_eq!(s.at_micros, 200);
         assert_eq!(s.margin_type.as_deref(), Some("PM2"));
         assert_eq!(s.initial_margin, Some(d("850.25")));
@@ -646,9 +646,9 @@ mod tests {
     #[test]
     fn an_account_the_ledger_never_projected_is_named() {
         let dir = root();
-        let err = read_derive(dir.path(), "owner_s9").unwrap_err();
-        assert!(err.to_string().contains("owner_s9"), "{err}");
-        let err = read_hyperliquid(dir.path(), "main").unwrap_err();
+        let err = read_derive(dir.path(), "purse_s9").unwrap_err();
+        assert!(err.to_string().contains("purse_s9"), "{err}");
+        let err = read_hyperliquid(dir.path(), "acct").unwrap_err();
         assert!(matches!(err, StateError::NoRecord { .. }), "{err}");
     }
 

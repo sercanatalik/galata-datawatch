@@ -233,7 +233,7 @@ mod tests {
             estimates: vec![
                 VenueEstimate::Estimate(Estimate {
                     venue: Venue::Derive,
-                    account: "owner_s3".into(),
+                    account: "purse_s3".into(),
                     mode: "PM2".into(),
                     before: margins(
                         "100000.123456789012",
@@ -251,7 +251,7 @@ mod tests {
                 }),
                 VenueEstimate::Estimate(Estimate {
                     venue: Venue::Hyperliquid,
-                    account: "main".into(),
+                    account: "acct".into(),
                     mode: "portfolio_margin".into(),
                     before: margins("2800", "1400", Origin::Computed, Some(label.clone())),
                     after: margins("3504.5", "1752.25", Origin::Computed, Some(label)),

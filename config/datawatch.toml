@@ -432,8 +432,8 @@ instruments = []
 #
 #   [margin.accounts]
 #   # The accounts a placement may land in, by the ledger's aliases.
-#   derive-xyz = ["owner_s3"]
-#   hyperliquid = ["main"]
+#   derive-xyz = ["purse_s3"]
+#   hyperliquid = ["acct"]
 
 # --- The book's risk (galata-risk) ---------------------------------------
 #

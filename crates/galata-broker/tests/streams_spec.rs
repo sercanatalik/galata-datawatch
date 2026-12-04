@@ -228,7 +228,7 @@ async fn an_account_message_is_stored_before_it_is_acknowledged() {
 
     // No stream yet: no acknowledgement, and the publisher knows.
     let unstored = ledger
-        .publish("accounts.hyperliquid.main.margin", "{}".into())
+        .publish("accounts.hyperliquid.acct.margin", "{}".into())
         .await;
     let acknowledged = match unstored {
         Ok(ack) => ack.await.is_ok(),
@@ -241,7 +241,7 @@ async fn an_account_message_is_stored_before_it_is_acknowledged() {
 
     streams::apply(&admin).await;
     ledger
-        .publish("accounts.hyperliquid.main.margin", "{}".into())
+        .publish("accounts.hyperliquid.acct.margin", "{}".into())
         .await
         .unwrap()
         .await
@@ -449,9 +449,9 @@ async fn galata_markets_reads_the_account_stream_and_publishes_nothing_under_it(
     let (broker, admin) = applied().await;
     let ledger = jetstream::new(quick(&broker, TEST_LEDGER).await);
     for (subject, body) in [
-        ("accounts.hyperliquid.main.positions", "first"),
-        ("accounts.hyperliquid.main.fills", "fill"),
-        ("accounts.hyperliquid.main.positions", "second"),
+        ("accounts.hyperliquid.acct.positions", "first"),
+        ("accounts.hyperliquid.acct.fills", "fill"),
+        ("accounts.hyperliquid.acct.positions", "second"),
     ] {
         ledger
             .publish(subject, body.into())
@@ -467,7 +467,7 @@ async fn galata_markets_reads_the_account_stream_and_publishes_nothing_under_it(
     let stream = markets.get_stream("ACCOUNTS").await.unwrap();
     let mut replay = stream
         .create_consumer(OrderedConfig {
-            filter_subject: "accounts.hyperliquid.main.positions".into(),
+            filter_subject: "accounts.hyperliquid.acct.positions".into(),
             deliver_policy: DeliverPolicy::All,
             ..Default::default()
         })
@@ -478,7 +478,7 @@ async fn galata_markets_reads_the_account_stream_and_publishes_nothing_under_it(
         .unwrap();
     assert_eq!(next_payloads(&mut replay, 2).await, ["first", "second"]);
     let newest = stream
-        .get_last_raw_message_by_subject("accounts.hyperliquid.main.positions")
+        .get_last_raw_message_by_subject("accounts.hyperliquid.acct.positions")
         .await
         .expect("the newest set, by its subject");
     assert_eq!(&newest.payload[..], b"second");
@@ -486,13 +486,13 @@ async fn galata_markets_reads_the_account_stream_and_publishes_nothing_under_it(
     // A publish under `accounts.` it is not granted: the server drops it, so
     // the stream holds nothing it sent.
     let _ = client
-        .publish("accounts.hyperliquid.main.positions", "forged".into())
+        .publish("accounts.hyperliquid.acct.positions", "forged".into())
         .await;
     let _ = client.flush().await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(settled(&admin, "ACCOUNTS", 3).await, 3);
     let acknowledged = match markets
-        .publish("accounts.hyperliquid.main.positions", "forged".into())
+        .publish("accounts.hyperliquid.acct.positions", "forged".into())
         .await
     {
         Ok(ack) => ack.await.is_ok(),

@@ -194,9 +194,9 @@ mod tests {
     #[test]
     fn an_account_is_addressed_by_its_alias_under_its_own_root() {
         let envelope =
-            Envelope::for_account(venue(), Account::new("main").unwrap(), None, 1, margin());
+            Envelope::for_account(venue(), Account::new("acct").unwrap(), None, 1, margin());
         let subject = Subject::of(&envelope).unwrap();
-        assert_eq!(subject.as_str(), "accounts.hyperliquid.main.margin");
+        assert_eq!(subject.as_str(), "accounts.hyperliquid.acct.margin");
         assert!(!subject.as_str().starts_with("markets."));
         assert_eq!(subject.as_str().split('.').count(), 4);
     }
@@ -206,7 +206,7 @@ mod tests {
         // Each kind the order vocabulary adds is a subject of its account's,
         // under the accounts root, spelled as its dataset is.
         let derive = Venue::new("derive-xyz").unwrap();
-        let alias = Account::new("owner_s3").unwrap();
+        let alias = Account::new("purse_s3").unwrap();
         for (kind, last) in [
             (Kind::Orders, "orders"),
             (Kind::OrderUpdates, "order_updates"),
@@ -215,7 +215,7 @@ mod tests {
             let subject = Subject::account(&derive, &alias, kind).unwrap();
             assert_eq!(
                 subject.as_str(),
-                format!("accounts.derive-xyz.owner_s3.{last}")
+                format!("accounts.derive-xyz.purse_s3.{last}")
             );
         }
     }
@@ -230,10 +230,10 @@ mod tests {
         assert_eq!(Subject::of(&envelope), None);
         // A discovered sub-account's alias is still an alias.
         let sub =
-            Envelope::for_account(venue(), Account::new("main_s1").unwrap(), None, 1, margin());
+            Envelope::for_account(venue(), Account::new("acct_s1").unwrap(), None, 1, margin());
         assert_eq!(
             Subject::of(&sub).unwrap().as_str(),
-            "accounts.hyperliquid.main_s1.margin"
+            "accounts.hyperliquid.acct_s1.margin"
         );
     }
 

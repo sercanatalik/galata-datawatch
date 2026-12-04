@@ -1,5 +1,5 @@
 galata-margin advise: sell 1 BTC-20261225-60000-P at 2100, hedged with -0.47 BTC-PERP
-asked at 2026-11-27 17:20:00 UTC; Derive `owner_s3`, Hyperliquid `main`
+asked at 2026-11-27 17:20:00 UTC; Derive `purse_s3`, Hyperliquid `acct`
 advice only: nothing is ordered and no funds are moved
 
 placement           hedge D / H      Derive margin  HL margin      buffer  exec Derive  exec HL   funding      total     cap
@@ -12,6 +12,6 @@ netting benefit: 4,158.82 c*
 proposal: all on Derive, total 6,352.32
 
 estimates
-  Derive `owner_s3` (PM2): net initial 100,000.00 then 93,635.18, net maintenance 120,000.00 then 115,501.32; the venue's simulation, 3 s old, account snapshot 2 min old
-  Hyperliquid `main` (portfolio_margin): initial 0.00 then 704.65, maintenance 0.00 then 352.32; computed by galata, account snapshot 3 min old
-note: `main` holds no BTC on Hyperliquid, so its hedge is taken at the market's maximum leverage, 40x
+  Derive `purse_s3` (PM2): net initial 100,000.00 then 93,635.18, net maintenance 120,000.00 then 115,501.32; the venue's simulation, 3 s old, account snapshot 2 min old
+  Hyperliquid `acct` (portfolio_margin): initial 0.00 then 704.65, maintenance 0.00 then 352.32; computed by galata, account snapshot 3 min old
+note: `acct` holds no BTC on Hyperliquid, so its hedge is taken at the market's maximum leverage, 40x

@@ -676,10 +676,10 @@ mod tests {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let url = stand_in(|path| match path {
             "/v1/accounts" => Some(json!({"accounts": [
-                {"venue": "hyperliquid", "alias": "main", "paper": false},
+                {"venue": "hyperliquid", "alias": "acct", "paper": false},
                 {"venue": "paper", "alias": "alpha", "paper": true},
             ]})),
-            "/v1/accounts/hyperliquid/main/now" => Some(btc("1")),
+            "/v1/accounts/hyperliquid/acct/now" => Some(btc("1")),
             "/v1/accounts/paper/alpha/now" => Some(json!({"kinds": {
                 "positions": {"rows": [
                     {"ticker": "BTC", "size": "2"},
@@ -695,7 +695,7 @@ mod tests {
         assert_eq!(books.real.len(), 1);
         assert_eq!(
             (books.real[0].account.as_str(), books.real[0].amount),
-            ("main", 1.0)
+            ("acct", 1.0)
         );
         let alpha = &books.paper["alpha"];
         let by = |name: &str| alpha.iter().find(|h| h.instrument == name).unwrap();
@@ -742,7 +742,7 @@ mod tests {
     fn a_holding_named_only_for_want_of_a_price_leaves_its_units_read() {
         let answer = json!({"strategies": [
             {"strategy": "rates", "exposure": {"30Y": {"units": 2.0}, "BTC": {"units": 0.1, "perp": "9000"}},
-             "unvalued": [{"what": "hyperliquid/main xyz:30Y", "why": "no price for its factor 30Y", "units_known": true}]},
+             "unvalued": [{"what": "hyperliquid/acct xyz:30Y", "why": "no price for its factor 30Y", "units_known": true}]},
         ]});
         let u = strategy_units(&answer);
         let rates = u["rates"]
@@ -755,7 +755,7 @@ mod tests {
     fn an_entry_without_the_flag_is_still_a_reason() {
         let answer = json!({"strategies": [
             {"strategy": "rates", "exposure": {"30Y": {"units": 2.0}},
-             "unvalued": [{"what": "hyperliquid/main xyz:30Y", "why": "no price for its factor 30Y"}]},
+             "unvalued": [{"what": "hyperliquid/acct xyz:30Y", "why": "no price for its factor 30Y"}]},
         ]});
         let u = strategy_units(&answer);
         assert_eq!(
@@ -775,7 +775,7 @@ mod tests {
         use galata_quant::var;
         let perp = |instrument: &str, amount: f64| Holding {
             venue: "hyperliquid".into(),
-            account: "main".into(),
+            account: "acct".into(),
             instrument: instrument.into(),
             leg: Leg::Perp,
             amount,
@@ -783,7 +783,7 @@ mod tests {
         };
         let answer = json!({"strategies": [
             {"strategy": "rates", "exposure": {"30Y": {"units": 2.0}},
-             "unvalued": [{"what": "hyperliquid/main xyz:30Y", "why": "no price for its factor 30Y", "units_known": true}]},
+             "unvalued": [{"what": "hyperliquid/acct xyz:30Y", "why": "no price for its factor 30Y", "units_known": true}]},
             {"strategy": "trend", "exposure": {"BTC": {"units": 0.1, "perp": "5000"}}, "unvalued": []},
         ]});
         let mut units = Units::new();

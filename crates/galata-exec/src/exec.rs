@@ -760,7 +760,7 @@ mod tests {
 
     async fn exec(v: &Standin) -> Exec<Standin> {
         let accounts = Resolved(BTreeMap::from([(
-            "main_s1".to_string(),
+            "acct_s1".to_string(),
             Address::parse(SUB).unwrap(),
         )]));
         let assets = Assets::load(v, &["xyz".to_string()]).await.unwrap();
@@ -779,7 +779,7 @@ mod tests {
             ("s1".to_string(), checks::AlgoLimits::flat(roomy)),
             ("s2".to_string(), checks::AlgoLimits::flat(roomy)),
         ]));
-        e.report.accounts.get_mut("main_s1").unwrap().window_rebuilt = true;
+        e.report.accounts.get_mut("acct_s1").unwrap().window_rebuilt = true;
         e
     }
 
@@ -821,7 +821,7 @@ mod tests {
     async fn a_placement_is_signed_on_its_sub_account_once_and_never_reduce_only() {
         let v = Standin::default();
         let mut e = exec(&v).await;
-        let m = message("main_s1", "s1", place(&cloid(7, 1), "BTC", None));
+        let m = message("acct_s1", "s1", place(&cloid(7, 1), "BTC", None));
         assert_eq!(e.handle(&m, false).await, Outcome::Sent("resting".into()));
         assert_eq!(e.handle(&m, false).await, Outcome::Repeat);
         let sent = v.with(|s| s.sent.clone());
@@ -845,7 +845,7 @@ mod tests {
         let c = cloid(7, 2);
         v.rest(SUB, Some(&c));
         let mut e = exec(&v).await;
-        let m = message("main_s1", "s1", place(&c, "BTC", None));
+        let m = message("acct_s1", "s1", place(&c, "BTC", None));
         assert_eq!(e.handle(&m, true).await, Outcome::Repeat);
         assert!(v.with(|s| s.sent.is_empty()));
     }
@@ -854,11 +854,11 @@ mod tests {
     async fn the_master_or_any_undeclared_account_is_refused_unsigned() {
         let v = Standin::default();
         let mut e = exec(&v).await;
-        let m = message("main", "s1", place(&cloid(7, 3), "BTC", None));
+        let m = message("acct", "s1", place(&cloid(7, 3), "BTC", None));
         let Outcome::Refused(why) = e.handle(&m, false).await else {
             panic!("not refused")
         };
-        assert!(why.contains("`main` is not an execution account"), "{why}");
+        assert!(why.contains("`acct` is not an execution account"), "{why}");
         assert!(v.with(|s| s.sent.is_empty()));
     }
 
@@ -866,7 +866,7 @@ mod tests {
     async fn a_dex_instrument_takes_its_dex_asset_number() {
         let v = Standin::default();
         let mut e = exec(&v).await;
-        let m = message("main_s1", "s1", place(&cloid(7, 4), "XYZ100", Some("xyz")));
+        let m = message("acct_s1", "s1", place(&cloid(7, 4), "XYZ100", Some("xyz")));
         assert_eq!(e.handle(&m, false).await, Outcome::Sent("resting".into()));
         assert_eq!(
             v.with(|s| s.sent[0]["action"]["orders"][0]["a"].clone()),
@@ -882,7 +882,7 @@ mod tests {
         let mut e = exec(&v).await;
         e.start_cancel().await.unwrap();
         assert!(v.open_on(SUB).is_empty());
-        assert!(e.report.accounts["main_s1"].started_clean);
+        assert!(e.report.accounts["acct_s1"].started_clean);
     }
 
     #[tokio::test]
@@ -897,7 +897,7 @@ mod tests {
         assert!(v.open_on(SUB).is_empty(), "the start cancel, on both dexes");
         v.rest(SUB, Some(&cloid(7, 3)));
         v.rest_xyz(SUB, Some(&cloid(8, 4)));
-        e.set_halt("main_s1", true).await;
+        e.set_halt("acct_s1", true).await;
         assert!(v.open_on(SUB).is_empty(), "the halt, on both dexes");
     }
 
@@ -906,20 +906,20 @@ mod tests {
         let v = Standin::default();
         let mut e = exec(&v).await;
         e.handle(
-            &message("main_s1", "s1", place(&cloid(7, 1), "BTC", None)),
+            &message("acct_s1", "s1", place(&cloid(7, 1), "BTC", None)),
             false,
         )
         .await;
         e.handle(
-            &message("main_s1", "s2", place(&cloid(8, 1), "BTC", None)),
+            &message("acct_s1", "s2", place(&cloid(8, 1), "BTC", None)),
             false,
         )
         .await;
-        e.set_halt("main_s1", true).await;
+        e.set_halt("acct_s1", true).await;
         assert!(v.open_on(SUB).is_empty(), "every order cancelled");
         let refused = e
             .handle(
-                &message("main_s1", "s1", place(&cloid(7, 2), "BTC", None)),
+                &message("acct_s1", "s1", place(&cloid(7, 2), "BTC", None)),
                 false,
             )
             .await;
@@ -933,16 +933,16 @@ mod tests {
             dex: None,
         };
         let sent_before = v.with(|s| s.sent.len());
-        e.handle(&message("main_s1", "s1", cancel), false).await;
+        e.handle(&message("acct_s1", "s1", cancel), false).await;
         assert_eq!(
             v.with(|s| s.sent.len()),
             sent_before + 1,
             "a cancel is sent"
         );
-        e.set_halt("main_s1", false).await;
+        e.set_halt("acct_s1", false).await;
         assert_eq!(
             e.handle(
-                &message("main_s1", "s1", place(&cloid(7, 3), "BTC", None)),
+                &message("acct_s1", "s1", place(&cloid(7, 3), "BTC", None)),
                 false
             )
             .await,
@@ -959,11 +959,11 @@ mod tests {
             ("s1", cloid(7, 2)),
             ("s2", cloid(8, 1)),
         ] {
-            e.handle(&message("main_s1", strategy, place(&c, "BTC", None)), false)
+            e.handle(&message("acct_s1", strategy, place(&c, "BTC", None)), false)
                 .await;
         }
         let outcome = e
-            .handle(&message("main_s1", "s1", Command::CancelStrategy), false)
+            .handle(&message("acct_s1", "s1", Command::CancelStrategy), false)
             .await;
         assert_eq!(outcome, Outcome::Sent("2 cancelled".into()));
         let left: Vec<_> = v.open_on(SUB).into_iter().filter_map(|o| o.cloid).collect();
@@ -976,7 +976,7 @@ mod tests {
         v.with(|s| s.deadline_refused = true);
         let mut e = exec(&v).await;
         e.deadline().await;
-        let a = &e.report.accounts["main_s1"];
+        let a = &e.report.accounts["acct_s1"];
         assert!(
             a.deadline_refused
                 .as_deref()
@@ -986,7 +986,7 @@ mod tests {
         assert!(!e.deadline_set());
         assert_eq!(
             e.handle(
-                &message("main_s1", "s1", place(&cloid(7, 1), "BTC", None)),
+                &message("acct_s1", "s1", place(&cloid(7, 1), "BTC", None)),
                 false
             )
             .await,
@@ -995,7 +995,7 @@ mod tests {
         v.with(|s| s.deadline_refused = false);
         e.deadline().await;
         assert!(e.deadline_set());
-        assert_eq!(e.report.accounts["main_s1"].deadline_refused, None);
+        assert_eq!(e.report.accounts["acct_s1"].deadline_refused, None);
         assert!(v.with(|s| s.deadlines[SUB].is_some()));
     }
 
@@ -1008,12 +1008,12 @@ mod tests {
         });
         let mut e = exec(&v).await;
         let margins = e.margins().await;
-        assert_eq!(margins["main_s1"], Decimal::from(10_000));
-        assert_eq!(e.report.accounts["main_s1"].daily_cap, Some(50_000));
-        e.report.accounts.get_mut("main_s1").unwrap().actions_today = 45_000;
+        assert_eq!(margins["acct_s1"], Decimal::from(10_000));
+        assert_eq!(e.report.accounts["acct_s1"].daily_cap, Some(50_000));
+        e.report.accounts.get_mut("acct_s1").unwrap().actions_today = 45_000;
         let refused = e
             .handle(
-                &message("main_s1", "s1", place(&cloid(7, 1), "BTC", None)),
+                &message("acct_s1", "s1", place(&cloid(7, 1), "BTC", None)),
                 false,
             )
             .await;
@@ -1026,7 +1026,7 @@ mod tests {
             ticker: Ticker::new("BTC").unwrap(),
             dex: None,
         };
-        let outcome = e.handle(&message("main_s1", "s1", cancel), false).await;
+        let outcome = e.handle(&message("acct_s1", "s1", cancel), false).await;
         assert!(
             !matches!(outcome, Outcome::Refused(_)),
             "a cancel is sent: {outcome:?}"
@@ -1048,7 +1048,7 @@ mod tests {
         )]));
         let outcome = e
             .handle(
-                &message("main_s1", "s1", place(&cloid(7, 1), "BTC", None)),
+                &message("acct_s1", "s1", place(&cloid(7, 1), "BTC", None)),
                 false,
             )
             .await;
@@ -1056,11 +1056,11 @@ mod tests {
             matches!(outcome, Outcome::Refused(ref w) if w.contains("order_usd")),
             "{outcome:?}"
         );
-        e.book_mut("main_s1").untrusted =
-            Some("the ledger's stream of main_s1 is not connected".into());
+        e.book_mut("acct_s1").untrusted =
+            Some("the ledger's stream of acct_s1 is not connected".into());
         let outcome = e
             .handle(
-                &message("main_s1", "s2", place(&cloid(8, 1), "BTC", None)),
+                &message("acct_s1", "s2", place(&cloid(8, 1), "BTC", None)),
                 false,
             )
             .await;
@@ -1090,7 +1090,7 @@ mod tests {
         set(&mut e, "30");
         let outcome = e
             .handle(
-                &message("main_s1", "s1", place(&cloid(7, 1), "BTC", None)),
+                &message("acct_s1", "s1", place(&cloid(7, 1), "BTC", None)),
                 false,
             )
             .await;
@@ -1102,7 +1102,7 @@ mod tests {
         set(&mut e, "50");
         let outcome = e
             .handle(
-                &message("main_s1", "s1", place(&cloid(7, 2), "BTC", None)),
+                &message("acct_s1", "s1", place(&cloid(7, 2), "BTC", None)),
                 false,
             )
             .await;
@@ -1116,7 +1116,7 @@ mod tests {
         e.set_gate(Box::new(|_| Err("over a1's instrument_usd limit".into())));
         let outcome = e
             .handle(
-                &message("main_s1", "s1", place(&cloid(7, 1), "BTC", None)),
+                &message("acct_s1", "s1", place(&cloid(7, 1), "BTC", None)),
                 false,
             )
             .await;
@@ -1132,7 +1132,7 @@ mod tests {
         let v = Standin::default();
         let mut e = exec(&v).await;
         e.handle(
-            &message("main_s1", "s1", place(&cloid(7, 1), "BTC", None)),
+            &message("acct_s1", "s1", place(&cloid(7, 1), "BTC", None)),
             false,
         )
         .await;

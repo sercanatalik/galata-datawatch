@@ -1275,7 +1275,7 @@ mod tests {
     fn fill(tid: u64, at: i64, recv: i64) -> Envelope {
         Envelope::for_account(
             Venue::new("hyperliquid").unwrap(),
-            Account::new("main").unwrap(),
+            Account::new("acct").unwrap(),
             Some(at),
             recv,
             Event::Fill(Fill {
@@ -1320,7 +1320,7 @@ mod tests {
     fn balance(total: &str, recv: i64) -> Envelope {
         Envelope::for_account(
             galata_wire::Venue::new("hyperliquid").unwrap(),
-            galata_wire::Account::new("main").unwrap(),
+            galata_wire::Account::new("acct").unwrap(),
             None,
             recv,
             Event::Balance(galata_wire::Balance {
@@ -1345,11 +1345,11 @@ mod tests {
         project::write(
             dir.path(),
             "hyperliquid",
-            "main",
+            "acct",
             &[balance("1", 100), balance("2", 200)],
         )
         .unwrap();
-        let mut writer = project::StateWriter::new(dir.path(), "hyperliquid", "main", false);
+        let mut writer = project::StateWriter::new(dir.path(), "hyperliquid", "acct", false);
         writer
             .write(&mut vec![balance("2", 200), balance("3", 300)])
             .unwrap();
@@ -1358,7 +1358,7 @@ mod tests {
         let projection = project::read_window(
             dir.path(),
             "hyperliquid",
-            "main",
+            "acct",
             Kind::Balances,
             Some((150, i64::MAX)),
         )
@@ -1367,7 +1367,7 @@ mod tests {
         let all = join(
             Kind::Balances,
             "hyperliquid",
-            "main",
+            "acct",
             Some(&projection),
             &[balance("5", 500)],
             9,
@@ -1391,11 +1391,11 @@ mod tests {
         project::write(
             dir.path(),
             "hyperliquid",
-            "main",
+            "acct",
             &[fill(1, 10, 100), fill(2, 20, 100), fill(3, 30, 200)],
         )
         .unwrap();
-        let projection = project::read(dir.path(), "hyperliquid", "main", Kind::Fills)
+        let projection = project::read(dir.path(), "hyperliquid", "acct", Kind::Fills)
             .unwrap()
             .unwrap();
         // The stream: fill 3, held in both; fill 3 again, a later receipt of
@@ -1410,7 +1410,7 @@ mod tests {
         let all = join(
             Kind::Fills,
             "hyperliquid",
-            "main",
+            "acct",
             Some(&projection),
             &stream,
             77,
@@ -1428,12 +1428,12 @@ mod tests {
         // Fill 3 is the projection's copy, received at 200.
         assert_eq!(all.rows[3]["recv_micros"], 200);
         assert_eq!(all.rows[0]["price"], "81213.5");
-        assert_eq!(all.rows[0]["account"], "main");
+        assert_eq!(all.rows[0]["account"], "acct");
 
         let inside = join(
             Kind::Fills,
             "hyperliquid",
-            "main",
+            "acct",
             Some(&projection),
             &stream,
             77,
@@ -1446,7 +1446,7 @@ mod tests {
         let refused = join(
             Kind::Fills,
             "hyperliquid",
-            "main",
+            "acct",
             Some(&projection),
             &stream,
             77,
@@ -1460,7 +1460,7 @@ mod tests {
         let streamed = join(
             Kind::Fills,
             "hyperliquid",
-            "main",
+            "acct",
             None,
             &stream,
             77,
@@ -1476,27 +1476,27 @@ mod tests {
     fn a_set_from_the_stream_reads_as_the_projection_does() {
         let dir = root();
         let fills = [fill(1, 10, 100), fill(2, 20, 100)];
-        project::write(dir.path(), "hyperliquid", "main", &fills).unwrap();
+        project::write(dir.path(), "hyperliquid", "acct", &fills).unwrap();
         let projected = rows_json(
-            &project::read(dir.path(), "hyperliquid", "main", Kind::Fills)
+            &project::read(dir.path(), "hyperliquid", "acct", Kind::Fills)
                 .unwrap()
                 .unwrap(),
         );
         assert_eq!(
-            stream_rows(Kind::Fills, "hyperliquid", "main", &fills).unwrap(),
+            stream_rows(Kind::Fills, "hyperliquid", "acct", &fills).unwrap(),
             projected
         );
 
         // A state set: each row stamped with the set's times.
         let set = Envelope::for_account(
             Venue::new("hyperliquid").unwrap(),
-            Account::new("main").unwrap(),
+            Account::new("acct").unwrap(),
             Some(500),
             500,
             Event::StateSet(StateSet::of(Kind::Balances, Vec::new()).unwrap()),
         );
         assert!(
-            stream_rows(Kind::Balances, "hyperliquid", "main", &[set])
+            stream_rows(Kind::Balances, "hyperliquid", "acct", &[set])
                 .unwrap()
                 .is_empty(),
             "an empty set is no row"
@@ -1505,12 +1505,12 @@ mod tests {
 
     #[test]
     fn identity_is_the_ledgers() {
-        let one = &stream_rows(Kind::Fills, "hyperliquid", "main", &[fill(7, 10, 100)]).unwrap()[0];
+        let one = &stream_rows(Kind::Fills, "hyperliquid", "acct", &[fill(7, 10, 100)]).unwrap()[0];
         let again =
-            &stream_rows(Kind::Fills, "hyperliquid", "main", &[fill(7, 10, 900)]).unwrap()[0];
+            &stream_rows(Kind::Fills, "hyperliquid", "acct", &[fill(7, 10, 900)]).unwrap()[0];
         assert_eq!(identity(Kind::Fills, one), identity(Kind::Fills, again));
         let other =
-            &stream_rows(Kind::Fills, "hyperliquid", "main", &[fill(8, 10, 100)]).unwrap()[0];
+            &stream_rows(Kind::Fills, "hyperliquid", "acct", &[fill(8, 10, 100)]).unwrap()[0];
         assert_ne!(identity(Kind::Fills, one), identity(Kind::Fills, other));
     }
 
@@ -1518,7 +1518,7 @@ mod tests {
     fn a_live_subscription_names_its_subjects_and_start() {
         let limits = Limits::default();
         let query = LiveQuery {
-            accounts: "hyperliquid/main, derive-xyz/owner_s3".into(),
+            accounts: "hyperliquid/acct, derive-xyz/purse_s3".into(),
             kinds: Some("fills,positions".into()),
             ..LiveQuery::default()
         };
@@ -1528,10 +1528,10 @@ mod tests {
         assert_eq!(
             subjects,
             [
-                "accounts.derive-xyz.owner_s3.fills",
-                "accounts.derive-xyz.owner_s3.positions",
-                "accounts.hyperliquid.main.fills",
-                "accounts.hyperliquid.main.positions",
+                "accounts.derive-xyz.purse_s3.fills",
+                "accounts.derive-xyz.purse_s3.positions",
+                "accounts.hyperliquid.acct.fills",
+                "accounts.hyperliquid.acct.positions",
             ]
         );
         assert_eq!(sub.start, Start::Now);
@@ -1540,12 +1540,12 @@ mod tests {
             Start::After(41)
         );
         let every = LiveQuery {
-            accounts: "hyperliquid/main".into(),
+            accounts: "hyperliquid/acct".into(),
             after: Some(9),
             ..LiveQuery::default()
         };
         let sub = Subscription::of(&every, None, limits).unwrap();
-        assert_eq!(sub.subjects, ["accounts.hyperliquid.main.>"]);
+        assert_eq!(sub.subjects, ["accounts.hyperliquid.acct.>"]);
         assert_eq!(sub.start, Start::After(9));
     }
 
@@ -1573,13 +1573,13 @@ mod tests {
         assert!(ask("hyperliquid/ma.in", None).is_err(), "a subject token");
         assert!(ask("hyperliquid/>", None).is_err(), "a wildcard");
         assert!(
-            ask("hyperliquid/main", Some("quotes"))
+            ask("hyperliquid/acct", Some("quotes"))
                 .unwrap_err()
                 .to_string()
                 .contains("\"quotes\"")
         );
         let both = LiveQuery {
-            accounts: "hyperliquid/main".into(),
+            accounts: "hyperliquid/acct".into(),
             after: Some(1),
             from: Some(1),
             ..LiveQuery::default()
@@ -1604,7 +1604,7 @@ mod tests {
     fn recorded_projection() -> (tempfile::TempDir, Vec<String>) {
         let key = galata_datawatch::ledger::FingerprintKey::new(Secret::new("deployment-key"));
         let venue = Venue::new("hyperliquid").unwrap();
-        let main = Account::new("main").unwrap();
+        let main = Account::new("acct").unwrap();
         let mut rows = Vec::new();
         let mut addresses = Vec::new();
         for (name, channel, recv) in [
@@ -1634,7 +1634,7 @@ mod tests {
         project::write_kinds(
             dir.path(),
             "hyperliquid",
-            "main",
+            "acct",
             &rows,
             &project::PROJECTED,
             Some(100),
@@ -1695,14 +1695,14 @@ mod tests {
         let markets = markets_over(dir.path());
         for path in [
             "/v1/accounts",
-            "/v1/accounts/hyperliquid/main/now",
-            "/v1/accounts/hyperliquid/main/fills?from=0&to=1000",
-            "/v1/accounts/live?accounts=hyperliquid/main",
+            "/v1/accounts/hyperliquid/acct/now",
+            "/v1/accounts/hyperliquid/acct/fills?from=0&to=1000",
+            "/v1/accounts/live?accounts=hyperliquid/acct",
         ] {
             let (status, body) = ask(markets.clone(), path, Some("operator")).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
             assert!(
-                !body.contains("main") && !body.contains("hyperliquid"),
+                !body.contains("acct") && !body.contains("hyperliquid"),
                 "{path}: {body}"
             );
             let (status, body) = ask(markets.clone(), path, None).await;
@@ -1712,7 +1712,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         let listed: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(listed["accounts"][0]["venue"], "hyperliquid");
-        assert_eq!(listed["accounts"][0]["alias"], "main");
+        assert_eq!(listed["accounts"][0]["alias"], "acct");
         assert_eq!(listed["stream_reached"], false);
         assert!(
             listed["accounts"][0]["kinds"]["fills"].as_i64().is_some(),
@@ -1732,17 +1732,17 @@ mod tests {
         );
         let markets = markets_over(dir.path());
         let mut answers = Vec::new();
-        for path in ["/v1/accounts", "/v1/accounts/hyperliquid/main/now"] {
+        for path in ["/v1/accounts", "/v1/accounts/hyperliquid/acct/now"] {
             let (status, body) = ask(markets.clone(), path, Some("watcher")).await;
             assert_eq!(status, StatusCode::OK, "{path}: {body}");
             answers.push(body);
         }
         for kind in project::PROJECTED {
-            let batch = project::read(dir.path(), "hyperliquid", "main", kind).unwrap();
+            let batch = project::read(dir.path(), "hyperliquid", "acct", kind).unwrap();
             let history = join(
                 kind,
                 "hyperliquid",
-                "main",
+                "acct",
                 batch.as_ref(),
                 &[],
                 0,
@@ -1771,18 +1771,18 @@ mod tests {
         project::write_kinds(
             dir.path(),
             "derive-xyz",
-            "owner_s3",
+            "purse_s3",
             &[],
             &project::WALLET_PROJECTED,
             None,
         )
         .unwrap();
-        project::write_name(dir.path(), "derive-xyz", "owner_s3", Some("hedge book"), 90).unwrap();
+        project::write_name(dir.path(), "derive-xyz", "purse_s3", Some("hedge book"), 90).unwrap();
         // Renamed since: the newest name is served.
         project::write_name(
             dir.path(),
             "derive-xyz",
-            "owner_s3",
+            "purse_s3",
             Some("vol <book>"),
             100,
         )
@@ -1801,18 +1801,18 @@ mod tests {
                 .cloned()
                 .unwrap()
         };
-        assert_eq!(of("owner_s3")["name"], "vol <book>");
-        assert_eq!(of("main")["name"], Value::Null, "no name projected: null");
+        assert_eq!(of("purse_s3")["name"], "vol <book>");
+        assert_eq!(of("acct")["name"], Value::Null, "no name projected: null");
         assert!(
             !body.contains("fingerprint") && !body.contains("ordinal") && !body.contains("master"),
             "{body}"
         );
 
         // Not an account kind a client reads.
-        project::write_name(dir.path(), "hyperliquid", "main", Some("named"), 100).unwrap();
+        project::write_name(dir.path(), "hyperliquid", "acct", Some("named"), 100).unwrap();
         let (status, body) = ask(
             markets.clone(),
-            "/v1/accounts/hyperliquid/main/now",
+            "/v1/accounts/hyperliquid/acct/now",
             Some("watcher"),
         )
         .await;
@@ -1820,7 +1820,7 @@ mod tests {
         let now: Value = serde_json::from_str(&body).unwrap();
         assert!(now["kinds"].get("accounts").is_none(), "{body}");
         assert!(
-            !of("owner_s3")["kinds"]
+            !of("purse_s3")["kinds"]
                 .as_object()
                 .unwrap()
                 .contains_key("accounts")
@@ -1833,7 +1833,7 @@ mod tests {
         let markets = markets_over(dir.path());
         let (status, body) = ask(
             markets.clone(),
-            "/v1/accounts/hyperliquid/main/now",
+            "/v1/accounts/hyperliquid/acct/now",
             Some("watcher"),
         )
         .await;
@@ -1871,14 +1871,14 @@ mod tests {
         let markets = markets_over(dir.path());
         let (status, body) = ask(
             markets.clone(),
-            "/v1/accounts/hyperliquid/main/fills?from=0&to=1000",
+            "/v1/accounts/hyperliquid/acct/fills?from=0&to=1000",
             Some("watcher"),
         )
         .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
         let (status, body) = ask(
             markets.clone(),
-            &format!("/v1/accounts/hyperliquid/main/fills?from=0&to={}", 32 * DAY),
+            &format!("/v1/accounts/hyperliquid/acct/fills?from=0&to={}", 32 * DAY),
             Some("watcher"),
         )
         .await;
@@ -1886,7 +1886,7 @@ mod tests {
         assert!(body.contains("31-day limit"), "{body}");
         let (status, body) = ask(
             markets,
-            "/v1/accounts/hyperliquid/main/quotes?from=0&to=1000",
+            "/v1/accounts/hyperliquid/acct/quotes?from=0&to=1000",
             Some("watcher"),
         )
         .await;

@@ -52,16 +52,16 @@ async fn stored(client: async_nats::Client, subject: &str, id: Option<&str>) -> 
     matches!(attempt, Ok(Ok(_)))
 }
 
-const ORDERS: &str = "exec.orders.hyperliquid.main_s2";
+const ORDERS: &str = "exec.orders.hyperliquid.acct_s2";
 
 #[tokio::test]
 async fn markets_publishes_a_real_order_once_and_exec_reads_and_acknowledges_it() {
     let broker = Broker::start();
     let admin = ready(&broker).await;
     let markets = as_identity(&broker, GALATA_MARKETS, GALATA_MARKETS_INBOX).await;
-    assert!(stored(markets.clone(), ORDERS, Some("main_s2:place:x1")).await);
+    assert!(stored(markets.clone(), ORDERS, Some("acct_s2:place:x1")).await);
     assert!(
-        stored(markets, ORDERS, Some("main_s2:place:x1")).await,
+        stored(markets, ORDERS, Some("acct_s2:place:x1")).await,
         "a repeat is answered"
     );
     assert_eq!(
@@ -79,7 +79,7 @@ async fn markets_publishes_a_real_order_once_and_exec_reads_and_acknowledges_it(
         .expect("exec may read the order stream's info");
     let consumer = stream
         .create_consumer(PullConfig {
-            durable_name: Some("exec-hyperliquid-main_s2".into()),
+            durable_name: Some("exec-hyperliquid-acct_s2".into()),
             filter_subject: ORDERS.into(),
             ..Default::default()
         })
@@ -121,7 +121,7 @@ async fn nobody_else_publishes_a_real_order() {
 async fn exec_alone_publishes_the_strategy_window_and_algos_read_its_newest_set() {
     let broker = Broker::start();
     let admin = ready(&broker).await;
-    let subject = streams::strategy_subject("hyperliquid", "main_s2", "s1", "positions");
+    let subject = streams::strategy_subject("hyperliquid", "acct_s2", "s1", "positions");
     for (identity, inbox) in [
         (GALATA_MARKETS, GALATA_MARKETS_INBOX),
         (GALATA_ALGOS, GALATA_ALGOS_INBOX),
@@ -162,7 +162,7 @@ async fn markets_alone_writes_a_halt_and_exec_reads_it() {
         .get_key_value(streams::EXEC_BUCKET)
         .await
         .unwrap();
-    kv.put("hyperliquid.main_s2", r#"{"halted":true}"#.into())
+    kv.put("hyperliquid.acct_s2", r#"{"halted":true}"#.into())
         .await
         .expect("markets writes a halt");
 
@@ -172,13 +172,13 @@ async fn markets_alone_writes_a_halt_and_exec_reads_it() {
         .await
         .expect("exec may open the halts");
     let halt = theirs
-        .get("hyperliquid.main_s2")
+        .get("hyperliquid.acct_s2")
         .await
         .unwrap()
         .expect("the halt");
     assert!(std::str::from_utf8(&halt).unwrap().contains("true"));
     assert!(
-        !stored(exec, "$KV.EXEC.hyperliquid.main_s2", None).await,
+        !stored(exec, "$KV.EXEC.hyperliquid.acct_s2", None).await,
         "exec writes no halt"
     );
 }

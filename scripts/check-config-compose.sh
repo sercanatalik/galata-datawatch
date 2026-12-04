@@ -56,7 +56,7 @@ password_var = "GALATA_BROKER_PASSWORD_X"
 [ledger]
 root = "var/ledger"
 
-[ledger.account.main]
+[ledger.account.acct]
 address_var = "ADDR_MAIN"
 '
 fresh() {  # fresh <name>: a scratch root with the committed document
@@ -83,7 +83,7 @@ printf '%s' "$OVERLAY" > "$r/var/datawatch.overlay.toml"
 out="$(compose "$r")"
 [[ "$out" == "$r/var/datawatch.local.toml" ]] || say "with an overlay, the path to read is not the composed document: $out"
 head -1 "$r/var/datawatch.local.toml" 2>/dev/null | grep -q '^# GENERATED' || say "the composed document carries no generated header"
-reads "$r/var/datawatch.local.toml" 'd["broker"]["url"] == "nats://example:4222" and d["ledger"]["account"]["main"]["address_var"] == "ADDR_MAIN" and d["venue"]["hyperliquid"]["series"] == ["quotes"]' \
+reads "$r/var/datawatch.local.toml" 'd["broker"]["url"] == "nats://example:4222" and d["ledger"]["account"]["acct"]["address_var"] == "ADDR_MAIN" and d["venue"]["hyperliquid"]["series"] == ["quotes"]' \
     || say "the composed document is not the committed tables and the overlay's"
 grep -q '^# the committed document' "$r/var/datawatch.local.toml" || say "the committed file's comments did not survive"
 [[ "$(mode "$r/var/datawatch.local.toml")" == 600 ]] || say "the composed document is not 0600"
@@ -190,7 +190,7 @@ mkdir -p "$r/scripts" "$r/var"
 cp -R "$ROOT/scripts/lib" "$r/scripts/lib"
 cp "$ROOT/scripts/required-secrets.sh" "$r/scripts/"
 cp -R "$ROOT/config" "$r/config"
-printf '[ledger]\nroot = "var/ledger"\nfingerprint_key_var = "GALATA_LEDGER_FINGERPRINT_KEY"\n\n[ledger.account.main]\nvenue = "hyperliquid"\naddress_var = "GALATA_LEDGER_ADDRESS_MAIN"\n' \
+printf '[ledger]\nroot = "var/ledger"\nfingerprint_key_var = "GALATA_LEDGER_FINGERPRINT_KEY"\n\n[ledger.account.acct]\nvenue = "hyperliquid"\naddress_var = "GALATA_LEDGER_ADDRESS_MAIN"\n' \
     > "$r/var/datawatch.overlay.toml"
 out="$("$r/scripts/required-secrets.sh" 2>&1)"
 [[ "$out" == *"GALATA_LEDGER_ADDRESS_MAIN"* ]] \

@@ -1322,7 +1322,7 @@ mod tests {
     fn rows(dex: &str, mode: Option<&[u8]>, state: &[u8]) -> Vec<Envelope> {
         snapshot_rows(
             &Venue::new("hyperliquid").unwrap(),
-            &Account::new("main").unwrap(),
+            &Account::new("acct").unwrap(),
             7,
             &snapshot_bytes(dex, mode.map(|m| (m, 5)), state),
         )
@@ -1368,7 +1368,7 @@ mod tests {
         assert_eq!(p.size, Num::from_str("-40.0").unwrap());
         assert_eq!(p.liquidation_price, None, "null stays absent");
         assert_eq!(rows[0].at_micros, Some(1_790_332_213_000_000));
-        assert_eq!(rows[0].account().unwrap().as_str(), "main");
+        assert_eq!(rows[0].account().unwrap().as_str(), "acct");
     }
 
     #[test]
@@ -1452,7 +1452,7 @@ mod tests {
     fn wide(channel: &str, reference: Option<&[u8]>, answer: &[u8]) -> Vec<Envelope> {
         let bytes = wide_bytes(channel, names_for(reference, answer).as_ref(), answer);
         let venue = Venue::new("hyperliquid").unwrap();
-        let account = Account::new("main").unwrap();
+        let account = Account::new("acct").unwrap();
         if channel == BALANCES_CHANNEL {
             balance_rows(&venue, &account, 7, &bytes).unwrap()
         } else {
@@ -1722,7 +1722,7 @@ mod tests {
             recv_micros: 77,
             address: PayloadAddress::Account(crate::record::AccountAddress {
                 venue: "hyperliquid".into(),
-                account: "main".into(),
+                account: "acct".into(),
                 fingerprint: "0123456789abcdef".into(),
             }),
             channel: OPEN_ORDERS_CHANNEL.into(),
@@ -1758,7 +1758,7 @@ mod tests {
             assert_eq!(row.kind(), galata_wire::Kind::Orders);
             assert_eq!(row.recv_micros, 77, "the set's read");
             assert_eq!(row.at_micros, None, "the answer states no time");
-            assert_eq!(row.account().map(|a| a.as_str()), Some("main"));
+            assert_eq!(row.account().map(|a| a.as_str()), Some("acct"));
         }
 
         // A plain limit: its zero trigger price and `N/A` are the venue's
@@ -1831,7 +1831,7 @@ mod tests {
             recv_micros: 1,
             address: PayloadAddress::Account(crate::record::AccountAddress {
                 venue: "hyperliquid".into(),
-                account: "main".into(),
+                account: "acct".into(),
                 fingerprint: "0123456789abcdef".into(),
             }),
             channel: OPEN_ORDERS_CHANNEL.into(),
@@ -1847,7 +1847,7 @@ mod tests {
         include_bytes!("../../../tests/fixtures/hyperliquid/ledger-portfolio.json");
 
     fn main() -> Account {
-        Account::new("main").unwrap()
+        Account::new("acct").unwrap()
     }
 
     fn venue() -> Venue {
@@ -2083,7 +2083,7 @@ mod tests {
             recv_micros: 9,
             address: PayloadAddress::Account(crate::record::AccountAddress {
                 venue: "hyperliquid".into(),
-                account: "main".into(),
+                account: "acct".into(),
                 fingerprint: "0123456789abcdef".into(),
             }),
             channel: channel.into(),

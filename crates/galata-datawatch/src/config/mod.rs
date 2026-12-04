@@ -831,7 +831,7 @@ pub trait Adapters {
 /// one, and on 2026-09-26 writing one before rebuilding them all would have
 /// stopped the lane. `scripts/vet-config.sh` asks each deployed binary this
 /// before a document is written. `None` when the flag was not given, so
-/// `main` goes on as before; otherwise the verdict is printed and the exit
+/// `acct` goes on as before; otherwise the verdict is printed and the exit
 /// code returned: 0 accepted, 1 refused.
 ///
 /// The path is the argument, else `GALATA_CONFIG`, else
@@ -1283,7 +1283,7 @@ impl Config {
         for (alias, account) in &ledger.account {
             // The alias is a partition level and a subject token, and `_` is
             // reserved: a discovered sub-account is `<master>_s<n>`, and a
-            // declared `main_s1` would be indistinguishable from one.
+            // declared `acct_s1` would be indistinguishable from one.
             if let Err(e) = galata_wire::Account::new(alias.as_str()) {
                 return Err(ConfigError::BadAlias {
                     origin: origin.clone(),
@@ -1661,7 +1661,7 @@ fold_relative_tolerance = 0.00002
 ledger_share = 0.25
 fingerprint_key_var = "GALATA_LEDGER_FINGERPRINT_KEY"
 
-[ledger.account.main]
+[ledger.account.acct]
 venue = "hyperliquid"
 address_var = "GALATA_LEDGER_HL_MAIN"
 dexes = ["", "xyz"]
@@ -1675,7 +1675,7 @@ dexes = ["", "xyz"]
     fn a_declared_ledger_loads_and_capture_is_unchanged_without_one() {
         let config = with_ledger(LEDGER).unwrap();
         let ledger = config.ledger.unwrap();
-        assert_eq!(ledger.account["main"].dexes, vec!["", "xyz"]);
+        assert_eq!(ledger.account["acct"].dexes, vec!["", "xyz"]);
         assert!(
             load(GOOD).unwrap().ledger.is_none(),
             "absent means no account is kept"
@@ -1687,13 +1687,13 @@ dexes = ["", "xyz"]
         // galata-margin reads and bounds the block; every other tool loads a
         // document that has one, whatever it says.
         let text = format!(
-            "{GOOD}\n[margin]\nsession_key_var = \"X\"\nanything = [1, 2]\n\n[margin.accounts]\nhyperliquid = [\"main\"]\n"
+            "{GOOD}\n[margin]\nsession_key_var = \"X\"\nanything = [1, 2]\n\n[margin.accounts]\nhyperliquid = [\"acct\"]\n"
         );
         let config = Config::load_from_str(&text, origin(), &NoLedger).expect("loads");
         let margin = config.margin.expect("held");
         assert_eq!(margin["session_key_var"].as_str(), Some("X"));
         assert_eq!(margin["anything"].as_array().map(Vec::len), Some(2));
-        assert_eq!(margin["accounts"]["hyperliquid"][0].as_str(), Some("main"));
+        assert_eq!(margin["accounts"]["hyperliquid"][0].as_str(), Some("acct"));
         assert_eq!(
             Config::load_from_str(GOOD, origin(), &NoLedger)
                 .unwrap()
@@ -1836,7 +1836,7 @@ dexes = ["", "xyz"]
         ))
         .unwrap_err()
         .to_string();
-        assert!(err.contains("[ledger.account.main]"), "{err}");
+        assert!(err.contains("[ledger.account.acct]"), "{err}");
         assert!(
             err.contains("address_var"),
             "says where it goes instead: {err}"
@@ -1945,7 +1945,7 @@ market = "mainnet"
         assert!(with_ledger(&hyperliquid("mainnet")).is_ok());
         let other = err(hyperliquid("testnet"));
         assert!(
-            other.contains("\"testnet\" for main") && other.contains("[venue.hyperliquid]"),
+            other.contains("\"testnet\" for acct") && other.contains("[venue.hyperliquid]"),
             "{other}"
         );
     }
@@ -2081,7 +2081,7 @@ market = "mainnet"
     fn an_alias_too_long_for_its_sub_accounts_is_refused() {
         let long = "a".repeat(MAX_DECLARED_ALIAS + 1);
         let err = with_ledger(
-            &LEDGER.replace("[ledger.account.main]", &format!("[ledger.account.{long}]")),
+            &LEDGER.replace("[ledger.account.acct]", &format!("[ledger.account.{long}]")),
         )
         .unwrap_err()
         .to_string();
@@ -2089,7 +2089,7 @@ market = "mainnet"
         let fits = "a".repeat(MAX_DECLARED_ALIAS);
         assert!(
             with_ledger(
-                &LEDGER.replace("[ledger.account.main]", &format!("[ledger.account.{fits}]"))
+                &LEDGER.replace("[ledger.account.acct]", &format!("[ledger.account.{fits}]"))
             )
             .is_ok()
         );
@@ -2097,7 +2097,7 @@ market = "mainnet"
 
     #[test]
     fn an_alias_holding_the_reserved_separator_is_refused() {
-        let err = with_ledger(&LEDGER.replace("[ledger.account.main]", "[ledger.account.main_s1]"))
+        let err = with_ledger(&LEDGER.replace("[ledger.account.acct]", "[ledger.account.acct_s1]"))
             .unwrap_err()
             .to_string();
         assert!(

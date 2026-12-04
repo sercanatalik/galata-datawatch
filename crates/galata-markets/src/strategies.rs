@@ -2649,8 +2649,8 @@ mod tests {
         }
         assert_eq!(escape("xyz:TSLA"), "xyz=3ATSLA");
         assert_eq!(
-            opening_key("hyperliquid", "main", "@107"),
-            "hyperliquid.main.opening.=40107"
+            opening_key("hyperliquid", "acct", "@107"),
+            "hyperliquid.acct.opening.=40107"
         );
     }
 
@@ -2858,7 +2858,7 @@ mod tests {
 
     const MAIN: Account = Account {
         venue: "hyperliquid",
-        alias: "main",
+        alias: "acct",
     };
 
     fn factor_prices(pairs: &[(&str, &str)]) -> Prices {
@@ -2874,13 +2874,13 @@ mod tests {
             book_holding(
                 "hyperliquid",
                 None,
-                "main",
+                "acct",
                 "ETH/USDC",
                 Leg::Spot,
                 3.0,
                 None,
             ),
-            book_holding("hyperliquid", None, "main", "ETH", Leg::Perp, -3.0, None),
+            book_holding("hyperliquid", None, "acct", "ETH", Leg::Perp, -3.0, None),
         ];
         let (legs, unvalued) = exposure_json(
             &held,
@@ -2899,7 +2899,7 @@ mod tests {
         let held = [book_holding(
             "derive-xyz",
             None,
-            "main_s1",
+            "acct_s1",
             "BTC-PERP",
             Leg::Perp,
             -0.5,
@@ -2974,7 +2974,7 @@ mod tests {
         let held = [book_holding(
             "hyperliquid",
             None,
-            "main",
+            "acct",
             "UBTC/USDC",
             Leg::Spot,
             0.5,
@@ -3019,7 +3019,7 @@ mod tests {
         let held = [book_holding(
             "hyperliquid",
             None,
-            "main",
+            "acct",
             "xyz:30Y",
             Leg::Perp,
             2.0,

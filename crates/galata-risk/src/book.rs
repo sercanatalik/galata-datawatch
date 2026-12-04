@@ -170,7 +170,7 @@ mod tests {
     fn hl(instrument: &str, amount: f64) -> Holding {
         Holding {
             venue: "hyperliquid".into(),
-            account: "main".into(),
+            account: "acct".into(),
             instrument: instrument.into(),
             amount,
             ..Default::default()
@@ -255,7 +255,7 @@ mod tests {
                     "derive-xyz/sub1 ETH-20261225-2000-P",
                     "its venue states no delta for it"
                 ),
-                Unmeasured::new("hyperliquid/main SOL", "no price for its factor SOL"),
+                Unmeasured::new("hyperliquid/acct SOL", "no price for its factor SOL"),
             ]
         );
         assert_eq!(

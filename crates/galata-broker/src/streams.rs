@@ -649,8 +649,8 @@ mod tests {
         assert_eq!(exec.max_age, ACCOUNTS_KEPT);
         assert_eq!(exec.config().duplicate_window, EXEC_ORDERS_DEDUP);
         assert_eq!(
-            exec_orders_subject("hyperliquid", "main_s2"),
-            "exec.orders.hyperliquid.main_s2"
+            exec_orders_subject("hyperliquid", "acct_s2"),
+            "exec.orders.hyperliquid.acct_s2"
         );
     }
 
@@ -689,8 +689,8 @@ mod tests {
         assert_eq!(window.subjects, vec!["strategies.>"]);
         assert_eq!(window.max_age, ACCOUNTS_KEPT);
         assert_eq!(
-            strategy_subject("hyperliquid", "main_s2", "s1", "positions"),
-            "strategies.hyperliquid.main_s2.s1.positions"
+            strategy_subject("hyperliquid", "acct_s2", "s1", "positions"),
+            "strategies.hyperliquid.acct_s2.s1.positions"
         );
     }
 

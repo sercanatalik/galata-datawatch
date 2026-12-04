@@ -1564,7 +1564,7 @@ mod tests {
         let set = StateSet::of(Kind::Positions, Vec::new()).unwrap();
         let envelope = Envelope::for_account(
             Venue::new("hyperliquid").unwrap(),
-            Account::new("main").unwrap(),
+            Account::new("acct").unwrap(),
             Some(7),
             7,
             Event::StateSet(set),
@@ -1586,7 +1586,7 @@ mod tests {
         let set = StateSet::of(Kind::Orders, orders.clone()).unwrap();
         let envelope = Envelope::for_account(
             Venue::new("hyperliquid").unwrap(),
-            Account::new("main").unwrap(),
+            Account::new("acct").unwrap(),
             None,
             9,
             Event::StateSet(set),
@@ -1656,7 +1656,7 @@ mod tests {
         // margin and a position rendered the way the bus renders them must
         // carry every price and size as text, because a consumer's JSON parser
         // reads a bare number back as a double.
-        let account = Account::new("main").unwrap();
+        let account = Account::new("acct").unwrap();
         let margin = Envelope::for_account(
             venue(),
             account.clone(),
@@ -1737,7 +1737,7 @@ mod tests {
         // 2026-11-26 (design/measured.md), a negative hold among them. Every
         // amount must cross the wire as text and come back digit for digit;
         // a token's index is a key, the one integer allowed.
-        let account = Account::new("main").unwrap();
+        let account = Account::new("acct").unwrap();
         let rows = [
             Event::Balance(Balance {
                 asset: "USDC".into(),
@@ -1958,7 +1958,7 @@ mod tests {
     fn an_event_row_carries_no_float_and_no_hash() {
         // The type has no hash field; this holds the WIRE, so a field added
         // later under that name, or a price that became a number, fails here.
-        let account = Account::new("main").unwrap();
+        let account = Account::new("acct").unwrap();
         let rows = [
             Event::Fill(Fill {
                 instrument_venue: None,
@@ -2064,18 +2064,18 @@ mod tests {
     fn an_account_envelope_names_no_instrument() {
         let envelope = Envelope::for_account(
             venue(),
-            Account::new("main").unwrap(),
+            Account::new("acct").unwrap(),
             None,
             1,
             Event::AccountSeen(AccountSeen {
-                master: Account::new("main").unwrap(),
+                master: Account::new("acct").unwrap(),
                 ordinal: 1,
                 fingerprint: "0123456789abcdef".into(),
                 name: Some("arb".into()),
             }),
         );
         assert_eq!(envelope.venue().unwrap().as_str(), "hyperliquid");
-        assert_eq!(envelope.account().unwrap().as_str(), "main");
+        assert_eq!(envelope.account().unwrap().as_str(), "acct");
         assert!(envelope.ticker().is_none(), "no `ticker = main` sentinel");
         assert_eq!(envelope.kind(), Kind::Accounts);
     }

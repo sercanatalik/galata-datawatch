@@ -2768,7 +2768,7 @@ mod tests {
         crate::ledger::events::read(
             root,
             "hyperliquid",
-            "main",
+            "acct",
             &[kind],
             run.venue.normaliser(),
             &run.ours(),
@@ -2813,7 +2813,7 @@ mod tests {
 
         let rows = |kind: Kind| -> usize {
             // Under the alias: an address never names a projected path.
-            let path = crate::ledger::project::path_of(&tape, "hyperliquid", "main", kind);
+            let path = crate::ledger::project::path_of(&tape, "hyperliquid", "acct", kind);
             galata_segments::read_segment(&path)
                 .unwrap()
                 .iter()
@@ -2823,7 +2823,7 @@ mod tests {
         assert_eq!(rows(Kind::Fills), 1, "one fill, however often archived");
         assert_eq!(rows(Kind::FundingPayments), 0, "none, and a file saying so");
         for kind in crate::ledger::project::PROJECTED {
-            let path = crate::ledger::project::path_of(&tape, "hyperliquid", "main", kind);
+            let path = crate::ledger::project::path_of(&tape, "hyperliquid", "acct", kind);
             // No snapshot pass ran, so nothing read the open orders: no file,
             // rather than one saying nothing rests.
             assert_eq!(
@@ -2905,18 +2905,18 @@ mod tests {
         let everything = crate::ledger::events::read(
             &root,
             "hyperliquid",
-            "main",
+            "acct",
             &crate::ledger::fold::FOLD_KINDS,
             run.venue.normaliser(),
             &run.ours(),
         )
         .unwrap();
         assert_eq!(
-            folded.accounts["main"],
+            folded.accounts["acct"],
             crate::ledger::fold::fold(&everything, &tolerances)
         );
         assert_eq!(
-            run.histories[&Account::new("main").unwrap()].rows().len(),
+            run.histories[&Account::new("acct").unwrap()].rows().len(),
             everything.len()
         );
     }
@@ -2944,8 +2944,8 @@ mod tests {
             .fold_all()
             .expect("a torn segment must not stop the ledger")
             .unwrap();
-        assert_eq!(report.unread, vec!["main".to_string()]);
-        assert!(!report.accounts.contains_key("main"));
+        assert_eq!(report.unread, vec!["acct".to_string()]);
+        assert!(!report.accounts.contains_key("acct"));
     }
 
     #[tokio::test]
@@ -2966,7 +2966,7 @@ mod tests {
             .pages(MAIN, Kind::Fills, &[&page(&[fill(1, 1, 1000)])]);
         run.events_all().await.unwrap();
         run.fold_all().unwrap().unwrap();
-        let main = Account::new("main").unwrap();
+        let main = Account::new("acct").unwrap();
         let before = run.histories[&main].rows().to_vec();
         let kept: std::collections::BTreeSet<_> =
             payload_paths(&root, "fills").into_iter().collect();
@@ -2988,7 +2988,7 @@ mod tests {
         std::fs::write(new.last().unwrap(), b"PAR1").unwrap();
 
         let report = run.fold_all().unwrap().unwrap();
-        assert_eq!(report.unread, vec!["main".to_string()]);
+        assert_eq!(report.unread, vec!["acct".to_string()]);
         assert_eq!(
             run.histories[&main].rows(),
             &before[..],
@@ -3030,7 +3030,7 @@ mod tests {
             run.clock.advance_secs(300);
         }
         let live = live.unwrap();
-        let main = &live.accounts["main"];
+        let main = &live.accounts["acct"];
         assert!(!main.books.is_empty(), "the passes folded fills: {live:?}");
         assert!(
             main.snapshot_agreements as usize + main.snapshot_differences.len() > 0,
@@ -3066,7 +3066,7 @@ mod tests {
             )
             .with_projection(Some(tape.clone()));
         run.boot().await.unwrap();
-        let main = Account::new("main").unwrap();
+        let main = Account::new("acct").unwrap();
         let mut held_after = Vec::new();
         for day in 1..=3 {
             for _ in 0..48 {
@@ -3077,7 +3077,7 @@ mod tests {
             }
             held_after.push((day, run.histories[&main].held()));
         }
-        let projected = crate::ledger::project::read(&tape, "hyperliquid", "main", Kind::Balances)
+        let projected = crate::ledger::project::read(&tape, "hyperliquid", "acct", Kind::Balances)
             .unwrap()
             .unwrap()
             .num_rows();
@@ -3115,7 +3115,7 @@ mod tests {
         );
         let written: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(file.path()).unwrap()).unwrap();
-        assert_eq!(written["accounts"]["main"]["books"][0]["position"], "1");
+        assert_eq!(written["accounts"]["acct"]["books"][0]["position"], "1");
     }
 
     #[tokio::test]
@@ -3204,7 +3204,7 @@ mod tests {
         let pass = run.events_all().await.unwrap();
         assert_eq!(pass.stalled, 1);
         assert_eq!(run.venue.starts(MAIN, Kind::Fills), vec![0, 1_000_000]);
-        let status = &run.status().accounts["main"].events["fills"];
+        let status = &run.status().accounts["acct"].events["fills"];
         assert_eq!(status.stalled_at_micros, Some(1_000_000));
     }
 
@@ -3308,7 +3308,7 @@ mod tests {
         assert_eq!(
             u.counterparty,
             Some(galata_wire::Counterparty::Account(
-                Account::new("main_s1").unwrap()
+                Account::new("acct_s1").unwrap()
             ))
         );
         assert_eq!(
@@ -3330,7 +3330,7 @@ mod tests {
             &[r#"[{"time":1000,"hash":"0xh","delta":{"type":"somethingNew","usdc":"1.0"}}]"#],
         );
         run.events_all().await.unwrap();
-        let status = &run.status().accounts["main"].events["ledger_updates"];
+        let status = &run.status().accounts["acct"].events["ledger_updates"];
         assert!(status.unknown_types.contains("somethingNew"));
     }
 
@@ -3369,7 +3369,7 @@ mod tests {
             ledger_share: 0.25,
             fingerprint_key_var: "KEY".into(),
             account: [(
-                "main".to_string(),
+                "acct".to_string(),
                 crate::config::LedgerAccount {
                     venue: "hyperliquid".into(),
                     address_var: "MAIN".into(),
@@ -3466,7 +3466,7 @@ mod tests {
             .flat_map(|p| {
                 hl::snapshot_rows(
                     &run.venue.venue,
-                    &Account::new("main").unwrap(),
+                    &Account::new("acct").unwrap(),
                     0,
                     &p.payload,
                 )
@@ -3706,14 +3706,14 @@ mod tests {
 
         // State is appended as segments (`bound-ledger-memory`): read
         // through the projection's reader, not one file.
-        let all = crate::ledger::project::read(&tape, "hyperliquid", "main", Kind::Balances)
+        let all = crate::ledger::project::read(&tape, "hyperliquid", "acct", Kind::Balances)
             .unwrap()
             .unwrap()
             .num_rows();
         assert_eq!(all, 16, "eight coins, read twice, both kept");
 
         let newest = |kind| {
-            crate::ledger::project::newest(&tape, "hyperliquid", "main", kind)
+            crate::ledger::project::newest(&tape, "hyperliquid", "acct", kind)
                 .unwrap()
                 .unwrap()
         };
@@ -3733,7 +3733,7 @@ mod tests {
         assert_eq!(rows.num_rows(), 5);
         // A kind with no rows has no newest.
         assert!(
-            crate::ledger::project::newest(&tape, "hyperliquid", "main", Kind::Fills)
+            crate::ledger::project::newest(&tape, "hyperliquid", "acct", Kind::Fills)
                 .unwrap()
                 .is_none()
         );
@@ -3850,7 +3850,7 @@ mod tests {
 
     /// How many rows the main account's projection holds of a kind.
     fn projected_rows(tape: &std::path::Path, kind: Kind) -> usize {
-        let path = crate::ledger::project::path_of(tape, "hyperliquid", "main", kind);
+        let path = crate::ledger::project::path_of(tape, "hyperliquid", "acct", kind);
         galata_segments::read_segment(&path)
             .unwrap()
             .iter()
@@ -3878,7 +3878,7 @@ mod tests {
         // Both answers are in the record, verbatim; each update is one row.
         let main_history = payloads(&root, "order_updates")
             .into_iter()
-            .filter(|p| matches!(&p.address, PayloadAddress::Account(a) if a.account == "main"))
+            .filter(|p| matches!(&p.address, PayloadAddress::Account(a) if a.account == "acct"))
             .count();
         assert_eq!(main_history, 2);
         let stated: Vec<serde_json::Value> = serde_json::from_slice(HISTORICAL_ORDERS).unwrap();
@@ -4063,7 +4063,7 @@ mod tests {
 
         let ids = bus.ids();
         assert!(
-            ids.contains(&"hyperliquid:main:fill:200:100".to_string()),
+            ids.contains(&"hyperliquid:acct:fill:200:100".to_string()),
             "{ids:?}"
         );
         // The margin of both dexes, read in one pass, is one set of two rows:
@@ -4077,12 +4077,12 @@ mod tests {
         assert_eq!(bus.sets_of(Kind::Balances).len(), 1);
         let set_ids: Vec<&String> = ids.iter().filter(|i| i.contains(":set:")).collect();
         assert!(
-            set_ids.iter().all(|i| i.starts_with("hyperliquid:main:")),
+            set_ids.iter().all(|i| i.starts_with("hyperliquid:acct:")),
             "{set_ids:?}"
         );
         // Every message names the account by its alias, never an address.
         for (_, envelope) in bus.sent.lock().unwrap().iter() {
-            assert_eq!(envelope.account().map(|a| a.as_str()), Some("main"));
+            assert_eq!(envelope.account().map(|a| a.as_str()), Some("acct"));
         }
     }
 
@@ -4264,7 +4264,7 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(fills(&bus), ["hyperliquid:main:fill:1:101"]);
+        assert_eq!(fills(&bus), ["hyperliquid:acct:fill:1:101"]);
 
         // The venue closes the stream. While disconnected, fill 2 is made: in
         // the next snapshot the stream sends, and in the walk's next page.
@@ -4289,11 +4289,11 @@ mod tests {
         }
         assert_eq!(
             fills(&bus),
-            ["hyperliquid:main:fill:1:101", "hyperliquid:main:fill:2:102"],
+            ["hyperliquid:acct:fill:1:101", "hyperliquid:acct:fill:2:102"],
             "each fill once, the one made while disconnected after reconnecting"
         );
         // The status says it reconnected, and when (design D7).
-        let main = &run.status().accounts["main"];
+        let main = &run.status().accounts["acct"];
         assert_eq!(main.stream_connected, Some(true));
         assert_eq!(main.stream_down_micros, None, "cleared on reconnecting");
         assert!(main.stream_connected_micros >= reconnected_at.map(|at| at - SECOND));
@@ -4333,7 +4333,7 @@ mod tests {
         let cursor = run.publication.as_ref().unwrap().0.cursor();
         let day = format!("date={}", crate::calendar::date_of(start));
         let partition = |root: &std::path::Path| -> Vec<std::path::PathBuf> {
-            root.join("venue=hyperliquid/account=main/kind=margin")
+            root.join("venue=hyperliquid/account=acct/kind=margin")
                 .join(&day)
                 .read_dir()
                 .unwrap()
@@ -4390,7 +4390,7 @@ mod tests {
         // segments, beside this ledger's.
         let other = dir
             .path()
-            .join("venue=derive-xyz/account=owner/kind=fills/date=2020-01-01");
+            .join("venue=derive-xyz/account=purse/kind=fills/date=2020-01-01");
         std::fs::create_dir_all(&other).unwrap();
         let batch = {
             use arrow::array::Int64Array;
@@ -4543,11 +4543,11 @@ mod tests {
         assert_eq!(status["at_micros"], T0);
 
         // After a run wrote its accounts: they are kept, the stop is added.
-        file.write(r#"{"venue":"derive-xyz","at_micros":1,"accounts":{"owner":{"missed":0}}}"#)
+        file.write(r#"{"venue":"derive-xyz","at_micros":1,"accounts":{"purse":{"missed":0}}}"#)
             .unwrap();
         record_stop(&file, "derive-xyz", "the session key expired", T0 + 1);
         let status = written_status(&file);
-        assert_eq!(status["accounts"]["owner"]["missed"], 0);
+        assert_eq!(status["accounts"]["purse"]["missed"], 0);
         assert_eq!(status["stopped"], "the session key expired");
         assert_eq!(status["at_micros"], T0 + 1);
     }
@@ -4574,7 +4574,7 @@ mod tests {
             Ok(br#"{"role":"subAccount","data":{"master":"0x01"}}"#.to_vec());
         let err = run.boot().await.unwrap_err();
         assert!(matches!(err, LedgerError::NotAMaster { .. }), "{err}");
-        assert!(err.to_string().contains("`main`"), "{err}");
+        assert!(err.to_string().contains("`acct`"), "{err}");
     }
 
     #[tokio::test]
@@ -4592,7 +4592,7 @@ mod tests {
         assert!(matches!(err, LedgerError::KeyRefused { .. }), "{err}");
         let said = err.to_string();
         assert!(
-            said.contains("`main`") && said.contains("`withdraw`"),
+            said.contains("`acct`") && said.contains("`withdraw`"),
             "{said}"
         );
         assert_eq!(*run.venue.listings.lock().unwrap(), 0);
@@ -4654,12 +4654,12 @@ mod tests {
             })));
         }
         run.boot().await.unwrap();
-        let main = &run.status().accounts["main"];
+        let main = &run.status().accounts["acct"];
         assert_eq!(main.key_expires_micros, Some(far));
         assert_eq!(main.key_warning, None, "90 days is outside the 14 declared");
 
         run.discover().await.unwrap();
-        let main = &run.status().accounts["main"];
+        let main = &run.status().accounts["acct"];
         assert_eq!(main.key_expires_micros, Some(near));
         let warning = main.key_warning.as_deref().unwrap();
         assert!(warning.contains("expires in 5 days"), "{warning}");
@@ -4686,7 +4686,7 @@ mod tests {
         run.boot()
             .await
             .expect("the venue did not say, so nothing is refused");
-        assert_eq!(run.status().role_unverified, vec!["main".to_string()]);
+        assert_eq!(run.status().role_unverified, vec!["acct".to_string()]);
         *run.venue.role.lock().unwrap() = Ok(br#"{"role":"user"}"#.to_vec());
         run.discover().await.unwrap();
         assert!(run.status().role_unverified.is_empty());
@@ -4697,7 +4697,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (mut run, _) = ledger(dir.path());
         run.boot().await.unwrap();
-        let report = &run.status().discovery["main"];
+        let report = &run.status().discovery["acct"];
         assert!(report.answered, "null is an answer");
         assert_eq!(
             (report.seen, report.new.len(), report.missing.len()),
@@ -4716,7 +4716,7 @@ mod tests {
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].seen, 1);
         assert!(runs[0].new.is_empty() && runs[0].missing.is_empty());
-        assert_eq!(run.status().discovery["main"].at_micros, T0 + 600 * SECOND);
+        assert_eq!(run.status().discovery["acct"].at_micros, T0 + 600 * SECOND);
     }
 
     #[tokio::test]
@@ -4727,12 +4727,12 @@ mod tests {
             Ok(Scripted::listing_of(&[(SUB_A, "arb"), (SUB_B, "hedge")]));
         run.boot().await.unwrap();
         assert_eq!(
-            run.status().discovery["main"].new,
-            vec!["main_s1", "main_s2"]
+            run.status().discovery["acct"].new,
+            vec!["acct_s1", "acct_s2"]
         );
         run.snapshot_all().await.unwrap();
-        assert!(root.join("venue=hyperliquid/account=main_s1").is_dir());
-        assert!(root.join("venue=hyperliquid/account=main_s2").is_dir());
+        assert!(root.join("venue=hyperliquid/account=acct_s1").is_dir());
+        assert!(root.join("venue=hyperliquid/account=acct_s2").is_dir());
         // No address reached a path.
         for entry in walk(&root) {
             let path = entry.to_string_lossy().to_lowercase();
@@ -4754,19 +4754,19 @@ mod tests {
         run.clock.advance_secs(600);
         *run.venue.listing.lock().unwrap() = Ok(Scripted::listing_of(&[(SUB_B, "hedge")]));
         let runs = run.discover().await.unwrap();
-        assert_eq!(runs[0].missing, vec!["main_s1"]);
-        let status = &run.status().accounts["main_s1"];
+        assert_eq!(runs[0].missing, vec!["acct_s1"]);
+        let status = &run.status().accounts["acct_s1"];
         assert!(!status.polled);
         assert_eq!(status.not_seen_since_micros, Some(T0 + 600 * SECOND));
         assert!(
-            root.join("venue=hyperliquid/account=main_s1").is_dir(),
+            root.join("venue=hyperliquid/account=acct_s1").is_dir(),
             "history kept"
         );
 
         let pass = run.snapshot_all().await.unwrap();
         assert_eq!(
             pass.answered, 4,
-            "main and main_s2, two dexes each: s1 is not polled"
+            "main and acct_s2, two dexes each: s1 is not polled"
         );
     }
 
@@ -4785,12 +4785,12 @@ mod tests {
             Ok(Scripted::listing_of(&[(SUB_B, "hedge"), (SUB_A, "arb")]));
         run.boot().await.unwrap();
         assert!(
-            run.status().discovery["main"].new.is_empty(),
+            run.status().discovery["acct"].new.is_empty(),
             "nothing is new after a restart"
         );
         assert_eq!(
-            run.status().accounts["main_s1"].master.as_deref(),
-            Some("main")
+            run.status().accounts["acct_s1"].master.as_deref(),
+            Some("acct")
         );
     }
 

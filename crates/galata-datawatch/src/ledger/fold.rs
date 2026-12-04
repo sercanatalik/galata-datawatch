@@ -602,7 +602,7 @@ mod tests {
     fn env(at: i64, event: Event) -> Envelope {
         Envelope::for_account(
             Venue::new("hyperliquid").unwrap(),
-            Account::new("main").unwrap(),
+            Account::new("acct").unwrap(),
             Some(at),
             at,
             event,

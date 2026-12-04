@@ -1949,7 +1949,7 @@ With the URL gone, the top line of a failed boot was:
   the provider refused: rh-chain eth_chainId: error sending request
 ```
 
-DNS, TLS and connection-refused are indistinguishable there. `main` returning a
+DNS, TLS and connection-refused are indistinguishable there. `acct` returning a
 `Result` prints an error's `Debug` and nothing beneath it, and
 `CaptureError::Provider(e.to_string())` had already flattened the chain away.
 Both fixed — the binary prints causes, and `Provider` carries them:
@@ -3773,7 +3773,7 @@ address declared as a master is detectable. The call weighs 60.
 **`userAbstraction` states the account's mode as a bare string, and there are
 four**, over the 13 addresses:
 
-| mode | accounts | main `accountValue` while flat | spot USDC beside it |
+| mode | accounts | acct `accountValue` while flat | spot USDC beside it |
 |---|---:|---|---|
 | `unifiedAccount` | 6 | `0.0` on all 4 flat ones | 581.78, 317.11, 1,440.37, 0 |
 | `portfolioMargin` | 3 | `0.0` on the flat one | open: 1,884.75 perp beside **693,340.01** spot |
@@ -3840,7 +3840,7 @@ to run.*
   stamped with beside the venue's state, byte for byte. Read back with
   pyarrow, not with this crate.
 - **No address reached a name**: the paths were `venue=hyperliquid/
-  account=main/kind=…`, and the status file (`ledger-hyperliquid.json`)
+  account=acct/kind=…`, and the status file (`ledger-hyperliquid.json`)
   carried aliases, times and counts.
 - **The root was created 0700**, and a root made 0755 was refused before
   anything was asked.
@@ -3889,14 +3889,14 @@ gap. A staged outage was never written into the real `var/ledger`.*
 ## The ledger's first hour on the real master — 2026-09-25
 
 *Task 7.1. `com.galata.ledger.hyperliquid`, installed from the main checkout,
-on the operator's master account (alias `main`, main dex and `xyz`,
+on the operator's master account (alias `acct`, main dex and `xyz`,
 `snapshot_secs = 300`, `discover_secs = 600`), 14:39:38–15:39:38 UTC. The
 hour spanned three starts: the install, a SIGTERM through launchd, and a
 restart onto the build that names a gap's dex (15:05:10).*
 
 | | the hour |
 |---|---|
-| accounts | `main`; a master (`userRole`), no sub-accounts |
+| accounts | `acct`; a master (`userRole`), no sub-accounts |
 | mode | `unifiedAccount`, flat: `0.0` on both dexes, so every margin row says equity not held |
 | snapshots | 13 on the main dex, 13 on `xyz`: twelve on the cadence, and one more at each start |
 | answers archived | 26 `clearinghouseState`, 8 `subAccounts`, 8 `userAbstraction`, 3 `userRole` |
@@ -5817,13 +5817,13 @@ more for the unified sample.
 `galata-ledger hyperliquid`, natively, each run into a scratch root with a
 throwaway fingerprint key, at the deployment's cadences (`snapshot_secs =
 300`, `discover_secs = 600`, `events_secs = 300`, `ledger_share = 0.25`) and
-on the main dex and `xyz`. The operator's master, alias `main`, for an hour
+on the main dex and `xyz`. The operator's master, alias `acct`, for an hour
 (14:50:29 to 15:50:29 UTC); beside it for ten minutes a public
 portfolio-margin account taken from `recentTrades`, alias `pm`. No address is
 recorded, and of the master only counts.
 
 ```text
-                                        main, an hour         pm, ten minutes
+                                        acct, an hour         pm, ten minutes
 mode                                    portfolioMargin       portfolioMargin
 snapshot passes                         12                    1
   clearinghouseState (two dexes)        24                    2
@@ -5867,7 +5867,7 @@ history in the first minute and missed no pass.
 
 `add-hyperliquid-portfolio-margin-state` tasks 6.4 to 6.6. `ledger:hyperliquid`
 installed at 15:51 UTC from `galata-datawatch:latest`, built from `4ad4ccb`, at
-1 CPU and 512M (5.1's figures): the operator's master, alias `main`, on the
+1 CPU and 512M (5.1's figures): the operator's master, alias `acct`, on the
 main dex and `xyz`, at `snapshot_secs = 300`, its address and a new
 fingerprint key read from the vault by the `ledger-hyperliquid` token.
 
@@ -6012,13 +6012,13 @@ with `derive-xyz`, natively, into a scratch root with a throwaway fingerprint
 key, at the deployment's cadences (`snapshot_secs = 300`, `discover_secs =
 600`, `events_secs = 300`, `ledger_share = 0.25`). The wallet and the session
 key were read from the vault's `mainnet` section by `gv run --only`. The
-owner's wallet, alias `owner`, for an hour (10:43:57 to 11:43:57 UTC), the key
+owner's wallet, alias `purse`, for an hour (10:43:57 to 11:43:57 UTC), the key
 holding `trade:all` and `account_info`. No wallet, subaccount identifier, key
 or amount is recorded.
 
 ```text
                                        owner, an hour
-subaccounts, by alias                  owner_s1 SM, owner_s2 PM2, owner_s3 PM2 (holds the option)
+subaccounts, by alias                  purse_s1 SM, purse_s2 PM2, purse_s3 PM2 (holds the option)
 snapshot passes                        12, 300.4 to 302.2 s apart
   private/get_all_portfolios           12: one a pass, for the three subaccounts
   a pass with neither answer nor gap   0
@@ -6044,8 +6044,8 @@ unsigned lookup (which names the wallet) and the wallet's own list of keys,
 before anything else was asked.
 
 **The subaccounts are aliases everywhere but inside the answers.** The record
-holds `account=owner` (the wallet's twelve answers and six listings) and
-`account=owner_s1` to `_s3` (one binding each); the status names the same
+holds `account=purse` (the wallet's twelve answers and six listings) and
+`account=purse_s1` to `_s3` (one binding each); the status names the same
 four. The projection writes each subaccount's rows under its alias, twelve
 reads each, and nothing under the wallet.
 
@@ -6064,7 +6064,7 @@ second run anchored the pattern to the ledger's own command line.
 `add-derive-account-ledger` task 6.5. `ledger:derive-xyz` installed at 13:19
 UTC from `galata-datawatch:latest`, built from `8318e97`, at 1 CPU and 512M.
 It runs beside `ledger:hyperliquid`, which was restarted onto the same image
-at 13:22. It reads the owner's wallet, alias `owner`, with the session key
+at 13:22. It reads the owner's wallet, alias `purse`, with the session key
 holding `trade:all` and `account_info`. Its wallet and key, and the
 fingerprint key, are read from the vault by the `ledger-derive-xyz` token.
 Read from the deployment's own record, projection and status at 14:20:
@@ -6076,14 +6076,14 @@ gaps                             0
 misses, every account            0
 discovery runs                   7, boot included, each listing the same three
 projected reads per subaccount   13, the newest 14:19:23, the last snapshot's
-  owner_s3                       margin 13, collateral 13, positions 26: two positions now
+  purse_s3                       margin 13, collateral 13, positions 26: two positions now
 status                           the key's expiry 2027-02-25 10:31:39 UTC, no warning,
                                  nothing held, nothing stopped
 ```
 
 **An hour deployed, as an hour native.** Every pass answered, and every
 subaccount's newest rows are the last snapshot's, with its time.
-- `owner_s3` holds two positions where it held one in the morning's runs;
+- `purse_s3` holds two positions where it held one in the morning's runs;
   the projection carries both.
 - The record and the projection stay owner-only, each venue in its own
   `venue=` partition.
@@ -6099,7 +6099,7 @@ minutes, twice, and capture was restarted once, all times UTC.
 first run, judge as built (dd0fd7c)
   14:26:21  the ledger's last pass
   14:30:06  uninstalled; its clean stop writes its status once more
-  14:37:00  5 alerts: no-answer for owner, owner_s1, owner_s2, owner_s3; fold-not-reporting
+  14:37:00  5 alerts: no-answer for owner, purse_s1, purse_s2, purse_s3; fold-not-reporting
   14:42:00  1 alert: not-reporting (14:30:06 + 660 s)
   14:42:06  installed again
   14:43:00  6 recoveries, one each; nothing repeated
@@ -6281,7 +6281,7 @@ of the `non_matching` class.
 
 `add-cross-venue-margin-optimiser` task 3.5. `galata_margin::agreement`
 computed the ratio of every recorded snapshot of the owner's portfolio-margin
-account `main`, 310 of them from 2026-11-26 15:51 to 2026-11-27 17:42 UTC, and
+account `acct`, 310 of them from 2026-11-26 15:51 to 2026-11-27 17:42 UTC, and
 compared it with the `portfolioMarginRatio` the venue stated in the same
 pass.
 - **Inputs:** each dex's maintenance, the spot balances and their LTVs, and
@@ -6490,15 +6490,15 @@ Fixtures, scrubbed, none of the 87 replaced values left:
 
 ```text
 projection, rewritten 05:19–05:20     orders  order_updates  fills  funding_payments  pnl_history
-  hyperliquid main                      0        221          233       1,171             450
-  derive-xyz owner_s3                   1          3            2           0              25
-  derive-xyz owner_s2                   0          0            0           0               1
-  derive-xyz owner_s1                   0          0            0           0               0
+  hyperliquid acct                      0        221          233       1,171             450
+  derive-xyz purse_s3                   1          3            2           0              25
+  derive-xyz purse_s2                   0          0            0           0               1
+  derive-xyz purse_s1                   0          0            0           0               0
 ```
 
 - Hyperliquid's PnL points grew from 325 to 450 over the hour, every window's
   newest point each pass. Its funding gained the hour's payment, and Derive
-  `owner_s3` its hourly value point.
+  `purse_s3` its hourly value point.
 - **The fold is clean on both venues**: 13 spot fills counted apart, 12 books
   on Hyperliquid, no break, skew or snapshot difference. Derive folds each
   subaccount on its own.

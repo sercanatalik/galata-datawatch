@@ -1,10 +1,10 @@
 //! Accounts: who they are in the record, and who they are in the vault.
 //!
 //! ```text
-//!   [ledger.account.main]  ──resolve──▶  alias `main`, address (a Secret),
+//!   [ledger.account.acct]  ──resolve──▶  alias `acct`, address (a Secret),
 //!   address_var = "…"                    fingerprint = HMAC(key, address)
 //!
-//!   the record ──read back──▶  Bindings: main_s1 ↔ fingerprint, main_s2 ↔ …
+//!   the record ──read back──▶  Bindings: acct_s1 ↔ fingerprint, acct_s2 ↔ …
 //! ```
 //!
 //! **Three refusals live here**, each preferring a stopped ledger to a history
@@ -698,7 +698,7 @@ mod tests {
             ledger_share: 0.25,
             fingerprint_key_var: "KEY".into(),
             account: [(
-                "main".to_string(),
+                "acct".to_string(),
                 crate::config::LedgerAccount {
                     venue: "hyperliquid".into(),
                     address_var: "MAIN".into(),
@@ -742,7 +742,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_, accounts) = resolve(&ledger(dir.path()), "hyperliquid", &secrets(ADDRESS)).unwrap();
         let printed = format!("{:?}", accounts[0]);
-        assert!(printed.contains("main"), "{printed}");
+        assert!(printed.contains("acct"), "{printed}");
         assert!(
             !printed.contains("3f9a"),
             "the address reached Debug: {printed}"
@@ -759,7 +759,7 @@ mod tests {
             "0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318";
         let dir = tempfile::tempdir().unwrap();
         let mut ledger = ledger(dir.path());
-        let main = ledger.account.get_mut("main").unwrap();
+        let main = ledger.account.get_mut("acct").unwrap();
         main.venue = "derive-xyz".into();
         main.dexes = vec![];
         main.session_key_var = Some("SESSION".into());
@@ -853,7 +853,7 @@ mod tests {
         let err = resolve(&ledger(dir.path()), "hyperliquid", &keyless).unwrap_err();
         assert!(matches!(err, LedgerError::Unverifiable { .. }), "{err}");
         assert!(
-            err.to_string().contains("`main` already has history"),
+            err.to_string().contains("`acct` already has history"),
             "{err}"
         );
     }
@@ -867,7 +867,7 @@ mod tests {
     }
 
     fn master() -> Account {
-        Account::new("main").unwrap()
+        Account::new("acct").unwrap()
     }
 
     #[test]
@@ -890,7 +890,7 @@ mod tests {
         let Seen::New { alias, seen } = seen else {
             panic!("not new: {seen:?}")
         };
-        assert_eq!(alias.as_str(), "main_s3");
+        assert_eq!(alias.as_str(), "acct_s3");
         assert_eq!(seen.ordinal, 3);
     }
 
@@ -900,11 +900,11 @@ mod tests {
         bindings.observe(&master(), "aa", None).unwrap();
         bindings.observe(&master(), "bb", None).unwrap();
         let missing = bindings.missing(&master(), &["bb".to_string()].into());
-        assert_eq!(missing, vec![Account::new("main_s1").unwrap()]);
+        assert_eq!(missing, vec![Account::new("acct_s1").unwrap()]);
         let Seen::New { alias, .. } = bindings.observe(&master(), "cc", None).unwrap() else {
             panic!()
         };
-        assert_eq!(alias.as_str(), "main_s3");
+        assert_eq!(alias.as_str(), "acct_s3");
     }
 
     #[test]
@@ -916,7 +916,7 @@ mod tests {
         let Seen::Renamed { alias, seen } = seen else {
             panic!("not renamed: {seen:?}")
         };
-        assert_eq!(alias.as_str(), "main_s2");
+        assert_eq!(alias.as_str(), "acct_s2");
         assert_eq!(seen.name.as_deref(), Some("hedge-2"));
         assert!(matches!(
             bindings.observe(&master(), "bb", Some("hedge-2")).unwrap(),
@@ -956,7 +956,7 @@ mod tests {
         // Nothing survives but the directory.
         drop(bindings);
         let back = Bindings::read(dir.path(), "hyperliquid").unwrap();
-        assert_eq!(back.alias_of(&master(), "aa").unwrap().as_str(), "main_s1");
-        assert_eq!(back.alias_of(&master(), "bb").unwrap().as_str(), "main_s2");
+        assert_eq!(back.alias_of(&master(), "aa").unwrap().as_str(), "acct_s1");
+        assert_eq!(back.alias_of(&master(), "bb").unwrap().as_str(), "acct_s2");
     }
 }

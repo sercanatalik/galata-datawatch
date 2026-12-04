@@ -98,7 +98,7 @@ pub fn token_var(name: &str) -> String {
     )
 }
 
-/// **The private binary's `main`**: `galata-algos --algo <name> --markets <url>`,
+/// **The private binary's `acct`**: `galata-algos --algo <name> --markets <url>`,
 /// the bus's address and the status folder from the deployment's document,
 /// the token and the bus password from the secrets handed on standard input.
 pub fn main(registry: Registry) -> ExitCode {

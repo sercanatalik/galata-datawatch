@@ -52,7 +52,7 @@ fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            // **The whole chain, not just the top.** `main` returning a
+            // **The whole chain, not just the top.** `acct` returning a
             // `Result` prints the error's `Debug` and nothing under it, which
             // was tolerable while the top line carried a URL and stopped being
             // so when redaction took it out: `error sending request` alone does

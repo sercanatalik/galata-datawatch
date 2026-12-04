@@ -49,7 +49,7 @@ async fn an_unacknowledged_change_is_counted_and_an_acknowledgement_clears_it() 
     js.get_key_value(STRATEGIES_BUCKET)
         .await
         .unwrap()
-        .put("hyperliquid.main.1", r#"{"strategy":"trend"}"#.into())
+        .put("hyperliquid.acct.1", r#"{"strategy":"trend"}"#.into())
         .await
         .unwrap();
     // The consumers exist and a change waits, but no backup host has ever
@@ -93,7 +93,7 @@ async fn an_unacknowledged_change_is_counted_and_an_acknowledgement_clears_it() 
     js.get_key_value(STRATEGIES_BUCKET)
         .await
         .unwrap()
-        .put("hyperliquid.main.2", r#"{"strategy":"carry"}"#.into())
+        .put("hyperliquid.acct.2", r#"{"strategy":"carry"}"#.into())
         .await
         .unwrap();
     read(&js, &watch).await;

@@ -117,12 +117,12 @@ async fn each_change_is_a_line_before_it_is_answered_and_an_unwritable_folder_re
     let app = service(Tokens::from_source(&Stand).unwrap(), Arc::new(markets));
 
     let cid = "0x00000000000000000000000000000abc";
-    let path = format!("/v1/strategies/hyperliquid/main/client-ids/{cid}");
+    let path = format!("/v1/strategies/hyperliquid/acct/client-ids/{cid}");
     let (status, body) = ask(&app, "PUT", &path, json!({"strategy": "trend"})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let lines = state::read(dir.path(), STRATEGIES_BUCKET).unwrap();
     assert_eq!(lines.len(), 1);
-    assert_eq!(lines[0].key, format!("hyperliquid.main.cid.{cid}"));
+    assert_eq!(lines[0].key, format!("hyperliquid.acct.cid.{cid}"));
     assert_eq!(lines[0].value.as_ref().unwrap()["strategy"], "trend");
     assert_eq!(lines[0].client, "operator");
 
@@ -143,7 +143,7 @@ async fn each_change_is_a_line_before_it_is_answered_and_an_unwritable_folder_re
     let (status, body) = ask(
         &app,
         "PUT",
-        &format!("/v1/strategies/hyperliquid/main/client-ids/{other}"),
+        &format!("/v1/strategies/hyperliquid/acct/client-ids/{other}"),
         json!({"strategy": "trend"}),
     )
     .await;
@@ -154,7 +154,7 @@ async fn each_change_is_a_line_before_it_is_answered_and_an_unwritable_folder_re
         get(
             &client,
             STRATEGIES_BUCKET,
-            &format!("hyperliquid.main.cid.{other}")
+            &format!("hyperliquid.acct.cid.{other}")
         )
         .await,
         None,
@@ -170,7 +170,7 @@ async fn the_first_start_seeds_the_files_and_a_later_one_says_what_differs() {
         put(
             &client,
             STRATEGIES_BUCKET,
-            &format!("hyperliquid.main.{i}"),
+            &format!("hyperliquid.acct.{i}"),
             json!({"strategy": "s"}),
         )
         .await;
@@ -209,23 +209,23 @@ async fn the_first_start_seeds_the_files_and_a_later_one_says_what_differs() {
     put(
         &client,
         STRATEGIES_BUCKET,
-        "hyperliquid.main.7",
+        "hyperliquid.acct.7",
         json!({"strategy": "hand"}),
     )
     .await;
     let differs = state::sync(&client, &log).await;
     assert_eq!(
         differs.differing,
-        vec![format!("{STRATEGIES_BUCKET}/hyperliquid.main.7")]
+        vec![format!("{STRATEGIES_BUCKET}/hyperliquid.acct.7")]
     );
     assert_eq!(
-        get(&client, STRATEGIES_BUCKET, "hyperliquid.main.7")
+        get(&client, STRATEGIES_BUCKET, "hyperliquid.acct.7")
             .await
             .unwrap()["strategy"],
         "hand"
     );
     let last = state::last_values(&state::read(dir.path(), STRATEGIES_BUCKET).unwrap());
-    assert_eq!(last["hyperliquid.main.7"]["strategy"], "s");
+    assert_eq!(last["hyperliquid.acct.7"]["strategy"], "s");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -243,19 +243,19 @@ async fn an_empty_broker_is_rebuilt_from_the_files_and_a_cleared_key_stays_absen
     .unwrap();
     log.change(
         STRATEGIES_BUCKET,
-        "hyperliquid.main.1",
+        "hyperliquid.acct.1",
         Some(json!({"strategy": "trend"})),
         "operator",
     )
     .unwrap();
     log.change(
         STRATEGIES_BUCKET,
-        "hyperliquid.main.2",
+        "hyperliquid.acct.2",
         Some(json!({"strategy": "x"})),
         "operator",
     )
     .unwrap();
-    log.change(STRATEGIES_BUCKET, "hyperliquid.main.2", None, "operator")
+    log.change(STRATEGIES_BUCKET, "hyperliquid.acct.2", None, "operator")
         .unwrap();
     log.change(
         WATCHLIST_BUCKET,
@@ -280,7 +280,7 @@ async fn an_empty_broker_is_rebuilt_from_the_files_and_a_cleared_key_stays_absen
         "no digest was kept: no token is a1's until replaced"
     );
     assert_eq!(
-        get(&client, STRATEGIES_BUCKET, "hyperliquid.main.2").await,
+        get(&client, STRATEGIES_BUCKET, "hyperliquid.acct.2").await,
         None,
         "cleared"
     );
@@ -326,7 +326,7 @@ async fn a_new_broker_gives_no_number_the_state_folder_kept() {
         .exec_accounts
         .entry("hyperliquid".into())
         .or_default()
-        .insert("main_s2".into());
+        .insert("acct_s2".into());
     tokio::spawn(galata_markets::algos::follow(
         client.clone(),
         markets.algos.clone(),
@@ -342,7 +342,7 @@ async fn a_new_broker_gives_no_number_the_state_folder_kept() {
         &app,
         "PUT",
         "/v1/algos/a4",
-        json!({"strategy": "s4", "venue": "hyperliquid", "alias": "main_s2", "token_sha256": "00".repeat(32), "scope": []}),
+        json!({"strategy": "s4", "venue": "hyperliquid", "alias": "acct_s2", "token_sha256": "00".repeat(32), "scope": []}),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");

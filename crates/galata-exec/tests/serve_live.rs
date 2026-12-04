@@ -5,8 +5,8 @@
 //! it across a restart.
 //!
 //! ```text
-//!   markets --exec.orders.hyperliquid.main_s1--> galata-exec --> stand-in venue
-//!   markets --KV_EXEC hyperliquid.main_s1-----^
+//!   markets --exec.orders.hyperliquid.acct_s1--> galata-exec --> stand-in venue
+//!   markets --KV_EXEC hyperliquid.acct_s1-----^
 //! ```
 
 #[path = "../../galata-broker/tests/support/mod.rs"]
@@ -50,7 +50,7 @@ fn place(seq: u64) -> Message {
     Message {
         schema: SCHEMA,
         venue: Venue::new("hyperliquid").unwrap(),
-        alias: Account::new("main_s1").unwrap(),
+        alias: Account::new("acct_s1").unwrap(),
         algo: "a1".into(),
         strategy: "s1".into(),
         received_micros: 1,
@@ -77,7 +77,7 @@ async fn publish(markets: &async_nats::Client, message: &Message, id: &str) {
     headers.insert("Nats-Msg-Id", id);
     async_nats::jetstream::new(markets.clone())
         .publish_with_headers(
-            exec_orders_subject("hyperliquid", "main_s1"),
+            exec_orders_subject("hyperliquid", "acct_s1"),
             headers,
             serde_json::to_vec(message).unwrap().into(),
         )
@@ -93,7 +93,7 @@ async fn halt(markets: &async_nats::Client, on: bool) {
         .await
         .unwrap()
         .put(
-            "hyperliquid.main_s1",
+            "hyperliquid.acct_s1",
             serde_json::to_vec(&serde_json::json!({"halted": on, "by": "operator"}))
                 .unwrap()
                 .into(),
@@ -109,7 +109,7 @@ async fn start(
     status: &std::path::Path,
 ) -> tokio::sync::oneshot::Sender<()> {
     let accounts = Resolved(BTreeMap::from([(
-        "main_s1".to_string(),
+        "acct_s1".to_string(),
         Address::parse(SUB).unwrap(),
     )]));
     let assets = Assets::load(venue, &[]).await.unwrap();
@@ -126,7 +126,7 @@ async fn start(
     // The ledger's account stream is up, and its fills are not lost.
     std::fs::write(
         status.join("ledger-hyperliquid.json"),
-        serde_json::to_vec(&serde_json::json!({"accounts": {"main_s1": {
+        serde_json::to_vec(&serde_json::json!({"accounts": {"acct_s1": {
             "stream_connected": true, "events": {"fills": {"reach": "unknown"}}}}}))
         .unwrap(),
     )
@@ -141,7 +141,7 @@ async fn start(
             client,
             Serving {
                 venue: "hyperliquid".into(),
-                aliases: vec!["main_s1".into()],
+                aliases: vec!["acct_s1".into()],
                 status,
                 wallet: WalletCheck {
                     master: Address::parse(MASTER).unwrap(),
@@ -198,16 +198,16 @@ async fn commands_run_once_a_halt_holds_across_a_restart_and_a_resume_lets_order
     until("the start cancel", || venue.open_on(SUB).is_empty()).await;
 
     // Once, however often it arrives.
-    publish(&markets, &place(1), "main_s1:place:1").await;
+    publish(&markets, &place(1), "acct_s1:place:1").await;
     until("the placement", || placed(&venue) == 1).await;
-    publish(&markets, &place(1), "main_s1:place:1-retried-later").await;
+    publish(&markets, &place(1), "acct_s1:place:1-retried-later").await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(placed(&venue), 1, "a repeat is not sent");
 
     // A halt cancels everything and holds new orders back.
     halt(&markets, true).await;
     until("the halt's cancel", || venue.open_on(SUB).is_empty()).await;
-    publish(&markets, &place(2), "main_s1:place:2").await;
+    publish(&markets, &place(2), "acct_s1:place:2").await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(placed(&venue), 1, "halted: not sent");
 
@@ -215,13 +215,13 @@ async fn commands_run_once_a_halt_holds_across_a_restart_and_a_resume_lets_order
     let _ = stop.send(());
     tokio::time::sleep(Duration::from_millis(200)).await;
     let stop = start(&broker, &venue, status.path()).await;
-    publish(&markets, &place(3), "main_s1:place:3").await;
+    publish(&markets, &place(3), "acct_s1:place:3").await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(placed(&venue), 1, "still halted after the restart");
 
     // Resumed.
     halt(&markets, false).await;
-    publish(&markets, &place(4), "main_s1:place:4").await;
+    publish(&markets, &place(4), "acct_s1:place:4").await;
     until("the placement after the resume", || placed(&venue) == 2).await;
 
     // The heartbeat the guard reads.
@@ -232,18 +232,18 @@ async fn commands_run_once_a_halt_holds_across_a_restart_and_a_resume_lets_order
 
 // ---- the strategy window (task 7) --------------------------------------------------
 
-/// The ledger publishing one of `main_s1`'s messages.
+/// The ledger publishing one of `acct_s1`'s messages.
 async fn ledger(broker: &Broker, event: galata_wire::Event) {
     let js = async_nats::jetstream::new(support::connect(broker, support::TEST_LEDGER).await);
     let at = (now_ms() * 1_000) as i64;
     let envelope = galata_wire::Envelope::for_account(
         Venue::new("hyperliquid").unwrap(),
-        Account::new("main_s1").unwrap(),
+        Account::new("acct_s1").unwrap(),
         Some(at),
         at,
         event,
     );
-    let subject = format!("accounts.hyperliquid.main_s1.{}", envelope.kind().as_str());
+    let subject = format!("accounts.hyperliquid.acct_s1.{}", envelope.kind().as_str());
     js.publish(subject, galata_broker::encode(&envelope).unwrap().into())
         .await
         .unwrap()
@@ -297,7 +297,7 @@ async fn newest(broker: &Broker, strategy: &str, kind: &str) -> Option<serde_jso
         .ok()?
         .get_last_raw_message_by_subject(&streams::strategy_subject(
             "hyperliquid",
-            "main_s1",
+            "acct_s1",
             strategy,
             kind,
         ))
@@ -314,7 +314,7 @@ async fn record(markets: &async_nats::Client, name: &str, strategy: &str, number
         .put(
             name,
             serde_json::to_vec(&serde_json::json!({
-                "strategy": strategy, "venue": "hyperliquid", "alias": "main_s1",
+                "strategy": strategy, "venue": "hyperliquid", "alias": "acct_s1",
                 "number": number, "enabled": true,
                 "limits": {"order_usd": "1000000", "instrument_usd": "1000000",
                            "gross_usd": "1000000"},
@@ -443,11 +443,11 @@ async fn each_strategy_sees_its_own_book_and_a_hand_fill_mismatches_its_coin() {
             .unwrap()
     };
     until("the report", || {
-        report()["accounts"]["main_s1"]["window_rebuilt"] == true
+        report()["accounts"]["acct_s1"]["window_rebuilt"] == true
     })
     .await;
     assert_eq!(
-        report()["accounts"]["main_s1"]["mismatched"],
+        report()["accounts"]["acct_s1"]["mismatched"],
         serde_json::json!([])
     );
 
@@ -455,17 +455,17 @@ async fn each_strategy_sees_its_own_book_and_a_hand_fill_mismatches_its_coin() {
     ledger(&broker, fill_event("777", "9003", "bid", "0.1")).await;
     ledger(&broker, positions_event("0.6")).await;
     until("the mismatch", || {
-        report()["accounts"]["main_s1"]["mismatched"] == serde_json::json!(["BTC"])
+        report()["accounts"]["acct_s1"]["mismatched"] == serde_json::json!(["BTC"])
     })
     .await;
-    assert!(report()["accounts"]["main_s1"]["no_algo_fills"]["BTC"].is_u64());
+    assert!(report()["accounts"]["acct_s1"]["no_algo_fills"]["BTC"].is_u64());
 
     // A command refused before signing reaches its strategy's refusals.
     halt(&markets, true).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     let mut refused = place(5);
     refused.strategy = "s1".into();
-    publish(&markets, &refused, "main_s1:place:5").await;
+    publish(&markets, &refused, "acct_s1:place:5").await;
     until_async("s1's refusal", || async {
         newest(&broker, "s1", "refusals")
             .await

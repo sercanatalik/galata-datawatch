@@ -497,7 +497,7 @@ mod tests {
             ledger_share: 0.25,
             fingerprint_key_var: "FP".into(),
             account: [(
-                "owner".to_string(),
+                "purse".to_string(),
                 LedgerAccount {
                     venue: "derive-xyz".into(),
                     address_var: "WALLET".into(),
@@ -891,9 +891,9 @@ mod tests {
 
             // Each row under its subaccount's alias, and nothing else.
             let tape = dir.path().join("ledger-tape");
-            assert_eq!(projected(&tape, "owner_s1", Kind::OrderUpdates), 3);
-            assert_eq!(projected(&tape, "owner_s1", Kind::Fills), 2);
-            assert_eq!(projected(&tape, "owner_s1", Kind::FundingPayments), 0);
+            assert_eq!(projected(&tape, "purse_s1", Kind::OrderUpdates), 3);
+            assert_eq!(projected(&tape, "purse_s1", Kind::Fills), 2);
+            assert_eq!(projected(&tape, "purse_s1", Kind::FundingPayments), 0);
             let values: serde_json::Value = serde_json::from_slice(include_bytes!(
                 "../../../tests/fixtures/derive_xyz/ledger/get_subaccount_value_history.json"
             ))
@@ -906,8 +906,8 @@ mod tests {
                     .filter(|p| p["subaccount_id"] == id)
                     .count()
             };
-            assert_eq!(projected(&tape, "owner_s1", Kind::PnlHistory), points(1001));
-            assert_eq!(projected(&tape, "owner_s2", Kind::PnlHistory), points(1002));
+            assert_eq!(projected(&tape, "purse_s1", Kind::PnlHistory), points(1001));
+            assert_eq!(projected(&tape, "purse_s2", Kind::PnlHistory), points(1002));
             fn walk(dir: &Path, out: &mut Vec<String>) {
                 for entry in std::fs::read_dir(dir).unwrap().flatten() {
                     out.push(entry.path().display().to_string());
@@ -1022,7 +1022,7 @@ mod tests {
                 ledger_share: 0.25,
                 fingerprint_key_var: "FP".into(),
                 account: [(
-                    "owner".to_string(),
+                    "purse".to_string(),
                     LedgerAccount {
                         venue: "derive-xyz".into(),
                         address_var: "WALLET".into(),
@@ -1108,19 +1108,19 @@ mod tests {
 
             assert_eq!(portfolio_requests(&asked), 1, "one request for the wallet");
             let first = rows(dir.path());
-            assert_eq!(count(&first, "owner_s1"), (1, 0, 0), "the flat one");
+            assert_eq!(count(&first, "purse_s1"), (1, 0, 0), "the flat one");
             assert_eq!(
-                count(&first, "owner_s2"),
+                count(&first, "purse_s2"),
                 (1, 1, 1),
                 "the one holding the option"
             );
             assert_eq!(
-                count(&first, "owner_s3"),
+                count(&first, "purse_s3"),
                 (0, 0, 0),
                 "in the answer, and not bound yet"
             );
             assert_eq!(
-                count(&first, "owner"),
+                count(&first, "purse"),
                 (0, 0, 0),
                 "the wallet itself has no rows"
             );
@@ -1129,15 +1129,15 @@ mod tests {
             // from the next snapshot under the next ordinal.
             set(&routes, GET_SUBACCOUNTS, listing(&IDS));
             let found = run.discover().await.unwrap();
-            assert_eq!(found[0].new, vec!["owner_s3".to_string()]);
+            assert_eq!(found[0].new, vec!["purse_s3".to_string()]);
             run.snapshot_all().await.unwrap();
 
             assert_eq!(portfolio_requests(&asked), 2, "still one a snapshot");
             let second = rows(dir.path());
-            assert_eq!(count(&second, "owner_s1"), (2, 0, 0));
-            assert_eq!(count(&second, "owner_s2"), (2, 2, 2));
-            assert_eq!(count(&second, "owner_s3"), (1, 0, 0));
-            assert!(run.status().accounts["owner_s3"].polled);
+            assert_eq!(count(&second, "purse_s1"), (2, 0, 0));
+            assert_eq!(count(&second, "purse_s2"), (2, 2, 2));
+            assert_eq!(count(&second, "purse_s3"), (1, 0, 0));
+            assert!(run.status().accounts["purse_s3"].polled);
         }
 
         /// The harness's portfolios, with invented labels by identifier.
@@ -1248,11 +1248,11 @@ mod tests {
             run.snapshot_all().await.unwrap();
             run.fold_all().unwrap();
             assert_eq!(
-                projected_name(&tape, "owner_s1"),
+                projected_name(&tape, "purse_s1"),
                 Some(Some("hedge book".to_string()))
             );
             assert_eq!(
-                projected_name(&tape, "owner_s2"),
+                projected_name(&tape, "purse_s2"),
                 Some(None),
                 "unlabelled: null"
             );
@@ -1261,7 +1261,7 @@ mod tests {
             let (_, batch) = crate::ledger::project::newest(
                 &tape,
                 "derive-xyz",
-                "owner_s1",
+                "purse_s1",
                 galata_wire::Kind::Accounts,
             )
             .unwrap()
@@ -1281,7 +1281,7 @@ mod tests {
             let bytes = std::fs::read(crate::ledger::project::path_of(
                 &tape,
                 "derive-xyz",
-                "owner_s1",
+                "purse_s1",
                 galata_wire::Kind::Accounts,
             ))
             .unwrap();
@@ -1294,7 +1294,7 @@ mod tests {
             set(&routes, GET_ALL_PORTFOLIOS, portfolios());
             run.snapshot_all().await.unwrap();
             run.fold_all().unwrap();
-            assert_eq!(projected_name(&tape, "owner_s1"), Some(None));
+            assert_eq!(projected_name(&tape, "purse_s1"), Some(None));
         }
 
         #[tokio::test]
@@ -1334,9 +1334,9 @@ mod tests {
             assert_eq!(
                 composed["aliases"],
                 serde_json::json!({
-                    IDS[0].to_string(): "owner_s1",
-                    IDS[1].to_string(): "owner_s2",
-                    IDS[2].to_string(): "owner_s3",
+                    IDS[0].to_string(): "purse_s1",
+                    IDS[1].to_string(): "purse_s2",
+                    IDS[2].to_string(): "purse_s3",
                 })
             );
         }
@@ -1427,7 +1427,7 @@ mod tests {
             let gaps = gaps(dir.path());
             let mut accounts: Vec<&str> = gaps.iter().map(|(a, _)| a.as_str()).collect();
             accounts.sort();
-            assert_eq!(accounts, vec!["owner_s1", "owner_s2"]);
+            assert_eq!(accounts, vec!["purse_s1", "purse_s2"]);
             for (_, gap) in &gaps {
                 assert_eq!(gap.series, galata_wire::Series::MarginState);
                 assert_eq!(
@@ -1438,8 +1438,8 @@ mod tests {
             }
             // Nothing earlier is recorded in the miss's place.
             let rows = rows(dir.path());
-            assert_eq!(count(&rows, "owner_s1"), (1, 0, 0));
-            assert_eq!(count(&rows, "owner_s2"), (1, 1, 1));
+            assert_eq!(count(&rows, "purse_s1"), (1, 0, 0));
+            assert_eq!(count(&rows, "purse_s2"), (1, 1, 1));
         }
 
         #[tokio::test]
@@ -1498,8 +1498,8 @@ mod tests {
             assert_eq!(portfolio_requests(&asked), 3);
             assert_eq!(run.status().held_until_micros, None);
             let rows = rows(dir.path());
-            assert_eq!(count(&rows, "owner_s1"), (2, 0, 0));
-            assert_eq!(count(&rows, "owner_s2"), (2, 2, 2));
+            assert_eq!(count(&rows, "purse_s1"), (2, 0, 0));
+            assert_eq!(count(&rows, "purse_s2"), (2, 2, 2));
         }
 
         #[tokio::test]
@@ -1707,7 +1707,7 @@ mod tests {
                 "the streamed trade, once"
             );
             for (_, fill) in &fills {
-                assert_eq!(fill.account().map(|a| a.as_str()), Some("owner_s1"));
+                assert_eq!(fill.account().map(|a| a.as_str()), Some("purse_s1"));
                 assert!(matches!(&fill.event, Event::Fill(_)));
             }
             assert!(portfolio_requests(&asked) > before, "the snapshot, at once");
@@ -1721,7 +1721,7 @@ mod tests {
                 );
             }
             assert_eq!(
-                run.status().accounts["owner_s1"].stream_connected,
+                run.status().accounts["purse_s1"].stream_connected,
                 Some(true)
             );
         }
@@ -1764,7 +1764,7 @@ mod tests {
 
             // The subaccount holding the option: one row of each, the newest
             // read's, at its receipt.
-            let (at, margin) = newest(&tape, "derive-xyz", "owner_s2", Kind::MarginState)
+            let (at, margin) = newest(&tape, "derive-xyz", "purse_s2", Kind::MarginState)
                 .unwrap()
                 .unwrap();
             assert_eq!((at, margin.num_rows()), (second, 1));
@@ -1785,7 +1785,7 @@ mod tests {
                     .unwrap(),
                 "carried as stated"
             );
-            let (at, positions) = newest(&tape, "derive-xyz", "owner_s2", Kind::PositionState)
+            let (at, positions) = newest(&tape, "derive-xyz", "purse_s2", Kind::PositionState)
                 .unwrap()
                 .unwrap();
             assert_eq!((at, positions.num_rows()), (second, 1));
@@ -1804,9 +1804,9 @@ mod tests {
                     .map(|b| b.num_rows())
                     .sum()
             };
-            assert_eq!(resting("owner_s2"), 1);
-            assert_eq!(resting("owner_s1"), 0);
-            let (at, orders) = newest(&tape, "derive-xyz", "owner_s2", Kind::Orders)
+            assert_eq!(resting("purse_s2"), 1);
+            assert_eq!(resting("purse_s1"), 0);
+            let (at, orders) = newest(&tape, "derive-xyz", "purse_s2", Kind::Orders)
                 .unwrap()
                 .unwrap();
             assert_eq!(at, second);
@@ -1816,25 +1816,25 @@ mod tests {
                 ids.value(0),
                 held["open_orders"][0]["order_id"].as_str().unwrap()
             );
-            let (at, collateral) = newest(&tape, "derive-xyz", "owner_s2", Kind::Collateral)
+            let (at, collateral) = newest(&tape, "derive-xyz", "purse_s2", Kind::Collateral)
                 .unwrap()
                 .unwrap();
             assert_eq!((at, collateral.num_rows()), (second, 1));
 
             // The flat one: its margin row, and a positions file saying none.
-            let (at, margin) = newest(&tape, "derive-xyz", "owner_s1", Kind::MarginState)
+            let (at, margin) = newest(&tape, "derive-xyz", "purse_s1", Kind::MarginState)
                 .unwrap()
                 .unwrap();
             assert_eq!((at, margin.num_rows()), (second, 1));
             assert!(
-                newest(&tape, "derive-xyz", "owner_s1", Kind::PositionState)
+                newest(&tape, "derive-xyz", "purse_s1", Kind::PositionState)
                     .unwrap()
                     .is_none()
             );
             // Two reads of the same flat figures are two rows projected,
             // appended as segments (`bound-ledger-memory`).
             let all =
-                crate::ledger::project::read(&tape, "derive-xyz", "owner_s1", Kind::MarginState)
+                crate::ledger::project::read(&tape, "derive-xyz", "purse_s1", Kind::MarginState)
                     .unwrap()
                     .unwrap()
                     .num_rows();
@@ -1842,11 +1842,11 @@ mod tests {
             // The wallet itself is projected as nothing: its rows are its
             // subaccounts'.
             assert!(
-                crate::ledger::project::read(&tape, "derive-xyz", "owner", Kind::MarginState)
+                crate::ledger::project::read(&tape, "derive-xyz", "purse", Kind::MarginState)
                     .unwrap()
                     .is_none()
             );
-            assert!(!path_of(&tape, "derive-xyz", "owner", Kind::Fills).exists());
+            assert!(!path_of(&tape, "derive-xyz", "purse", Kind::Fills).exists());
         }
     }
 }

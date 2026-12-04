@@ -391,16 +391,16 @@ mod tests {
     #[test]
     fn exec_accounts_are_read_per_venue_and_a_bad_alias_refused() {
         let table: toml::Table =
-            toml::from_str("[hyperliquid]\nnetwork = \"mainnet\"\naccounts = [\"main_s2\"]\n")
+            toml::from_str("[hyperliquid]\nnetwork = \"mainnet\"\naccounts = [\"acct_s2\"]\n")
                 .unwrap();
         let read = super::exec_accounts_of(Some(&table)).unwrap();
-        assert!(read["hyperliquid"].contains("main_s2"));
+        assert!(read["hyperliquid"].contains("acct_s2"));
         assert!(super::exec_accounts_of(None).unwrap().is_empty());
-        let bad: toml::Table = toml::from_str("[hyperliquid]\naccounts = [\"main.s2\"]\n").unwrap();
+        let bad: toml::Table = toml::from_str("[hyperliquid]\naccounts = [\"acct.s2\"]\n").unwrap();
         assert!(
             super::exec_accounts_of(Some(&bad))
                 .unwrap_err()
-                .contains("main.s2")
+                .contains("acct.s2")
         );
     }
     use super::*;

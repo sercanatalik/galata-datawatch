@@ -147,7 +147,7 @@ mod tests {
 
     async fn guard(v: &Standin) -> Guard<Standin> {
         let accounts = Resolved(BTreeMap::from([(
-            "main_s1".to_string(),
+            "acct_s1".to_string(),
             Address::parse(SUB).unwrap(),
         )]));
         let assets = Assets::load(v, &[]).await.unwrap();
@@ -188,7 +188,7 @@ mod tests {
         v.rest(SUB, None);
         v.rest_xyz(SUB, None);
         let accounts = Resolved(BTreeMap::from([(
-            "main_s1".to_string(),
+            "acct_s1".to_string(),
             Address::parse(SUB).unwrap(),
         )]));
         let assets = Assets::load(&v, &["xyz".to_string()]).await.unwrap();

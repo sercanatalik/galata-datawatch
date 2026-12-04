@@ -683,7 +683,7 @@ mod tests {
         // real account for naming no worst price.
         use crate::algo::{Pricing, TimeInForce};
         let real: Record = serde_json::from_value(serde_json::json!({
-            "strategy": "s1", "venue": "hyperliquid", "alias": "main_s1", "enabled": true,
+            "strategy": "s1", "venue": "hyperliquid", "alias": "acct_s1", "enabled": true,
             "scope": [{"venue": "hyperliquid", "ticker": "BTC"}],
             "limits": {"order_usd": "15", "instrument_usd": "60", "gross_usd": "200"}
         }))
@@ -903,7 +903,7 @@ mod tests {
         // them, decimal strings.
         core.handle(Input::Record(Some(record(false))), 1).unwrap();
         let real: Record = serde_json::from_value(serde_json::json!({
-            "strategy": "s1", "venue": "hyperliquid", "alias": "main_s1", "enabled": true,
+            "strategy": "s1", "venue": "hyperliquid", "alias": "acct_s1", "enabled": true,
             "limits": {"order_usd": "15", "instrument_usd": "60", "gross_usd": "120"}
         }))
         .unwrap();
@@ -1101,7 +1101,7 @@ mod tests {
         }
         let with = |classes: serde_json::Value| -> Record {
             serde_json::from_value(serde_json::json!({
-                "strategy": "s1", "venue": "hyperliquid", "alias": "main_s9", "enabled": true,
+                "strategy": "s1", "venue": "hyperliquid", "alias": "acct_s9", "enabled": true,
                 "scope": [
                     {"venue": "hyperliquid", "ticker": "BTC", "class": "crypto"},
                     {"venue": "hyperliquid", "ticker": "xyz:GOLD", "class": "commodities"}
