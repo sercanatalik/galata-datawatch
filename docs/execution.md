@@ -1,0 +1,115 @@
+# Real orders
+
+## Real algo orders
+
+An algo whose record names a real account (`add-hyperliquid-algo-execution`)
+places through these routes, and only on its own record's account, while
+enabled; every other client is refused (403). A command that passes is
+published to `exec.orders.<venue>.<alias>`, which only galata-exec reads,
+and answered `202` once the broker stored it; what became of it arrives on
+the strategy window (`strategies.<venue>.<alias>.<strategy>.>`).
+
+```text
+POST   /v1/exec/{venue}/{alias}/orders                     {client_order_id, ticker, dex?, side, size, price,
+                                                            time_in_force? (gtc|ioc|alo), reduce_only?}
+PATCH  /v1/exec/{venue}/{alias}/orders/{client_order_id}   {price, size}
+DELETE /v1/exec/{venue}/{alias}/orders/{client_order_id}
+DELETE /v1/exec/{venue}/{alias}/orders                     every open order of its strategy
+POST   /v1/exec/{venue}/{alias}/halt | resume              operator
+```
+
+- **The client id is derived**: the runner's `<name>-<run>-<seq>` and the
+  algo's number make the venue's `cloid` (`galata_wire::algo_id`).
+- **Checked before it is published, and again by galata-exec before it is
+  signed** (`galata_wire::exec::checks`): the record's three limits;
+  reduce-only against the strategy's own position, never sent to the venue;
+  no order crossing another strategy's resting order on the account (post-only
+  excepted); and no new order on a coin whose strategies do not sum to the
+  venue's position, while the ledger's stream is down or its fills lost,
+  before galata-exec has rebuilt the window, or while galata-exec's heartbeat
+  is stale. Cancels pass all of these. A refusal is `409`, naming the check.
+- **A halt** cancels every open order on the account and takes nothing but
+  cancels until resumed; it survives restarts. **Disabling** an algo on a real
+  account cancels its strategy's orders through galata-exec.
+
+## galata-exec: real orders on a sub-account
+
+galata-exec is **the one process that holds a venue trading key**
+(`add-hyperliquid-algo-execution`). It reads only `exec.orders.<venue>.<alias>`,
+which galata-markets alone publishes, and signs only orders, amendments,
+cancels and the venue's cancel deadline, always naming a sub-account
+(`vaultAddress`): it cannot act on the master, move funds or change leverage.
+Its guard, `galata-exec-guard`, signs with an API wallet of its own and only
+cancels: while galata-exec's heartbeat is more than `heartbeat_stale_secs`
+old, it cancels every open order on the accounts.
+
+```text
+algo runners --> galata-markets (checks) --exec.orders--> galata-exec (checks again, signs)
+                                                              |  vaultAddress = the sub-account
+ledger's account window --> galata-exec --strategies.<v>.<a>.<s>.*--> runners, galata-markets
+galata-exec-guard: heartbeat stale --> cancel every open order on the sub-account
+```
+
+**Setting it up, once** (on the venue, with the master's own key):
+
+1. A sub-account of the master the ledger declares. The ledger binds it at its
+   next discovery as `<master>_s<n>`; nothing is configured by address.
+   Keep it for algos alone: a hand order on it is a fill no algo placed, and
+   stops new orders on its coin until undone.
+2. Two API wallets approved by the master, one for galata-exec and one for
+   the guard, each used by nothing else (nonces are per signer), each valid
+   up to 180 days. Each key into the vault, typed:
+   `gv set GALATA_EXEC_HL_AGENT_KEY --env galata-datawatch/mainnet`, and the
+   guard's likewise.
+3. Fund the sub-account by hand. galata-exec never moves funds. A unified
+   account holds its USDC as a spot balance; galata-exec reads margin there.
+
+**Configuration**, in the machine's overlay only:
+
+```toml
+[exec.hyperliquid]
+network = "mainnet"
+allow_mainnet = true           # mainnet is refused without it
+master = "example"             # the ledger's declared master
+accounts = ["example_s1"]      # sub-accounts alone; never the master
+agent_key_var = "GALATA_EXEC_HL_AGENT_KEY"
+guard_key_var = "GALATA_EXEC_GUARD_HL_AGENT_KEY"
+exec_share = 0.25              # capture's walk_share + ledger_share + this <= 1
+# agent_key_warn_days = 14, heartbeat_stale_secs = 20, action_cap_share = 0.9
+```
+
+Then the two lines in `var/containers.conf`, their tokens
+(`scripts/mint-service-tokens.sh exec-hyperliquid exec-guard-hyperliquid`),
+and `scripts/install-services.sh exec:hyperliquid exec-guard:hyperliquid`.
+
+**At each start** galata-exec refuses, naming why, an unbound or vanished
+sub-account, the master, an API wallet the master has not approved or that
+has expired, and mainnet without its switch. It then cancels every order an
+earlier run left, rebuilds each strategy's window from the venue's own fill
+history (an account past the 10,000 fills the venue keeps is left unbuilt and
+takes no new order), and asks for the venue's cancel deadline: refused until
+the sub-account has traded $1M (`design/measured.md`, 2026-12-02), and set,
+renewed every 20 s, from when the venue accepts it.
+
+**What protects resting orders when it stops**: its start cancel, the guard,
+and the venue deadline once allowed. **A Mac that is off is covered by none**
+until the venue deadline is in place: cancel from the venue's own interface,
+and keep per-algo limits small until then.
+
+**Halting and rolling back**: `POST /v1/exec/hyperliquid/<alias>/halt`
+(operator) cancels every algo order on the account and takes nothing new but
+cancels, across restarts, until `/resume`. To roll back: halt, disable the
+algos, uninstall `exec:hyperliquid` (the guard cancels anything left), and
+move the algos' records back to paper. Nothing in the ledger, the strategy
+drill-down or paper trading depends on galata-exec running.
+
+**Stopping galata-exec is `scripts/install-services.sh --uninstall
+exec:hyperliquid`, never `launchctl bootout` alone.** Unloading an agent does
+not stop its container: on 2026-12-03 a booted-out galata-exec went on
+running, and holding its key, until its container was stopped by hand.
+`--uninstall` stops the container with the agent; `--status` lists any
+container still running under a service's name with no agent (TWIN).
+
+**Small size first.** A new algo on a real account starts with limits sized to
+lose little, and post-only orders, until a week of clean reconciliation,
+no mismatched coin and no hand fill, says the account is what galata says it is.

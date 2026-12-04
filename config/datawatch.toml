@@ -348,7 +348,7 @@ instruments = []
 # THE LEDGER IS NOT DECLARED HERE: IT READS THE OPERATOR'S OWN ACCOUNTS.
 #
 # `galata-ledger <venue>` records the accounts a deployment declares, by
-# address and with no key (README, "The account ledger"): each account's
+# address and with no key (docs/account-ledger.md): each account's
 # margin and positions per dex, its spot balances, its borrow and lend state,
 # and its history. Addresses and the fingerprint key are secrets: this file
 # names the variables that hold them, never the values. Both roots must be
@@ -381,7 +381,7 @@ instruments = []
 #   # ledger has written under it, it can never be another.
 #   fingerprint_key_var = "GALATA_LEDGER_FINGERPRINT_KEY"
 #
-#   [ledger.account.main]
+#   [ledger.account.example]
 #   venue = "hyperliquid"
 #   # The variable holding the account's address: never the address.
 #   address_var = "GALATA_LEDGER_HL_MAIN"
@@ -389,11 +389,11 @@ instruments = []
 #   # main one.
 #   dexes = ["", "xyz"]
 #
-#   # A Derive wallet, behind the `derive-xyz` feature (README, "Derive: a
-#   # wallet, read with a session key"): every subaccount in one request a
+#   # A Derive wallet, behind the `derive-xyz` feature
+#   # (docs/account-ledger.md): every subaccount in one request a
 #   # snapshot, each read signed by a session key that may trade and may not
 #   # move funds.
-#   [ledger.account.owner]
+#   [ledger.account.example_derive]
 #   venue = "derive-xyz"
 #   # The Derive wallet the key is registered to, NOT the address its owner
 #   # signs in with: never the address.
@@ -409,7 +409,7 @@ instruments = []
 # --- Margin advice (galata-margin) ---------------------------------------
 #
 # Where to place a Derive option's perpetual hedge, and what each placement
-# costs (README, "Margin advice"). Every key is required; none has a default,
+# costs (docs/margin-advice.md). Every key is required; none has a default,
 # since each decides a proposal. The tools that read this document must be
 # built from a tree that knows the block before it is written.
 #

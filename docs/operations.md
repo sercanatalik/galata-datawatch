@@ -1,0 +1,422 @@
+# Operations
+
+## Configuration and secrets
+
+In production, [galata-vault](https://github.com/sercanatalik/galata-vault) is
+the single source of configuration and secrets. The unpublished
+`galata-datawatch-vault` binary fetches the configuration document once at
+boot and passes it to the same validator the file binary uses. If the
+configuration names a broker password, it fetches that secret once too. The
+capture loop never holds the vault or the credential.
+
+```sh
+# Install the published galata-vault client, 0.5.0 or later, into ~/.cargo/bin.
+curl --proto '=https' --tlsv1.2 -LsSf \
+  https://github.com/sercanatalik/galata-vault/releases/latest/download/gv-installer.sh | sh
+
+# Provision a project and environment. Keep the recovery kit gv init writes.
+# For a trial, against a vault of your own (`gv-server local`, from its own
+# installer). The deployment's is the hosted vault: see "Running as services".
+gv init galata-datawatch --server http://127.0.0.1:8750
+gv env add galata-datawatch/mainnet
+gv config set datawatch --format toml --env galata-datawatch/mainnet < config/datawatch.toml
+```
+
+The binary opens the vault through the SDK's environment contract: set
+`GV_SERVER`, then exactly one of `GV_TOKEN` or `GV_TOKEN_FILE`. A token file
+must be mode `0600` or `0400`. Mint the smallest token the document needs:
+
+```sh
+# No [broker] block: configuration documents only.
+gv token mint --scope config --env galata-datawatch/mainnet
+
+# With [broker]: the document, plus only the named broker secret.
+printf %s "$BROKER_PASSWORD" | \
+  gv set GALATA_DATAWATCH_PASSWORD --env galata-datawatch/mainnet
+gv token mint --scope read --only GALATA_DATAWATCH_PASSWORD \
+  --env galata-datawatch/mainnet
+```
+
+`password_var` names an environment variable for the file binary, and a vault
+secret for the vault binary. Use a child vault when credentials must be
+cryptographically isolated between instances or venues. An allow-list is
+server policy, not a second encryption boundary.
+
+The broker secret is kept out of the capture process's environment. The
+generated NATS authorization file still reads it from the NATS server's
+environment.
+
+**Archiving never waits for the broker.** Capture archives from its start
+whether the broker answers or not, and what it does about the broker
+depends on how the broker answers:
+
+- **No answer at the start** (down, or a tailnet name that does not resolve
+  while the tailnet is down): capture says so once and keeps asking in the
+  background, after 1, 2, 4 … seconds and never more than a minute apart. It
+  publishes once the broker answers, with no restart. Events produced
+  meanwhile wait in the `queue`-sized channel and are dropped and counted in
+  the status's `sink_dropped` once it is full.
+- **An answer that refuses the identity**: a misconfiguration that will not fix
+  itself. Capture does not start, or, if the refusal comes on a later attempt,
+  flushes and stops, exiting non-zero with the identity and the password's
+  variable named.
+- **A connection that drops after it was made** is reconnected by the client,
+  with capture archiving throughout.
+
+## Scheduled maintenance
+
+Capture writes the archive, and four one-shot tools maintain it. **The tape
+exists only when `galata-tape-rebuild` runs**, so it needs a schedule. The
+schedule is `py/`: a [cereyan](https://github.com/sercanatalik/cereyan) lane
+whose flows only call the release binaries as subprocesses.
+
+| Flow | Runs | When (UTC) |
+|---|---|---|
+| `compact-the-archive` | `galata-compact --closed-hours` | hourly at :20 |
+| `project-the-recent-days` | `galata-tape-rebuild --replace`, the last 3 closed days and today so far, per declared venue | hourly at :40 |
+| `report-what-retention-would-expire` | `galata-retain`, report only | Sundays 01:30 |
+| `judge-the-record` | `galata-watch`, which writes its report to `var/status/watch.json` | hourly at :05 |
+| `rebuild-one-day` | `galata-tape-rebuild --replace <venue> <date>` | on demand, for backfills |
+| `derive-the-covariance` | `galata-quant-signals varcov`: the EWMA covariance, computed and committed in Rust | :15 and :45 |
+| `derive-the-signals` | `galata-signals carry`, `jumps`, `liquidity`, `basis`, `flow`, `moments`, `cascade`, `leadlag`, `activity`, `realvol`, `macro` and `jump_risk`, each then `galata-signals-commit` when it wrote rows; not `varcov`, whose writer is `derive-the-covariance`, nor `backtest`, which reads `varcov`'s horizons | :15 and :45 |
+
+**The record's judge reports where its report can be read.** On every run,
+`galata-watch` writes `watch.json` to the status folder:
+- when it judged and how many partitions it checked;
+- each finding as observed, expected and where;
+- a run with nothing to check, and one that could not judge, each stated as
+  a finding.
+
+The deployment's health reads that report. The lane's own run store keeps
+only its exit.
+
+As a service, the lane runs in its container (Services in containers, below).
+By hand, for development:
+
+```sh
+cargo build --release              # add --features rh-chain if it is declared
+uv sync --project py
+uv sync --project py/signals       # the signal calculator's own environment
+cd py && CEREYAN_HOME=~/.cereyan-galata uv run cereyan serve . --no-open
+```
+
+- **The EWMA covariance is computed in Rust** (`add-galata-quant`).
+  `galata-quant-signals varcov` (crate `galata-signals`, not published) reads
+  the tape's candles, computes the EWMA horizons declared in
+  `py/signals/signals.toml` (30m from 1m bars, 1d and 1w from 1d) with
+  galata-quant, and commits the rows itself, field for field as `py/signals`
+  wrote them (held to it on the record, `design/measured.md`). galata-quant is
+  the one implementation of proven arithmetic: galata-research's
+  `gr.models.corr` calls the same code through its Python bindings. It is the
+  covariance's one writer: `derive-the-signals` runs no `varcov`. The
+  fitted horizons (5m, 1h, 4h) follow in galata-quant's next slice. A
+  horizon may declare its `instruments` (30m covers seven liquid markets);
+  a close where one of them has no return is written absent, naming it.
+- **Signals are computed outside the lane and committed by Rust.**
+  `py/signals` holds the calculators (numpy, arch and galata-research, pinned
+  by commit), in an environment of their own: cereyan runs every engine under
+  one interpreter, and the lane's carries none of them. `galata-signals varcov`
+  writes one run's rows as an Arrow IPC file. `galata-signals-commit` refuses
+  it unless it is the signals schema exactly, then writes `kind=signals`
+  through `galata_datawatch::signals`. Each horizon's model is declared in
+  `py/signals/signals.toml`. A row is appended only when a bar of its width
+  has closed, so a figure is stale when `now > asof + width + 30 min`.
+  The same run writes `beta` (to BTC), `absorption`, `surprise` (the last bar
+  against the Σ forecast before it) and `turbulence`, all from the same fit.
+  `galata-signals carry` then writes each instrument's funding carry every
+  hour: settled trailing means, excess over the dex baseline, and the live
+  rate as a nowcast. It says when settlements have stopped.
+  `galata-signals jumps` flags each instrument's 5m jumps (Lee–Mykland) and
+  states the last day's jump share (Huang–Tauchen) and jump intensity.
+  `galata-signals jump_risk` forecasts, for BTC and ETH, the probability of a
+  jump in each of the next 72 hours (`h` = 1..72): `p_jump_clock` from the
+  clock alone (New York's release slots, the US cash open and close, Globex's
+  weekly open and close, 00:00/08:00/16:00 UTC) and `p_jump` with the sourced
+  CPI, jobs and FOMC releases. Each row's `params` names the hour's events, so
+  the 72 hours read as a calendar of no-trade zones. It is galata-research's
+  registered forecast (`planning/preregistered/jump-risk.md`), declared only
+  as its verdict allowed: no size, no state term, no xyz perp. The target is a
+  jump on Binance's 5m bars; the level runs about 25% high on BTC. Fitted
+  monthly from galata-research's reference store, which the signals job is
+  given; with the event calendar older than 7 days, `p_jump` is absent and
+  says so.
+  `galata-signals liquidity` measures each hour's time-weighted quoted spread
+  and touch depth, the effective spread and 5 s impact, and Amihud.
+  `galata-signals basis` measures each hour's premium over the oracle
+  (time-weighted), mark against oracle and the open interest's change. For
+  an `xyz` perp it also stores the hour's share in the CME Globex session:
+  outside it trade.xyz's oracle follows the venue's own book, so the premium's
+  z is taken only for an hour wholly in session, against others that were.
+  `galata-signals flow` measures who pushed the price: order-flow imbalance
+  at the top of the book and its fit to the 10-s returns, the trade and queue
+  imbalances. `galata-signals moments` gives each day's realized skewness and
+  kurtosis from 5-minute returns, and their 7-day means; an `xyz` perp's
+  from the returns wholly in its Globex session, without the reopening jump.
+  `galata-signals cascade` infers each hour's forced closures from open interest falling
+  with the price, an upper bound, since the venue flags no liquidation publicly.
+  `galata-signals realvol` forecasts each instrument's volatility tomorrow and
+  over the next week by HARQ on its daily realized variance from hourly bars,
+  and stores the forecast's own out-of-sample loss beside yesterday's RV's and
+  the 30-day mean's.
+  `galata-signals macro` states each declared asset class (crypto, equities,
+  commodities, bonds, usd) as negative, neutral or positive at each
+  three-hour close in UTC (`add-macro-signal`), written by the :45 run after
+  it. A class's change is the weighted log change of its markets' oracle
+  prices over 3 and 24 hours, a dollars-per-unit quote inverted so `usd` reads
+  as the dollar's strength. `bonds` is in basis points of yield, +1 being
+  yields up and -1 yields down (bond prices up): a yield's change is its
+  difference, and TLT's price change is inverted and scaled by its duration;
+  `score = 0.7 × r24/θ24 + 0.3 × r3/θ3` and the state leaves 0 at ±1
+  (`[macro.3h]` in `signals.toml`: 1% a day, 0.5% for `usd`, 2.8 bp for `bonds`, so that a day's move of 4 bp alone leaves neutral). A class with a
+  market that has no oracle print at one of the three times is absent,
+  naming it. Its markets off the main dex are pinned in `config/datawatch.toml`.
+  `galata-signals leadlag` measures whether BTC's mid moves before each other
+  instrument's (shifted Hayashi–Yoshida, to ±30 s). `galata-signals activity`
+  judges each hour's trading against the same hour on the same kind of day.
+  Each fitted horizon also states each instrument's next-bar VaR and ES
+  (`tail`, filtered historical simulation), and `galata-signals backtest`
+  judges those daily against the bars they forecast.
+  The fitted horizons (5m, 1h, 4h) declare constant correlation (CCC), the
+  operator's choice, with the evidence in `signals.toml`. Each also writes
+  `constancy`, Engle and Sheppard's test that its correlation has stayed
+  constant over the last 30 days: a small p is CCC failing. `galata-watch` flags two consecutive windows below
+  `[watch] max_constancy_p` as a correlation regime flag. `monitor` is the
+  sequential alternative, Wied and Galeano's monitor over calendar epochs,
+  whose false-alarm chance is bounded per epoch. `galata-watch` reports its alarm, with the pair and the date of the change,
+  when `[watch] monitor_alarms = true`. A fitted horizon
+  also stores `correlation_target`, the R̄ its model reverts to (under CCC,
+  its correlation), and `galata-watch` reconciles it against `derive`'s equal-weight ρ over
+  the same window when `[watch] max_correlation_target_gap` is declared: a
+  Python defect shows up against Rust.
+
+- **Repairing a period stored short.** `galata-signals <signal> --asof
+  <period end> --redo` computes that period again from the tape and hands it
+  to `galata-signals-commit`, which appends it beside the short row. The hours
+  stored before `wait-for-the-tape` and `hold-the-tape`:
+
+  ```sh
+  # from the repository's root, with the deployment's configuration
+  export GALATA_CONFIG="$(scripts/compose-config.sh)"
+  redo() {  # <signal> <period end>
+    uv run --project py/signals galata-signals "$1" --var var --out var/signals-staging/redo.arrow --asof "$2" --redo \
+      && target/release/galata-signals-commit var/signals-staging/redo.arrow
+  }
+  for h in 19 20 21 22 23; do for s in liquidity basis flow carry; do redo $s 2026-09-28T$h:00Z; done; done
+  for s in liquidity basis flow carry cascade; do redo $s 2026-09-29T00:00Z; done
+  ```
+
+- **The lane has its own cereyan home.** `~/.cereyan` is shared with every
+  other cereyan project on the machine, and a server started there would
+  schedule their flows too.
+- **One configuration per deployment, composed at every start.** Every
+  service reads `var/datawatch.local.toml`, which is generated: the committed
+  `config/datawatch.toml` followed by this machine's
+  `var/datawatch.overlay.toml`, which holds only its `[broker]` and `[ledger]`
+  tables (names, never values). So a committed change reaches each service at
+  its next start, with nothing copied by hand. The overlay adds tables and
+  never changes a committed one: a table in both is refused by name. Edit the
+  committed file or the overlay, never the generated document; a hand edit
+  to it refuses the next start rather than being lost. With no overlay,
+  services read the committed file. `scripts/compose-config.sh` composes it
+  by hand (`--check`, `--vet`), and `--migrate` turns a hand-kept local
+  document into an overlay once, only if the result reads exactly as it did
+  (`compose-deployment-config`).
+- **Build the features your venues need.** A binary that cannot speak a
+  declared venue rejects the whole configuration, and every scheduled job
+  fails with the venue's name until the build matches.
+
+Several things are ruled out by construction, and
+`scripts/check-python-flows.sh` enforces them over the lane's import graph:
+
+- **No credentials are passed.** A job's environment is built from scratch
+  (`GALATA_CONFIG`, `PATH`, `RUST_LOG`, `NO_COLOR`). The rebuild uses
+  `AdapterConfig::for_replay`, which withholds keyed providers, so a keyed
+  chain venue can be projected every night without a key in reach.
+- **Nothing deletes.** `galata-retain --delete` is not a flow, because
+  cereyan's MCP `run_flow` can start any registered flow.
+- **The scheduler holds no state that matters.** The projection takes a fixed
+  window, not a cursor, so deleting cereyan's store changes nothing.
+
+## Running as services
+
+On macOS the deployment runs as launchd agents (`com.galata.*`). They are
+rendered from one tracked template and restarted whenever they exit.
+
+| Service | Listens on | Reads |
+|---|---|---|
+| `nats` | `127.0.0.1:4222` | every broker identity's password |
+| `capture:<venue>` | outbound only | its venue's configuration and credentials |
+| `flows` (cereyan) | `127.0.0.1:4200` | nothing |
+| `markets` | this Mac's tailnet name, port 8780 | the `markets` broker password and its clients' tokens |
+| `risk` | nothing (it calls out) | the `risk` broker password and its galata-markets token |
+
+```sh
+cargo build --release --workspace --bins           # every binary, never one: the lane runs them in place
+scripts/install-services.sh                        # nats, capture:hyperliquid, flows, markets
+scripts/install-services.sh capture:rh-chain       # add a venue
+scripts/install-services.sh --uninstall flows      # remove one
+scripts/install-services.sh --status               # every com.galata.* agent, whether it would restart, twins, token expiry, stale builds
+scripts/run-service.sh --check markets             # a start's preconditions, token included; starts nothing
+scripts/vet-config.sh new.toml                   # would every deployed binary accept this document? ask first
+```
+
+The vault is not one of these services. Secrets come from the hosted vault,
+which [galata-vault](https://github.com/sercanatalik/galata-vault) runs in a
+container of its own (`deploy/apple-container`), on this Mac's loopback at
+`127.0.0.1:8750` and on the tailnet. `--uninstall vault` removes the agent
+of the vault this deployment once ran itself.
+
+First-time setup on a new machine, once the hosted vault answers:
+
+```sh
+cp config/secrets.env.example var/broker.env && chmod 600 var/broker.env   # then give each name a value
+scripts/provision-vault.sh <vault address>   # project galata-datawatch, env .../prod, every secret var/broker.env gives a value
+scripts/required-secrets.sh --missing        # the names the project still lacks; none, before a service is installed
+scripts/mint-service-tokens.sh               # var/tokens/<service>.gvt, mode 0600, valid 365 days
+scripts/carry-secrets.sh --from … --to … NAME …   # what lives nowhere but another vault: a ledger's addresses and fingerprint key
+```
+
+- **Each service reads only its own secrets**, through a token minted for it
+  alone: `run-service.sh` execs `gv run --only NAME -- <command>` with that
+  token's file. No secret goes into a plist, since launchd leaves plists
+  readable by every user.
+- **`gv` must be 0.5.0 or later, and the scripts refuse an older one.**
+  Before 0.5.0, `gv` ignored a token file and read through the owner key,
+  which this machine holds, so `gv run` gave any service every secret. From
+  0.5.0 it uses the token or refuses, and refuses a name outside the token's
+  allow-list rather than starting the command without it.
+- **The vault's client is the installed release.** The scripts run `gv` from
+  `~/.cargo/bin`, where its installer puts it; set `GALATA_VAULT_BIN` to use
+  another directory. No galata-vault checkout is needed, and these scripts
+  start no vault server.
+- **A vault that does not answer is not a refused token.** A service does
+  not start without its secrets, and its log says which of the two it was:
+  start the vault, or re-mint the token.
+- **The recovery kit** is written to `var/galata-datawatch-recovery.gvkit`.
+  It is the only way to recover the project, so move it to offline storage
+  and delete that copy.
+- **Tokens expire** after 365 days, the server's maximum. `--status` shows
+  each one's date and days left. Inside 30 days it reads `WARN`, and every
+  start of that service logs a warning (`galata-token-expiry` asks
+  directly). Re-run `mint-service-tokens.sh` and reinstall the services
+  before then. A re-mint revokes the tokens it replaces, by the ids kept in
+  `var/tokens/<service>.id`.
+- **A deploy rebuilds every binary.** The lane and the services run
+  `target/release` in place, so a binary nobody rebuilt keeps running the old
+  code. Rebuilding only `galata-compact` for a fix left `galata-watch` judging
+  by the old rule, and every hourly judge failed on the pages the fix kept.
+  `--status`'s BUILD section names each binary built before a commit to its
+  sources, and names that commit.
+- **Stopping is clean.** Capture treats SIGTERM as a shutdown: it flushes,
+  and the next start records the outage as `downtime`, not a crash.
+  Installing a service twice replaces it, and a hand-started copy is stopped
+  first, because two captures of one venue would be two writers to one
+  archive.
+
+Logs are written to `var/logs/<service>.log`.
+
+## Services in containers
+
+Every service runs in a container of its own, under Apple's
+[`container`](https://github.com/apple/container) (1.7 or later, started
+once by hand so it can install its kernel). Its line in
+`var/containers.conf` states its CPUs and memory. A service with no line does
+not start, and the refusal names the service and the missing limit: there is
+no native start to fall back to. The one native service, galata-tower, was
+retired on 2026-11-28.
+
+```sh
+scripts/build-images.sh                                  # galata-datawatch, galata-nats, galata-flows
+cp config/containers.conf.example var/containers.conf    # then check each service's CPUs and memory
+scripts/run-service.sh --check capture hyperliquid       # the whole line it would start; starts nothing
+scripts/install-services.sh capture:hyperliquid          # restart it, now in its container
+scripts/install-services.sh --status                     # CONTAINER: state, image, the tree it was built from, limits
+```
+
+| Service | Image | Is given | Reached at |
+|---|---|---|---|
+| `capture:<venue>` | `galata-datawatch` | the archive and the status folder | nowhere |
+| `ledger:<venue>` | `galata-datawatch` | its record, its projection and the status folder | nowhere |
+| `nats` | `galata-nats` | its server configuration, the generated authorization file and a volume of its own | this Mac's tailnet name, port 4222 |
+| `flows` | `galata-flows` | the archive, the tape, the status folder (the record judge's report), galata-research's reference store and the signals' state (`var/signals-state`), and a volume of its own; the operator's bls.gov contact beside its copied configuration | nowhere |
+| `markets` | `galata-markets` | the archive, the tape, the status folder and the ledger's projection, **read-only**; never the ledger's record | this Mac's tailnet name, port 8780 |
+| `risk` | `galata-markets` (it builds `galata-risk`) | the composed configuration only; the book is read from galata-markets | none |
+| `algo:<name>` | named on this Mac alone (`GALATA_ALGOS_IMAGE`, or `var/algos.image`); built in the algo's own repository | the composed configuration and the status folder, for its report; nothing of the record | none |
+
+- **The limits are stated, never defaulted.** A container given none gets
+  4 CPUs and 1 GiB whatever it runs. A service's line states both, and a
+  line that states one is refused by name.
+- **Secrets arrive on standard input.** `run-service.sh` reads a service's
+  secrets on the Mac with that service's token, and writes them to the
+  container, where `with-secrets` receives them. No token
+  enters a container. Not `container run -e`: Apple's container writes what
+  it is passed that way into its own state, where `container inspect` shows
+  it.
+- **The broker answers at this Mac's tailnet name and nowhere else.** Its
+  port is published on the tailnet address, which a container and another
+  machine both reach; `tailscale serve` does not answer a container. While
+  the tailnet is down the broker is refused, not published elsewhere. Set
+  `[broker] url` to `nats://<this Mac's tailnet name>:4222` when it moves.
+- **The broker keeps its streams on a volume of its own**, `galata-nats-store`
+  at `/data`, made at its first start and handed once to the image's user.
+  Nothing else reads it: it is **a cache of what the archive, the ledger and
+  `var/state` hold**, so removing it (`container volume rm galata-nats-store`,
+  with the broker stopped) costs the window and nothing else. The buckets
+  galata-markets alone writes (`ALGOS`, `STRATEGIES`, `WATCHLIST`, `EXEC`) are kept in
+  `var/state` too, and galata-markets rebuilds them from it on an empty volume
+  (see "The state folder"). The algo records' change log, `ALGO_CHANGES`, is
+  not rebuilt: after a removal `GET /v1/algos/{name}/changes` starts empty,
+  and `var/state/algos.jsonl` holds the same changes; algo numbers and old
+  client ids are read from it too, so none is given again. `config/nats-server.conf` caps the volume, and the
+  cap must exceed the streams' byte caps together. The container runs
+  `galata-bus`, which applies the stream table once the server answers and is
+  the server meanwhile.
+- **The broker's memory limit follows what it keeps.** 256M was measured
+  serving capture and the status subjects, before it kept a window. With two
+  hours of nine instruments kept it uses 329 MiB, most of it the guest's
+  cache of the store; the server itself is under 80 MiB. 1G leaves room for
+  fifty instruments' window (`design/measured.md`, "The bus's window, full").
+- **A container is given its own roots**, where `[paths]` and `[ledger]` put
+  them, and a copy of the configuration taken at each start. A root that
+  does not exist is refused, never created.
+- **The lane runs every flow in its container, the signals lane among them**
+  (`containerise-the-signals-lane`). `derive-the-signals` and
+  `update-the-reference` need galata-research, which is private and pinned
+  by commit in `py/signals`: `build-images.sh flows` bundles that commit from
+  the local checkout (refused if the checkout lacks it), the image installs
+  it where the lock looks, and keeps only the installed package. The
+  reference store and `var/signals-state` are mounted read-write, so a
+  restart loses neither; `reference.local.toml`, beside the deployment's
+  configuration, is copied beside the lane's copy of it and nowhere else.
+  `container exec galata-flows cereyan runs ls` looks at the lane.
+- **Images are built from a tree someone can name.** `build-images.sh`
+  refuses uncommitted work, labels each image with `git describe`, and
+  gives the builder 8 CPUs and 12 GB: at its default 2 GB the linker is
+  killed.
+- **An algo is a service of its own** (`add-algo-runner`). Each `algo:<name>`
+  line in `var/containers.conf` is one algo, run by `galata-algo`'s runner
+  from an image its own repository builds; this repository names no algo,
+  and `scripts/check-algo-names.sh` fails if a name the machine states is in
+  a tracked file. Adding one never touches galata-markets:
+
+  ```sh
+  scripts/algo-token.sh <name>                    # its token into the vault; prints only its SHA-256
+  # create its paper account, then, as the operator:
+  #   PUT /v1/algos/<name> {"strategy": ..., "alias": ..., "token_sha256": ...}
+  #   (a real account adds "venue": ... and "limits": {...})
+  echo 'algo:<name>    1     256M' >> var/containers.conf
+  scripts/mint-service-tokens.sh algo-<name>      # its read token: the algos password and its own token
+  scripts/install-services.sh algo:<name>         # it starts disabled; enable it from the desk
+  ```
+
+  Its image carries the private binary as `galata-algos` and this
+  repository's `deploy/container/with-secrets`. It is handed the one `algos`
+  bus password, which may only read, and its own galata-markets token.
+- **The stated limits must fit this Mac.** Every `container` is a VM of its
+  own, and `container` accepts limits beyond the machine, which then swaps. A
+  start whose stated memory, every line of `var/containers.conf` together,
+  exceeds this Mac's is refused, naming both. Containers outside this
+  repository (galata-vault, galata-watcher, the image builder) are counted by
+  a `reserve` line, which starts nothing. `--status` shows the totals.
+- **A check starts nothing.** `scripts/check-container-launch.sh` holds the
+  rules above against the launcher's own text and the lines it would start.

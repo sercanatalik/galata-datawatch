@@ -1,0 +1,687 @@
+# galata-markets: market data over HTTP
+
+`galata-markets` (`crates/galata-markets`, `add-galata-markets`) is the one
+door for market data: history from the tape, candles at a period, what
+exists, and the live window. A client needs its token and nothing else; it
+never connects to the bus. The service reads the tape and the archive
+read-only, reads the bus as `markets` and publishes nothing but the shared
+watchlist's entries, and links no venue transport
+(`scripts/check-markets-no-transport.sh`).
+
+**Every request but `/health` and `/v1/health` carries a client's token**, as
+`Authorization: Bearer <token>`. The clients are a table in the code
+(`controlboard`, `watcher`, `operator`, `risk`), each token held in the vault as
+`GALATA_MARKETS_TOKEN_<CLIENT>`. No token and a token not issued are refused
+alike, and the refusal names no client.
+
+| Route | Answers | As |
+|---|---|---|
+| `/v1/tape/{kind}?venue&ticker&from&to` | one dataset's rows over a venue-time window | Arrow IPC |
+| `/v1/candles?venue&ticker&period&from&to[&series][&format=json]` | candles at a period (`tape::bars`); with `series=mark` or `series=iv`, bars of the instrument's sampled mark or implied volatility, for instruments the venue gives no candles for | Arrow IPC, or JSON with `format=json` |
+| `/v1/prices?venue&tickers[&since]` | each ticker's newest mid and mark from the market window, and its range since a moment | JSON |
+| `/v1/venues` | each venue, its dexes, and its capture's latest health | JSON |
+| `/v1/instruments?venue&base&contract_type&active&at` | each instrument's reference data, in the one format | JSON |
+| `/v1/instruments/{venue}/{ticker}` | the same, and what the tape holds for it | JSON |
+| `/v1/risk` | the book's newest risk measurement across every venue, from galata-risk (`add-risk-controls`): VaR, gross, factors, the basis breakdown, the options' gamma and vega losses and the stablecoins held (schema 2, `extend-book-risk`), and each strategy's risk (below); to the clients granted risk data | JSON |
+| `/v1/risk/paper/{alias}` | a paper account's newest measurement, as `/v1/risk`'s, with its own strategies and no limits (`add-strategy-risk`); to the clients granted risk data and paper reads, and to any other the account does not exist | JSON |
+| `/v1/risk/live` | the book's every measurement and limit change, resumable by `Last-Event-ID`; never a paper account's | server-sent events |
+| `/v1/watchlist` | the shared watchlist: the pinned set, then every entry by when it was added (`watchlist-api`) | JSON |
+| `/v1/watchlist/live` | the same as `event: snapshot`, then each `add` and `remove` | server-sent events |
+| `POST /v1/watchlist` | add a perpetual (`venue`, `dex`, `ticker`) or an option (`venue`, `underlying`, `expiry`, `strike` as a string, `right`); to the clients granted watchlist writes | JSON |
+| `DELETE /v1/watchlist/{venue}/{dex}/{name}` | remove an added entry; `main` is the main dex; to the clients granted watchlist writes | JSON |
+| `/v1/watchlist/candidates/{venue}[?q]` | what can be added: a perpetual venue's perpetuals by dex, an options venue's underlyings | JSON |
+| `/v1/watchlist/candidates/{venue}/{underlying}[/{expiry}]` | an underlying's expiries, then one expiry's strikes with the call and put listed at each | JSON |
+| `/v1/health` | every service's state and findings, judged when asked; no token | JSON |
+| `/health` | that it answers; no token | text |
+
+**Each strategy's risk** (`add-strategy-risk`) rides in the same
+measurement, under schema 3 and optional, so a reader that does not know it
+reads the measurement as before. galata-risk sums the drill-down's `units` by
+strategy name across the book's accounts, values them at the book's prices,
+and weighs them under the book's own Σ: `strategies` lists each one's
+`exposure_usd` by factor, `var_alone_usd` (as if it were the whole book) and
+`var_share_usd` with `share_pct`, its share of the book's VaR, negative for a
+hedge. The shares sum to the book's VaR; what no strategy accounts for (a fill
+between two reads) is the `unattributed` row, and `diversification_usd` is
+the sum of VaR alone less the book's. While any strategy cannot be measured,
+no strategy's figures are stated and `strategies_unmeasured` names why.
+
+```sh
+T="Authorization: Bearer $GALATA_MARKETS_TOKEN_OPERATOR"
+M=http://<the Mac's tailnet name>:<port>
+
+# A day of BTC's funding, as Arrow IPC.
+curl -sH "$T" "$M/v1/tape/funding?venue=hyperliquid&ticker=BTC&from=1795564800000000&to=1795651200000000" -o btc-funding.arrows
+
+# BTC's 5m candles over an hour.
+curl -sH "$T" "$M/v1/candles?venue=hyperliquid&ticker=BTC&period=5m&from=1795687200000000&to=1795690800000000" -o btc-5m.arrows
+
+# A Derive option's hourly mark candles, and its implied volatility, over a day.
+curl -sH "$T" "$M/v1/candles?venue=derive-xyz&ticker=BTC-20261225-60000-P&period=1h&series=mark&from=1795564800000000&to=1795651200000000&format=json"
+curl -sH "$T" "$M/v1/candles?venue=derive-xyz&ticker=BTC-20261225-60000-P&period=1h&series=iv&from=1795564800000000&to=1795651200000000&format=json"
+
+# Every venue and its capture's health.
+curl -sH "$T" "$M/v1/venues"
+
+# Every BTC instrument, across venues.
+curl -sH "$T" "$M/v1/instruments?base=BTC"
+
+# One instrument, and what is held for it.
+curl -sH "$T" "$M/v1/instruments/hyperliquid/BTC"
+# Every service's health, with no token.
+curl -s "$M/v1/health"
+
+# The shared watchlist; add a builder-dex perpetual and a Derive option; remove one.
+curl -sH "$T" "$M/v1/watchlist"
+curl -sH "$T" -H 'content-type: application/json' -X POST "$M/v1/watchlist" \
+  -d '{"venue":"hyperliquid","dex":"xyz","ticker":"TSLA"}'
+curl -sH "$T" -H 'content-type: application/json' -X POST "$M/v1/watchlist" \
+  -d '{"venue":"derive-xyz","underlying":"BTC","expiry":"2026-12-25","strike":"60000","right":"put"}'
+curl -sH "$T" -X DELETE "$M/v1/watchlist/hyperliquid/xyz/TSLA"
+# What BTC's options can be added, by expiry and then strike.
+curl -sH "$T" "$M/v1/watchlist/candidates/derive-xyz/BTC"
+curl -sH "$T" "$M/v1/watchlist/candidates/derive-xyz/BTC/2026-12-25"
+```
+
+- **The shared watchlist** (`watchlist-api`) is the one list capture, the desk
+  and the watcher follow. Its entries live in the bus's `WATCHLIST` bucket,
+  and galata-markets is the bucket's only writer: its bus identity may put and
+  delete a key there, and still publishes nothing else and administers no
+  stream. The deployment's declared instruments are pinned: listed first,
+  never written to the bucket, and a remove of one is refused (`409`).
+  - **An add is decided from the bus alone**: the venue's latest listing, as
+    its capture publishes it (`listings.<venue>.<part>`). Not listed,
+    delisted, expired, a strike sent as a number, or a venue that takes no
+    watchlist is `422`; a listing older than two of its refreshes, or none
+    read, is `503`; past the venue's own subscription limit, as its capture
+    reports it, is `409`. An option with no such terms is refused with the
+    strikes listed on that expiry.
+  - **Writing needs the grant**: `controlboard` (galata-desk) and `operator`.
+    The watcher and galata-risk read it; their writes are `403`.
+  - Adding an entry already watched, pinned or not, changes nothing and says
+    `already_watched`; removing one that is absent changes nothing.
+  - An option's row carries its underlying, strike, the venue's expiry and its
+    right, and `expired` once that has passed: it stays until removed.
+
+- **History is the tape's own columns**, prices `Decimal128(38, 18)`, oldest
+  first. Each answer's Arrow schema metadata says where the tape ends,
+  `galata.bound.<venue>`: the live stream continues after that position with
+  nothing missing and nothing repeated.
+- **Limits are refused, never cut short**, naming the limit: quotes one ticker
+  at a time and a day per request, other datasets 31 days, an answer at most
+  2,000,000 rows, candles at most 200,000 bars.
+- **Candles** add `galata.unsourced` to the metadata, a JSON list of `[from,
+  to)` spans no source covers. Each bar carries `source_interval`,
+  `sources`, `sources_expected`, `complete`, `gap` and `is_final`.
+- **Candles as JSON** (`format=json`) are the same bars, decimals as exact
+  strings, with `bound` (where the tape ends, `null` where it holds none of
+  the venue) and `unsourced` beside them. Arrow stays the default.
+- **Prices now** (`/v1/prices`) come from the market window, seconds old.
+  - Each ticker gets its newest `mid` (a quote's, halfway between bid and
+    ask, or the venue's own on a mark) and its newest `mark`, each with
+    `at_micros`.
+  - Its `price` is the mid, or the mark where there is none.
+  - With `since`, it also gets the `high` and `low` price since that moment,
+    from every quote and mark, each with its time. A `since` older than the
+    window is refused (`410`), naming the oldest moment it holds.
+  - A ticker the window holds nothing of is listed under `absent`.
+  - Where the window holds them, a ticker also gets its newest `book` (bid
+    and ask with their sizes), the `index` and `open_interest` its newest
+    mark stated, and, for an option, the venue's own `pricing`:
+    `iv`, `bid_iv`, `ask_iv`, `delta`, `gamma`, `vega`, `theta`, `rho` and
+    `forward`, each as printed and `null` where the venue printed none.
+  - One question names at most 500 tickers: a bound on the request, not on
+    what is captured.
+
+  ```sh
+  curl -sH "$T" "$M/v1/prices?venue=hyperliquid&tickers=BTC,ETH"
+  ```
+- **A venue's health is its capture's own report**, with the moment it was
+  made; one older than a minute says `current: false`.
+- **The deployment's health** (`/v1/health`, `add-service-health-monitoring`)
+  is judged when asked, from each service's own latest report:
+  - capture's on the bus;
+  - from the status folder: each ledger's status and fold report, the
+    launcher's record of each start, and `galata-watch`'s `watch.json`.
+
+  Each service is `well`, `warning` or `down`. A finding has an identity,
+  `<service>/<kind>[/<subject>]`, that stays the same while the fact holds,
+  for instance:
+  - `ledger:derive-xyz/held`;
+  - `capture:hyperliquid/not-reporting`;
+  - `flows/refused`.
+
+  It needs no token: galata-markets is on the tailnet only, and a finding
+  names service names, aliases, counts, times and reasons, never an address,
+  an identifier or an amount. galata-watcher asks it every minute, and tells
+  Telegram once when a finding appears and once when it clears.
+
+  ```json
+  { "at_micros": 1795790000000000, "state": "warning",
+    "services": [ { "service": "ledger:derive-xyz", "state": "warning",
+                    "reported_at_micros": 1795789990000000,
+                    "findings": [ { "id": "ledger:derive-xyz/held", "kind": "held",
+                                    "observed": "ledger:derive-xyz is held for a rate refusal until 2026-11-27 14:33:23 UTC",
+                                    "expected": "no hold" } ] } ] }
+  ```
+- **An instrument's reference data** is its newest row, or as of `at`;
+  `reference` is null where none is held yet. What is held is per dataset and,
+  for candles, per source interval, computed on first asking and kept fifteen
+  minutes.
+
+## The live stream
+
+`/v1/live?venue&tickers&kinds[&period][&after|&from]` is server-sent events:
+each market event as the bus carried it, its decimals strings, for up to 50
+tickers of one venue and the datasets named (every one where `kinds` is
+absent).
+
+```sh
+# BTC's and ETH's quotes, live.
+curl -NsH "$T" "$M/v1/live?venue=hyperliquid&tickers=BTC,ETH&kinds=quotes"
+
+# Continue a history read: everything after its galata.bound.hyperliquid.
+curl -NsH "$T" "$M/v1/live?venue=hyperliquid&tickers=BTC&kinds=quotes&after=1795640818220259"
+
+# BTC's forming 5m bar, each time one of its minutes changes.
+curl -NsH "$T" "$M/v1/live?venue=hyperliquid&tickers=BTC&kinds=candles&period=5m"
+```
+
+- **Each event's id is its position in the market window.** A client that
+  reconnects with `Last-Event-ID` (as a browser's `EventSource` does by
+  itself) resumes after it: nothing missed, nothing repeated. A position the
+  window no longer holds is refused (`410`), naming the oldest it does: read
+  the rest from history.
+- **Where it starts**: after a history answer's tape bound (`after`), so the
+  two hold every envelope once — refused where the window begins after the
+  tape ends; from a moment in the window (`from`); or from now.
+- **A hole the bus declared is filled in place.** Where capture declared that
+  the bus missed a span, the stream sends, at the declaration's place, the
+  record's events for that span that the window does not hold, as
+  `event: fill`, with the same sequence and receipt time capture gave them;
+  the last carries the declaration's id. A client resuming from before it
+  receives the same fill. Where the record cannot be read in time, or the
+  span is too large, the declaration itself is sent (`event: declaration`),
+  naming the span to read from history.
+- **Bars**: with `period`, the stream carries candles as bars (`event: bar`),
+  built as `/v1/candles` builds them — the current period seeded from the
+  tape, the window's updates folded in, a bar each time one changes.
+- **A client that falls behind** is disconnected, with a final comment
+  saying so, rather than slowing the others or dropping events silently; it
+  resumes with `Last-Event-ID`, the window being its buffer.
+
+## Account data
+
+galata-markets serves the owner's accounts as it serves market data
+(`add-markets-accounts`): what each account holds now, its history and its
+live stream. They come from the ledger's projection (`[ledger] tape`,
+mounted read-only) and the bus's account stream, and galata-markets changes
+neither. An account is named by its venue and alias, never an address: the
+projection is written by alias, and the account stream's subjects and rows
+are too. The ledger's record, which holds the venues' answers with
+addresses in them, is not mounted.
+
+**Only clients granted account data are answered**: `watcher`,
+`controlboard` and `operator` (`ACCOUNT_CLIENTS`, beside the clients). Any
+other client's valid token is refused with `403`, which names no account.
+
+| Route | Answers |
+|---|---|
+| `/v1/accounts` | each account held, by venue and alias, with its `name` (the venue's own name for it, such as a Derive subaccount's label, or `null`) and each kind's newest time |
+| `/v1/accounts/{venue}/{alias}/now` | each state kind's newest set, with the time it was read |
+| `/v1/accounts/{venue}/{alias}/{kind}?from&to` | one kind's rows over a venue-time window |
+| `/v1/accounts/live?accounts&kinds[&after\|&from]` | server-sent events from the account stream |
+
+```sh
+T="Authorization: Bearer $GALATA_MARKETS_TOKEN_WATCHER"
+
+# The accounts held: hyperliquid main, and each Derive subaccount by alias.
+curl -sH "$T" "$M/v1/accounts"
+
+# main's state now: positions, margin, balances, open orders, …
+curl -sH "$T" "$M/v1/accounts/hyperliquid/example/now"
+
+# example_derive_s3's fills over a day.
+curl -sH "$T" "$M/v1/accounts/derive-xyz/example_derive_s3/fills?from=1795564800000000&to=1795651200000000"
+
+# Continue that answer live, after its position.
+curl -NsH "$T" "$M/v1/accounts/live?accounts=derive-xyz/example_derive_s3&kinds=fills&after=4211"
+```
+
+- **Rows are the projection's columns**: `venue`, `account`, `dex`, `ticker`,
+  `at_micros` (the venue's time), `recv_micros` (when the ledger read it),
+  then the kind's own columns. Decimals are exact strings. A row from the
+  stream is built by the projection's own code, so it reads the same as one
+  from the projection.
+- **`now` is each state kind's newest set.** For Hyperliquid that is margin,
+  positions, balances, borrowing and lending, lend health, portfolio margin,
+  token margin and open orders. For Derive it is margin state, position
+  state, collateral and open orders.
+  - Each set comes from the stream's last message on its subject, or, where
+    the stream (seven days) holds none, from the projection.
+  - Each says `read_micros`, its `source` and its rows. A flat account's
+    positions are an empty set at the time they were read.
+  - A kind held nowhere is listed under `absent`, not answered as empty.
+- **History joins at a time bound.** The projection answers up to the newest
+  time it read for that account and kind (`bound_micros`), and the account
+  stream answers after it.
+  - A row both hold appears once, by the identity the ledger reads it by:
+    for a fill, its trade id and order id.
+  - The answer states the stream `position` it read to.
+    `live?after=<position>` continues there, with nothing missed and nothing
+    repeated.
+  - Limits: 31 days and 200,000 rows, refused naming the limit, never cut
+    short. Without the bus it is refused (`503`), since half an answer would
+    read as the whole.
+  - A state kind's history is its sets as read: every read the projection
+    kept, then each set the stream carried, its rows timed by the set.
+- **The live stream** follows up to 256 account and kind subjects (an
+  account with no `kinds` is one). Each event is the bus's envelope, and
+  its id is its position in the account stream.
+  - It resumes with `Last-Event-ID` or `after`, and starts at a moment with
+    `from`.
+  - A position the stream no longer holds is refused (`410`), naming the
+    oldest it does.
+  - A client that falls behind is disconnected, as on the market stream.
+- **Every account route is a read.** galata-markets holds no venue
+  credential, and its bus identity may read the account stream and the
+  stream's last message per subject, and publish nothing.
+
+
+## Paper orders
+
+The one write galata-markets makes to account data, and it reaches no venue
+(`add-paper-trading`): an accepted command is published to
+`paper.orders.<alias>` and answered once the broker has stored it; galata-paper
+executes it ([Paper trading](paper-trading.md#paper-trading)), and its outcome is read on the
+account routes as `paper/<alias>`. **Paper reads and writes are granted
+apart** (`add-strategy-risk`): `controlboard`, `operator` and `risk` read paper
+accounts, and only `controlboard` and `operator` write (create, reset, place,
+cancel), so galata-risk meets 403 on every write. To every other client a
+paper account does not exist, in the listing, `now`, history and the live
+stream alike.
+
+```text
+POST   /v1/paper/accounts                            {alias, cash}                201
+POST   /v1/paper/accounts/{alias}/reset              {cash}                       202, the new epoch
+POST   /v1/paper/accounts/{alias}/orders             an order, below              202
+GET    /v1/paper/accounts/{alias}/orders/{order_id}  status, filled, average, updates, fills
+PATCH  /v1/paper/accounts/{alias}/orders/{order_id}  {price?, size?}              202
+DELETE /v1/paper/accounts/{alias}/orders/{order_id}                               202
+DELETE /v1/paper/accounts/{alias}/orders             every open order             202
+```
+
+```json
+{"client_order_id": "o-1", "venue": "hyperliquid", "ticker": "BTC", "side": "buy",
+ "size": "0.05", "type": "limit", "limit_price": "1000", "time_in_force": "gtc",
+ "reduce_only": false, "strategy": "basis-carry"}
+```
+
+- **An account is not reset under an enabled algo**
+  (`add-controlroom-algos`): where an algo's record names the account and is
+  enabled, the reset is refused (409), naming the algo, and the account
+  stays in its epoch. Disable the algo, reset, enable it: its runner then
+  starts from the new epoch's book. An account no algo names resets as
+  before.
+- **The order's id is its `client_order_id`**, a token: a retry names the same
+  order and is placed once, and the answer says `"duplicate": true`.
+- **`strategy` defaults to the venue's name** (`hyperliquid`, `derive-xyz`,
+  `rh-crypto`), and is a token.
+- **Amounts are decimal strings**; a JSON number is refused.
+- **Checked before anything is published**, each refusal naming its rule
+  (422): the venue (`hyperliquid`, `derive-xyz`, `rh-crypto`; any other, or a
+  spot pair, is `unsupported`), and the venue's terms from the instrument's
+  newest `instruments` message: the price grid and significant figures, the
+  size step, the minimum size and the minimum value.
+- **An instrument nobody watches is added to the watchlist** (as `paper`) and
+  its first quote waited for, 15 s at most; none is `no_market_data`. A Derive
+  perpetual is followed through one of its options.
+- **Margin and cash are the engine's to judge**: an order they refuse is
+  accepted here and answered `rejected`, with the reason, on its order.
+- An amend or a cancel of an order that is no longer open is refused (409),
+  naming its status; one never seen is 404. Not stored by the broker in 5 s:
+  503, *not placed*, and a retry with the same id is safe.
+- **A paper account's history answers one epoch**: the newest, or `?epoch=n`.
+  The listing marks each account `paper: true|false`, and a paper account's
+  `epoch`.
+
+## Strategies
+
+Every order belongs to a strategy, and galata-markets folds an account's
+executions by it (`add-strategy-attribution`, `attribute-real-accounts`):
+positions, PnL and exposure per strategy, down to each fill, for real and
+paper accounts alike. **A strategy is a label, never part of execution**:
+moving an order changes no fill, position or cash, only how the account's
+executions are grouped here.
+
+```text
+GET    /v1/strategies/{venue}/{alias}[?epoch=n&period=p]                 every strategy, totals
+GET    /v1/strategies/{venue}/{alias}/{strategy}[?epoch=n&period=p]      its instruments
+GET    /v1/strategies/{venue}/{alias}/{strategy}/fills[?ticker&from&to&epoch]   newest first
+GET    /v1/strategies/{venue}/{alias}/orders/{order_id}/history          each move: strategy, from, by, at
+PUT    /v1/strategies/{venue}/{alias}/orders/{order_id}  {strategy}      move one order
+DELETE /v1/strategies/{venue}/{alias}/orders/{order_id}                  clear its override
+PUT    /v1/strategies/{venue}/{alias}/client-ids/{client_id} {strategy}  set by the id it is placed with
+DELETE /v1/strategies/{venue}/{alias}/client-ids/{client_id}
+PUT    /v1/strategies/{venue}/{alias}/openings/{ticker}  {strategy}      move an opening holding, whole
+DELETE /v1/strategies/{venue}/{alias}/openings/{ticker}                  back under `opening`
+GET    /v1/strategies/{venue}/{alias}/openings/{ticker}/history
+POST   /v1/strategies/{venue}/{alias}/move    {order_ids, strategy}      move several, all or none checked
+POST   /v1/strategies/{venue}/{alias}/rename  {from, to}                 move everything under `from`
+```
+
+- **An order's strategy** is its override by its venue order id, else its
+  override by the client id it was placed with (Hyperliquid's `cloid`), else
+  the strategy it was placed with, else its venue's name. A real order is
+  placed with none, so it is its venue's until it is moved. Overrides live in
+  the broker's `STRATEGIES` bucket, keeping 64 changes each, under
+  `<venue>.<alias>.<order_id>`, `<venue>.<alias>.cid.<client_id>` and
+  `<venue>.<alias>.opening.<ticker>` (the ticker escaped: every byte outside
+  `[A-Za-z0-9_-]` as `=XX`, so `xyz:TSLA` is `xyz=3ATSLA`); only
+  galata-markets writes it. Clearing returns the order to its client id's
+  strategy, else the one it was placed with.
+- **A client id may be set before any order carries it**, so a ticket can
+  name the strategy before it sends the order, and an order whose sending
+  got no answer still lands under it. It must be its venue's form:
+  Hyperliquid's `0x` and 32 hex digits, any other venue's a token (422).
+- **Reads** need the account grant, and for a paper account the paper grant
+  (`controlboard`, `operator`). **Writes** need the strategy grant
+  (`controlboard`, `operator`); any other client is refused (403) and nothing
+  is stored. A strategy's name is a token, and never `orders`, `move`,
+  `rename`, `openings`, `client-ids`, `opening` or `unattributed` (422).
+- **A paper account** answers one epoch: the newest, or `?epoch=n`. **A real
+  account** answers its whole history, from its oldest fill or funding
+  payment (`history_from`); `?epoch` is refused (400).
+- **A real account's opening holding** is what its fills do not explain: per
+  instrument, its position now less every fill since the history began, held
+  from that start under `opening`, its entry the oldest the history states
+  (a position's entry price, a spot balance's entry notional over its total)
+  or `entry_unknown`. A token deposited after the start is part of it. It is
+  moved, and renamed, as a whole; its fill reads as order `opening:<ticker>`.
+  A close of what has no known entry realises an unknown: no realised PnL or
+  total is stated over it.
+- **Spot** is its own instrument, `<TOKEN>/USDC`, beside the token's
+  perpetual. Hyperliquid names a spot pair `@107`: it is resolved to the token
+  a buy of it paid its fee in. While a pair has no buy to resolve it by, no
+  spot opening is stated (`openings_unknown`, `unresolved_pairs`).
+- **Periods**: `?period=24h|7d|30d|all`, `all` by default. Realised PnL, fees
+  and funding are the period's, by the whole history's average cost;
+  positions, entries, unrealised PnL and exposure are now's. Over a period the
+  `total` is realised less fees plus funding, and
+  `total_includes_unrealised` is `false`.
+- **Each strategy keeps its own book per instrument**: its signed position,
+  average entry, realised PnL by its own average cost, unrealised PnL at the
+  mark, fees and funding. Positions, totals, fees and funding sum to the
+  account's; realised and unrealised are each strategy's own split, and only
+  their sum reconciles (two strategies trading against each other each open
+  a position where the account books a gain).
+- **Funding** on a net position is split by each strategy's signed share of
+  it, the remainder of rounding to the largest, so the parts sum exactly to
+  the payment; with no net position it is `unattributed`. An option's
+  settlement closes each strategy's own position at the settlement price.
+- **Exposure** per strategy is stated in USD by risk factor, to the cent, in
+  spot, perpetual and options' delta legs and their net. Each holding is named
+  by the book's own rules (galata-book, `consolidate-valuation`): a Derive
+  instrument is its name's first field (`BTC-PERP` is `BTC`), its units its
+  amount times its delta per contract; a HIP-3 dex is stripped; a spot token
+  goes through the committed `[risk_assets]` table (an alias values `UBTC` as
+  `BTC`, a stablecoin has no exposure), which galata-markets reads at start
+  as galata-risk does, and refuses to start on when malformed. It is folded
+  by galata-quant's `valuation`, the arithmetic the book's risk uses, so a
+  holding is under the same factor here and in `/v1/risk`. Each factor also
+  states the strategy's signed `units` of it, priced or not, which galata-risk
+  values at its own prices for each strategy's risk (`add-strategy-risk`). A
+  holding that
+  cannot be valued is named under `unvalued`, with `units_known`: `false`
+  when it cannot be named as units of a factor (an option with no delta),
+  `true` when only its factor's price is missing, so its units are still
+  stated (`fix-strategy-risk-reasons`); a mark older than a minute is
+  `stale`, with no unrealised PnL or total stated.
+- **Every answer** states `computed_at` and the account stream `position` it
+  reflects. It is cached per account until that account's own fills, funding,
+  orders or holdings, or the overrides, change.
+
+```json
+{"venue": "paper", "alias": "alpha", "epoch": 1, "history_from": null,
+ "period": "all", "total_includes_unrealised": true, "computed_at": 1795981706120555,
+ "position": 9, "openings_unknown": [], "unresolved_pairs": [], "strategies": [
+  {"strategy": "trend", "realised": "0", "unrealised": "-0.025", "fees": "0",
+   "funding": "0", "total": "-0.025", "stale": false, "unvalued": [],
+   "exposure": {"BTC": {"spot": "0", "perp": "50.03", "options": "0", "net": "50.03", "units": 0.05}}}]}
+```
+
+That is 0.05 BTC bought at 1,001 under `trend`, marked at the 1,000/1,001
+mid, from galata-markets' own test (`tests/strategies_live.rs`); the figures
+are synthetic.
+
+## Algos
+
+An algo is a strategy written as code and run by the algo runner
+(`galata-algo`, `add-algo-runner`), each in a container of its own. Its
+logic lives outside this repository. galata-markets keeps **one record per
+algo**: the strategy it places under, the account it trades on (a paper
+account, or a real one galata-exec trades), its number, its scope (the
+instruments it may trade), its limits, the SHA-256 of its token, and whether
+it is enabled, and whether it is paused.
+
+```text
+GET    /v1/algos                                   every record, each with its status   account grant
+GET    /v1/algos/{name}                            one record, with its status          account grant
+GET    /v1/algos/{name}/changes                    every change, in order   account grant
+GET    /v1/algos/{name}/activity[?epoch=N]         its counts, by period    account grant
+PUT    /v1/algos/{name}  {strategy, venue?, alias, token_sha256, scope, limits?}
+                                                   create or change         operator, while disabled
+DELETE /v1/algos/{name}                                                       operator, while disabled
+POST   /v1/algos/{name}/enable                                                controlboard, operator
+POST   /v1/algos/{name}/disable   -> {cancelled, unacknowledged}              controlboard, operator
+POST   /v1/algos/{name}/pause     -> {changed, cancelled, unacknowledged}     controlboard, operator
+POST   /v1/algos/{name}/resume    -> {changed}                                controlboard, operator
+PUT    /v1/algos/{name}/params  {set?, clear?} -> {params, changed}           controlboard, operator
+PUT    /v1/algos/{name}/limits  {order_usd, instrument_usd, gross_usd, classes?}
+                                  -> {limits, changed, cancelled}             controlboard, operator
+```
+
+- **A record starts disabled.** A strategy, a paper account and a token's
+  digest each belong to one algo (409, naming the holder); the account must
+  exist (422). A name is a token of at most 40 characters.
+- **Its account is `{venue, alias}`** (`add-hyperliquid-algo-execution`):
+  `venue` is `paper` where absent, and a record kept before accounts named a
+  venue reads as `paper`. A real account must be one `[exec.<venue>]
+  accounts` names (422 otherwise), and **several algos may share it**; its
+  scope holds that venue's instruments alone. Answers give `venue`, `alias`
+  and `account` (`<venue>/<alias>`).
+- **Each record has a number**, 1 to 65535, given once and never reused,
+  deleted records' included: a real order's venue client id carries it
+  (`galata_wire::algo_id`), so every order and fill names its algo for good.
+  Numbers and their history are read from `ALGO_CHANGES` and from
+  `var/state/algos.jsonl` both, so a lost broker volume gives no number again.
+- **An algo on a real account is enabled only with limits**:
+  `"limits": {"order_usd": "...", "instrument_usd": "...", "gross_usd": "..."}`,
+  each a positive decimal string of US dollars; enabling without all three is
+  refused (409, naming the missing one).
+- **Limits may differ by asset class** (`add-algo-params`). A scope entry may
+  state its instrument's class (`"class": "commodities"`, a token the
+  operator sets with the scope); `limits.classes` gives a class its own
+  `order_usd` and `instrument_usd`, which take the place of the defaults for
+  that class's instruments, at admission and in galata-exec's check before
+  signing. Gross stays one figure; a refusal by a class's figure names the
+  class.
+
+  ```sh
+  # Lower commodities to 300 USD a position while the algo runs.
+  curl -X PUT -H "$T" -H 'Content-Type: application/json' "$M/v1/algos/a1/limits" \
+    -d '{"order_usd": "100", "instrument_usd": "500", "gross_usd": "2000",
+         "classes": {"commodities": {"instrument_usd": "300"}}}'
+  ```
+
+  `PUT /v1/algos/{name}/limits`, for `controlboard` and `operator`, replaces
+  the record's limits whole. A class the scope does not state is refused
+  (422). **While the algo is enabled, only a change that raises no figure in
+  force is taken**, judged for every instrument after its class and for gross
+  (a figure removed counts as raised); any other is refused (409) until the
+  algo is disabled, and a real account's algo must keep all three defaults.
+  A lowering cancels, in the same request, each resting order the new limits
+  would refuse, as admission would judge it, and answers how many
+  (`cancelled`); no position is closed, and an order that reduces one is
+  still placed. Each change is kept on `ALGO_CHANGES` as `limits`.
+- **An algo's scope is the instruments it may trade** (`add-algo-scope`):
+  `"scope": [{"venue": "hyperliquid", "ticker": "HYPE"}, ...]`, each a venue
+  that takes paper orders and galata's ticker, with `"dex"` where the venue
+  has several; across venues, and possibly empty (absent is empty). An entry
+  on another venue or with a ticker paper trading does not take is refused
+  (422, naming it). Each entry nobody follows is added to the shared
+  watchlist by the change, as a paper order's instrument is; one the
+  watchlist refuses refuses the change. A narrowed scope removes nothing from
+  the watchlist. The runner hands the scope to the algo, which reads its
+  market data and may read others besides, and trades only within it.
+- **An algo's token is known by its digest alone.** `scripts/algo-token.sh
+  <name>` puts a new token in the vault as `GALATA_MARKETS_TOKEN_ALGO_<NAME>`
+  and prints only its SHA-256, which the record is given. The token is
+  accepted as `algo:<name>` from the moment the record holds its digest, and
+  refused from the moment it does not: **adding, rotating or removing an algo
+  never restarts galata-markets**, nor changes its secrets.
+- **A runner says how it stands, and nothing of the book**
+  (`add-controlroom-algos`). Its report, `algo-<name>.json` in the status
+  folder, gives its run and phase, whether its record says enabled and
+  paused, when it last heard the market, its last order's client id and
+  answer, and its last failure. It is written on each change, at most every
+  5 s, and every 10 s though nothing changed, so that a quiet runner and a
+  stopped one read differently. An algo may declare counters of its own
+  events with what it reads (`Declared::with_counters`) and add to one in
+  any callback (`ctx.count`); the report gives each one's count since the
+  run began, and the runner knows none by name. Adding to a counter that
+  was not declared is the algo's failure; a counter's name is a galata
+  token. `ctx.paused()` says whether the record is paused.
+- **The reads give each algo's `status` beside its record**
+  (`add-controlroom-algos`), from the runner's report and its service's
+  start record in the status folder, read at most once a second:
+
+  ```text
+  "status": {
+    "freshness": "fresh" | "stale" | "never",
+    "follows":   "yes" | "no" | "unknown",
+    "written_at_micros", "run", "phase", "enabled", "paused",
+    "last_market_micros",
+    "last_order":   {"client_order_id", "status"} | null,
+    "last_failure": {"at_micros", "what"} | null,
+    "starts": [{"at_micros", "outcome"}, ...]        the newest five
+  }
+  ```
+
+  `freshness` is `stale` once the report is older than `[markets]
+  algo_report_allowance_secs` (30 by default, and more than the 10 s at
+  which a live runner writes one), and `never` where there is no report, in
+  which case only `freshness`, `follows` and `starts` are given. `follows`
+  says whether a fresh report agrees with the record on enabled and on
+  paused: `no` is a switch the runner has not followed yet, `unknown` a
+  report that is not fresh. A report from a runner built before pauses gives
+  `"paused": null`, and `follows` is `unknown` while its record is paused.
+  A status holds no size, price, cash amount or digest: only the fields
+  above are served, whatever a report holds. A write's answer and a kept
+  change hold the record alone.
+- **What an algo did is counted, by period and by epoch**
+  (`add-controlroom-algos`). `GET /v1/algos/{name}/activity` gives, for the
+  last `24h`, `7d` and `30d` of its account's current epoch and for the
+  `epoch` itself:
+
+  ```text
+  {"name", "account", "strategy", "epoch", "as_of_micros",
+   "periods": {"24h": {"from_micros", "fills", "orders_placed",
+                       "orders_refused", "counters": {"<name>": n, ...}},
+               "7d": {...}, "30d": {...}, "epoch": {...}}}
+  ```
+
+  `fills` are those the strategy fold attributes to its strategy, an opening
+  holding never. `orders_placed` are its placements galata-markets accepted,
+  one sent again under the same client id once; `orders_refused` its
+  placements and amendments refused, for whatever rule; a cancellation is
+  neither, and an answer the broker's absence prevented is neither.
+  `counters` are those its runner reports, under the names the algo
+  declared: galata-markets samples each report every 5 s and keeps each
+  increase, a new run counting on from where the last stopped, and a counter
+  the algo no longer declares still given. A period never reaches before the
+  epoch's start, so a reset starts every count again; `?epoch=N` gives an
+  earlier epoch's `epoch` period alone. A real account has no epochs: its
+  `epoch` is `null` and its `epoch` period its whole history. Every value is
+  a count, a period or a time.
+  **Counting begins when galata-markets first starts on a release that keeps
+  it.** A period that starts before then gives `null` for its logged counts,
+  never zero, with `counted_from_micros`, the time counting began; its
+  `fills` are known all the same. The increases are kept in
+  `var/state/algo-activity.jsonl`, appended and never rewritten.
+- **An algo trades its own account under its own strategy, while enabled.**
+  It may place, amend, cancel and read only its account's orders placed under
+  its strategy; an omitted `strategy` is its own, and another is refused
+  (403). A placement on an instrument outside its scope is refused as
+  `out_of_scope` (403, naming `<venue>:<ticker>`), before its rate is
+  counted, and an amendment of an order on an instrument outside it
+  likewise, judged by the venue and ticker the order was placed on; a cancel
+  is never refused for scope, so an empty scope can place nothing. Its "cancel every open order" cancels its own alone. It creates and
+  resets no account, writes no strategy override or record, and reads no
+  account, risk or registry route.
+- **Disabling stops it and keeps its book**: the flag is written first, so an
+  order racing it is refused, then every open order on its account under its
+  strategy is cancelled, in the same request; no position is closed and no
+  order placed. Every order, amendment and cancellation from a disabled algo
+  is refused (403).
+- **Pausing holds it to reducing its position** (`add-controlroom-algos`).
+  A paused algo stays enabled and its runner keeps running, but an order of
+  its own is placed only where it **reduces**: on the side opposite to its
+  strategy's position in that instrument, and no larger than it. An order
+  while flat, on the position's own side, or through it to the other side is
+  refused as paused (403), before its rate is counted; an amendment is judged
+  by the order it would leave; a cancel is never refused. The pause writes
+  the flag first, then cancels each of the strategy's resting orders that
+  does not reduce, in the same request, and answers how many (`cancelled`)
+  and which the broker did not store (`unacknowledged`); it closes no
+  position and places no order. Resuming lifts the flag and places nothing.
+  Only an enabled algo is paused or resumed (409 otherwise); pausing one
+  already paused, or resuming one that is not, changes nothing and answers
+  `"changed": false`. Disabling clears the pause, so an algo enabled again
+  starts unpaused. A record kept before pauses existed reads as not paused.
+  **Each order is judged alone**: two resting sells of a long position's
+  whole size both count as reducing, though together they would turn it
+  short. On a paper account the position is the strategy fold's, read only
+  while the algo is paused; on a real one it is the strategy window's.
+- **An algo's params are values on its record** (`add-algo-params`). The
+  algo declares what it can be tuned by; its runner reports the declaration
+  and the values it runs with, and galata-markets serves them under
+  `status.params`: `reported` (`yes`, `predates` for a runner built before
+  params, `never`), `declared`, `in_use`, and `unfit`, each stored value the
+  newest declaration does not take (a param it no longer declares, a value
+  outside its range), which the algo does not use: it runs with the default.
+  The newest declaration of each algo is kept in
+  `var/state/algo-params-declared.json`, so a change is checked while the
+  runner is down.
+
+  ```sh
+  # Lower one class's budget and stop_levels, and clear widen back to its default.
+  curl -X PUT -H "$T" -H 'Content-Type: application/json' "$M/v1/algos/a1/params" \
+    -d '{"set": {"budget": {"commodities": "120"}, "stop_levels": 2},
+         "clear": [{"name": "widen"}]}'
+  ```
+
+  `set` takes a value per param, or, for a param set per class or per
+  instrument, an object of values by class (one the scope states) or by
+  instrument (`<venue>:<ticker>`), merged into what is stored; `clear` takes
+  `{name, key?}`. A param the declaration does not hold, a value of the
+  wrong kind or outside its range, or a key that is no class or instrument of
+  the scope is refused (422), naming the param; a change before the runner has
+  ever reported is refused (409). **While the algo is enabled, a change is
+  taken only if every value it moves moves the safer way**, as the param
+  declares (`riskier`: `higher`, `lower`; a param of `neither` direction
+  counts every move as riskier), clearing judged as a move to the default;
+  any other is refused (409, naming the value) until the algo is disabled.
+  A live param reaches the algo in its next callback, one taken at start at
+  its next enable. Each change is kept on `ALGO_CHANGES` as `params`, with the
+  record before and after. The operator's `PUT /v1/algos/{name}` keeps the
+  params a record holds.
+- **Its rate is limited**: `[markets] algo_orders_per_minute` placements and
+  amendments in a rolling minute, 60 by default; one more is refused as
+  `rate_limited` (429). Cancels are never counted, and one algo never slows
+  another.
+- **Every change is kept** on the broker's `ALGO_CHANGES` stream, never
+  expired, with the record before and after it, the client that made it, its
+  time, and on a disable or a pause how many orders it cancelled. No answer and no change
+  carries the digest. The records themselves are the `ALGOS` bucket; only
+  galata-markets writes either.
