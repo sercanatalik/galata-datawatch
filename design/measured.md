@@ -6044,7 +6044,7 @@ unsigned lookup (which names the wallet) and the wallet's own list of keys,
 before anything else was asked.
 
 **The subaccounts are aliases everywhere but inside the answers.** The record
-holds `account=owner` (the wallet's twelve answers and six listings) and
+holds `account=purse` (the wallet's twelve answers and six listings) and
 `account=purse_s1` to `_s3` (one binding each); the status names the same
 four. The projection writes each subaccount's rows under its alias, twelve
 reads each, and nothing under the wallet.

@@ -978,7 +978,7 @@ mod tests {
                 .map(|n| {
                     (
                         fingerprint(&key(), &(1000 + n).to_string()),
-                        Account::new(format!("owner_s{n}")).unwrap(),
+                        Account::new(format!("purse_s{n}")).unwrap(),
                     )
                 })
                 .collect();
@@ -1060,7 +1060,7 @@ mod tests {
                 .map(|n| {
                     (
                         fingerprint(&key(), &(1000 + n).to_string()),
-                        Account::new(format!("owner_s{n}")).unwrap(),
+                        Account::new(format!("purse_s{n}")).unwrap(),
                     )
                 })
                 .collect();
@@ -1101,7 +1101,7 @@ mod tests {
                     )),
                     "the time of its latest status"
                 );
-                let alias = format!("owner_s{}", o["subaccount_id"].as_u64().unwrap() - 1000);
+                let alias = format!("purse_s{}", o["subaccount_id"].as_u64().unwrap() - 1000);
                 assert_eq!(row.account().map(|a| a.to_string()), Some(alias));
             }
             names_neither(&rows);

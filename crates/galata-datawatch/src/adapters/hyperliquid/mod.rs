@@ -1083,7 +1083,7 @@ mod tests {
         let listing = adapter.listing(&main).expect("a listing");
         assert_eq!(
             (listing.venue.as_str(), listing.part.as_str()),
-            ("hyperliquid", "acct")
+            ("hyperliquid", "main")
         );
         assert_eq!(listing.dex, None);
         assert_eq!(listing.read_at_micros, 7);

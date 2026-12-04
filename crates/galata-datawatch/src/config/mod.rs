@@ -1945,7 +1945,7 @@ market = "mainnet"
         assert!(with_ledger(&hyperliquid("mainnet")).is_ok());
         let other = err(hyperliquid("testnet"));
         assert!(
-            other.contains("\"testnet\" for main") && other.contains("[venue.hyperliquid]"),
+            other.contains("\"testnet\" for acct") && other.contains("[venue.hyperliquid]"),
             "{other}"
         );
     }

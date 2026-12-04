@@ -2650,7 +2650,7 @@ mod tests {
         assert_eq!(escape("xyz:TSLA"), "xyz=3ATSLA");
         assert_eq!(
             opening_key("hyperliquid", "acct", "@107"),
-            "hyperliquid.main.opening.=40107"
+            "hyperliquid.acct.opening.=40107"
         );
     }
 
