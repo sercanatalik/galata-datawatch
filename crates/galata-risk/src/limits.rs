@@ -43,6 +43,10 @@ impl Limits {
             if key == "spot_shocks" {
                 continue;
             }
+            // The sub-books, a list of tables: read by `books::Groups`.
+            if key == "books" {
+                continue;
+            }
             let v = value
                 .as_float()
                 .or_else(|| value.as_integer().map(|i| i as f64))

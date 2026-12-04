@@ -13,6 +13,7 @@
 
 pub mod assets;
 pub mod book;
+pub mod books;
 pub mod follow;
 pub mod limits;
 pub mod markets;

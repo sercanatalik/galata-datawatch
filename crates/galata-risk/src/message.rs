@@ -142,6 +142,42 @@ pub fn add_strategies(measurement: &mut Value, s: &crate::strategies::Strategies
     measurement["strategies_unmeasured"] = reasons(&s.unmeasured);
 }
 
+/// **A measurement's sub-books** (`risk-by-book`): each group of accounts'
+/// gross, net, VaR alone and share of the book's, and each strategy within
+/// it. Optional and additive under schema 3, absent where no group is
+/// configured.
+pub fn add_books(measurement: &mut Value, b: &crate::books::Books) {
+    if b.groups.is_empty() && b.unmeasured.is_empty() {
+        return;
+    }
+    let part = |p: &crate::books::Part| {
+        json!({
+            "strategy": p.strategy,
+            "account": p.account,
+            "gross_usd": p.gross_usd,
+            "net_usd": p.net_usd,
+            "var_alone_usd": p.var_alone_usd,
+            "unvalued": p.unvalued,
+        })
+    };
+    let group = |g: &crate::books::GroupRisk| {
+        json!({
+            "name": g.name,
+            "configured": g.configured,
+            "accounts": g.accounts,
+            "gross_usd": g.gross_usd,
+            "net_usd": g.net_usd,
+            "exposure_usd": g.exposure_usd,
+            "var_alone_usd": g.var_alone_usd,
+            "var_share_usd": g.var_share_usd,
+            "share_pct": g.share_pct,
+            "parts": g.parts.iter().map(part).collect::<Vec<_>>(),
+        })
+    };
+    measurement["books"] = json!(b.groups.iter().map(group).collect::<Vec<_>>());
+    measurement["books_unmeasured"] = reasons(&b.unmeasured);
+}
+
 fn greeks(g: &UsdGreeks) -> Value {
     json!({"delta": g.delta, "gamma_1pct": g.gamma_1pct, "vega_point": g.vega_point, "theta_day": g.theta_day})
 }
