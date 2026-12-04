@@ -140,6 +140,8 @@ async fn serve(listen: &str) -> Result<(), String> {
         &settings.state,
         galata_markets::now_micros(),
     )?;
+    // Each algo's newest declared params (add-algo-params).
+    markets.algo_params = galata_markets::algo_params::Declarations::open(&settings.state)?;
     // The newest signals, folded from the tape off the request path: the
     // whole lookback now, then what is new every refresh (design D9).
     tokio::spawn(galata_markets::signals::follow(

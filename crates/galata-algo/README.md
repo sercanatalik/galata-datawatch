@@ -114,3 +114,58 @@ repository and named only in the deployment's `var/` configuration
 `algo-<name>.json` in the status folder: whether it is enabled and running,
 when it last heard the market, its last order's client id and answer, and its
 last failure. No size, price or cash.
+
+It also carries the counters the algo declared, with their counts since the
+run began, and the algo's **params**: what it declared and the value of each
+it runs with. galata-markets serves both with the algo's record, and a reader
+such as galata-controlroom draws them without knowing any by name.
+
+## Params, classes and limits
+
+An algo declares what it can be tuned by with `Declared::with_params`
+(`add-algo-params`). Each param has a kind (`usd`, `decimal`, `percent`,
+`int`, `bool`, `choice`), a default, an allowed range or list, a group and a
+help line, and states three things a reader acts on:
+
+```text
+  per       algo | class | instrument   one value, one per asset class, one per instrument
+  applies   live | at start             read in the next callback, or from the next enable
+  riskier   higher | lower | neither    a change the other way is accepted while enabled
+```
+
+```no_run
+use galata_algo::{Ctx, Declared, ParamSpec, Per, Riskier, Scope, Typed};
+use galata_wire::Kind;
+
+fn declare(scope: &Scope) -> Declared {
+    Declared::market(scope.instruments(), [Kind::Quotes]).with_params([
+        ParamSpec::usd("budget", "200")
+            .range("50", "400")
+            .per(Per::Class)
+            .riskier(Riskier::Higher)
+            .group("Sizing")
+            .help("The daily volatility budget of one instrument's cap"),
+        ParamSpec::int("stop_levels", 3).range("2", "6").riskier(Riskier::Higher),
+    ])
+}
+
+fn size(ctx: &Ctx, venue: &str, ticker: &str) -> Option<galata_wire::Num> {
+    let Typed::Num(budget) = ctx.param_for("budget", venue, ticker) else {
+        return None;
+    };
+    // Never more than the limits in force for this instrument's class.
+    let cap = ctx.limits_for(venue, ticker).map_or(budget, |l| budget.min(l.instrument_usd));
+    Some(cap)
+}
+```
+
+- `ctx.param(name)` and `ctx.param_for(name, venue, ticker)` read the record's
+  value where one is set and fits the declaration, else the default. Reading a
+  name the algo did not declare is its failure, as an undeclared counter is.
+- A declaration that contradicts itself (a name twice, a default outside its
+  range) refuses the runner's start, naming the param.
+- `ctx.class(venue, ticker)` is the asset class the operator stated on the
+  scope entry. A change of class is a change of scope and restarts the runner.
+- `ctx.limits()` gives the record's default limits; `ctx.limits_for(venue,
+  ticker)` the limits in force for that instrument after its class's figures.
+  Both follow the record as it changes, without a restart.

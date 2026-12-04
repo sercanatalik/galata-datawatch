@@ -141,11 +141,17 @@ fn numbers_of(records: &BTreeMap<String, Value>) -> BTreeMap<String, u16> {
         .collect()
 }
 
-/// Each strategy's limits, from the records as they stand.
-fn limits_of(records: &BTreeMap<String, Value>) -> BTreeMap<String, checks::Limits> {
+/// Each strategy's limits with its classes' figures, from the records as
+/// they stand (`add-algo-params`).
+fn limits_of(records: &BTreeMap<String, Value>) -> BTreeMap<String, checks::AlgoLimits> {
     records
         .values()
-        .filter_map(|r| Some((r["strategy"].as_str()?.to_string(), checks::limits_of(r)?)))
+        .filter_map(|r| {
+            Some((
+                r["strategy"].as_str()?.to_string(),
+                checks::algo_limits_of(r)?,
+            ))
+        })
         .collect()
 }
 

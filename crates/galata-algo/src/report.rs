@@ -7,7 +7,9 @@
 //! market, its last order's client id and answer, and its last failure. **It
 //! holds no size, price or cash**: the status folder is read by the
 //! deployment's health, and a report is no place for the book. Its only
-//! numbers are times and the counts of the counters the algo declared.
+//! numbers are times, the counts of the counters the algo declared, and the
+//! algo's params: their declaration and the values it runs with
+//! (`add-algo-params`), which are settings, not the book.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -39,6 +41,15 @@ pub struct LastFailure {
     pub what: String,
 }
 
+/// **An algo's params as reported**: its declaration and the values in use.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Params {
+    /// What it declared.
+    pub declared: Vec<galata_wire::params::ParamSpec>,
+    /// Each param's value in use, by class or instrument where set so.
+    pub in_use: galata_wire::params::Values,
+}
+
 /// **The report.**
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Report {
@@ -60,6 +71,10 @@ pub struct Report {
     pub last_failure: Option<LastFailure>,
     /// Each counter the algo declared, with its count since the run began.
     pub counters: BTreeMap<String, u64>,
+    /// **Its params** (`add-algo-params`): what it declared and the value of
+    /// each it runs with. Always present, empty for an algo that declares
+    /// none, so that a reader can tell it from a runner that predates params.
+    pub params: Params,
     /// When the report was written.
     pub written_at_micros: i64,
 }
@@ -88,6 +103,7 @@ impl Writer {
                 last_order: None,
                 last_failure: None,
                 counters: BTreeMap::new(),
+                params: Params::default(),
                 written_at_micros: 0,
             },
             dirty: true,
@@ -171,7 +187,8 @@ mod tests {
             match v {
                 serde_json::Value::Number(_) => out.push(at.into()),
                 serde_json::Value::Object(m) => {
-                    for (k, v) in m.iter().filter(|(k, _)| *k != "counters") {
+                    let settings = |k: &str| k == "counters" || k == "params";
+                    for (k, v) in m.iter().filter(|(k, _)| !settings(k)) {
                         numbers(v, k, out);
                     }
                 }
@@ -191,6 +208,43 @@ mod tests {
             !dir.path().join("algo-a1.json.tmp").exists(),
             "renamed into place"
         );
+    }
+
+    #[test]
+    fn the_report_holds_the_declared_params_and_the_values_in_use() {
+        use galata_wire::params::{ParamSpec, Per, Riskier};
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = Writer::new(Some(dir.path()), "a1", "r7");
+        writer.flush(1, false).unwrap();
+        let read = || -> serde_json::Value {
+            let text = std::fs::read_to_string(dir.path().join("algo-a1.json")).unwrap();
+            serde_json::from_str(&text).unwrap()
+        };
+        assert_eq!(
+            read()["params"],
+            serde_json::json!({"declared": [], "in_use": {}}),
+            "an algo declaring none says so"
+        );
+        writer.update(|r| {
+            r.params = Params {
+                declared: vec![
+                    ParamSpec::usd("budget", "100")
+                        .range("50", "400")
+                        .per(Per::Class)
+                        .riskier(Riskier::Higher),
+                ],
+                in_use: [(
+                    "budget".to_string(),
+                    serde_json::json!({"commodities": "40", "crypto": "100"}),
+                )]
+                .into(),
+            }
+        });
+        writer.flush(2, true).unwrap();
+        let written = read();
+        assert_eq!(written["params"]["declared"][0]["name"], "budget");
+        assert_eq!(written["params"]["declared"][0]["per"], "class");
+        assert_eq!(written["params"]["in_use"]["budget"]["commodities"], "40");
     }
 
     #[test]

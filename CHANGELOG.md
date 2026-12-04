@@ -26,6 +26,35 @@ break.
 
 ### Added
 
+**An algo declares params, and galata-markets keeps their values**
+(`galata-wire`, `galata-algo`, `galata-markets`, `add-algo-params`)
+
+- `galata_wire::params`: `ParamSpec` (a kind, default, range or list, unit,
+  group, help, `per` algo, class or instrument, `applies` live or at start,
+  `riskier` higher, lower or neither), `check_declaration`, `resolve`,
+  `unfit` and `moves`.
+- `Declared::with_params`; `Ctx::param`, `Ctx::param_for`, `Ctx::class` and
+  `Ctx::limits_for`. A declaration that contradicts itself refuses the
+  runner's start. The runner's report gains `params`, the declaration and
+  the values in use. A scope entry may state its asset class; a class change
+  restarts the runner like any scope change. The example algo declares
+  `log_every`. **Breaking:** `galata_algo::core::Record` gains `params`, and
+  its `limits` is a `RecordLimits` (the defaults and each class's figures);
+  `Ctx::limits` still gives the defaults.
+- `PUT /v1/algos/{name}/params` for `controlboard` and `operator`. Values
+  are checked against the newest declaration a runner reported, kept in
+  `var/state/algo-params-declared.json`; while the algo is enabled only a
+  change that lowers its risk is taken. `GET /v1/algos` serves
+  `status.params`. Records and scope entries gain `params` and `class`,
+  empty where a stored record has none.
+- **Limits by asset class.** `limits.classes` gives a class of the scope its
+  own `order_usd` and `instrument_usd`; galata-markets and galata-exec check
+  each order against its instrument's class (`exec::checks::AlgoLimits`,
+  `algo_limits_of`, `check_algo`). `PUT /v1/algos/{name}/limits` for
+  `controlboard` and `operator`: while the algo is enabled only a change that
+  raises no figure is taken, and the resting orders the lower figures refuse
+  are cancelled. **Breaking:** `Exec::set_limits` takes `AlgoLimits`.
+
 **An algo can be paused** (`galata-markets`, `galata-algo`, `add-controlroom-algos`)
 
 - `POST /v1/algos/{name}/pause` and `/resume`, for `controlboard` and

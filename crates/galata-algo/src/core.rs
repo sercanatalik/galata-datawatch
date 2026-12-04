@@ -20,7 +20,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use galata_wire::Envelope;
 use serde::Deserialize;
 
-use crate::algo::{Algo, Book, Ctx, Declared, Instrument, Intent, Limits, Scope, SignalRow};
+use crate::algo::{Algo, Book, Ctx, Declared, Instrument, Intent, RecordLimits, Scope, SignalRow};
 use crate::ids::Ids;
 
 /// An algo's record, as much of it as the runner reads: never the digest.
@@ -39,13 +39,18 @@ pub struct Record {
     pub scope: Scope,
     /// Its limits, which a real account's record always states.
     #[serde(default)]
-    pub limits: Option<Limits>,
+    pub limits: Option<RecordLimits>,
     /// Whether it may trade.
     pub enabled: bool,
     /// Whether it is paused: it may reduce a position and open or add to
     /// none (`add-controlroom-algos`). A record from before reads as not.
     #[serde(default)]
     pub paused: bool,
+    /// **The values set for its params** (`add-algo-params`), by name; a
+    /// param with none set takes its declared default. A record from before
+    /// holds none.
+    #[serde(default)]
+    pub params: galata_wire::params::Values,
 }
 
 fn paper() -> String {
@@ -184,6 +189,9 @@ pub struct Core {
     handed: BTreeMap<SignalKey, i64>,
     /// Each declared counter's count since the run began.
     counts: BTreeMap<String, u64>,
+    /// The record's param values at the algo's last start: what a param
+    /// taken at start reads until the next.
+    params_at_start: galata_wire::params::Values,
 }
 
 impl std::fmt::Debug for Core {
@@ -215,12 +223,26 @@ impl Core {
             phase: Phase::Disabled,
             handed: BTreeMap::new(),
             counts,
+            params_at_start: galata_wire::params::Values::new(),
         }
     }
 
     /// Each counter the algo declared, with its count since the run began.
     pub fn counts(&self) -> &BTreeMap<String, u64> {
         &self.counts
+    }
+
+    /// **Each declared param's value in use** (`add-algo-params`): for a param
+    /// set per class or per instrument, its value for each class or instrument
+    /// of the scope, keyed as the record keys it. What the report says the
+    /// algo runs with.
+    pub fn params_in_use(&self) -> galata_wire::params::Values {
+        let params = crate::algo::Params {
+            declared: &self.declared.params,
+            live: self.record.as_ref().map(|r| &r.params),
+            at_start: &self.params_at_start,
+        };
+        params.in_use(&self.scope)
     }
 
     /// Whether its record says paused.
@@ -305,6 +327,11 @@ impl Core {
                     return Ok(Vec::new());
                 }
                 self.phase = Phase::Running;
+                self.params_at_start = self
+                    .record
+                    .as_ref()
+                    .map(|r| r.params.clone())
+                    .unwrap_or_default();
                 for order in book.open_orders() {
                     if let Some(id) = &order.client_id {
                         self.remember(id, order.instrument_venue.clone(), &order.market);
@@ -373,6 +400,12 @@ impl Core {
             limits: self.record.as_ref().and_then(|r| r.limits.as_ref()),
             paused: self.record.as_ref().is_some_and(|r| r.paused),
             counts: &mut self.counts,
+            scope: &self.scope,
+            params: crate::algo::Params {
+                declared: &self.declared.params,
+                live: self.record.as_ref().map(|r| &r.params),
+                at_start: &self.params_at_start,
+            },
         };
         let algo = &mut *self.algo;
         catch_unwind(AssertUnwindSafe(|| f(algo, &mut ctx))).map_err(|panic| Failure {
@@ -744,6 +777,7 @@ mod tests {
             limits: None,
             enabled,
             paused: false,
+            params: Default::default(),
         }
     }
 
@@ -847,7 +881,7 @@ mod tests {
 
     #[test]
     fn an_algo_reads_its_records_limits_and_paper_has_none() {
-        use crate::algo::Algo;
+        use crate::algo::{Algo, Limits};
         use std::sync::{Arc, Mutex};
         /// Says what limits it was handed at its start.
         struct Reads(Arc<Mutex<Vec<Option<Limits>>>>);
@@ -881,6 +915,230 @@ mod tests {
         assert_eq!(limits.order_usd, "15".parse().unwrap());
         assert_eq!(limits.instrument_usd, "60".parse().unwrap());
         assert_eq!(limits.gross_usd, "120".parse().unwrap());
+    }
+
+    #[test]
+    fn a_scope_states_each_entrys_class_and_one_from_before_states_none() {
+        use crate::algo::Algo;
+        use std::sync::{Arc, Mutex};
+        let old: Record = serde_json::from_value(serde_json::json!({
+            "strategy": "s1", "alias": "p1", "enabled": true,
+            "scope": [{"venue": "hyperliquid", "ticker": "BTC"}]
+        }))
+        .unwrap();
+        assert_eq!(old.scope.class("hyperliquid", "BTC"), None);
+        let classed: Record = serde_json::from_value(serde_json::json!({
+            "strategy": "s1", "alias": "p1", "enabled": true,
+            "scope": [
+                {"venue": "hyperliquid", "ticker": "BTC", "class": "crypto"},
+                {"venue": "hyperliquid", "ticker": "xyz:GOLD", "dex": "xyz", "class": "commodities"},
+                {"venue": "hyperliquid", "ticker": "ETH"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(classed.scope.class("hyperliquid", "BTC"), Some("crypto"));
+        assert_eq!(
+            classed.scope.class("hyperliquid", "xyz:GOLD"),
+            Some("commodities")
+        );
+        assert_eq!(classed.scope.class("hyperliquid", "ETH"), None);
+        assert_ne!(old.scope, classed.scope, "a class is part of the scope");
+
+        /// Says the class it reads for each instrument of its scope.
+        struct Reads(Arc<Mutex<Vec<Option<String>>>>);
+        impl Algo for Reads {
+            fn declare(&self, scope: &Scope) -> Declared {
+                Declared::market(scope.instruments(), [])
+            }
+            fn on_start(&mut self, ctx: &mut Ctx, _book: &Book) {
+                for ticker in ["BTC", "ETH"] {
+                    let class = ctx.class("hyperliquid", ticker).map(str::to_string);
+                    self.0.lock().unwrap().push(class);
+                }
+            }
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let ids = Ids::new("a1", 1_795_900_000_000_000).unwrap();
+        let mut core = Core::new(Box::new(Reads(seen.clone())), ids, classed.scope.clone());
+        core.handle(Input::Record(Some(classed)), 0).unwrap();
+        core.handle(Input::Book(Book::default()), 0).unwrap();
+        assert_eq!(*seen.lock().unwrap(), [Some("crypto".to_string()), None]);
+    }
+
+    #[test]
+    fn a_live_param_follows_the_record_and_one_taken_at_start_waits_for_the_next_start() {
+        use crate::algo::Algo;
+        use galata_wire::params::{ParamSpec, Riskier, Typed};
+        use std::sync::{Arc, Mutex};
+        /// Says, on each quote, what its two params read.
+        struct Reads(Arc<Mutex<Vec<(Typed, Typed)>>>);
+        impl Algo for Reads {
+            fn declare(&self, scope: &Scope) -> Declared {
+                Declared::market(scope.instruments(), [galata_wire::Kind::Quotes]).with_params([
+                    ParamSpec::int("stop_levels", 3)
+                        .range("2", "6")
+                        .riskier(Riskier::Higher),
+                    ParamSpec::decimal("widen", "0").range("0", "1").at_start(),
+                ])
+            }
+            fn on_start(&mut self, _ctx: &mut Ctx, _book: &Book) {}
+            fn on_market(&mut self, ctx: &mut Ctx, _envelope: &Envelope) {
+                let read = (ctx.param("stop_levels"), ctx.param("widen"));
+                self.0.lock().unwrap().push(read);
+            }
+        }
+        let with = |enabled: bool, params: serde_json::Value| -> Record {
+            serde_json::from_value(serde_json::json!({
+                "strategy": "s1", "alias": "p1", "enabled": enabled, "params": params
+            }))
+            .unwrap()
+        };
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let ids = Ids::new("a1", 1_795_900_000_000_000).unwrap();
+        let mut core = Core::new(Box::new(Reads(seen.clone())), ids, btc());
+        core.handle(Input::Record(Some(with(true, serde_json::json!({})))), 0)
+            .unwrap();
+        core.handle(Input::Book(Book::default()), 0).unwrap();
+        core.handle(Input::Market(quote("hyperliquid", "BTC")), 1)
+            .unwrap();
+        // Both changed while running: the live one is read at once, the one
+        // taken at start is not.
+        let changed = serde_json::json!({"stop_levels": 2, "widen": "0.3"});
+        core.handle(Input::Record(Some(with(true, changed.clone()))), 2)
+            .unwrap();
+        core.handle(Input::Market(quote("hyperliquid", "BTC")), 3)
+            .unwrap();
+        // A disable and an enable is a new start: now it is.
+        core.handle(Input::Record(Some(with(false, changed.clone()))), 4)
+            .unwrap();
+        core.handle(Input::Record(Some(with(true, changed))), 5)
+            .unwrap();
+        core.handle(Input::Book(Book::default()), 5).unwrap();
+        core.handle(Input::Market(quote("hyperliquid", "BTC")), 6)
+            .unwrap();
+        // A value outside its range is not used: the default is.
+        let outside = serde_json::json!({"stop_levels": 9, "widen": "0.3"});
+        core.handle(Input::Record(Some(with(true, outside))), 7)
+            .unwrap();
+        core.handle(Input::Market(quote("hyperliquid", "BTC")), 8)
+            .unwrap();
+        let n = |s: &str| Typed::Num(s.parse().unwrap());
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                (Typed::Int(3), n("0")),
+                (Typed::Int(2), n("0")),
+                (Typed::Int(2), n("0.3")),
+                (Typed::Int(3), n("0.3")),
+            ]
+        );
+        let in_use = core.params_in_use();
+        assert_eq!(in_use["stop_levels"], serde_json::json!(3));
+        assert_eq!(in_use["widen"], serde_json::json!("0.3"));
+    }
+
+    #[test]
+    fn a_param_set_per_class_reads_each_instruments_class() {
+        use crate::algo::Algo;
+        use galata_wire::params::{ParamSpec, Per, Typed};
+        use std::sync::{Arc, Mutex};
+        /// Says, at its start, what `budget` reads for BTC and for GOLD.
+        struct Reads(Arc<Mutex<Vec<Typed>>>);
+        impl Algo for Reads {
+            fn declare(&self, scope: &Scope) -> Declared {
+                Declared::market(scope.instruments(), [])
+                    .with_params([ParamSpec::usd("budget", "100").per(Per::Class)])
+            }
+            fn on_start(&mut self, ctx: &mut Ctx, _book: &Book) {
+                for ticker in ["BTC", "xyz:GOLD"] {
+                    let read = ctx.param_for("budget", "hyperliquid", ticker);
+                    self.0.lock().unwrap().push(read);
+                }
+            }
+        }
+        let record: Record = serde_json::from_value(serde_json::json!({
+            "strategy": "s1", "alias": "p1", "enabled": true,
+            "scope": [
+                {"venue": "hyperliquid", "ticker": "BTC", "class": "crypto"},
+                {"venue": "hyperliquid", "ticker": "xyz:GOLD", "class": "commodities"}
+            ],
+            "params": {"budget": {"commodities": "40"}}
+        }))
+        .unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let ids = Ids::new("a1", 1_795_900_000_000_000).unwrap();
+        let mut core = Core::new(Box::new(Reads(seen.clone())), ids, record.scope.clone());
+        core.handle(Input::Record(Some(record)), 0).unwrap();
+        core.handle(Input::Book(Book::default()), 0).unwrap();
+        let n = |s: &str| Typed::Num(s.parse().unwrap());
+        assert_eq!(*seen.lock().unwrap(), [n("100"), n("40")]);
+        assert_eq!(
+            core.params_in_use()["budget"],
+            serde_json::json!({"commodities": "40", "crypto": "100"})
+        );
+    }
+
+    #[test]
+    fn a_lowered_class_figure_reaches_the_algo_in_its_next_callback() {
+        use crate::algo::{Algo, Limits};
+        use std::sync::{Arc, Mutex};
+        /// The limits in force for BTC and for GOLD, as one quote read them.
+        type Read = (Option<Limits>, Option<Limits>);
+        /// Says, on each quote, the limits in force for BTC and for GOLD.
+        struct Reads(Arc<Mutex<Vec<Read>>>);
+        impl Algo for Reads {
+            fn declare(&self, scope: &Scope) -> Declared {
+                Declared::market(scope.instruments(), [galata_wire::Kind::Quotes])
+            }
+            fn on_start(&mut self, _ctx: &mut Ctx, _book: &Book) {}
+            fn on_market(&mut self, ctx: &mut Ctx, _envelope: &Envelope) {
+                let read = (
+                    ctx.limits_for("hyperliquid", "BTC"),
+                    ctx.limits_for("hyperliquid", "xyz:GOLD"),
+                );
+                self.0.lock().unwrap().push(read);
+            }
+        }
+        let with = |classes: serde_json::Value| -> Record {
+            serde_json::from_value(serde_json::json!({
+                "strategy": "s1", "venue": "hyperliquid", "alias": "main_s9", "enabled": true,
+                "scope": [
+                    {"venue": "hyperliquid", "ticker": "BTC", "class": "crypto"},
+                    {"venue": "hyperliquid", "ticker": "xyz:GOLD", "class": "commodities"}
+                ],
+                "limits": {
+                    "order_usd": "10", "instrument_usd": "50", "gross_usd": "300",
+                    "classes": classes
+                }
+            }))
+            .unwrap()
+        };
+        let before = with(serde_json::json!({}));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let ids = Ids::new("a1", 1_795_900_000_000_000).unwrap();
+        let mut core = Core::new(Box::new(Reads(seen.clone())), ids, before.scope.clone());
+        core.handle(Input::Record(Some(before)), 0).unwrap();
+        core.handle(Input::Book(Book::default()), 0).unwrap();
+        core.handle(Input::Market(quote("hyperliquid", "BTC")), 1)
+            .unwrap();
+        let lowered = with(serde_json::json!({"commodities": {"instrument_usd": "30"}}));
+        core.handle(Input::Record(Some(lowered)), 2).unwrap();
+        core.handle(Input::Market(quote("hyperliquid", "BTC")), 3)
+            .unwrap();
+        let limits = |order: &str, instrument: &str| {
+            Some(Limits {
+                order_usd: n(order),
+                instrument_usd: n(instrument),
+                gross_usd: n("300"),
+            })
+        };
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                (limits("10", "50"), limits("10", "50")),
+                (limits("10", "50"), limits("10", "30")),
+            ]
+        );
     }
 
     fn btc() -> Scope {

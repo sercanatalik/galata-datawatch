@@ -232,8 +232,9 @@ pub struct Exec<V: Venue> {
     halted: BTreeSet<String>,
     /// Each strategy's algo number, from the algo records.
     numbers: BTreeMap<String, u16>,
-    /// Each strategy's limits, from the algo records.
-    limits: BTreeMap<String, checks::Limits>,
+    /// Each strategy's limits with its classes' figures, from the algo
+    /// records (`add-algo-params`).
+    limits: BTreeMap<String, checks::AlgoLimits>,
     /// By account: each strategy's positions, every strategy's open orders,
     /// and why the ledger's history of it cannot be trusted.
     books: BTreeMap<String, Book>,
@@ -291,7 +292,7 @@ impl<V: Venue> Exec<V> {
     }
 
     /// Each strategy's limits, as the records now state them.
-    pub fn set_limits(&mut self, limits: BTreeMap<String, checks::Limits>) {
+    pub fn set_limits(&mut self, limits: BTreeMap<String, checks::AlgoLimits>) {
         self.limits = limits;
     }
 
@@ -437,7 +438,7 @@ impl<V: Venue> Exec<V> {
             // (`algo-pretrade-checks`).
             let view = self.view(alias, &m.strategy);
             if let Err(why) =
-                checks::check(&m.command, &m.strategy, self.limits.get(&m.strategy), &view)
+                checks::check_algo(&m.command, &m.strategy, self.limits.get(&m.strategy), &view)
             {
                 return Outcome::Refused(why);
             }
@@ -775,8 +776,8 @@ mod tests {
             gross_usd: Decimal::from(1_000_000),
         };
         e.set_limits(BTreeMap::from([
-            ("s1".to_string(), roomy),
-            ("s2".to_string(), roomy),
+            ("s1".to_string(), checks::AlgoLimits::flat(roomy)),
+            ("s2".to_string(), checks::AlgoLimits::flat(roomy)),
         ]));
         e.report.accounts.get_mut("main_s1").unwrap().window_rebuilt = true;
         e
@@ -1041,7 +1042,10 @@ mod tests {
             instrument_usd: Decimal::from(10),
             gross_usd: Decimal::from(10),
         };
-        e.set_limits(BTreeMap::from([("s1".to_string(), tight)]));
+        e.set_limits(BTreeMap::from([(
+            "s1".to_string(),
+            checks::AlgoLimits::flat(tight),
+        )]));
         let outcome = e
             .handle(
                 &message("main_s1", "s1", place(&cloid(7, 1), "BTC", None)),
@@ -1062,6 +1066,47 @@ mod tests {
             .await;
         assert!(matches!(outcome, Outcome::Refused(_)), "{outcome:?}");
         assert!(v.with(|s| s.sent.is_empty()), "nothing signed");
+    }
+
+    #[tokio::test]
+    async fn a_class_figure_is_checked_before_signing_and_follows_the_record() {
+        let v = Standin::default();
+        let mut e = exec(&v).await;
+        // An order of 0.001 BTC at 41,000 is worth 41 USD.
+        let record = |majors_order: &str| {
+            serde_json::json!({
+                "strategy": "s1",
+                "limits": {
+                    "order_usd": "1000", "instrument_usd": "1000", "gross_usd": "1000",
+                    "classes": {"majors": {"order_usd": majors_order}}
+                },
+                "scope": [{"venue": "hyperliquid", "ticker": "BTC", "class": "majors"}]
+            })
+        };
+        let set = |e: &mut Exec<_>, figure: &str| {
+            let limits = checks::algo_limits_of(&record(figure)).unwrap();
+            e.set_limits(BTreeMap::from([("s1".to_string(), limits)]));
+        };
+        set(&mut e, "30");
+        let outcome = e
+            .handle(
+                &message("main_s1", "s1", place(&cloid(7, 1), "BTC", None)),
+                false,
+            )
+            .await;
+        assert!(
+            matches!(outcome, Outcome::Refused(ref w) if w.contains("order_usd") && w.contains("majors")),
+            "the default would pass it: {outcome:?}"
+        );
+        // The record changes; nothing restarts.
+        set(&mut e, "50");
+        let outcome = e
+            .handle(
+                &message("main_s1", "s1", place(&cloid(7, 2), "BTC", None)),
+                false,
+            )
+            .await;
+        assert_eq!(outcome, Outcome::Sent("resting".into()));
     }
 
     #[tokio::test]

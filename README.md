@@ -1279,6 +1279,9 @@ POST   /v1/algos/{name}/enable                                                co
 POST   /v1/algos/{name}/disable   -> {cancelled, unacknowledged}              controlboard, operator
 POST   /v1/algos/{name}/pause     -> {changed, cancelled, unacknowledged}     controlboard, operator
 POST   /v1/algos/{name}/resume    -> {changed}                                controlboard, operator
+PUT    /v1/algos/{name}/params  {set?, clear?} -> {params, changed}           controlboard, operator
+PUT    /v1/algos/{name}/limits  {order_usd, instrument_usd, gross_usd, classes?}
+                                  -> {limits, changed, cancelled}             controlboard, operator
 ```
 
 - **A record starts disabled.** A strategy, a paper account and a token's
@@ -1299,6 +1302,31 @@ POST   /v1/algos/{name}/resume    -> {changed}                                co
   `"limits": {"order_usd": "...", "instrument_usd": "...", "gross_usd": "..."}`,
   each a positive decimal string of US dollars; enabling without all three is
   refused (409, naming the missing one).
+- **Limits may differ by asset class** (`add-algo-params`). A scope entry may
+  state its instrument's class (`"class": "commodities"`, a token the
+  operator sets with the scope); `limits.classes` gives a class its own
+  `order_usd` and `instrument_usd`, which take the place of the defaults for
+  that class's instruments, at admission and in galata-exec's check before
+  signing. Gross stays one figure; a refusal by a class's figure names the
+  class.
+
+  ```sh
+  # Lower commodities to 300 USD a position while the algo runs.
+  curl -X PUT -H "$T" -H 'Content-Type: application/json' "$M/v1/algos/a1/limits" \
+    -d '{"order_usd": "100", "instrument_usd": "500", "gross_usd": "2000",
+         "classes": {"commodities": {"instrument_usd": "300"}}}'
+  ```
+
+  `PUT /v1/algos/{name}/limits`, for `controlboard` and `operator`, replaces
+  the record's limits whole. A class the scope does not state is refused
+  (422). **While the algo is enabled, only a change that raises no figure in
+  force is taken**, judged for every instrument after its class and for gross
+  (a figure removed counts as raised); any other is refused (409) until the
+  algo is disabled, and a real account's algo must keep all three defaults.
+  A lowering cancels, in the same request, each resting order the new limits
+  would refuse, as admission would judge it, and answers how many
+  (`cancelled`); no position is closed, and an order that reduces one is
+  still placed. Each change is kept on `ALGO_CHANGES` as `limits`.
 - **An algo's scope is the instruments it may trade** (`add-algo-scope`):
   `"scope": [{"venue": "hyperliquid", "ticker": "HYPE"}, ...]`, each a venue
   that takes paper orders and galata's ticker, with `"dex"` where the venue
@@ -1418,6 +1446,39 @@ POST   /v1/algos/{name}/resume    -> {changed}                                co
   whole size both count as reducing, though together they would turn it
   short. On a paper account the position is the strategy fold's, read only
   while the algo is paused; on a real one it is the strategy window's.
+- **An algo's params are values on its record** (`add-algo-params`). The
+  algo declares what it can be tuned by; its runner reports the declaration
+  and the values it runs with, and galata-markets serves them under
+  `status.params`: `reported` (`yes`, `predates` for a runner built before
+  params, `never`), `declared`, `in_use`, and `unfit`, each stored value the
+  newest declaration does not take (a param it no longer declares, a value
+  outside its range), which the algo does not use: it runs with the default.
+  The newest declaration of each algo is kept in
+  `var/state/algo-params-declared.json`, so a change is checked while the
+  runner is down.
+
+  ```sh
+  # Lower one class's budget and stop_levels, and clear widen back to its default.
+  curl -X PUT -H "$T" -H 'Content-Type: application/json' "$M/v1/algos/a1/params" \
+    -d '{"set": {"budget": {"commodities": "120"}, "stop_levels": 2},
+         "clear": [{"name": "widen"}]}'
+  ```
+
+  `set` takes a value per param, or, for a param set per class or per
+  instrument, an object of values by class (one the scope states) or by
+  instrument (`<venue>:<ticker>`), merged into what is stored; `clear` takes
+  `{name, key?}`. A param the declaration does not hold, a value of the
+  wrong kind or outside its range, or a key that is no class or instrument of
+  the scope is refused (422), naming the param; a change before the runner has
+  ever reported is refused (409). **While the algo is enabled, a change is
+  taken only if every value it moves moves the safer way**, as the param
+  declares (`riskier`: `higher`, `lower`; a param of `neither` direction
+  counts every move as riskier), clearing judged as a move to the default;
+  any other is refused (409, naming the value) until the algo is disabled.
+  A live param reaches the algo in its next callback, one taken at start at
+  its next enable. Each change is kept on `ALGO_CHANGES` as `params`, with the
+  record before and after. The operator's `PUT /v1/algos/{name}` keeps the
+  params a record holds.
 - **Its rate is limited**: `[markets] algo_orders_per_minute` placements and
   amendments in a rolling minute, 60 by default; one more is refused as
   `rate_limited` (429). Cancels are never counted, and one algo never slows

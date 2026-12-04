@@ -15,6 +15,7 @@
 pub mod access;
 pub mod accounts;
 pub mod algo_activity;
+pub mod algo_params;
 pub mod algo_status;
 pub mod algos;
 pub mod backup;
@@ -110,6 +111,9 @@ pub struct Markets {
     /// What each algo did, counted (`add-controlroom-algos`); counting
     /// nothing until a log is opened.
     pub algo_activity: algo_activity::Activity,
+    /// Each algo's newest declared params (`add-algo-params`), kept so that a
+    /// change is checked against them while its runner is down.
+    pub algo_params: algo_params::Declarations,
     /// The newest signals, folded from the tape (`add-algo-runner`, design D9).
     pub signals: signals::Signals,
     /// The real accounts galata-exec trades, by venue, from `[exec.<venue>]
@@ -158,6 +162,7 @@ impl Markets {
             algo_report_allowance_secs: algo_status::ALLOWANCE_SECS,
             algo_status: algo_status::Cache::default(),
             algo_activity: algo_activity::Activity::default(),
+            algo_params: algo_params::Declarations::default(),
             signals: signals::Signals::default(),
             exec_accounts: BTreeMap::new(),
             routed: exec::Routed::default(),
@@ -507,6 +512,7 @@ mod tests {
                 scope: Vec::new(),
                 enabled: false,
                 paused: false,
+                params: Default::default(),
                 changed_by: "operator".into(),
                 changed_at: 0,
             }),
@@ -585,6 +591,7 @@ mod tests {
                 scope: Vec::new(),
                 enabled: false,
                 paused: false,
+                params: Default::default(),
                 changed_by: "operator".into(),
                 changed_at: 0,
             }),

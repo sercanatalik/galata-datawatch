@@ -12,7 +12,8 @@ pub mod report;
 pub mod run;
 
 pub use algo::{
-    Algo, Book, Ctx, Declared, Instrument, Intent, Limits, Order, Pricing, Scope, SignalAsk,
-    SignalRow, TimeInForce,
+    Algo, Book, ClassLimits, Ctx, Declared, Instrument, Intent, Limits, Order, Pricing,
+    RecordLimits, Scope, SignalAsk, SignalRow, TimeInForce,
 };
+pub use galata_wire::params::{ParamSpec, Per, Riskier, Typed};
 pub use run::{Registry, Settings, main, run};

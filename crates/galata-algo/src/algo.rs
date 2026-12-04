@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use galata_wire::params::{self, Applies, ParamSpec, Per, Typed, Values};
 use galata_wire::{Envelope, Event, Kind, Num, Side};
 use serde::Deserialize;
 
@@ -94,10 +95,16 @@ impl Instrument {
 /// **An algo's scope**: the instruments its record lets it trade, possibly
 /// none, possibly across venues. galata-markets refuses an order outside it,
 /// and the runner refuses one before sending it.
+///
+/// An entry may state its instrument's **asset class** (`add-algo-params`),
+/// which the operator sets on the record: a limit or a param set per class
+/// takes the class's figure for it. A change of class is a change of scope,
+/// and restarts the runner.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(from = "Vec<ScopeEntry>")]
 pub struct Scope {
     instruments: Vec<Instrument>,
+    classes: BTreeMap<Instrument, String>,
 }
 
 /// A scope entry as the record holds it; the dex is galata-markets' alone.
@@ -105,15 +112,21 @@ pub struct Scope {
 struct ScopeEntry {
     venue: String,
     ticker: String,
+    #[serde(default)]
+    class: Option<String>,
 }
 
 impl From<Vec<ScopeEntry>> for Scope {
     fn from(entries: Vec<ScopeEntry>) -> Scope {
-        Scope::new(
-            entries
-                .into_iter()
-                .map(|e| Instrument::new(&e.venue, &e.ticker)),
-        )
+        let mut scope = Scope::new(entries.iter().map(|e| Instrument::new(&e.venue, &e.ticker)));
+        for entry in entries {
+            if let Some(class) = entry.class {
+                scope
+                    .classes
+                    .insert(Instrument::new(&entry.venue, &entry.ticker), class);
+            }
+        }
+        scope
     }
 }
 
@@ -123,7 +136,23 @@ impl Scope {
         let mut instruments: Vec<Instrument> = instruments.into_iter().collect();
         instruments.sort();
         instruments.dedup();
-        Scope { instruments }
+        Scope {
+            instruments,
+            classes: BTreeMap::new(),
+        }
+    }
+
+    /// The same scope, stating `instrument`'s asset class.
+    pub fn with_class(mut self, instrument: Instrument, class: &str) -> Scope {
+        self.classes.insert(instrument, class.into());
+        self
+    }
+
+    /// **An instrument's asset class**, where its entry states one.
+    pub fn class(&self, venue: &str, ticker: &str) -> Option<&str> {
+        self.classes
+            .get(&Instrument::new(venue, ticker))
+            .map(String::as_str)
     }
 
     /// Its instruments.
@@ -192,6 +221,10 @@ pub struct Declared {
     /// by name: a stop, a trim, whatever it finds worth counting. The runner
     /// reports each one's count since the run began and knows none by name.
     pub counters: Vec<String>,
+    /// **The params it can be tuned by** (`add-algo-params`): each with its
+    /// kind, default, range, how it is set, when a change reaches it and which
+    /// direction adds risk. The runner reports them and knows none by name.
+    pub params: Vec<galata_wire::params::ParamSpec>,
 }
 
 impl Declared {
@@ -227,6 +260,16 @@ impl Declared {
                 self.counters.push(name.to_string());
             }
         }
+        self
+    }
+
+    /// And these params. The runner refuses to start an algo whose params
+    /// contradict themselves: a name given twice, a default outside its range.
+    pub fn with_params(
+        mut self,
+        params: impl IntoIterator<Item = galata_wire::params::ParamSpec>,
+    ) -> Declared {
+        self.params.extend(params);
         self
     }
 
@@ -376,9 +419,87 @@ pub struct Ctx<'a> {
     pub(crate) ids: &'a mut crate::ids::Ids,
     pub(crate) intents: Vec<Intent>,
     pub(crate) terms: &'a BTreeMap<Instrument, galata_wire::Instrument>,
-    pub(crate) limits: Option<&'a Limits>,
+    pub(crate) limits: Option<&'a RecordLimits>,
     pub(crate) paused: bool,
     pub(crate) counts: &'a mut BTreeMap<String, u64>,
+    pub(crate) scope: &'a Scope,
+    pub(crate) params: Params<'a>,
+}
+
+/// **What an algo's params read**: its declaration, its record's values now,
+/// and its record's values at its last start.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Params<'a> {
+    pub(crate) declared: &'a [ParamSpec],
+    pub(crate) live: Option<&'a Values>,
+    pub(crate) at_start: &'a Values,
+}
+
+impl Params<'_> {
+    fn spec(&self, name: &str) -> &ParamSpec {
+        self.declared
+            .iter()
+            .find(|p| p.name == name)
+            .unwrap_or_else(|| panic!("the param {name} was not declared"))
+    }
+
+    fn values(&self, spec: &ParamSpec) -> &Values {
+        static NONE: std::sync::OnceLock<Values> = std::sync::OnceLock::new();
+        match spec.applies {
+            Applies::Live => self.live.unwrap_or_else(|| NONE.get_or_init(Values::new)),
+            Applies::AtStart => self.at_start,
+        }
+    }
+
+    pub(crate) fn resolve(&self, name: &str, class: Option<&str>, key: Option<&str>) -> Typed {
+        let spec = self.spec(name);
+        params::resolve(spec, self.values(spec), class, key)
+    }
+
+    /// Each param's value in use, per class or instrument of `scope` where set
+    /// so, as JSON the record would hold.
+    pub(crate) fn in_use(&self, scope: &Scope) -> Values {
+        let mut out = Values::new();
+        for spec in self.declared {
+            let as_json = |t: Typed| match t {
+                Typed::Num(n) => serde_json::Value::String(n.normalize().to_string()),
+                Typed::Int(i) => serde_json::Value::from(i),
+                Typed::Bool(b) => serde_json::Value::Bool(b),
+                Typed::Choice(c) => serde_json::Value::String(c),
+            };
+            let value = match spec.per {
+                Per::Algo => as_json(self.resolve(&spec.name, None, None)),
+                Per::Class => {
+                    let classes: std::collections::BTreeSet<&str> =
+                        scope.classes.values().map(String::as_str).collect();
+                    serde_json::Value::Object(
+                        classes
+                            .into_iter()
+                            .map(|c| {
+                                (
+                                    c.to_string(),
+                                    as_json(self.resolve(&spec.name, Some(c), None)),
+                                )
+                            })
+                            .collect(),
+                    )
+                }
+                Per::Instrument => serde_json::Value::Object(
+                    scope
+                        .instruments
+                        .iter()
+                        .map(|i| {
+                            let key = params::instrument_key(&i.venue, &i.ticker);
+                            let v = as_json(self.resolve(&spec.name, None, Some(&key)));
+                            (key, v)
+                        })
+                        .collect(),
+                ),
+            };
+            out.insert(spec.name.clone(), value);
+        }
+        out
+    }
 }
 
 /// **Its record's limits**, in US dollars (`add-hyperliquid-algo-execution`):
@@ -393,6 +514,46 @@ pub struct Limits {
     pub instrument_usd: Num,
     /// The most its positions together may be worth.
     pub gross_usd: Num,
+}
+
+/// **A class's own figures** (`add-algo-params`): where stated, they take the
+/// place of the record's per-order and per-instrument limits for the
+/// instruments of that class. Gross has no class figure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+pub struct ClassLimits {
+    /// The most one order on an instrument of the class may be worth.
+    #[serde(default)]
+    pub order_usd: Option<Num>,
+    /// The most its position in one instrument of the class may be worth.
+    #[serde(default)]
+    pub instrument_usd: Option<Num>,
+}
+
+/// **The limits a record states**: its defaults and each class's figures.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct RecordLimits {
+    /// The defaults, and gross.
+    #[serde(flatten)]
+    pub defaults: Limits,
+    /// Each class's own figures, by class.
+    #[serde(default)]
+    pub classes: BTreeMap<String, ClassLimits>,
+}
+
+impl RecordLimits {
+    /// The limits in force for an instrument of `class`: its class's figures
+    /// where stated, else the defaults; gross always the record's.
+    pub fn for_class(&self, class: Option<&str>) -> Limits {
+        let own = class
+            .and_then(|c| self.classes.get(c))
+            .copied()
+            .unwrap_or_default();
+        Limits {
+            order_usd: own.order_usd.unwrap_or(self.defaults.order_usd),
+            instrument_usd: own.instrument_usd.unwrap_or(self.defaults.instrument_usd),
+            gross_usd: self.defaults.gross_usd,
+        }
+    }
 }
 
 impl Ctx<'_> {
@@ -411,8 +572,51 @@ impl Ctx<'_> {
     }
 
     /// Its record's limits, where it states them: a real account's always do.
+    /// These are its defaults; an instrument whose class has its own figures
+    /// is limited by [`Ctx::limits_for`].
     pub fn limits(&self) -> Option<&Limits> {
+        self.limits.map(|l| &l.defaults)
+    }
+
+    /// **The limits in force for one instrument** (`add-algo-params`): its
+    /// class's figures where the record states them, else the defaults, and
+    /// the record's gross, as the record now stands. `None` where the record
+    /// states no limits.
+    pub fn limits_for(&self, venue: &str, ticker: &str) -> Option<Limits> {
         self.limits
+            .map(|l| l.for_class(self.scope.class(venue, ticker)))
+    }
+
+    /// **An instrument's asset class** (`add-algo-params`), as its scope entry
+    /// states it; `None` where it states none.
+    pub fn class(&self, venue: &str, ticker: &str) -> Option<&str> {
+        self.scope.class(venue, ticker)
+    }
+
+    /// **A param set for the algo** (`add-algo-params`): its record's value
+    /// where one is set and fits its declaration, else its default. A live
+    /// param reads the record as it now stands; one taken at start, as it
+    /// stood at the algo's last start.
+    ///
+    /// # Panics
+    ///
+    /// On a name it did not declare, which the runner records as the algo's
+    /// failure.
+    pub fn param(&self, name: &str) -> Typed {
+        self.params.resolve(name, None, None)
+    }
+
+    /// **A param for one instrument**: its value for the instrument's class
+    /// where the param is set per class, for the instrument where it is set
+    /// per instrument, or the algo's where it is set for the algo.
+    ///
+    /// # Panics
+    ///
+    /// On a name it did not declare.
+    pub fn param_for(&self, name: &str, venue: &str, ticker: &str) -> Typed {
+        let key = params::instrument_key(venue, ticker);
+        self.params
+            .resolve(name, self.scope.class(venue, ticker), Some(&key))
     }
 
     /// **Whether its record says paused** (`add-controlroom-algos`): while it

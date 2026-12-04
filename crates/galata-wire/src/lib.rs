@@ -19,6 +19,7 @@
 //!   algo_id    AlgoId                       a real algo order's client id
 //!   exec       Message · Command           a real algo order, for galata-exec
 //!   identity   Venue · Ticker · Market · Account   validated once, at construction
+//!   params     ParamSpec · Values · resolve   an algo's declared params, its record's values
 //!   dataset    Series · Kind · Addressing   what may be declared, what is written
 //!   event      Envelope · Event · Gap       two clocks, and a stream position
 //!   token      Token · Num                  numbers as the venue spelled them
@@ -35,6 +36,7 @@ pub mod event;
 pub mod exec;
 pub mod identity;
 pub mod paper;
+pub mod params;
 pub mod token;
 pub mod watchlist;
 

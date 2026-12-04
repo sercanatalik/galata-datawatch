@@ -311,6 +311,139 @@ pub mod checks {
         })
     }
 
+    /// **A class's own figures** (`add-algo-params`): where stated, they take
+    /// the place of the per-order and per-instrument limits for the coins of
+    /// that class.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct ClassFigures {
+        /// The most one order on a coin of the class may be worth.
+        pub order_usd: Option<Num>,
+        /// The most a position in one coin of the class may be worth.
+        pub instrument_usd: Option<Num>,
+    }
+
+    /// **An algo's limits with its classes** (`add-algo-params`): the
+    /// defaults, each class's figures, and the class of each coin its scope
+    /// states one for.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct AlgoLimits {
+        /// The defaults, and gross.
+        pub defaults: Limits,
+        /// Each class's own figures.
+        pub classes: BTreeMap<String, ClassFigures>,
+        /// Each coin's class, by the venue's coin name.
+        pub class_of: BTreeMap<String, String>,
+    }
+
+    impl AlgoLimits {
+        /// The defaults alone, no class stated.
+        pub fn flat(defaults: Limits) -> AlgoLimits {
+            AlgoLimits {
+                defaults,
+                classes: BTreeMap::new(),
+                class_of: BTreeMap::new(),
+            }
+        }
+
+        /// The class whose own figures limit `coin`, where one does.
+        pub fn figured_class(&self, coin: &str) -> Option<&str> {
+            self.class_of
+                .get(coin)
+                .filter(|c| self.classes.contains_key(c.as_str()))
+                .map(String::as_str)
+        }
+
+        /// **The limits in force for `coin`**: its class's figures where
+        /// stated, else the defaults; gross always the algo's.
+        pub fn for_coin(&self, coin: &str) -> Limits {
+            let own = self
+                .class_of
+                .get(coin)
+                .and_then(|c| self.classes.get(c))
+                .copied()
+                .unwrap_or_default();
+            Limits {
+                order_usd: own.order_usd.unwrap_or(self.defaults.order_usd),
+                instrument_usd: own.instrument_usd.unwrap_or(self.defaults.instrument_usd),
+                gross_usd: self.defaults.gross_usd,
+            }
+        }
+    }
+
+    /// **An algo record's limits with its classes**, where it states all three
+    /// defaults as decimal text: `limits.classes` gives each class's figures,
+    /// and each scope entry's `class` the class of its coin.
+    pub fn algo_limits_of(record: &serde_json::Value) -> Option<AlgoLimits> {
+        let defaults = limits_of(record)?;
+        let n = |v: &serde_json::Value| v.as_str().and_then(|s| s.parse::<Num>().ok());
+        let classes = record["limits"]["classes"]
+            .as_object()
+            .map(|all| {
+                all.iter()
+                    .map(|(class, f)| {
+                        let figures = ClassFigures {
+                            order_usd: n(&f["order_usd"]),
+                            instrument_usd: n(&f["instrument_usd"]),
+                        };
+                        (class.clone(), figures)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let class_of = record["scope"]
+            .as_array()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|e| {
+                        let ticker = e["ticker"].as_str()?;
+                        let class = e["class"].as_str()?;
+                        Some((coin(ticker, e["dex"].as_str()), class.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(AlgoLimits {
+            defaults,
+            classes,
+            class_of,
+        })
+    }
+
+    /// The coin a placement or amendment is for; `None` for a cancel.
+    pub fn command_coin(command: &Command) -> Option<String> {
+        match command {
+            Command::Place(Place { ticker, dex, .. }) | Command::Amend { ticker, dex, .. } => {
+                Some(coin(ticker.as_str(), dex.as_deref()))
+            }
+            _ => None,
+        }
+    }
+
+    /// **[`check`] with an algo's class figures** (`add-algo-params`): the
+    /// limits in force for the command's coin, and a refusal by a class's own
+    /// figure naming the class.
+    pub fn check_algo(
+        command: &Command,
+        strategy: &str,
+        limits: Option<&AlgoLimits>,
+        view: &View,
+    ) -> Result<(), String> {
+        let coin = command_coin(command);
+        let in_force = limits.map(|l| coin.as_deref().map_or(l.defaults, |c| l.for_coin(c)));
+        check(command, strategy, in_force.as_ref(), view).map_err(|why| {
+            match limits
+                .zip(coin.as_deref())
+                .and_then(|(l, c)| l.figured_class(c))
+            {
+                Some(class) if why.contains("_usd limit") && !why.contains("gross_usd") => {
+                    format!("{why}, set for {class}")
+                }
+                _ => why,
+            }
+        })
+    }
+
     /// The venue's coin name for galata's ticker on a dex.
     pub fn coin(ticker: &str, dex: Option<&str>) -> String {
         match dex {
@@ -627,6 +760,63 @@ mod tests {
                     &view("0")
                 )
                 .is_err()
+            );
+        }
+
+        #[test]
+        fn a_class_figure_limits_its_coins_and_names_the_class() {
+            use super::super::checks::{algo_limits_of, check_algo};
+            let gtc = TimeInForce::Gtc;
+            let record = serde_json::json!({
+                "limits": {
+                    "order_usd": "1000", "instrument_usd": "5000", "gross_usd": "8000",
+                    "classes": {"commodities": {"instrument_usd": "4000"}}
+                },
+                "scope": [
+                    {"venue": "hyperliquid", "ticker": "BTC", "class": "commodities"},
+                    {"venue": "hyperliquid", "ticker": "ETH"}
+                ]
+            });
+            let limits = algo_limits_of(&record).unwrap();
+            assert_eq!(limits.for_coin("BTC").instrument_usd, n("4000"));
+            assert_eq!(limits.for_coin("BTC").order_usd, n("1000"), "the default");
+            assert_eq!(limits.for_coin("ETH").instrument_usd, n("5000"));
+            // Holding 38 at 100: buying 5 more makes 4,300, past the class's
+            // 4,000 though within the default's 5,000.
+            let e = check_algo(
+                &order(Side::Bid, "5", "100", gtc, false),
+                "s1",
+                Some(&limits),
+                &view("38"),
+            )
+            .unwrap_err();
+            assert!(
+                e.contains("instrument_usd") && e.contains("commodities"),
+                "{e}"
+            );
+            // Over the class's figure already, a reducing sell still passes.
+            assert!(
+                check_algo(
+                    &order(Side::Ask, "5", "100", gtc, false),
+                    "s1",
+                    Some(&limits),
+                    &view("45")
+                )
+                .is_ok()
+            );
+            // A record with no classes limits every coin by its defaults.
+            let flat = algo_limits_of(&serde_json::json!({
+                "limits": {"order_usd": "1000", "instrument_usd": "5000", "gross_usd": "8000"}
+            }))
+            .unwrap();
+            assert!(
+                check_algo(
+                    &order(Side::Bid, "5", "100", gtc, false),
+                    "s1",
+                    Some(&flat),
+                    &view("38")
+                )
+                .is_ok()
             );
         }
 

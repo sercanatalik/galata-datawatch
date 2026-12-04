@@ -448,6 +448,15 @@ async fn the_example_algo_receives_its_scopes_quotes_and_sends_no_order() {
         rig.report()
     );
     assert_eq!(rig.report()["paused"], false);
+    // The param it declared, and the value it runs with: its default, as
+    // its record sets none (`add-algo-params`).
+    assert_eq!(
+        rig.report()["params"]["declared"][0]["name"],
+        "log_every",
+        "{}",
+        rig.report()
+    );
+    assert_eq!(rig.report()["params"]["in_use"]["log_every"], 1000);
     assert!(rig.orders_under("s1").await.is_empty());
     stop.send(()).unwrap();
     handle.await.unwrap().unwrap();

@@ -1172,6 +1172,7 @@ async fn two_algos_on_one_coin_each_hold_their_own_book_and_their_orders_never_m
         scope: Vec::new(),
         enabled: false,
         paused: false,
+        params: Default::default(),
         changed_by: "operator".into(),
         changed_at: t - 10 * DAY,
     };
