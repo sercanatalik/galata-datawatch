@@ -128,8 +128,16 @@ pub const GRACE_MS: u64 = 10_000;
 /// the runner tells them from the sets: an order that appears is `open`; one
 /// that goes is `filled` once its fills cover what it had left, and
 /// `cancelled` where none have [`GRACE_MS`] after it went — a cancel by the
-/// algo, by the guard, or from the venue's own interface alike. An order
-/// filled whole before any set shows it resting is told by its fills alone.
+/// algo, by the guard, or from the venue's own interface alike.
+///
+/// **An order no set ever shows** (one that filled at once: immediate or
+/// cancelled, or priced through the touch) is told from its fills: `open`
+/// before its first fill, which names the venue's order id to the algo as
+/// an update does on paper, so the algo knows the fill for its own; and
+/// `filled` once [`GRACE_MS`] has passed since its last fill with no set
+/// showing it. Until 2026-12-04 it was told by its fills alone, which an
+/// algo could not match to its order: a stop-loss closed and was never
+/// heard to.
 #[derive(Debug, Default)]
 pub struct Lifecycle {
     /// Each resting order, by the venue's order id: as last stated, and what
@@ -140,6 +148,8 @@ pub struct Lifecycle {
     gone: std::collections::BTreeMap<String, (galata_wire::Order, galata_wire::Num, u64)>,
     /// What has filled of each order, by the venue's order id.
     filled: std::collections::BTreeMap<String, galata_wire::Num>,
+    /// Each order known by its fills alone, and when its last fill came.
+    unrested: std::collections::BTreeMap<String, (galata_wire::Order, u64)>,
     /// Where they are told.
     account: Option<(String, String)>,
 }
@@ -171,6 +181,7 @@ impl Lifecycle {
                     // What it shows left already counts any fill before now.
                     self.gone.remove(&id);
                     self.filled.remove(&id);
+                    self.unrested.remove(&id);
                     out.extend(self.told(&order, "open", now_ms));
                     order.remaining.or(order.size).unwrap_or_default()
                 }
@@ -182,6 +193,37 @@ impl Lifecycle {
         }
         out.extend(self.due(now_ms));
         out
+    }
+
+    /// **Before a fill is handed**: `open` for its order where no set has
+    /// shown it and no fill has named it yet, so the algo learns the venue's
+    /// order id before the fill that bears it. `None` for an order already
+    /// known, and for one whose client id is no algo's.
+    pub fn before_fill(
+        &mut self,
+        venue: &str,
+        alias: &str,
+        name: &str,
+        f: &StrategyFill,
+        now_ms: u64,
+    ) -> Option<Envelope> {
+        if self.open.contains_key(&f.order_id) || self.gone.contains_key(&f.order_id) {
+            return None;
+        }
+        if let Some((_, last)) = self.unrested.get_mut(&f.order_id) {
+            *last = now_ms;
+            return None;
+        }
+        let (dex, market) = split(&f.coin);
+        let order: galata_wire::Order = serde_json::from_value(json!({
+            "dex": dex, "market": market, "side": f.side, "order_id": f.order_id,
+            "client_id": runner_id(name, &f.cloid)?, "order_type": "Limit",
+        }))
+        .ok()?;
+        self.account = Some((venue.to_string(), alias.to_string()));
+        self.unrested
+            .insert(f.order_id.clone(), (order.clone(), now_ms));
+        self.told(&order, "open", now_ms)
     }
 
     /// A fill of one of its orders: `filled` where the order has gone and its
@@ -212,6 +254,19 @@ impl Lifecycle {
             let (order, _, _) = self.gone.remove(&id).expect("listed");
             self.filled.remove(&id);
             out.extend(self.told(&order, status, now_ms));
+        }
+        // An order no set has shown since its last fill has ended: what it
+        // did is in its fills.
+        let ended: Vec<String> = self
+            .unrested
+            .iter()
+            .filter(|(_, (_, last))| now_ms.saturating_sub(*last) >= GRACE_MS)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ended {
+            let (order, _) = self.unrested.remove(&id).expect("listed");
+            self.filled.remove(&id);
+            out.extend(self.told(&order, "filled", now_ms));
         }
         out
     }
@@ -411,6 +466,82 @@ mod tests {
         assert!(life.orders(&set(&[]), 1).is_empty(), "waits for its fills");
         assert_eq!(told(life.fill(&filled("9", "2"), 2))[0].2, "filled");
         assert!(life.due(GRACE_MS * 2).is_empty(), "told once");
+    }
+
+    /// The strategy fill `filled` hands, as the window states it.
+    fn stated(id: &str, size: &str) -> StrategyFill {
+        StrategyFill {
+            coin: "ETH".into(),
+            side: Side::Bid,
+            size: n(size),
+            price: n("1000"),
+            cloid: cloid(),
+            order_id: id.into(),
+            trade_id: format!("t-{id}-{size}"),
+            time_ms: 5,
+            fee: None,
+        }
+    }
+
+    #[test]
+    fn an_order_no_set_ever_shows_is_open_before_its_fill_and_filled_after_its_grace() {
+        // 2026-12-04: a stop-loss, immediate or cancelled, filled at once.
+        // Its fill bore the venue's order id alone, which no update had
+        // named to the algo, and the stop was never heard to have closed.
+        let mut life = Lifecycle::default();
+        let before = life.before_fill("hyperliquid", "main_s1", "a1", &stated("9", "1"), 1_000);
+        assert_eq!(
+            told(before.into_iter().collect()),
+            vec![("a1-abc-41".into(), "9".into(), "open".into())],
+            "named to the algo before the fill that bears it"
+        );
+        assert!(life.fill(&filled("9", "1"), 1_000).is_empty());
+        // A second fill of it names nothing again, and restarts its wait.
+        assert!(
+            life.before_fill("hyperliquid", "main_s1", "a1", &stated("9", "1"), 5_000)
+                .is_none()
+        );
+        assert!(
+            life.due(5_000 + GRACE_MS - 1).is_empty(),
+            "within its grace"
+        );
+        assert_eq!(
+            told(life.due(5_000 + GRACE_MS)),
+            vec![("a1-abc-41".into(), "9".into(), "filled".into())]
+        );
+        assert!(life.due(5_000 + GRACE_MS * 2).is_empty(), "told once");
+    }
+
+    #[test]
+    fn an_order_a_set_shows_is_never_told_from_its_fills() {
+        // Resting: its fill names nothing new.
+        let mut life = Lifecycle::default();
+        life.orders(&set(&[("9", "2")]), 0);
+        assert!(
+            life.before_fill("hyperliquid", "main_s1", "a1", &stated("9", "1"), 1)
+                .is_none()
+        );
+        // Filled in part before any set shows what is left resting: open at
+        // its fill, then the set's, and no `filled` while it rests.
+        let mut life = Lifecycle::default();
+        assert!(
+            life.before_fill("hyperliquid", "main_s1", "a1", &stated("8", "1"), 1)
+                .is_some()
+        );
+        life.fill(&filled("8", "1"), 1);
+        assert_eq!(told(life.orders(&set(&[("8", "1")]), 2))[0].2, "open");
+        assert!(life.due(GRACE_MS * 3).is_empty(), "it rests");
+    }
+
+    #[test]
+    fn a_fill_of_no_algos_order_names_nothing() {
+        let mut life = Lifecycle::default();
+        let mut f = stated("9", "1");
+        f.cloid = String::new();
+        assert!(
+            life.before_fill("hyperliquid", "main_s1", "a1", &f, 1)
+                .is_none()
+        );
     }
 
     #[test]

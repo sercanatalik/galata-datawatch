@@ -277,6 +277,7 @@ pub async fn real_account(
         let (from_window, message) = message;
         let message = message.map_err(|e| e.to_string())?;
         let mut told = Vec::new();
+        let mut before = None;
         let input = if from_window {
             let kind = message
                 .subject
@@ -288,7 +289,11 @@ pub async fn real_account(
             match kind {
                 "fills" => serde_json::from_slice::<StrategyFill>(p)
                     .ok()
-                    .and_then(|f| crate::real::fill(v, a, &f))
+                    .and_then(|f| {
+                        // An order no set has shown is named before its fill.
+                        before = lifecycle.before_fill(v, a, name, &f, crate::real::now_ms());
+                        crate::real::fill(v, a, &f)
+                    })
                     .map(|fill| {
                         told = lifecycle.fill(&fill, crate::real::now_ms());
                         Input::Account(fill)
@@ -318,9 +323,12 @@ pub async fn real_account(
                 .ok()
                 .map(Input::Account)
         };
-        // The set or the fill first, then what it told of each order's life.
-        for input in input
+        // The set or the fill first, then what it told of each order's life;
+        // before a fill, the order it names where nothing has named it.
+        for input in before
+            .map(Input::Account)
             .into_iter()
+            .chain(input)
             .chain(told.into_iter().map(Input::Account))
         {
             if tx.send(input).await.is_err() {

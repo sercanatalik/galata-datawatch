@@ -665,6 +665,15 @@ take tens of seconds.
 
 ### Fixed
 
+- **An algo on a real account hears the fills of an order that never rested**
+  (`galata-algo`). A fill bears the venue's order id, which an algo learns
+  from an order update; an order that filled at once (immediate or cancelled,
+  or priced through the touch) appeared in no open-order set, so no update
+  named it and its fills matched nothing the algo had sent. The runner now
+  tells such an order `open` before its first fill and `filled` 10 s after
+  its last fill where no set shows it resting. On 2026-12-03 an algo's
+  stop-loss orders closed positions it never heard were closed.
+
 - **A strategy is no longer unmeasured because galata-markets lacks a price**
   (`fix-strategy-risk-reasons`). The drill-down's `unvalued` entries state
   `units_known`; galata-risk counts only holdings whose units cannot be known,
