@@ -1,0 +1,648 @@
+//! galata-exec serving a **shared account** against a real `nats-server`
+//! running the generated table, and a stand-in venue
+//! (`add-exec-shared-accounts`, task 3.7): the master, which the owner also
+//! trades by hand, beside an algo account.
+//!
+//! ```text
+//!   markets --exec.orders.hyperliquid.acct--> galata-exec --> stand-in venue
+//!                                                |              (no vault)
+//!                                                v
+//!   strategies.hyperliquid.acct.client-mcp.{order_updates,fills,
+//!                                           open_orders,refusals}
+//! ```
+//!
+//! What became of a client's orders is read from those four subjects, and
+//! from nowhere else: nothing is published under the strategy an order names.
+
+#[path = "../../galata-broker/tests/support/mod.rs"]
+mod support;
+
+use std::collections::BTreeMap;
+use std::str::FromStr;
+use std::time::Duration;
+
+use galata_broker::streams::{self, exec_orders_subject};
+use galata_broker::{
+    BUS_ADMIN, BUS_ADMIN_INBOX, GALATA_EXEC, GALATA_EXEC_INBOX, GALATA_MARKETS,
+    GALATA_MARKETS_INBOX,
+};
+use galata_exec::accounts::Resolved;
+use galata_exec::bus::{Serving, WalletCheck, serve};
+use galata_exec::exec::{Assets, Exec};
+use galata_exec::sign::{Address, ApiKey, Network};
+use galata_exec::standin::Standin;
+use galata_exec::venue::{Signer, now_ms};
+use galata_wire::algo_id::AlgoId;
+use galata_wire::client_id::ClientId;
+use galata_wire::exec::{Command, Message, Place, SCHEMA, TimeInForce};
+use galata_wire::shared::{ClientTable, Shared, Written};
+use galata_wire::{Account, Side, Ticker, Venue};
+use support::{Broker, connect_with};
+
+const SUB: &str = "0x2222222222222222222222222222222222222222";
+const MASTER: &str = "0x1111111111111111111111111111111111111111";
+/// The strategy the client's orders name: never where their outcomes go.
+const NAMED: &str = "hyperliquid";
+
+async fn as_identity(broker: &Broker, identity: &str, inbox: &str) -> async_nats::Client {
+    connect_with(
+        broker,
+        identity,
+        async_nats::ConnectOptions::new()
+            .custom_inbox_prefix(inbox)
+            .request_timeout(Some(Duration::from_secs(2))),
+    )
+    .await
+}
+
+/// The venue client id of `mcp`'s order `order`.
+fn mine(order: &str) -> String {
+    ClientId::derive(1, order).unwrap().to_cloid()
+}
+
+/// A limit buy of `mcp`'s on the shared master.
+fn from_client(order: &str, size: &str) -> Message {
+    Message {
+        schema: SCHEMA,
+        venue: Venue::new("hyperliquid").unwrap(),
+        alias: Account::new("acct").unwrap(),
+        algo: String::new(),
+        client: Some("mcp".into()),
+        strategy: NAMED.into(),
+        received_micros: 1,
+        command: Command::Place(Place {
+            cloid: mine(order),
+            ticker: Ticker::new("BTC").unwrap(),
+            dex: None,
+            side: Side::Bid,
+            size: rust_decimal::Decimal::from_str(size).unwrap(),
+            price: rust_decimal::Decimal::from_str("41000").unwrap(),
+            time_in_force: TimeInForce::Gtc,
+            reduce_only: false,
+            venue_reduce_only: false,
+        }),
+    }
+}
+
+/// An algo's order on the algo account beside it.
+fn from_algo(seq: u64) -> Message {
+    Message {
+        alias: Account::new("acct_s1").unwrap(),
+        algo: "a1".into(),
+        client: None,
+        strategy: "s1".into(),
+        command: Command::Place(Place {
+            cloid: AlgoId {
+                number: 7,
+                run: 1,
+                seq,
+            }
+            .to_cloid(),
+            ticker: Ticker::new("BTC").unwrap(),
+            dex: None,
+            side: Side::Bid,
+            size: rust_decimal::Decimal::from_str("0.001").unwrap(),
+            price: rust_decimal::Decimal::from_str("41000").unwrap(),
+            time_in_force: TimeInForce::Alo,
+            reduce_only: false,
+            venue_reduce_only: false,
+        }),
+        ..from_client("unused", "0.001")
+    }
+}
+
+async fn publish(markets: &async_nats::Client, message: &Message, id: &str) {
+    let mut headers = async_nats::HeaderMap::new();
+    headers.insert("Nats-Msg-Id", id);
+    async_nats::jetstream::new(markets.clone())
+        .publish_with_headers(
+            exec_orders_subject("hyperliquid", message.alias.as_str()),
+            headers,
+            serde_json::to_vec(message).unwrap().into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .expect("stored");
+}
+
+fn rules() -> Shared {
+    let table = ClientTable {
+        accounts: vec!["acct".into()],
+        order_usd: Some("1000".into()),
+        instrument_usd: Some("5000".into()),
+        price_band_pct: Written::Whole(5),
+        orders_per_minute: 10,
+    };
+    Shared::resolve(
+        "hyperliquid",
+        &["acct_s1".to_string()],
+        &["acct".to_string()],
+        &BTreeMap::from([("mcp".to_string(), table)]),
+    )
+    .unwrap()
+}
+
+/// Serve the algo account and the shared master until the sender is used.
+async fn start(
+    broker: &Broker,
+    venue: &Standin,
+    status: &std::path::Path,
+) -> tokio::sync::oneshot::Sender<()> {
+    let accounts = Resolved(BTreeMap::from([
+        ("acct_s1".to_string(), Address::parse(SUB).unwrap()),
+        ("acct".to_string(), Address::parse(MASTER).unwrap()),
+    ]));
+    let assets = Assets::load(venue, &[]).await.unwrap();
+    let signer = Signer::new(ApiKey::parse(&"ab".repeat(32)).unwrap(), Network::Mainnet);
+    let agent = signer.address();
+    venue.with(|s| {
+        s.master = Some(MASTER.into());
+        s.agents = vec![(
+            agent.text(),
+            "galata-exec".into(),
+            now_ms() + 86_400_000 * 100,
+        )]
+    });
+    let mut exec = Exec::new("hyperliquid", venue.clone(), signer, accounts, assets, 0.9);
+    exec.set_shared(rules(), Some("acct"));
+    let trusted = serde_json::json!({
+        "stream_connected": true, "events": {"fills": {"reach": "unknown"}}});
+    std::fs::write(
+        status.join("ledger-hyperliquid.json"),
+        serde_json::to_vec(&serde_json::json!({"accounts": {"acct_s1": trusted, "acct": trusted}}))
+            .unwrap(),
+    )
+    .unwrap();
+    let client = as_identity(broker, GALATA_EXEC, GALATA_EXEC_INBOX).await;
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (venue, status) = (venue.clone(), status.to_path_buf());
+    tokio::spawn(async move {
+        let result = serve(
+            exec,
+            &venue,
+            client,
+            Serving {
+                venue: "hyperliquid".into(),
+                aliases: vec!["acct_s1".into(), "acct".into()],
+                status,
+                wallet: WalletCheck {
+                    master: Address::parse(MASTER).unwrap(),
+                    agent,
+                    warn_days: 14,
+                },
+                books_from_ms: None,
+            },
+            async {
+                let _ = stopped.await;
+            },
+        )
+        .await;
+        if let Err(e) = result {
+            panic!("galata-exec stopped: {e}");
+        }
+    });
+    stop
+}
+
+async fn until(what: &str, ok: impl Fn() -> bool) {
+    for _ in 0..300 {
+        if ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("never: {what}");
+}
+
+async fn until_async<F, Fut>(what: &str, ok: F)
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    for _ in 0..200 {
+        if ok().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("never: {what}");
+}
+
+/// The ledger publishing one of the shared master's messages.
+async fn ledger(broker: &Broker, event: galata_wire::Event) {
+    let js = async_nats::jetstream::new(support::connect(broker, support::TEST_LEDGER).await);
+    let at = (now_ms() * 1_000) as i64;
+    let envelope = galata_wire::Envelope::for_account(
+        Venue::new("hyperliquid").unwrap(),
+        Account::new("acct").unwrap(),
+        Some(at),
+        at,
+        event,
+    );
+    let subject = format!("accounts.hyperliquid.acct.{}", envelope.kind().as_str());
+    js.publish(subject, galata_broker::encode(&envelope).unwrap().into())
+        .await
+        .unwrap()
+        .await
+        .expect("stored");
+}
+
+fn fill_event(order: &str, trade: &str, side: &str, size: &str) -> galata_wire::Event {
+    galata_wire::Event::Fill(
+        serde_json::from_value(serde_json::json!({
+            "market": "BTC", "side": side, "price": "41000", "size": size,
+            "fee": "0", "fee_token": "USDC", "order_id": order, "trade_id": trade,
+        }))
+        .unwrap(),
+    )
+}
+
+fn positions_event(size: &str) -> galata_wire::Event {
+    let position: galata_wire::Position =
+        serde_json::from_value(serde_json::json!({"ticker": "BTC", "size": size})).unwrap();
+    galata_wire::Event::StateSet(
+        galata_wire::StateSet::of(
+            galata_wire::Kind::Positions,
+            vec![galata_wire::Event::Position(position)],
+        )
+        .unwrap(),
+    )
+}
+
+fn open_order(order: &str, cloid: Option<&str>) -> galata_wire::Event {
+    galata_wire::Event::Order(
+        serde_json::from_value(serde_json::json!({
+            "market": "BTC", "side": "bid", "order_id": order, "client_id": cloid,
+            "order_type": "Limit", "remaining": "0.5", "limit_price": "39000",
+        }))
+        .unwrap(),
+    )
+}
+
+/// The newest message under `name` on the shared master's window, as
+/// galata-markets reads it for the client.
+async fn newest(broker: &Broker, name: &str, kind: &str) -> Option<serde_json::Value> {
+    let markets = as_identity(broker, GALATA_MARKETS, GALATA_MARKETS_INBOX).await;
+    let message = async_nats::jetstream::new(markets)
+        .get_stream(streams::STRATEGY_WINDOW_STREAM)
+        .await
+        .ok()?
+        .get_last_raw_message_by_subject(&streams::strategy_subject(
+            "hyperliquid",
+            "acct",
+            name,
+            kind,
+        ))
+        .await
+        .ok()?;
+    serde_json::from_slice(&message.payload).ok()
+}
+
+fn orders_sent(venue: &Standin) -> Vec<serde_json::Value> {
+    venue.with(|s| {
+        s.sent
+            .iter()
+            .filter(|b| b["action"]["type"] == "order")
+            .cloned()
+            .collect()
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clients_orders_are_published_under_its_reserved_name_on_a_shared_master() {
+    let broker = Broker::start();
+    let admin = as_identity(&broker, BUS_ADMIN, BUS_ADMIN_INBOX).await;
+    streams::apply(&admin).await;
+    let markets = as_identity(&broker, GALATA_MARKETS, GALATA_MARKETS_INBOX).await;
+    async_nats::jetstream::new(markets.clone())
+        .get_key_value(streams::ALGOS_BUCKET)
+        .await
+        .unwrap()
+        .put(
+            "a1",
+            serde_json::to_vec(&serde_json::json!({
+                "strategy": "s1", "venue": "hyperliquid", "alias": "acct_s1",
+                "number": 7, "enabled": true,
+                "limits": {"order_usd": "1000000", "instrument_usd": "1000000",
+                           "gross_usd": "1000000"},
+            }))
+            .unwrap()
+            .into(),
+        )
+        .await
+        .unwrap();
+    let status = tempfile::tempdir().unwrap();
+    let venue = Standin::default();
+    // The owner's own trading, before galata-exec starts: a position opened
+    // by hand, a resting limit order and a stop, and a client order an
+    // earlier run left.
+    venue.with(|s| {
+        s.positions
+            .insert(MASTER.into(), vec![("BTC".into(), "0.01".into())])
+    });
+    let desk_limit = venue.rest(MASTER, Some("0x9f3c00000000000000000000000000ab"));
+    let desk_stop = venue.rest_stop(MASTER);
+    venue.rest(MASTER, Some(&mine("left-over")));
+    // And an order of a known algo's, from when the account was an algo
+    // account: galata's too, by its number.
+    let algos_own = AlgoId {
+        number: 7,
+        run: 1,
+        seq: 9,
+    }
+    .to_cloid();
+    venue.rest(MASTER, Some(&algos_own));
+
+    let stop = start(&broker, &venue, status.path()).await;
+    let report = || -> serde_json::Value {
+        std::fs::read(status.path().join("exec-hyperliquid.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    };
+    // Rebuilt with no history read; the start cancel left the desk's orders.
+    until("the shared account's position recorded", || {
+        report()["accounts"]["acct"]["window_rebuilt"] == true
+            && report()["accounts"]["acct"]["started_clean"] == true
+    })
+    .await;
+    let left: Vec<u64> = venue.open_on(MASTER).iter().map(|o| o.oid).collect();
+    assert_eq!(left, vec![desk_limit, desk_stop]);
+    assert_eq!(report()["accounts"]["acct"]["kind"], "shared");
+    assert_eq!(report()["accounts"]["acct_s1"]["kind"], "algo");
+
+    // --- A placement: signed for the master, with no vault.
+    publish(&markets, &from_client("o-1", "0.001"), "acct:mcp:o-1").await;
+    until("the client's placement", || orders_sent(&venue).len() == 1).await;
+    assert!(orders_sent(&venue)[0]["vaultAddress"].is_null());
+    let oid = venue
+        .open_on(MASTER)
+        .iter()
+        .find(|o| o.cloid.as_deref() == Some(mine("o-1").as_str()))
+        .expect("resting on the master")
+        .oid
+        .to_string();
+    until_async("the placement's order update", || async {
+        newest(&broker, "client-mcp", "order_updates")
+            .await
+            .is_some_and(|u| u["cloid"] == mine("o-1").as_str())
+    })
+    .await;
+    let update = newest(&broker, "client-mcp", "order_updates")
+        .await
+        .unwrap();
+    assert_eq!(update["by"], "exec");
+    assert_eq!(update["status"], "resting");
+    assert_eq!(update["order_id"], oid.as_str(), "the venue's id of it");
+    assert_eq!(update["coin"], "BTC");
+
+    // An algo's order on the algo account beside it runs as before.
+    publish(&markets, &from_algo(1), "acct_s1:place:1").await;
+    until("the algo's placement", || orders_sent(&venue).len() == 2).await;
+    assert_eq!(orders_sent(&venue)[1]["vaultAddress"], SUB);
+
+    // --- A fill: the venue names the order by its own id alone.
+    ledger(&broker, fill_event(&oid, "9001", "bid", "0.001")).await;
+    until_async("the client's fill", || async {
+        newest(&broker, "client-mcp", "fills")
+            .await
+            .is_some_and(|f| f["trade_id"] == "9001")
+    })
+    .await;
+    assert_eq!(
+        newest(&broker, "client-mcp", "fills").await.unwrap()["cloid"],
+        mine("o-1").as_str()
+    );
+    // A fill placed by hand is the owner's: under no client's name.
+    ledger(&broker, fill_event("777", "9002", "bid", "0.1")).await;
+    // The venue holds what was held at start and both fills: no mismatch,
+    // and no "no algo's fill" stated.
+    ledger(&broker, positions_event("0.111")).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert_eq!(
+        newest(&broker, "client-mcp", "fills").await.unwrap()["trade_id"],
+        "9001",
+        "the hand fill is not the client's"
+    );
+    assert_eq!(
+        report()["accounts"]["acct"]["mismatched"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        report()["accounts"]["acct"]["no_algo_fills"],
+        serde_json::json!({})
+    );
+
+    // --- The venue's own word on the client's order.
+    ledger(
+        &broker,
+        galata_wire::Event::OrderUpdate(
+            serde_json::from_value(serde_json::json!({
+                "market": "BTC", "side": "bid", "order_id": oid, "client_id": mine("o-1"),
+                "order_type": "Limit", "status": "filled",
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    until_async("the venue's order update", || async {
+        newest(&broker, "client-mcp", "order_updates")
+            .await
+            .is_some_and(|u| u["by"] == "venue" && u["status"] == "filled")
+    })
+    .await;
+
+    // --- A venue refusal.
+    venue.with(|s| s.refusing = Some("Insufficient margin to place order.".into()));
+    publish(&markets, &from_client("o-2", "0.001"), "acct:mcp:o-2").await;
+    until_async("the venue's refusal", || async {
+        newest(&broker, "client-mcp", "refusals")
+            .await
+            .is_some_and(|r| r["cloid"] == mine("o-2").as_str())
+    })
+    .await;
+    let refusal = newest(&broker, "client-mcp", "refusals").await.unwrap();
+    assert_eq!(refusal["by"], "venue");
+    assert_eq!(refusal["reason"], "Insufficient margin to place order.");
+    venue.with(|s| s.refusing = None);
+
+    // --- A galata-exec refusal: 1 at 41,000 against an order limit of 1,000.
+    let before = venue.with(|s| s.sent.len());
+    publish(&markets, &from_client("o-3", "1"), "acct:mcp:o-3").await;
+    until_async("galata-exec's refusal", || async {
+        newest(&broker, "client-mcp", "refusals")
+            .await
+            .is_some_and(|r| r["cloid"] == mine("o-3").as_str())
+    })
+    .await;
+    let refusal = newest(&broker, "client-mcp", "refusals").await.unwrap();
+    assert_eq!(refusal["by"], "exec");
+    assert!(
+        refusal["reason"].as_str().unwrap().contains("order_usd"),
+        "{refusal}"
+    );
+    assert_eq!(venue.with(|s| s.sent.len()), before, "nothing was signed");
+
+    // --- Open orders: the client's alone, of the account's complete set.
+    ledger(
+        &broker,
+        galata_wire::Event::StateSet(
+            galata_wire::StateSet::of(
+                galata_wire::Kind::Orders,
+                vec![
+                    open_order("601", Some(&mine("o-4"))),
+                    open_order("602", Some("0x9f3c00000000000000000000000000ab")),
+                    open_order("603", None),
+                ],
+            )
+            .unwrap(),
+        ),
+    )
+    .await;
+    until_async("the client's open orders", || async {
+        newest(&broker, "client-mcp", "open_orders")
+            .await
+            .is_some_and(|o| o["orders"].as_array().is_some_and(|a| a.len() == 1))
+    })
+    .await;
+    let open = newest(&broker, "client-mcp", "open_orders").await.unwrap();
+    assert_eq!(open["orders"][0]["cloid"], mine("o-4").as_str());
+    assert_eq!(open["orders"][0]["order_id"], "601");
+
+    // Nothing was published under the strategy the orders name: that is the
+    // drill-down's, by the client id galata-markets stored.
+    for kind in [
+        "order_updates",
+        "fills",
+        "open_orders",
+        "refusals",
+        "positions",
+    ] {
+        assert!(
+            newest(&broker, NAMED, kind).await.is_none(),
+            "{kind} under the named strategy"
+        );
+    }
+    assert!(newest(&broker, "client-mcp", "positions").await.is_none());
+
+    // The report: each account's kind, and no address, size or price.
+    let text = std::fs::read_to_string(status.path().join("exec-hyperliquid.json")).unwrap();
+    assert!(
+        !text.contains(&MASTER[2..]) && !text.contains(&SUB[2..]),
+        "{text}"
+    );
+    for figure in ["41000", "0.001", "0.111", "0.01\""] {
+        assert!(!text.contains(figure), "{figure} in {text}");
+    }
+    let _ = stop.send(());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_account_whose_position_cannot_be_read_takes_no_order() {
+    let broker = Broker::start();
+    let admin = as_identity(&broker, BUS_ADMIN, BUS_ADMIN_INBOX).await;
+    streams::apply(&admin).await;
+    let markets = as_identity(&broker, GALATA_MARKETS, GALATA_MARKETS_INBOX).await;
+    let status = tempfile::tempdir().unwrap();
+    /// A venue that answers everything but the account's positions.
+    #[derive(Clone)]
+    struct NoPositions(Standin);
+    impl galata_exec::venue::Venue for NoPositions {
+        async fn info(
+            &self,
+            body: serde_json::Value,
+        ) -> Result<serde_json::Value, galata_exec::venue::VenueError> {
+            let answer = self.0.info(body.clone()).await?;
+            if body["type"] == "clearinghouseState" && body["user"] == MASTER {
+                return Ok(serde_json::json!({}));
+            }
+            Ok(answer)
+        }
+        async fn exchange(
+            &self,
+            body: serde_json::Value,
+        ) -> Result<serde_json::Value, galata_exec::venue::VenueError> {
+            self.0.exchange(body).await
+        }
+    }
+    let inner = Standin::default();
+    let venue = NoPositions(inner.clone());
+    let accounts = Resolved(BTreeMap::from([(
+        "acct".to_string(),
+        Address::parse(MASTER).unwrap(),
+    )]));
+    let assets = Assets::load(&venue, &[]).await.unwrap();
+    let signer = Signer::new(ApiKey::parse(&"ab".repeat(32)).unwrap(), Network::Mainnet);
+    let agent = signer.address();
+    inner.with(|s| {
+        s.master = Some(MASTER.into());
+        s.agents = vec![(
+            agent.text(),
+            "galata-exec".into(),
+            now_ms() + 86_400_000 * 100,
+        )]
+    });
+    let mut exec = Exec::new("hyperliquid", venue.clone(), signer, accounts, assets, 0.9);
+    exec.set_shared(rules(), Some("acct"));
+    std::fs::write(
+        status.path().join("ledger-hyperliquid.json"),
+        serde_json::to_vec(&serde_json::json!({"accounts": {"acct": {
+            "stream_connected": true, "events": {"fills": {"reach": "unknown"}}}}}))
+        .unwrap(),
+    )
+    .unwrap();
+    let client = as_identity(&broker, GALATA_EXEC, GALATA_EXEC_INBOX).await;
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let path = status.path().to_path_buf();
+    tokio::spawn(async move {
+        let _ = serve(
+            exec,
+            &venue,
+            client,
+            Serving {
+                venue: "hyperliquid".into(),
+                aliases: vec!["acct".into()],
+                status: path,
+                wallet: WalletCheck {
+                    master: Address::parse(MASTER).unwrap(),
+                    agent,
+                    warn_days: 14,
+                },
+                books_from_ms: None,
+            },
+            async {
+                let _ = stopped.await;
+            },
+        )
+        .await;
+    });
+    let report = || -> serde_json::Value {
+        std::fs::read(status.path().join("exec-hyperliquid.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    };
+    until("the report states why", || {
+        report()["accounts"]["acct"]["window_unbuilt"].is_string()
+    })
+    .await;
+    assert_eq!(report()["accounts"]["acct"]["window_rebuilt"], false);
+    publish(&markets, &from_client("o-1", "0.001"), "acct:mcp:o-1").await;
+    until_async("the refusal", || async {
+        newest(&broker, "client-mcp", "refusals")
+            .await
+            .is_some_and(|r| r["by"] == "exec")
+    })
+    .await;
+    let refusal = newest(&broker, "client-mcp", "refusals").await.unwrap();
+    assert!(
+        refusal["reason"]
+            .as_str()
+            .unwrap()
+            .contains("has not recorded the account's positions"),
+        "{refusal}"
+    );
+    assert!(orders_sent(&inner).is_empty(), "nothing was signed");
+    let _ = stop.send(());
+}

@@ -400,6 +400,7 @@ for role in exec exec-guard; do
         say "galata-$role, listed in containers.conf, does not check as ready: $line"
         continue
     fi
+    if [[ "$role" == exec ]]; then exec_line="$line"; else guard_line="$line"; fi
     has() { [[ "$line" == *"$1"* ]] || say "galata-$role's container line lacks '$1': $2"; }
     has "hand-secrets.sh $held -- " "its secrets, and no other, are handed over standard input"
     has " with-secrets $held -- galata-$role hyperliquid" "the image's entrypoint receives the names, then becomes galata-$role"
@@ -409,6 +410,34 @@ for role in exec exec-guard; do
     [[ "$line" == *"$other"* ]] && say "galata-$role is given the other's API wallet key"
     [[ "$line" == *"/var/archive"* || "$line" == *"/var/tape:"* || "$line" == *" -v $scratch/var/ledger:"* ]] \
         && say "galata-$role is given a root that is not its own, or the ledger's record writable"
+done
+
+# A shared account and a client granted real orders on it
+# (add-exec-shared-accounts): the master, which the owner also trades by hand,
+# is signed for by the API wallet galata-exec already holds. So declaring one
+# changes nothing a launch hands over: the same secrets and the same mounts,
+# for galata-exec and for its guard. A launcher that failed on the new keys,
+# or handed a shared account a secret of its own, is refused here.
+cat >> "$scratch/var/datawatch.overlay.toml" <<'SHARED'
+shared = ["acct"]
+
+[exec.hyperliquid.clients.mcp]
+accounts = ["acct"]
+order_usd = "100"
+instrument_usd = "100"
+price_band_pct = 5
+orders_per_minute = 10
+SHARED
+for role in exec exec-guard; do
+    line="$(GALATA_VAULT_BIN="$scratch/vault-bin" GALATA_CONTAINER_BIN="$stubs/up/container" \
+            GALATA_CONTAINERS_CONF="$scratch/containers.conf" \
+            /bin/bash "$scratch/scripts/run-service.sh" --check "$role" hyperliquid 2>&1 || true)"
+    if [[ "$role" == exec ]]; then before="${exec_line:-}"; else before="${guard_line:-}"; fi
+    if [[ "$line" != ready:* ]]; then
+        say "galata-$role, with a shared account declared, does not check as ready: $line"
+    elif [[ "$line" != "$before" ]]; then
+        say "galata-$role's container line changes when a shared account is declared: a shared account is handed no secret and no mount of its own. Before: $before. After: $line"
+    fi
 done
 : > "$scratch/containers.conf"
 

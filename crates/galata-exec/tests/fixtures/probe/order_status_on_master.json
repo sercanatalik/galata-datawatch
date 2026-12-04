@@ -1,0 +1,25 @@
+{
+  "order": {
+    "order": {
+      "children": [],
+      "cloid": "0x67630001fe13f8ffd43b9e672a3e8f9b",
+      "coin": "BTC",
+      "isPositionTpsl": false,
+      "isTrigger": false,
+      "limitPx": "<figure>",
+      "oid": 625188271408,
+      "orderType": "Limit",
+      "origSz": "<figure>",
+      "reduceOnly": false,
+      "side": "B",
+      "sz": "<figure>",
+      "tif": "Alo",
+      "timestamp": 1796412588537,
+      "triggerCondition": "N/A",
+      "triggerPx": "<figure>"
+    },
+    "status": "canceled",
+    "statusTimestamp": 1796412589728
+  },
+  "status": "order"
+}

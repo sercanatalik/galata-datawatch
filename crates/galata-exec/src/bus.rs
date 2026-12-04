@@ -11,6 +11,19 @@
 //! A command is acknowledged once executed. One the broker hands again, after
 //! a crash between the send and the acknowledgement, is checked with the
 //! venue before anything is sent ([`Exec::handle`]).
+//!
+//! **A shared account** (`add-exec-shared-accounts`) is served beside the
+//! algo accounts, by the same loop. Its window is not rebuilt from history:
+//! the venue's positions are recorded at start and every fill since is added
+//! to them. What became of a client's orders is published under the client's
+//! reserved name:
+//!
+//! ```text
+//!   STRATEGY_WINDOW  strategies.<venue>.<alias>.client-<name>.order_updates
+//!                                                            .fills
+//!                                                            .open_orders
+//!                                                            .refusals
+//! ```
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -24,10 +37,11 @@ use galata_broker::streams::{
     strategy_subject,
 };
 use galata_broker::{GALATA_EXEC, GALATA_EXEC_INBOX};
-use galata_wire::exec::Message;
+use galata_wire::client_id::{self, ClientId};
 use galata_wire::exec::checks;
-use galata_wire::exec::window::{OpenOrder, OpenOrders, Positions, Refusal};
-use galata_wire::{Event, Kind};
+use galata_wire::exec::window::{OpenOrder, OpenOrders, OrderUpdate, Positions, Refusal};
+use galata_wire::exec::{Command, Message};
+use galata_wire::{Event, Kind, Side};
 use rust_decimal::Decimal;
 use serde_json::Value;
 
@@ -36,7 +50,7 @@ use crate::exec::{Assets, Exec, Outcome};
 use crate::run::{exec_status, write_status};
 use crate::sign::Address;
 use crate::venue::{Venue, now_ms};
-use crate::window::{Window, account_fill, rebuild, strategy_by_number};
+use crate::window::{Window, account_fill, baseline, rebuild, strategy_by_number};
 
 /// How often galata-exec says it is alive.
 pub const HEARTBEAT: Duration = Duration::from_secs(5);
@@ -96,6 +110,123 @@ async fn cloid_from_venue<V: Venue>(venue: &V, sub: Address, order_id: &str) -> 
         .map(str::to_string)
 }
 
+/// **The name a client order is published under**, by its client id: the
+/// reserved name of the client its number names, `None` for an order placed
+/// by hand or under a number galata gave no client.
+pub fn client_window(cloid: &str) -> Option<String> {
+    let id = ClientId::decode(cloid)?;
+    client_id::name_of(id.number).map(client_id::window_name)
+}
+
+/// When an account frame's event happened, in ms: the venue's time, else
+/// when the ledger heard it. Never now: a frame replayed from before a shared
+/// account's position was recorded must read as from before it.
+fn frame_ms(envelope: &galata_wire::Envelope) -> u64 {
+    (envelope.at_micros.unwrap_or(envelope.recv_micros).max(0) / 1_000) as u64
+}
+
+/// **Record a shared account's position**, and read its open orders that are
+/// a client's: the window, and why it is not rebuilt where the venue could
+/// not be asked (`strategy-window`, "A shared account needs no rebuilt
+/// history").
+async fn record_shared<V: Venue>(
+    venue: &V,
+    address: Address,
+    assets: &Assets,
+) -> Result<
+    (
+        BTreeMap<String, Decimal>,
+        u64,
+        BTreeMap<String, Vec<OpenOrder>>,
+    ),
+    String,
+> {
+    let (held, at_ms) = baseline(venue, address, assets, now_ms()).await?;
+    let open = crate::exec::open_orders(venue, address, assets).await?;
+    let mut by: BTreeMap<String, Vec<OpenOrder>> = BTreeMap::new();
+    for o in &open {
+        let Some(cloid) = o["cloid"].as_str() else {
+            continue;
+        };
+        let Some(name) = client_window(cloid) else {
+            continue;
+        };
+        let (Some(coin), Some(oid)) = (o["coin"].as_str(), o["oid"].as_u64()) else {
+            continue;
+        };
+        let side = match o["side"].as_str() {
+            Some("A") => Side::Ask,
+            _ => Side::Bid,
+        };
+        by.entry(name).or_default().push(OpenOrder {
+            coin: coin.to_string(),
+            side,
+            cloid: cloid.to_string(),
+            order_id: oid.to_string(),
+            remaining: o["sz"].as_str().and_then(|s| s.parse().ok()),
+            price: o["limitPx"].as_str().and_then(|s| s.parse().ok()),
+        });
+    }
+    Ok((held, at_ms, by))
+}
+
+/// What galata-exec did with a client's command, as an order update; `None`
+/// where it named no order or was refused, which a refusal states instead.
+fn exec_update(command: &Command, outcome: &Outcome) -> Option<OrderUpdate> {
+    let Outcome::Sent(word) = outcome else {
+        return None;
+    };
+    let cloid = command.cloid()?.to_string();
+    let (status, coin, side, size, price, reduce_only) = match command {
+        Command::Place(p) => (
+            word.clone(),
+            Some(Assets::coin(p.ticker.as_str(), p.dex.as_deref())),
+            Some(p.side),
+            Some(p.size),
+            Some(p.price),
+            p.reduce_only || p.venue_reduce_only,
+        ),
+        Command::Amend {
+            ticker,
+            dex,
+            side,
+            price,
+            size,
+            venue_reduce_only,
+            ..
+        } => (
+            "amended".to_string(),
+            Some(Assets::coin(ticker.as_str(), dex.as_deref())),
+            Some(*side),
+            Some(*size),
+            Some(*price),
+            *venue_reduce_only,
+        ),
+        Command::Cancel { ticker, dex, .. } => (
+            "cancelled".to_string(),
+            Some(Assets::coin(ticker.as_str(), dex.as_deref())),
+            None,
+            None,
+            None,
+            false,
+        ),
+        Command::CancelStrategy => return None,
+    };
+    Some(OrderUpdate {
+        cloid,
+        order_id: None,
+        by: "exec".into(),
+        status,
+        coin,
+        side,
+        size,
+        remaining: None,
+        price,
+        reduce_only,
+        at_ms: now_ms(),
+    })
+}
+
 /// A time in ms as the broker takes a start.
 fn start_time(ms: u64) -> Result<time::OffsetDateTime, String> {
     time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
@@ -153,6 +284,21 @@ fn limits_of(records: &BTreeMap<String, Value>) -> BTreeMap<String, checks::Algo
             ))
         })
         .collect()
+}
+
+/// The algo records as they stand, by name.
+async fn records_of(algos: &kv::Store) -> BTreeMap<String, Value> {
+    let mut held = BTreeMap::new();
+    if let Ok(mut keys) = algos.keys().await {
+        while let Some(Ok(key)) = keys.next().await {
+            if let Ok(Some(value)) = algos.get(&key).await
+                && let Ok(v) = serde_json::from_slice::<Value>(&value)
+            {
+                held.insert(key, v);
+            }
+        }
+    }
+    held
 }
 
 /// Each account's trust, from the ledger's status report.
@@ -240,6 +386,15 @@ pub async fn serve<V: Venue>(
         }
     }
     read_trust(&mut exec, &status, venue_name, aliases);
+    // On a shared account the start cancel tells an algo's order by its
+    // number, so the numbers are read first where one is declared. Not being
+    // able to read them never holds the start cancel back: a client's orders
+    // are told by a table in code.
+    if aliases.iter().any(|alias| exec.is_shared(alias))
+        && let Ok(algos) = js.get_key_value(ALGOS_BUCKET).await
+    {
+        exec.set_numbers(numbers_of(&records_of(&algos).await));
+    }
     // Then everything an earlier run left resting.
     exec.start_cancel().await?;
     exec.margins().await;
@@ -252,16 +407,7 @@ pub async fn serve<V: Venue>(
         .await
         .map_err(|e| format!("the algo records could not be opened: {e}"))?;
     // The records as they stand, before any fill is attributed.
-    let mut held = BTreeMap::new();
-    if let Ok(mut keys) = algos.keys().await {
-        while let Some(Ok(key)) = keys.next().await {
-            if let Ok(Some(value)) = algos.get(&key).await
-                && let Ok(v) = serde_json::from_slice::<Value>(&value)
-            {
-                held.insert(key, v);
-            }
-        }
-    }
+    let mut held = records_of(&algos).await;
     exec.set_numbers(numbers_of(&held));
     exec.set_limits(limits_of(&held));
 
@@ -270,8 +416,26 @@ pub async fn serve<V: Venue>(
     let rebuilt_from = now_ms();
     let mut windows: BTreeMap<String, Window> = BTreeMap::new();
     for alias in aliases {
-        let mut window = Window::default();
         let sub = exec.sub_of(alias).expect("resolved");
+        if exec.is_shared(alias) {
+            // A shared account: its position now, and no history.
+            let (window, unbuilt) = match record_shared(venue, sub, exec.assets()).await {
+                Ok((held, at_ms, open)) => {
+                    tracing::info!(alias, "the shared account's position is recorded");
+                    exec.book_mut(alias).open_orders = open;
+                    (Window::shared(held, at_ms), None)
+                }
+                Err(why) => {
+                    tracing::warn!(alias, why, "the shared account's position is not recorded");
+                    (Window::shared_unrecorded(), Some(why))
+                }
+            };
+            exec.set_window(alias, &window, unbuilt);
+            exec.book_mut(alias).account = window.account_positions();
+            windows.insert(alias.clone(), window);
+            continue;
+        }
+        let mut window = Window::default();
         let unbuilt = match rebuild(
             venue,
             sub,
@@ -383,6 +547,13 @@ pub async fn serve<V: Venue>(
                                     Some(("venue", why.clone()))
                                 }
                             };
+                            // A client's are published under its reserved
+                            // name, never under the strategy its order names.
+                            let name = command
+                                .client
+                                .as_deref()
+                                .map(client_id::window_name)
+                                .unwrap_or_else(|| command.strategy.clone());
                             if let Some((by, reason)) = refusal {
                                 tracing::warn!(id = command.message_id(), by, reason, "not placed");
                                 let refusal = Refusal {
@@ -394,10 +565,33 @@ pub async fn serve<V: Venue>(
                                 let subject = strategy_subject(
                                     venue_name,
                                     command.alias.as_str(),
-                                    &command.strategy,
+                                    &name,
                                     "refusals",
                                 );
                                 send(&js, subject, &refusal).await;
+                            }
+                            if command.client.is_some() {
+                                // The venue's id of an order just placed: a
+                                // fill names its order by that id alone.
+                                let learned = exec.take_learned();
+                                if let Some(window) = windows.get_mut(command.alias.as_str()) {
+                                    for (order_id, cloid) in &learned {
+                                        window.learn(order_id, cloid);
+                                    }
+                                }
+                                if let Some(mut update) = exec_update(&command.command, &outcome) {
+                                    update.order_id = learned
+                                        .iter()
+                                        .find(|(_, c)| *c == update.cloid)
+                                        .map(|(order_id, _)| order_id.clone());
+                                    let subject = strategy_subject(
+                                        venue_name,
+                                        command.alias.as_str(),
+                                        &name,
+                                        "order_updates",
+                                    );
+                                    send(&js, subject, &update).await;
+                                }
                             }
                         }
                         Err(e) => tracing::warn!(error = %e, "a command that is not one was acknowledged and dropped"),
@@ -419,10 +613,53 @@ pub async fn serve<V: Venue>(
                     };
                     window.last_frame_ms = Some(now_ms());
                     let at_ms = envelope.at_micros.map_or_else(now_ms, |m| (m / 1_000) as u64);
+                    let shared = window.is_shared();
+                    // On a shared account: when it happened, never now.
+                    let happened_ms = frame_ms(&envelope);
                     match &envelope.event {
                         Event::OrderUpdate(o) => {
                             if let Some(c) = &o.client_id {
                                 window.learn(&o.order_id, c);
+                                // The venue's own word on a client's order.
+                                if shared
+                                    && !window.before_baseline(happened_ms)
+                                    && let Some(name) = client_window(c)
+                                    && let Some(status) = &o.status
+                                {
+                                    let update = OrderUpdate {
+                                        cloid: c.clone(),
+                                        order_id: Some(o.order_id.clone()),
+                                        by: "venue".into(),
+                                        status: status.clone(),
+                                        coin: Some(Assets::coin(&o.market, o.dex.as_deref())),
+                                        side: Some(o.side),
+                                        size: o.size,
+                                        remaining: o.remaining,
+                                        price: o.limit_price,
+                                        reduce_only: false,
+                                        at_ms: happened_ms,
+                                    };
+                                    send(&js, strategy_subject(venue_name, &alias, &name, "order_updates"), &update)
+                                        .await;
+                                }
+                            }
+                        }
+                        Event::Fill(f) if shared => {
+                            // Every fill moves the account's position,
+                            // whoever placed it; a client's is published
+                            // under the client's name. The venue is not
+                            // asked whose a fill is: most here are the
+                            // owner's own, and a client's order is known by
+                            // the id the venue gave it when it was placed.
+                            let mut fill = account_fill(f);
+                            fill.time_ms = happened_ms;
+                            if let Some((Some(name), published)) = window.take(fill, client_window) {
+                                send(&js, strategy_subject(venue_name, &alias, &name, "fills"), &published)
+                                    .await;
+                            }
+                            exec.book_mut(&alias).account = window.account_positions();
+                            if window.reconcile(now_ms()) {
+                                tracing::warn!(alias, mismatched = ?window.mismatched, "the shared account against the venue");
                             }
                         }
                         Event::Fill(f) => {
@@ -444,6 +681,42 @@ pub async fn serve<V: Venue>(
                             if window.reconcile(now_ms()) {
                                 tracing::warn!(alias, mismatched = ?window.mismatched, "strategies against the venue");
                             }
+                        }
+                        Event::StateSet(set) if set.kind == Kind::Orders && shared => {
+                            // Each client's complete set, none where it has
+                            // none open; what was placed by hand is no
+                            // client's and is left out.
+                            let mut by: BTreeMap<String, Vec<OpenOrder>> = exec
+                                .clients_of(&alias)
+                                .iter()
+                                .map(|client| (client_id::window_name(client), Vec::new()))
+                                .collect();
+                            for row in &set.rows {
+                                let (Event::Order(o) | Event::OrderUpdate(o)) = row else { continue };
+                                let Some(c) = &o.client_id else { continue };
+                                window.learn(&o.order_id, c);
+                                if let Some(name) = client_window(c) {
+                                    by.entry(name).or_default().push(OpenOrder {
+                                        coin: Assets::coin(&o.market, o.dex.as_deref()),
+                                        side: o.side,
+                                        cloid: c.clone(),
+                                        order_id: o.order_id.clone(),
+                                        remaining: o.remaining,
+                                        price: o.limit_price,
+                                    });
+                                }
+                            }
+                            exec.book_mut(&alias).open_orders = by.clone();
+                            for (name, orders) in by {
+                                let set = OpenOrders { as_of_ms: at_ms, orders };
+                                send(&js, strategy_subject(venue_name, &alias, &name, "open_orders"), &set)
+                                    .await;
+                            }
+                        }
+                        Event::StateSet(set) if set.kind == Kind::Positions && window.before_baseline(happened_ms) => {
+                            // Stated before the shared account's position
+                            // was recorded: it says nothing about now.
+                            let _ = set;
                         }
                         Event::StateSet(set) if set.kind == Kind::Orders => {
                             let of = strategy_by_number(exec.numbers());
@@ -531,6 +804,25 @@ pub async fn serve<V: Venue>(
                 }
                 _ = minute.tick() => {
                     exec.margins().await;
+                    // A shared account whose position could not be recorded
+                    // at start is asked again: until it is, it takes no order.
+                    for (alias, window) in windows.iter_mut() {
+                        if !window.is_shared() || window.rebuilt {
+                            continue;
+                        }
+                        let Some(address) = exec.sub_of(alias) else { continue };
+                        match record_shared(venue, address, exec.assets()).await {
+                            Ok((held, at_ms, open)) => {
+                                window.record(held, at_ms);
+                                exec.book_mut(alias).open_orders = open;
+                                exec.book_mut(alias).account = window.account_positions();
+                                exec.set_window(alias, window, None);
+                                tracing::info!(alias, "the shared account's position is recorded");
+                            }
+                            Err(why) => exec.set_window(alias, window, Some(why)),
+                        }
+                    }
+                    write(&exec);
                 }
                 _ = daily.tick() => {
                     if !exec.deadline_set() {

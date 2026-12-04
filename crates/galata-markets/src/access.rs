@@ -19,8 +19,29 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use galata_datawatch::config::{ConfigError, Secret, SecretSource};
 
-/// The clients galata-markets serves.
-pub const CLIENTS: [&str; 4] = ["controlboard", "watcher", "operator", "risk"];
+/// The clients galata-markets serves. `mcp` is the owner's own assistant
+/// (`add-exec-shared-accounts`, design D11): it reads what the desk reads, and
+/// is the one client granted real orders ([`ORDER_CLIENTS`]).
+pub const CLIENTS: [&str; 5] = ["controlboard", "watcher", "operator", "risk", "mcp"];
+
+/// **The clients granted real orders** (`shared-account-orders`): they place,
+/// amend and cancel by hand on the shared accounts the deployment's
+/// configuration names for them, within the limits it states, and nowhere
+/// else. Never an algo account: only its algos place there. Each has a number
+/// that marks its orders' venue client ids, fixed in
+/// [`galata_wire::client_id::ORDER_CLIENTS`] and never reused; a test holds
+/// the two lists the same.
+pub const ORDER_CLIENTS: [&str; 1] = ["mcp"];
+
+/// The client granted real orders that `client` is, with the number its
+/// orders' client ids carry; `None` for every other client, an algo included.
+pub fn order_client(client: &Client) -> Option<(&'static str, u16)> {
+    let name = ORDER_CLIENTS
+        .iter()
+        .copied()
+        .find(|named| *named == client.name())?;
+    Some((name, galata_wire::client_id::number_of(name)?))
+}
 
 /// **The clients granted account data** (`add-markets-accounts`, design D2):
 /// the owner's amounts, positions and orders, served by alias. Checked after
@@ -29,13 +50,15 @@ pub const CLIENTS: [&str; 4] = ["controlboard", "watcher", "operator", "risk"];
 /// now so that their own changes need none here.
 /// galata-risk is granted it too (`add-risk-controls`): it measures the book
 /// from the positions.
-pub const ACCOUNT_CLIENTS: [&str; 4] = ["watcher", "controlboard", "operator", "risk"];
+/// `mcp` reads them for the owner (`add-exec-shared-accounts`).
+pub const ACCOUNT_CLIENTS: [&str; 5] = ["watcher", "controlboard", "operator", "risk", "mcp"];
 
 /// **The clients granted risk data** (`add-risk-controls`, `risk-data-access`):
 /// the book's figures and limit states, which say how large the book is. The
 /// watcher alerts on them, controlboard shows them, and galata-risk reads its
 /// own last states back at its start.
-pub const RISK_CLIENTS: [&str; 4] = ["watcher", "controlboard", "operator", "risk"];
+/// `mcp` reads them for the owner (`add-exec-shared-accounts`).
+pub const RISK_CLIENTS: [&str; 5] = ["watcher", "controlboard", "operator", "risk", "mcp"];
 
 /// The clients a risk route answers: [`RISK_CLIENTS`] on the service, a
 /// narrower list in a test that needs a client without the grant.
@@ -81,13 +104,14 @@ pub const STRATEGY_CLIENTS: [&str; 2] = ["controlboard", "operator"];
 /// them to measure each as a book of its own, and keeps every one out of the
 /// real book. The watcher reads them to tell the owner what each algo trades
 /// (`add-algo-trade-alerts`), and alerts on no other paper account. To every
-/// other client a paper account does not exist.
-pub const PAPER_READ_CLIENTS: [&str; 4] = ["controlboard", "operator", "risk", "watcher"];
+/// other client a paper account does not exist. `mcp` reads them, and
+/// writes them, for the owner (`add-exec-shared-accounts`).
+pub const PAPER_READ_CLIENTS: [&str; 5] = ["controlboard", "operator", "risk", "watcher", "mcp"];
 
 /// **The clients granted paper writes**: they create and reset paper
 /// accounts, and place, amend and cancel paper orders. A paper read is not a
 /// paper write: galata-risk reads and never writes.
-pub const PAPER_WRITE_CLIENTS: [&str; 2] = ["controlboard", "operator"];
+pub const PAPER_WRITE_CLIENTS: [&str; 3] = ["controlboard", "operator", "mcp"];
 
 /// The clients a watchlist write answers: [`WATCHLIST_CLIENTS`] on the
 /// service, a narrower list in a test.
@@ -341,6 +365,66 @@ pub(crate) mod tests {
             refusal.contains("GALATA_MARKETS_TOKEN_WATCHER"),
             "{refusal}"
         );
+    }
+
+    #[test]
+    fn galata_markets_does_not_start_without_mcps_token() {
+        let mut held: BTreeMap<String, String> = CLIENTS
+            .iter()
+            .map(|c| (token_var(c), "x".repeat(32)))
+            .collect();
+        assert!(Tokens::from_source(&Stand(held.clone())).is_ok());
+        held.remove("GALATA_MARKETS_TOKEN_MCP");
+        let refusal = Tokens::from_source(&Stand(held)).unwrap_err().to_string();
+        assert!(refusal.contains("GALATA_MARKETS_TOKEN_MCP"), "{refusal}");
+    }
+
+    #[test]
+    fn mcp_is_granted_what_the_design_grants_it_and_nothing_else() {
+        // add-exec-shared-accounts, design D11.
+        for list in [
+            &CLIENTS[..],
+            &ACCOUNT_CLIENTS[..],
+            &RISK_CLIENTS[..],
+            &PAPER_READ_CLIENTS[..],
+            &PAPER_WRITE_CLIENTS[..],
+            &ORDER_CLIENTS[..],
+        ] {
+            assert!(list.contains(&"mcp"), "{list:?}");
+        }
+        // No watchlist, strategy or algo grant, and no halt.
+        for list in [
+            &WATCHLIST_CLIENTS[..],
+            &STRATEGY_CLIENTS[..],
+            &crate::algos::RECORD_CLIENTS[..],
+            &crate::algos::SWITCH_CLIENTS[..],
+            &crate::exec::HALT_CLIENTS[..],
+        ] {
+            assert!(!list.contains(&"mcp"), "{list:?}");
+        }
+    }
+
+    #[test]
+    fn the_clients_granted_real_orders_are_the_ones_given_a_number() {
+        // galata-wire fixes each one's number, which marks its orders' client
+        // ids; the service names who they are. A client in one and not the
+        // other places orders nobody can tell are galata's, or holds a
+        // number nobody uses.
+        let numbered: Vec<&str> = galata_wire::client_id::ORDER_CLIENTS
+            .iter()
+            .map(|(name, _)| *name)
+            .collect();
+        assert_eq!(numbered, ORDER_CLIENTS);
+        for client in ORDER_CLIENTS {
+            assert!(CLIENTS.contains(&client), "{client} has no token");
+            let (name, number) = order_client(&Client::named(client)).unwrap();
+            assert_eq!(name, client);
+            assert_eq!(galata_wire::client_id::name_of(number), Some(client));
+        }
+        // Nobody else, and no algo, is one.
+        for other in ["controlboard", "operator", "watcher", "risk", "algo:mcp"] {
+            assert_eq!(order_client(&Client::named(other)), None, "{other}");
+        }
     }
 
     #[test]

@@ -94,6 +94,9 @@ async fn start(venue: &str) -> Result<(), String> {
         started.exec.action_cap_share,
     );
     exec.set_wallet(&wallet);
+    // The shared accounts and their clients (add-exec-shared-accounts): with
+    // none declared, every account is an algo account, as before.
+    exec.set_shared(started.shared(venue), started.shared_master());
     write_status(&started.status, &exec_status(venue), &exec.report).map_err(|e| e.to_string())?;
 
     let broker = config
@@ -104,14 +107,19 @@ async fn start(venue: &str) -> Result<(), String> {
         .secret(&password_var(galata_broker::GALATA_EXEC))
         .map_err(|e| e.to_string())?;
     let client = bus::connect(&broker.url, password.expose()).await?;
-    tracing::info!(venue, accounts = ?started.exec.accounts, "serving");
+    tracing::info!(
+        venue,
+        accounts = ?started.exec.accounts,
+        shared = ?started.exec.shared,
+        "serving"
+    );
     bus::serve(
         exec,
         &http,
         client,
         Serving {
             venue: venue.to_string(),
-            aliases: started.exec.accounts.clone(),
+            aliases: started.exec.every_account(),
             status: started.status.clone(),
             wallet: WalletCheck {
                 master: started.master_address,

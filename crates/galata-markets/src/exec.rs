@@ -18,6 +18,10 @@
 //! `exec.orders.<venue>.<alias>`, which galata-exec alone reads, and answered
 //! once the broker has stored it; its outcome arrives on the strategy window.
 //!
+//! **A shared account is not an algo's** (`add-exec-shared-accounts`): the
+//! same routes, asked by a client granted real orders, are
+//! [`crate::exec_client`]'s, and an algo asking for one is refused.
+//!
 //! **The checks** are galata-wire's (`exec::checks`), against the strategy
 //! window on the bus, galata-exec's report and the ledger's, as galata-exec
 //! checks again before it signs.
@@ -55,7 +59,7 @@ const STORED: Duration = Duration::from_secs(5);
 
 /// How old galata-exec's heartbeat may be before galata-markets stops
 /// sending it orders: they would only wait.
-const EXEC_STALE_MS: u64 = 60_000;
+pub(crate) const EXEC_STALE_MS: u64 = 60_000;
 
 /// The clients that halt and resume an execution account.
 pub const HALT_CLIENTS: [&str; 1] = ["operator"];
@@ -65,31 +69,33 @@ pub fn routes(markets: Shared) -> Router {
     Router::new()
         .route(
             "/v1/exec/{venue}/{alias}/orders",
-            post(place_route).delete(cancel_all_route),
+            post(place_route)
+                .delete(cancel_all_route)
+                .get(open_orders_route),
         )
         .route(
             "/v1/exec/{venue}/{alias}/orders/{client_order_id}",
-            patch(amend_route).delete(cancel_route),
+            patch(amend_route).delete(cancel_route).get(order_route),
         )
         .route("/v1/exec/{venue}/{alias}/halt", post(halt_route))
         .route("/v1/exec/{venue}/{alias}/resume", post(resume_route))
         .with_state(markets)
 }
 
-fn refuse(status: StatusCode, error: impl Into<String>) -> Response {
+pub(crate) fn refuse(status: StatusCode, error: impl Into<String>) -> Response {
     (status, Json(json!({ "error": error.into() }))).into_response()
 }
 
-fn invalid(error: impl Into<String>) -> Response {
+pub(crate) fn invalid(error: impl Into<String>) -> Response {
     refuse(StatusCode::UNPROCESSABLE_ENTITY, error)
 }
 
-fn refused(error: impl Into<String>) -> Response {
+pub(crate) fn refused(error: impl Into<String>) -> Response {
     refuse(StatusCode::CONFLICT, format!("refused: {}", error.into()))
 }
 
 /// Money as text: a number sent as JSON has been through a float.
-fn money(field: &str, text: &str) -> Result<Num, Response> {
+pub(crate) fn money(field: &str, text: &str) -> Result<Num, Response> {
     Num::from_str(text)
         .ok()
         .filter(|n| *n > Num::ZERO)
@@ -112,9 +118,19 @@ fn admitted(
     let Some(name) = algos::algo_of(who) else {
         return Err(refuse(
             StatusCode::FORBIDDEN,
-            "this client is not granted real orders: only an algo places them, on its own account",
+            "this client is not granted real orders: an algo places them on its own account, \
+             and a client granted them on a shared account named for it",
         ));
     };
+    if markets.shared_account(venue, alias) {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            format!(
+                "{venue}/{alias} is a shared account: the owner also trades it by hand, and \
+                 no algo places there"
+            ),
+        ));
+    }
     if !markets.executes(venue, alias) {
         return Err(refuse(
             StatusCode::NOT_FOUND,
@@ -152,7 +168,10 @@ fn admitted(
 }
 
 /// The newest message on one strategy window subject.
-async fn newest<T: serde::de::DeserializeOwned>(markets: &Shared, subject: &str) -> Option<T> {
+pub(crate) async fn newest<T: serde::de::DeserializeOwned>(
+    markets: &Shared,
+    subject: &str,
+) -> Option<T> {
     let bus = markets.bus.clone()?;
     let message = jetstream::new(bus)
         .get_stream(STRATEGY_WINDOW_STREAM)
@@ -165,7 +184,7 @@ async fn newest<T: serde::de::DeserializeOwned>(markets: &Shared, subject: &str)
 }
 
 /// A status report from the status folder.
-fn status_report(markets: &crate::Markets, name: &str) -> Option<Value> {
+pub(crate) fn status_report(markets: &crate::Markets, name: &str) -> Option<Value> {
     let bytes = std::fs::read(markets.health.status.join(name)).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
@@ -265,6 +284,16 @@ fn limits(record: &Record) -> Option<checks::AlgoLimits> {
 
 /// **Publish one command**, stored once by its message id, and answer.
 async fn publish(markets: &Shared, message: &Message) -> Result<Response, Response> {
+    publish_as(markets, message, &message.message_id()).await
+}
+
+/// **Publish one command under `id`**: the broker stores one command for an
+/// id within its duplicate window, and answers a second as a repeat.
+pub(crate) async fn publish_as(
+    markets: &Shared,
+    message: &Message,
+    id: &str,
+) -> Result<Response, Response> {
     let bus = markets.bus.clone().ok_or_else(|| {
         refuse(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -273,7 +302,7 @@ async fn publish(markets: &Shared, message: &Message) -> Result<Response, Respon
     })?;
     let payload = serde_json::to_vec(message).expect("a command serialises");
     let mut headers = async_nats::HeaderMap::new();
-    headers.insert("Nats-Msg-Id", message.message_id().as_str());
+    headers.insert("Nats-Msg-Id", id);
     let subject = exec_orders_subject(message.venue.as_str(), message.alias.as_str());
     let stored = async {
         jetstream::new(bus)
@@ -322,6 +351,7 @@ fn message(
         venue: Venue::new(venue).map_err(|e| invalid(e.to_string()))?,
         alias: Account::new(alias).map_err(|e| invalid(e.to_string()))?,
         algo: algo.to_string(),
+        client: None,
         strategy: strategy.to_string(),
         received_micros: crate::now_micros(),
         command,
@@ -351,9 +381,13 @@ pub struct PlaceBody {
     /// Reduce the strategy's own position only.
     #[serde(default)]
     pub reduce_only: bool,
-    /// The strategy, which may only be the algo's own.
+    /// The strategy: an algo's own alone; a client's choice, the venue's
+    /// name where it names none.
     #[serde(default)]
     pub strategy: Option<String>,
+    /// `limit` where stated: no other order type is taken.
+    #[serde(default, rename = "type")]
+    pub order_type: Option<String>,
 }
 
 /// `POST /v1/exec/{venue}/{alias}/orders`.
@@ -363,8 +397,15 @@ pub async fn place_route(
     Path((venue, alias)): Path<(String, String)>,
     Json(body): Json<PlaceBody>,
 ) -> Response {
+    // A client granted real orders: a shared account's, by its own rules.
+    if crate::access::order_client(&who).is_some() {
+        return match crate::exec_client::place(&markets, &who, &venue, &alias, body).await {
+            Ok(r) | Err(r) => r,
+        };
+    }
     let placed = async {
         let (name, record) = admitted(&markets, &who, &venue, &alias)?;
+        crate::exec_client::limit_only(body.order_type.as_deref())?;
         let strategy = algos::strategy_of(&record, body.strategy.as_deref())?;
         algos::in_scope(&record, &name, &venue, &body.ticker)?;
         let ticker = Ticker::new(body.ticker.clone())
@@ -407,6 +448,8 @@ pub async fn place_route(
             price,
             time_in_force,
             reduce_only: body.reduce_only,
+            // An algo's reduce-only is its strategy's, never the venue's.
+            venue_reduce_only: false,
         });
         let v = view(&markets, &venue, &alias, &strategy).await;
         paused(&name, &record, &command, &v)?;
@@ -483,7 +526,7 @@ async fn open_order(
 }
 
 /// galata's ticker and dex of a venue coin name.
-fn ticker_of(coin: &str) -> Result<(Ticker, Option<String>), Response> {
+pub(crate) fn ticker_of(coin: &str) -> Result<(Ticker, Option<String>), Response> {
     let (dex, bare) = match coin.split_once(':') {
         Some((dex, bare)) => (Some(dex.to_string()), bare),
         None => (None, coin),
@@ -511,6 +554,13 @@ pub async fn amend_route(
     Path((venue, alias, client_order_id)): Path<(String, String, String)>,
     Json(body): Json<AmendBody>,
 ) -> Response {
+    if crate::access::order_client(&who).is_some() {
+        let amended =
+            crate::exec_client::amend(&markets, &who, &venue, &alias, &client_order_id, body);
+        return match amended.await {
+            Ok(r) | Err(r) => r,
+        };
+    }
     let amended = async {
         let (name, record) = admitted(&markets, &who, &venue, &alias)?;
         let number = record.number.expect("admitted");
@@ -538,6 +588,7 @@ pub async fn amend_route(
                     .remaining
                     .ok_or_else(|| invalid("the order states no size left: name one"))?,
             },
+            venue_reduce_only: false,
         };
         let v = view(&markets, &venue, &alias, &record.strategy).await;
         paused(&name, &record, &command, &v)?;
@@ -563,6 +614,13 @@ pub async fn cancel_route(
     Extension(who): Extension<Client>,
     Path((venue, alias, client_order_id)): Path<(String, String, String)>,
 ) -> Response {
+    if crate::access::order_client(&who).is_some() {
+        let cancelled =
+            crate::exec_client::cancel(&markets, &who, &venue, &alias, &client_order_id);
+        return match cancelled.await {
+            Ok(r) | Err(r) => r,
+        };
+    }
     let cancelled = async {
         let (name, record) = admitted(&markets, &who, &venue, &alias)?;
         let number = record.number.expect("admitted");
@@ -597,6 +655,11 @@ pub async fn cancel_all_route(
     Extension(who): Extension<Client>,
     Path((venue, alias)): Path<(String, String)>,
 ) -> Response {
+    if crate::access::order_client(&who).is_some() {
+        return match crate::exec_client::cancel_all(&markets, &who, &venue, &alias).await {
+            Ok(r) | Err(r) => r,
+        };
+    }
     let cancelled = async {
         let (name, record) = admitted(&markets, &who, &venue, &alias)?;
         publish(
@@ -612,6 +675,31 @@ pub async fn cancel_all_route(
         .await
     };
     match cancelled.await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+/// `GET /v1/exec/{venue}/{alias}/orders`: the open client orders on a shared
+/// account (`shared-account-orders`), to the client that placed them and to
+/// the operator. An algo reads its own from its strategy's window.
+pub async fn open_orders_route(
+    State(markets): State<Shared>,
+    Extension(who): Extension<Client>,
+    Path((venue, alias)): Path<(String, String)>,
+) -> Response {
+    match crate::exec_client::open(&markets, &who, &venue, &alias).await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+/// `GET /v1/exec/{venue}/{alias}/orders/{client_order_id}`: what became of
+/// one client order, to the client that placed it and to the operator.
+pub async fn order_route(
+    State(markets): State<Shared>,
+    Extension(who): Extension<Client>,
+    Path((venue, alias, client_order_id)): Path<(String, String, String)>,
+) -> Response {
+    match crate::exec_client::one(&markets, &who, &venue, &alias, &client_order_id).await {
         Ok(r) | Err(r) => r,
     }
 }
@@ -750,6 +838,7 @@ pub async fn cancel_over_limits(
             side: order.side,
             price,
             size: left,
+            venue_reduce_only: false,
         };
         if checks::check_algo(&probe, &record.strategy, Some(&in_force), &view).is_ok() {
             continue;
@@ -790,7 +879,9 @@ async fn set_halt(
             "this client is not granted halts",
         ));
     }
-    if !markets.executes(venue, alias) {
+    // An algo account or a shared one: on a shared account galata-exec
+    // cancels its own orders and leaves the owner's.
+    if !markets.trades(venue, alias) {
         return Err(refuse(
             StatusCode::NOT_FOUND,
             format!("galata-exec does not trade {venue}/{alias}"),

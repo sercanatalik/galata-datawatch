@@ -52,6 +52,7 @@ fn place(seq: u64) -> Message {
         venue: Venue::new("hyperliquid").unwrap(),
         alias: Account::new("acct_s1").unwrap(),
         algo: "a1".into(),
+        client: None,
         strategy: "s1".into(),
         received_micros: 1,
         command: Command::Place(Place {
@@ -68,6 +69,7 @@ fn place(seq: u64) -> Message {
             price: rust_decimal::Decimal::from_str("41000").unwrap(),
             time_in_force: TimeInForce::Alo,
             reduce_only: false,
+            venue_reduce_only: false,
         }),
     }
 }

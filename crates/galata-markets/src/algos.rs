@@ -1125,6 +1125,7 @@ async fn put(
     }
     name_ok(name)?;
     token("the strategy", &body.strategy)?;
+    crate::strategies::not_a_clients_name(&body.strategy)?;
     token("the venue", &body.venue)?;
     token("the alias", &body.alias)?;
     let on_paper = body.venue == PAPER;
@@ -1182,6 +1183,18 @@ async fn put(
                 format!("paper/{} does not exist: create it first", body.alias),
             ));
         }
+    } else if markets.shared_account(&body.venue, &body.alias) {
+        // `shared-account-orders`, "An algo's record never names a shared
+        // account": the owner trades it by hand, and an algo's fills there
+        // could not be told from theirs.
+        return Err(refuse(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "{}/{} is a shared account: the owner also trades it by hand, and no \
+                 algo's record names one",
+                body.venue, body.alias
+            ),
+        ));
     } else if !markets.executes(&body.venue, &body.alias) {
         return Err(refuse(
             StatusCode::UNPROCESSABLE_ENTITY,

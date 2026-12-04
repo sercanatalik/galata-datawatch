@@ -1,0 +1,1201 @@
+//! **Real orders placed by hand, by a granted client, on a shared account**
+//! (`add-exec-shared-accounts`: `shared-account-orders`).
+//!
+//! A shared account is one the owner also trades outside galata: the master,
+//! or one of its sub-accounts. No algo places there. A client granted real
+//! orders ([`crate::access::ORDER_CLIENTS`]) places on the shared accounts the
+//! deployment's configuration names for it, within the limits it states, by
+//! the same routes an algo uses on its own account:
+//!
+//! ```text
+//!   POST   /v1/exec/{venue}/{alias}/orders                      place   {client_order_id, ticker, dex?,
+//!                                                                        side, size, price,
+//!                                                                        time_in_force?, reduce_only?,
+//!                                                                        strategy?, type? (limit)}
+//!   PATCH  /v1/exec/{venue}/{alias}/orders/{client_order_id}    amend   {price?, size?}
+//!   DELETE /v1/exec/{venue}/{alias}/orders/{client_order_id}    cancel
+//!   DELETE /v1/exec/{venue}/{alias}/orders                      cancel every order of its own
+//!   GET    /v1/exec/{venue}/{alias}/orders                      its open orders
+//!   GET    /v1/exec/{venue}/{alias}/orders/{client_order_id}    status, filled, average, refusal
+//! ```
+//!
+//! ```text
+//!   the request
+//!     -> admitted: a granted client, a shared account, named for it
+//!     -> a limit order, its amounts text
+//!     -> a strategy no algo holds
+//!     -> the checks (galata-wire): gates, order limit, instrument limit,
+//!        reduce-only against the ACCOUNT's position
+//!     -> the price band, against the market window's newest mid
+//!     -> the rate
+//!     -> the strategy stored by the order's venue client id
+//!     -> published to exec.orders.<venue>.<alias>, with the client named
+//! ```
+//!
+//! Every refusal comes before anything is stored or published. galata-exec
+//! repeats the checks against its own state before it signs; the price band
+//! and the rate are here alone, since galata-exec holds no market data.
+//!
+//! **What became of an order** is read from the strategy window, where
+//! galata-exec publishes it under the client's reserved name
+//! (`strategies.<venue>.<alias>.client-<name>.*`), never from the venue.
+
+// A refusal here IS the answer, as in `exec`.
+#![allow(clippy::result_large_err)]
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_nats::jetstream::{self, consumer::DeliverPolicy, consumer::pull::OrderedConfig};
+use axum::Json;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use futures_util::StreamExt;
+use galata_broker::streams::{STRATEGY_WINDOW_STREAM, strategy_subject};
+use galata_wire::client_id::{self, ClientId};
+use galata_wire::exec::checks::{self, ClientView};
+use galata_wire::exec::window::{OpenOrder, OpenOrders, OrderUpdate, Refusal, StrategyFill};
+use galata_wire::exec::{Command, Message, Place, SCHEMA, TimeInForce};
+use galata_wire::shared::ClientRules;
+use galata_wire::{Account, Num, Side, Ticker, Venue};
+use serde_json::{Value, json};
+
+use crate::Shared;
+use crate::access::{self, Client};
+use crate::exec::{
+    AmendBody, EXEC_STALE_MS, PlaceBody, invalid, money, newest, publish_as, refuse, refused,
+    status_report, ticker_of,
+};
+
+/// How long the strategy window has to hand over a client's orders.
+const WINDOW_READ: Duration = Duration::from_secs(5);
+
+/// A minute, in microseconds.
+const MINUTE_MICROS: i64 = 60_000_000;
+
+/// The clients that read any client's orders, besides the client itself.
+pub const OUTCOME_CLIENTS: [&str; 1] = ["operator"];
+
+/// **Each client's placements and amendments in the last minute**
+/// (`shared-account-orders`, "Client orders are rate limited"). A cancel is
+/// never counted.
+#[derive(Debug, Clone, Default)]
+pub struct Rates(Arc<Mutex<BTreeMap<String, VecDeque<i64>>>>);
+
+impl Rates {
+    /// Take one placement or amendment of `client` at `now`, unless it has
+    /// had `limit` in the last minute.
+    pub fn admit(&self, client: &str, now: i64, limit: u32) -> bool {
+        let mut held = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let window = held.entry(client.to_string()).or_default();
+        while window.front().is_some_and(|t| *t <= now - MINUTE_MICROS) {
+            window.pop_front();
+        }
+        if window.len() >= limit as usize {
+            return false;
+        }
+        window.push_back(now);
+        true
+    }
+}
+
+/// A granted client, admitted on a shared account its configuration names.
+#[derive(Debug, Clone)]
+pub(crate) struct Admitted {
+    /// The client.
+    pub client: &'static str,
+    /// The number its orders' venue client ids carry.
+    pub number: u16,
+    /// Its limits, band and rate.
+    pub rules: ClientRules,
+}
+
+/// **The granted client a request is from, on a shared account named for
+/// it**, or the refusal (`shared-account-orders`, "Client orders are taken
+/// only from granted clients, on shared accounts").
+pub(crate) fn admitted(
+    markets: &crate::Markets,
+    who: &Client,
+    venue: &str,
+    alias: &str,
+) -> Result<Admitted, Response> {
+    let Some((client, number)) = access::order_client(who) else {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            "this client is not granted real orders",
+        ));
+    };
+    if markets.executes(venue, alias) {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            format!("{venue}/{alias} is an algo account: only its algos place there"),
+        ));
+    }
+    if !markets.shared_account(venue, alias) {
+        return Err(refuse(
+            StatusCode::NOT_FOUND,
+            format!("galata-exec does not trade {venue}/{alias}"),
+        ));
+    }
+    let Some(rules) = markets.client_rules(venue, alias, client) else {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            format!("the configuration names {client} for no order on {venue}/{alias}"),
+        ));
+    };
+    Ok(Admitted {
+        client,
+        number,
+        rules: rules.clone(),
+    })
+}
+
+/// A `client_order_id`: a token, since it is a path segment and the seed of
+/// the venue's client id.
+fn order_id(id: &str) -> Result<(), Response> {
+    let ok = !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if ok {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "`client_order_id` {id:?} is not a token: letters, digits, '-' and '_', at most 64"
+        )))
+    }
+}
+
+/// The venue client id of `client_order_id`, for the client numbered `number`.
+fn cloid_of(number: u16, client_order_id: &str) -> Result<String, Response> {
+    order_id(client_order_id)?;
+    ClientId::derive(number, client_order_id)
+        .map(|id| id.to_cloid())
+        .map_err(|e| invalid(e.to_string()))
+}
+
+/// **A limit order, and no other** (`shared-account-orders`, "A client order
+/// is a limit order"): a market order is one that fills at once or not at
+/// all, at the worst price the client accepts.
+pub(crate) fn limit_only(order_type: Option<&str>) -> Result<(), Response> {
+    match order_type {
+        None | Some("limit") => Ok(()),
+        Some(other) => Err(invalid(format!(
+            "unsupported: `type` {other:?} is not taken. An order here is a limit order, \
+             `time_in_force` gtc, ioc or alo; a market order is `ioc` at its worst price"
+        ))),
+    }
+}
+
+/// **The view a client's command is checked against**: the account's own
+/// position in each coin, as the account window last stated it; the client's
+/// resting orders, from the strategy window; and galata-exec's and the
+/// ledger's reports. The same figures galata-exec judges it by again.
+async fn view(
+    markets: &Shared,
+    venue: &str,
+    alias: &str,
+    client: &str,
+) -> Result<ClientView, Response> {
+    let positions = crate::accounts::positions_now(markets, venue, alias)
+        .await
+        .map_err(|e| refuse(StatusCode::SERVICE_UNAVAILABLE, format!("not placed: {e}")))?;
+    let open_orders = newest::<OpenOrders>(
+        markets,
+        &strategy_subject(venue, alias, &client_id::window_name(client), "open_orders"),
+    )
+    .await
+    .map(|set| set.orders)
+    .unwrap_or_default();
+    let exec = status_report(markets, &format!("exec-{venue}.json"));
+    let account = exec.as_ref().map(|e| e["accounts"][alias].clone());
+    let ledger = status_report(markets, &format!("ledger-{venue}.json"));
+    let mut untrusted = checks::ledger_untrusted(ledger.as_ref(), alias);
+    if positions.is_none() && untrusted.is_none() {
+        untrusted = Some(format!("the ledger has stated no positions of {alias} yet"));
+    }
+    let beat = exec.as_ref().and_then(|e| e["heartbeat_ms"].as_u64());
+    let now = crate::now_micros() as u64 / 1_000;
+    Ok(ClientView {
+        positions: positions.unwrap_or_default(),
+        open_orders,
+        mismatched: account
+            .as_ref()
+            .and_then(|a| a["mismatched"].as_array().cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|c| c.as_str().map(str::to_string))
+            .collect(),
+        baseline: account
+            .as_ref()
+            .is_some_and(|a| a["window_rebuilt"] == true),
+        untrusted,
+        halted: account.as_ref().is_some_and(|a| a["halted"] == true),
+        exec_stale: beat.is_none_or(|b| now.saturating_sub(b) > EXEC_STALE_MS),
+    })
+}
+
+/// **The price band** (`shared-account-orders`, "A client order's price stays
+/// within a band of the mid"): a buy priced above the newest mid, or a sell
+/// below it, by more than `pct` percent is refused, and so is any order while
+/// the market window holds no mid of the instrument younger than a minute. A
+/// price behind the mid is never refused here.
+async fn within_band(
+    markets: &Shared,
+    venue: &str,
+    ticker: &Ticker,
+    side: Side,
+    price: Num,
+    pct: Num,
+) -> Result<(), Response> {
+    let mid = crate::paper::flowing_quote(markets, venue, ticker.as_str())
+        .await
+        .and_then(|q| Some((q.bid_px? + q.ask_px?) / Num::TWO))
+        .filter(|mid| *mid > Num::ZERO);
+    let Some(mid) = mid else {
+        return Err(refused(format!(
+            "no_mid: no current mid of {ticker} is held: the market window's newest quote \
+             is older than a minute, or it holds none"
+        )));
+    };
+    banded(side, price, mid, pct).map_err(refused)
+}
+
+/// Whether `price` is within `pct` percent through `mid`, for its side.
+pub(crate) fn banded(side: Side, price: Num, mid: Num, pct: Num) -> Result<(), String> {
+    let room = mid * pct / Num::ONE_HUNDRED;
+    let (through, word, verb) = match side {
+        Side::Bid => (price > mid + room, "above", "buy"),
+        Side::Ask => (price < mid - room, "below", "sell"),
+    };
+    if through {
+        return Err(format!(
+            "price_band: a {verb} at {} is more than {}% {word} the mid of {}",
+            price.normalize(),
+            pct.normalize(),
+            mid.normalize()
+        ));
+    }
+    Ok(())
+}
+
+/// Count one placement or amendment against the client's rate, or refuse it.
+fn within_rate(markets: &crate::Markets, a: &Admitted) -> Result<(), Response> {
+    let limit = a.rules.orders_per_minute;
+    if markets
+        .client_rates
+        .admit(a.client, crate::now_micros(), limit)
+    {
+        return Ok(());
+    }
+    Err(refuse(
+        StatusCode::TOO_MANY_REQUESTS,
+        format!(
+            "rate_limited: {} has placed or amended {limit} orders in the last minute; \
+             cancels are not limited",
+            a.client
+        ),
+    ))
+}
+
+fn message(
+    venue: &str,
+    alias: &str,
+    client: &str,
+    strategy: &str,
+    command: Command,
+) -> Result<Message, Response> {
+    Ok(Message {
+        schema: SCHEMA,
+        venue: Venue::new(venue).map_err(|e| invalid(e.to_string()))?,
+        alias: Account::new(alias).map_err(|e| invalid(e.to_string()))?,
+        // No algo: the client is named instead, and galata-exec takes it on
+        // a shared account alone.
+        algo: String::new(),
+        client: Some(client.to_string()),
+        strategy: strategy.to_string(),
+        received_micros: crate::now_micros(),
+        command,
+    })
+}
+
+// ---- what became of an order ---------------------------------------------------------
+
+/// Everything the strategy window holds of one client's orders on an account.
+#[derive(Debug, Default)]
+struct Window {
+    updates: Vec<OrderUpdate>,
+    fills: Vec<StrategyFill>,
+    refusals: Vec<Refusal>,
+    open: Option<OpenOrders>,
+}
+
+/// Read the client's window: every order update, fill and refusal the stream
+/// still holds, in order, and its newest complete set of open orders.
+async fn window(
+    markets: &Shared,
+    venue: &str,
+    alias: &str,
+    client: &str,
+) -> Result<Window, Response> {
+    let unread = |why: String| {
+        refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("the orders of {client} on {venue}/{alias} could not be read: {why}"),
+        )
+    };
+    let bus = markets
+        .bus
+        .clone()
+        .ok_or_else(|| unread("galata-markets is not connected to the bus".into()))?;
+    let name = client_id::window_name(client);
+    let subjects: Vec<String> = ["order_updates", "fills", "refusals"]
+        .iter()
+        .map(|kind| strategy_subject(venue, alias, &name, kind))
+        .collect();
+    let read = async {
+        let consumer = jetstream::new(bus)
+            .get_stream(STRATEGY_WINDOW_STREAM)
+            .await
+            .map_err(|e| e.to_string())?
+            .create_consumer(OrderedConfig {
+                filter_subjects: subjects,
+                deliver_policy: DeliverPolicy::All,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut held = Window::default();
+        let mut pending = consumer.cached_info().num_pending;
+        if pending == 0 {
+            return Ok(held);
+        }
+        let mut messages = consumer.messages().await.map_err(|e| e.to_string())?;
+        while pending > 0 {
+            let Some(message) = messages.next().await else {
+                break;
+            };
+            let message = message.map_err(|e| e.to_string())?;
+            let subject = message.subject.as_str();
+            if subject.ends_with(".order_updates") {
+                held.updates
+                    .extend(serde_json::from_slice::<OrderUpdate>(&message.payload).ok());
+            } else if subject.ends_with(".fills") {
+                held.fills
+                    .extend(serde_json::from_slice::<StrategyFill>(&message.payload).ok());
+            } else if subject.ends_with(".refusals") {
+                held.refusals
+                    .extend(serde_json::from_slice::<Refusal>(&message.payload).ok());
+            }
+            pending = message.info().map(|i| i.pending).unwrap_or(0);
+        }
+        Ok::<Window, String>(held)
+    };
+    let mut held = match tokio::time::timeout(WINDOW_READ, read).await {
+        Ok(Ok(held)) => held,
+        Ok(Err(e)) => return Err(unread(e)),
+        Err(_) => return Err(unread("the broker did not answer in time".into())),
+    };
+    held.open = newest::<OpenOrders>(
+        markets,
+        &strategy_subject(venue, alias, &name, "open_orders"),
+    )
+    .await;
+    Ok(held)
+}
+
+/// **What became of one client order**, from the window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Outcome {
+    /// `submitted`, `open`, `filled`, `cancelled`, `rejected`, `refused`, or
+    /// the venue's own word where it is none of these.
+    pub status: String,
+    /// The venue's order id, once known.
+    pub order_id: Option<String>,
+    /// The venue's coin name.
+    pub coin: Option<String>,
+    /// Its side.
+    pub side: Option<Side>,
+    /// The size as placed, or as last amended.
+    pub size: Option<Num>,
+    /// Its limit price.
+    pub price: Option<Num>,
+    /// What is left of it, where the open set lists it.
+    pub remaining: Option<Num>,
+    /// Whether it was sent with the venue's reduce-only flag.
+    pub reduce_only: bool,
+    /// How much filled.
+    pub filled: Num,
+    /// The average price of what filled.
+    pub average_price: Option<Num>,
+    /// The newest refusal naming it: who refused, why and when.
+    pub refusal: Option<Refusal>,
+    /// When the window last said anything of it, in ms.
+    pub updated_ms: Option<u64>,
+}
+
+impl Outcome {
+    /// Whether the order is no longer open: nothing is left to amend or
+    /// cancel. Only on the venue's own word, galata-exec's, or its fills: a
+    /// status the window cannot tell is never read as closed, since refusing
+    /// a cancel leaves an order resting.
+    pub fn closed(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "filled" | "cancelled" | "rejected" | "refused"
+        )
+    }
+
+    fn json(&self, client: &str, client_order_id: Option<&str>, cloid: &str) -> Value {
+        let text = |n: &Option<Num>| n.map(|n| n.to_string());
+        let refused = self.status == "refused";
+        json!({
+            "client": client,
+            "client_order_id": client_order_id,
+            "cloid": cloid,
+            "status": self.status,
+            "order_id": self.order_id,
+            "coin": self.coin,
+            "side": self.side,
+            "size": text(&self.size),
+            "price": text(&self.price),
+            "remaining": text(&self.remaining),
+            "reduce_only": self.reduce_only,
+            "filled": self.filled.to_string(),
+            "average_price": text(&self.average_price),
+            // Where the order itself was refused: by galata-exec before it
+            // was signed, or by the venue.
+            "refused_by": self.refusal.as_ref().filter(|_| refused).map(|r| r.by.clone()),
+            "reason": self.refusal.as_ref().filter(|_| refused).map(|r| r.reason.clone()),
+            // The newest refusal naming it, a refused amendment or cancel
+            // of an order that stands included.
+            "last_refusal": self.refusal.as_ref().map(|r| json!({
+                "by": r.by, "reason": r.reason, "at_ms": r.at_ms})),
+            "updated_ms": self.updated_ms,
+        })
+    }
+}
+
+/// An order update's word, as one status.
+fn status_of(update: &OrderUpdate) -> String {
+    let word = update.status.as_str();
+    let lower = word.to_ascii_lowercase();
+    if update.by == "exec" {
+        return match word {
+            "resting" | "amended" | "accepted" => "open".into(),
+            other => other.to_string(),
+        };
+    }
+    match word {
+        "open" | "triggered" => "open".into(),
+        "filled" => "filled".into(),
+        _ if lower.contains("cancel") => "cancelled".into(),
+        _ if lower.contains("reject") => "rejected".into(),
+        other => other.to_string(),
+    }
+}
+
+impl Window {
+    /// What the window says of the order `cloid`; `submitted` where it says
+    /// nothing yet of one this service published lately (`routed`), and
+    /// `None` for an order never seen.
+    fn of(&self, cloid: &str, routed: bool) -> Option<Outcome> {
+        let updates: Vec<&OrderUpdate> = self.updates.iter().filter(|u| u.cloid == cloid).collect();
+        let fills: Vec<&StrategyFill> = self.fills.iter().filter(|f| f.cloid == cloid).collect();
+        let refusal = self
+            .refusals
+            .iter()
+            .rev()
+            .find(|r| r.cloid.as_deref() == Some(cloid));
+        let open: Option<&OpenOrder> = self
+            .open
+            .as_ref()
+            .and_then(|set| set.orders.iter().find(|o| o.cloid == cloid));
+        let placed = !updates.is_empty() || !fills.is_empty() || open.is_some();
+        if !placed && refusal.is_none() {
+            return routed.then(|| Outcome {
+                status: "submitted".into(),
+                order_id: None,
+                coin: None,
+                side: None,
+                size: None,
+                price: None,
+                remaining: None,
+                reduce_only: false,
+                filled: Num::ZERO,
+                average_price: None,
+                refusal: None,
+                updated_ms: None,
+            });
+        }
+        // What galata-exec placed or last amended it as.
+        let stated = updates
+            .iter()
+            .rev()
+            .find(|u| u.by == "exec" && u.side.is_some());
+        let last = updates.iter().copied().max_by_key(|u| u.at_ms);
+        let filled: Num = fills.iter().map(|f| f.size).sum();
+        let notional: Num = fills.iter().map(|f| f.size * f.price).sum();
+        let size = stated.and_then(|u| u.size);
+        let status = if !placed {
+            "refused".to_string()
+        } else if size.is_some_and(|s| !s.is_zero() && filled >= s) {
+            "filled".to_string()
+        } else if let Some(update) = last {
+            status_of(update)
+        } else if open.is_some() {
+            "open".to_string()
+        } else {
+            "unknown".to_string()
+        };
+        let updated_ms = [
+            last.map(|u| u.at_ms),
+            fills.iter().map(|f| f.time_ms).max(),
+            refusal.map(|r| r.at_ms),
+        ]
+        .into_iter()
+        .flatten()
+        .max();
+        Some(Outcome {
+            status,
+            order_id: open
+                .map(|o| o.order_id.clone())
+                .or_else(|| updates.iter().rev().find_map(|u| u.order_id.clone()))
+                .or_else(|| fills.last().map(|f| f.order_id.clone())),
+            coin: open
+                .map(|o| o.coin.clone())
+                .or_else(|| updates.iter().rev().find_map(|u| u.coin.clone()))
+                .or_else(|| fills.last().map(|f| f.coin.clone())),
+            side: open
+                .map(|o| o.side)
+                .or_else(|| updates.iter().rev().find_map(|u| u.side))
+                .or_else(|| fills.last().map(|f| f.side)),
+            size,
+            price: open
+                .and_then(|o| o.price)
+                .or_else(|| stated.and_then(|u| u.price)),
+            remaining: open.and_then(|o| o.remaining),
+            reduce_only: stated.is_some_and(|u| u.reduce_only),
+            filled,
+            average_price: (!filled.is_zero()).then(|| (notional / filled).normalize()),
+            refusal: refusal.cloned(),
+            updated_ms,
+        })
+    }
+}
+
+/// The answer to a placement repeated under an id already placed: nothing is
+/// published again, and the order's status says what became of the first.
+fn repeat(cloid: &str, seen: &Outcome) -> Response {
+    let mut answer = (
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "cloid": cloid,
+            "stored": true,
+            "repeat": true,
+            "status": seen.status,
+        })),
+    )
+        .into_response();
+    answer.extensions_mut().insert(crate::algos::Repeat);
+    answer
+}
+
+// ---- the routes' work ----------------------------------------------------------------
+
+/// `POST /v1/exec/{venue}/{alias}/orders`, from a granted client.
+pub(crate) async fn place(
+    markets: &Shared,
+    who: &Client,
+    venue: &str,
+    alias: &str,
+    body: PlaceBody,
+) -> Result<Response, Response> {
+    let a = admitted(markets, who, venue, alias)?;
+    limit_only(body.order_type.as_deref())?;
+    let cloid = cloid_of(a.number, &body.client_order_id)?;
+    let strategy = body.strategy.clone().unwrap_or_else(|| venue.to_string());
+    crate::strategies::client_strategy(markets, &strategy)?;
+    let ticker = Ticker::new(body.ticker.clone())
+        .map_err(|_| invalid(format!("{:?} is not a ticker galata takes", body.ticker)))?;
+    let side = match body.side.as_str() {
+        "buy" | "bid" => Side::Bid,
+        "sell" | "ask" => Side::Ask,
+        other => return Err(invalid(format!("`side` is buy or sell, not {other:?}"))),
+    };
+    let time_in_force = match body.time_in_force.as_deref() {
+        None | Some("gtc") => TimeInForce::Gtc,
+        Some("ioc") => TimeInForce::Ioc,
+        Some("alo") => TimeInForce::Alo,
+        Some(other) => {
+            return Err(invalid(format!(
+                "`time_in_force` is gtc, ioc or alo, not {other:?}"
+            )));
+        }
+    };
+    let size = money("size", &body.size)?;
+    let price = money("price", &body.price)?;
+    let dex = body.dex.clone().filter(|d| !d.is_empty());
+
+    // An id already placed places nothing again, however long ago: the
+    // broker refuses a repeat for minutes, the window remembers for days.
+    let seen = window(markets, venue, alias, a.client).await?;
+    if let Some(first) = seen.of(&cloid, markets.routed.of(&cloid).is_some()) {
+        return Ok(repeat(&cloid, &first));
+    }
+
+    let command = Command::Place(Place {
+        cloid: cloid.clone(),
+        ticker: ticker.clone(),
+        dex: dex.clone(),
+        side,
+        size,
+        price,
+        time_in_force,
+        reduce_only: body.reduce_only,
+        // A client's reduce-only is the account's, and the venue enforces it.
+        venue_reduce_only: body.reduce_only,
+    });
+    let v = view(markets, venue, alias, a.client).await?;
+    checks::check_client(&command, &a.rules.limits, &v).map_err(refused)?;
+    within_band(markets, venue, &ticker, side, price, a.rules.price_band_pct).await?;
+    within_rate(markets, &a)?;
+    // The strategy first, by the id the order will carry (design D8): an
+    // order whose answer is lost is still attributed.
+    crate::strategies::name_client_order(
+        markets,
+        venue,
+        alias,
+        &cloid,
+        &body.client_order_id,
+        &strategy,
+        a.client,
+    )
+    .await?;
+    let m = message(venue, alias, a.client, &strategy, command)?;
+    let answer = publish_as(markets, &m, &m.message_id()).await?;
+    markets.routed.routed(&cloid, &ticker, dex.as_deref());
+    Ok(answer)
+}
+
+/// The order `client_order_id` names, as the window knows it, or the refusal:
+/// not found where it was never seen.
+async fn known(
+    markets: &Shared,
+    a: &Admitted,
+    venue: &str,
+    alias: &str,
+    client_order_id: &str,
+    cloid: &str,
+) -> Result<Outcome, Response> {
+    let seen = window(markets, venue, alias, a.client).await?;
+    seen.of(cloid, markets.routed.of(cloid).is_some())
+        .ok_or_else(|| {
+            refuse(
+                StatusCode::NOT_FOUND,
+                format!(
+                    "no order {client_order_id} of {}'s on {venue}/{alias}",
+                    a.client
+                ),
+            )
+        })
+}
+
+/// The refusal of a change to an order that is no longer open.
+fn no_longer_open(client_order_id: &str, status: &str, what: &str) -> Response {
+    refused(format!(
+        "{client_order_id} is {status}: an order no longer open is not {what}"
+    ))
+}
+
+/// `PATCH /v1/exec/{venue}/{alias}/orders/{client_order_id}`, from a granted
+/// client: its own resting order's price, size or both.
+pub(crate) async fn amend(
+    markets: &Shared,
+    who: &Client,
+    venue: &str,
+    alias: &str,
+    client_order_id: &str,
+    body: AmendBody,
+) -> Result<Response, Response> {
+    let a = admitted(markets, who, venue, alias)?;
+    let cloid = cloid_of(a.number, client_order_id)?;
+    let order = known(markets, &a, venue, alias, client_order_id, &cloid).await?;
+    if order.closed() {
+        return Err(no_longer_open(client_order_id, &order.status, "amended"));
+    }
+    let (Some(coin), Some(side)) = (&order.coin, order.side) else {
+        return Err(refused(format!(
+            "{client_order_id} has not reached the venue yet: ask again in a moment"
+        )));
+    };
+    let (ticker, dex) = ticker_of(coin)?;
+    let price = match &body.price {
+        Some(p) => money("price", p)?,
+        None => order
+            .price
+            .ok_or_else(|| invalid("the order states no price: name one"))?,
+    };
+    let size = match &body.size {
+        Some(s) => money("size", s)?,
+        None => order
+            .remaining
+            .or_else(|| order.size.map(|s| s - order.filled))
+            .filter(|left| *left > Num::ZERO)
+            .ok_or_else(|| invalid("the order states no size left: name one"))?,
+    };
+    let command = Command::Amend {
+        cloid: cloid.clone(),
+        ticker: ticker.clone(),
+        dex,
+        side,
+        price,
+        size,
+        // The venue replaces the order: what it was placed with is kept.
+        venue_reduce_only: order.reduce_only,
+    };
+    let v = view(markets, venue, alias, a.client).await?;
+    checks::check_client(&command, &a.rules.limits, &v).map_err(refused)?;
+    within_band(markets, venue, &ticker, side, price, a.rules.price_band_pct).await?;
+    within_rate(markets, &a)?;
+    let m = message(venue, alias, a.client, venue, command)?;
+    // Each amendment is a command of its own: one order may be amended more
+    // than once inside the broker's duplicate window.
+    let id = format!("{}:{}", m.message_id(), m.received_micros);
+    publish_as(markets, &m, &id).await
+}
+
+/// `DELETE /v1/exec/{venue}/{alias}/orders/{client_order_id}`, from a granted
+/// client: never refused for a halt, a stale heartbeat, a limit or the rate.
+pub(crate) async fn cancel(
+    markets: &Shared,
+    who: &Client,
+    venue: &str,
+    alias: &str,
+    client_order_id: &str,
+) -> Result<Response, Response> {
+    let a = admitted(markets, who, venue, alias)?;
+    let cloid = cloid_of(a.number, client_order_id)?;
+    // As it was routed, for an order placed a moment ago, or where the
+    // window cannot be read: a cancel is not held back by a read.
+    let routed = markets.routed.of(&cloid);
+    let order = match known(markets, &a, venue, alias, client_order_id, &cloid).await {
+        Ok(order) => Some(order),
+        Err(refusal) if routed.is_none() => return Err(refusal),
+        Err(_) => None,
+    };
+    if let Some(order) = &order
+        && order.closed()
+    {
+        return Err(no_longer_open(client_order_id, &order.status, "cancelled"));
+    }
+    let (ticker, dex) = match order.as_ref().and_then(|o| o.coin.as_deref()) {
+        Some(coin) => ticker_of(coin)?,
+        None => routed.ok_or_else(|| {
+            refused(format!(
+                "{client_order_id} has not reached the venue yet: ask again in a moment"
+            ))
+        })?,
+    };
+    let command = Command::Cancel { cloid, ticker, dex };
+    let m = message(venue, alias, a.client, venue, command)?;
+    publish_as(markets, &m, &m.message_id()).await
+}
+
+/// `DELETE /v1/exec/{venue}/{alias}/orders`, from a granted client: every
+/// resting order of its own on the account. galata-exec cancels the orders
+/// whose client ids carry the client's number, and no other.
+pub(crate) async fn cancel_all(
+    markets: &Shared,
+    who: &Client,
+    venue: &str,
+    alias: &str,
+) -> Result<Response, Response> {
+    let a = admitted(markets, who, venue, alias)?;
+    let m = message(venue, alias, a.client, venue, Command::CancelStrategy)?;
+    publish_as(markets, &m, &m.message_id()).await
+}
+
+/// **The clients whose orders on `venue`/`alias` this request may read**
+/// (`shared-account-orders`, "A client order's outcome is read by its id"):
+/// the granted client its own, `operator` every client's the configuration
+/// names for the account. Any other client is refused as forbidden.
+fn readable(
+    markets: &crate::Markets,
+    who: &Client,
+    venue: &str,
+    alias: &str,
+) -> Result<Vec<(&'static str, u16)>, Response> {
+    if access::order_client(who).is_some() {
+        let a = admitted(markets, who, venue, alias)?;
+        return Ok(vec![(a.client, a.number)]);
+    }
+    if !access::granted(&OUTCOME_CLIENTS, who) {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            "this client does not read client orders: the client that placed them does, \
+             and the operator",
+        ));
+    }
+    if !markets.shared_account(venue, alias) {
+        return Err(refuse(
+            StatusCode::NOT_FOUND,
+            format!("{venue}/{alias} is not a shared account: it holds no client orders"),
+        ));
+    }
+    Ok(access::ORDER_CLIENTS
+        .iter()
+        .filter(|client| markets.client_rules(venue, alias, client).is_some())
+        .filter_map(|client| Some((*client, client_id::number_of(client)?)))
+        .collect())
+}
+
+/// `GET /v1/exec/{venue}/{alias}/orders/{client_order_id}`: what became of
+/// one client order.
+pub(crate) async fn one(
+    markets: &Shared,
+    who: &Client,
+    venue: &str,
+    alias: &str,
+    client_order_id: &str,
+) -> Result<Response, Response> {
+    let clients = readable(markets, who, venue, alias)?;
+    for (client, number) in clients {
+        let cloid = cloid_of(number, client_order_id)?;
+        let seen = window(markets, venue, alias, client).await?;
+        if let Some(order) = seen.of(&cloid, markets.routed.of(&cloid).is_some()) {
+            return Ok(Json(order.json(client, Some(client_order_id), &cloid)).into_response());
+        }
+    }
+    Err(refuse(
+        StatusCode::NOT_FOUND,
+        format!("no client order {client_order_id} on {venue}/{alias}"),
+    ))
+}
+
+/// `GET /v1/exec/{venue}/{alias}/orders`: the open client orders, as the
+/// ledger's newest complete set states them.
+pub(crate) async fn open(
+    markets: &Shared,
+    who: &Client,
+    venue: &str,
+    alias: &str,
+) -> Result<Response, Response> {
+    let clients = readable(markets, who, venue, alias)?;
+    let mut orders = Vec::new();
+    let mut as_of_ms: Option<u64> = None;
+    for (client, _) in clients {
+        let subject =
+            strategy_subject(venue, alias, &client_id::window_name(client), "open_orders");
+        let Some(set) = newest::<OpenOrders>(markets, &subject).await else {
+            continue;
+        };
+        as_of_ms = as_of_ms.max(Some(set.as_of_ms));
+        let cloids: Vec<String> = set.orders.iter().map(|o| o.cloid.clone()).collect();
+        let ids = crate::strategies::client_order_ids(markets, venue, alias, &cloids).await;
+        for o in set.orders {
+            orders.push(json!({
+                "client": client,
+                // The client's own id, where galata-markets still holds it:
+                // the venue's is a hash of it.
+                "client_order_id": ids.get(&o.cloid),
+                "cloid": o.cloid,
+                "order_id": o.order_id,
+                "coin": o.coin,
+                "side": o.side,
+                "remaining": o.remaining.map(|n| n.to_string()),
+                "price": o.price.map(|n| n.to_string()),
+            }));
+        }
+    }
+    Ok(Json(json!({
+        "venue": venue,
+        "alias": alias,
+        "as_of_ms": as_of_ms,
+        "orders": orders,
+    }))
+    .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    fn n(s: &str) -> Num {
+        Num::from_str(s).unwrap()
+    }
+
+    const C: &str = "0x67630001d08b5822836dbc79c3582dbb";
+
+    fn update(by: &str, status: &str, at_ms: u64) -> OrderUpdate {
+        OrderUpdate {
+            cloid: C.into(),
+            order_id: Some("77".into()),
+            by: by.into(),
+            status: status.into(),
+            coin: Some("BTC".into()),
+            side: Some(Side::Bid),
+            size: Some(n("2")),
+            remaining: None,
+            price: Some(n("100")),
+            reduce_only: false,
+            at_ms,
+        }
+    }
+
+    fn fill(trade: &str, size: &str, price: &str, time_ms: u64) -> StrategyFill {
+        StrategyFill {
+            coin: "BTC".into(),
+            side: Side::Bid,
+            size: n(size),
+            price: n(price),
+            cloid: C.into(),
+            order_id: "77".into(),
+            trade_id: trade.into(),
+            time_ms,
+            fee: None,
+        }
+    }
+
+    fn refusal(by: &str, reason: &str) -> Refusal {
+        Refusal {
+            cloid: Some(C.into()),
+            by: by.into(),
+            reason: reason.into(),
+            at_ms: 9,
+        }
+    }
+
+    #[test]
+    fn the_band_refuses_a_price_through_the_mid_and_never_one_behind_it() {
+        let (mid, pct) = (n("100"), n("5"));
+        // A buy at 106 is more than 5% above 100.
+        let why = banded(Side::Bid, n("106"), mid, pct).unwrap_err();
+        assert!(why.contains("price_band"), "{why}");
+        assert!(
+            why.contains("5%") && why.contains("above the mid of 100"),
+            "{why}"
+        );
+        // Inside the band, at its edge, and far behind the mid.
+        for price in ["104", "105", "50"] {
+            assert!(banded(Side::Bid, n(price), mid, pct).is_ok(), "{price}");
+        }
+        // A sell mirrors it.
+        let why = banded(Side::Ask, n("94"), mid, pct).unwrap_err();
+        assert!(
+            why.contains("a sell at 94") && why.contains("below"),
+            "{why}"
+        );
+        for price in ["96", "95", "500"] {
+            assert!(banded(Side::Ask, n(price), mid, pct).is_ok(), "{price}");
+        }
+        // A band stated to a fraction.
+        assert!(banded(Side::Bid, n("102.6"), mid, n("2.5")).is_err());
+        assert!(banded(Side::Bid, n("102.5"), mid, n("2.5")).is_ok());
+    }
+
+    #[test]
+    fn the_rate_takes_so_many_in_a_minute_and_then_the_next_minutes() {
+        let rates = Rates::default();
+        for i in 0..3 {
+            assert!(rates.admit("mcp", 1_000 + i, 3));
+        }
+        assert!(!rates.admit("mcp", 2_000, 3), "one more than the rate");
+        // Each client has a count of its own.
+        assert!(rates.admit("other", 2_000, 3));
+        // A minute after the first, one is taken again.
+        assert!(rates.admit("mcp", 1_000 + MINUTE_MICROS, 3));
+        assert!(!rates.admit("mcp", 1_000 + MINUTE_MICROS, 3));
+    }
+
+    #[test]
+    fn only_a_limit_order_is_taken() {
+        assert!(limit_only(None).is_ok());
+        assert!(limit_only(Some("limit")).is_ok());
+        for other in ["market", "stop", "take_profit", "stop_loss", "trigger"] {
+            let refusal = limit_only(Some(other)).unwrap_err();
+            assert_eq!(
+                refusal.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{other}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_client_order_id_is_a_token_and_always_gives_the_same_venue_id() {
+        assert_eq!(cloid_of(1, "o-1").unwrap(), C);
+        assert_eq!(cloid_of(1, "o-1").unwrap(), cloid_of(1, "o-1").unwrap());
+        assert_ne!(cloid_of(1, "o-2").unwrap(), C);
+        for bad in ["", "a b", "a/b", "ü", &"x".repeat(65)] {
+            assert!(cloid_of(1, bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn an_order_never_seen_is_none_and_one_just_published_is_submitted() {
+        let w = Window::default();
+        assert_eq!(w.of(C, false), None);
+        let seen = w.of(C, true).unwrap();
+        assert_eq!(seen.status, "submitted");
+        assert!(!seen.closed(), "a cancel of it is still sent");
+    }
+
+    #[test]
+    fn a_resting_order_is_open_then_filled_by_its_fills() {
+        let mut w = Window {
+            updates: vec![update("exec", "resting", 10)],
+            ..Window::default()
+        };
+        let seen = w.of(C, false).unwrap();
+        assert_eq!(seen.status, "open");
+        assert_eq!(seen.order_id.as_deref(), Some("77"));
+        assert_eq!(
+            (seen.coin.as_deref(), seen.side),
+            (Some("BTC"), Some(Side::Bid))
+        );
+        assert_eq!(seen.filled, Num::ZERO);
+        assert_eq!(seen.average_price, None);
+        assert!(!seen.closed());
+
+        // Half fills: still open, with what filled and at what average.
+        w.fills.push(fill("t1", "1", "100", 20));
+        let seen = w.of(C, false).unwrap();
+        assert_eq!(seen.status, "open");
+        assert_eq!(seen.filled, n("1"));
+        assert_eq!(seen.average_price, Some(n("100")));
+
+        // The rest fills at another price: filled, by its fills alone.
+        w.fills.push(fill("t2", "1", "102", 30));
+        let seen = w.of(C, false).unwrap();
+        assert_eq!(seen.status, "filled");
+        assert_eq!(seen.filled, n("2"));
+        assert_eq!(seen.average_price, Some(n("101")));
+        assert_eq!(seen.updated_ms, Some(30));
+        assert!(seen.closed());
+    }
+
+    #[test]
+    fn the_venues_own_word_closes_an_order() {
+        for (word, status) in [
+            ("canceled", "cancelled"),
+            ("marginCanceled", "cancelled"),
+            ("reduceOnlyCanceled", "cancelled"),
+            ("rejected", "rejected"),
+            ("filled", "filled"),
+        ] {
+            let w = Window {
+                updates: vec![update("exec", "resting", 10), update("venue", word, 20)],
+                ..Window::default()
+            };
+            let seen = w.of(C, false).unwrap();
+            assert_eq!(seen.status, status, "{word}");
+            assert!(seen.closed(), "{word}");
+        }
+        // A word nobody knows is passed on, and is not read as closed.
+        let w = Window {
+            updates: vec![update("venue", "somethingNew", 20)],
+            ..Window::default()
+        };
+        let seen = w.of(C, false).unwrap();
+        assert_eq!(seen.status, "somethingNew");
+        assert!(!seen.closed());
+        // galata-exec's own cancel closes it too.
+        let w = Window {
+            updates: vec![
+                update("exec", "resting", 10),
+                update("exec", "cancelled", 20),
+            ],
+            ..Window::default()
+        };
+        assert_eq!(w.of(C, false).unwrap().status, "cancelled");
+    }
+
+    #[test]
+    fn an_order_refused_states_who_refused_it_and_why() {
+        // Refused by the venue: sent, and never placed.
+        let w = Window {
+            refusals: vec![refusal("venue", "Insufficient margin to place order.")],
+            ..Window::default()
+        };
+        let seen = w.of(C, false).unwrap();
+        assert_eq!(seen.status, "refused");
+        assert!(seen.closed());
+        let shown = seen.json("mcp", Some("o-1"), C);
+        assert_eq!(shown["refused_by"], "venue");
+        assert_eq!(shown["reason"], "Insufficient margin to place order.");
+        assert_eq!(shown["client_order_id"], "o-1");
+        assert_eq!(shown["filled"], "0");
+        // Refused by galata-exec before it was signed.
+        let w = Window {
+            refusals: vec![refusal("exec", "the order is worth more than order_usd")],
+            ..Window::default()
+        };
+        let shown = w.of(C, false).unwrap().json("mcp", Some("o-1"), C);
+        assert_eq!(shown["status"], "refused");
+        assert_eq!(shown["refused_by"], "exec");
+        assert!(shown["reason"].as_str().unwrap().contains("order_usd"));
+    }
+
+    #[test]
+    fn a_refused_amendment_does_not_make_a_resting_order_refused() {
+        let w = Window {
+            updates: vec![update("exec", "resting", 10)],
+            refusals: vec![refusal("exec", "the order is worth more than order_usd")],
+            ..Window::default()
+        };
+        let seen = w.of(C, false).unwrap();
+        assert_eq!(seen.status, "open", "the order stands");
+        let shown = seen.json("mcp", Some("o-1"), C);
+        assert_eq!(shown["refused_by"], Value::Null);
+        assert_eq!(shown["last_refusal"]["by"], "exec");
+    }
+
+    #[test]
+    fn the_open_set_states_what_is_left_and_an_amendment_the_new_terms() {
+        let mut amended = update("exec", "amended", 30);
+        amended.price = Some(n("101"));
+        amended.size = Some(n("3"));
+        amended.reduce_only = true;
+        let w = Window {
+            updates: vec![update("exec", "resting", 10), amended],
+            open: Some(OpenOrders {
+                as_of_ms: 40,
+                orders: vec![OpenOrder {
+                    coin: "BTC".into(),
+                    side: Side::Bid,
+                    cloid: C.into(),
+                    order_id: "78".into(),
+                    remaining: Some(n("2.5")),
+                    price: Some(n("101")),
+                }],
+            }),
+            ..Window::default()
+        };
+        let seen = w.of(C, false).unwrap();
+        assert_eq!(seen.status, "open");
+        assert_eq!(seen.size, Some(n("3")));
+        assert_eq!(seen.price, Some(n("101")));
+        assert_eq!(seen.remaining, Some(n("2.5")));
+        assert_eq!(
+            seen.order_id.as_deref(),
+            Some("78"),
+            "the venue's newest id"
+        );
+        assert!(seen.reduce_only, "what it was last sent with");
+    }
+
+    #[test]
+    fn another_orders_messages_say_nothing_of_this_one() {
+        let mut other = update("exec", "resting", 10);
+        other.cloid = "0x67630001000000000000000000000000".into();
+        let w = Window {
+            updates: vec![other],
+            ..Window::default()
+        };
+        assert_eq!(w.of(C, false), None);
+    }
+}

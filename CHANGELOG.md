@@ -26,6 +26,43 @@ break.
 
 ### Added
 
+**A shared account: orders placed by a client on an account the owner also
+trades by hand** (`galata-wire`, `galata-exec`, `galata-markets`,
+`add-exec-shared-accounts`)
+
+- `[exec.<venue>] shared` names the accounts the owner also trades outside
+  galata, the master among them, and `[exec.<venue>.clients.<name>]` each
+  client's accounts, `order_usd`, `instrument_usd`, `price_band_pct` and
+  `orders_per_minute` (`galata_wire::shared`: `Shared`, `ClientTable`,
+  `ClientRules`). No algo places on a shared account, and no client on an
+  algo account.
+- galata-exec signs for the master with no vault. On a shared account it
+  touches only the orders whose client id bears a galata mark
+  (`galata_wire::client_id`: `ClientId`, `Placed`), at its start cancel, on a
+  halt and in the guard; it asks for no venue cancel deadline there; and it
+  reconciles against the position recorded at start plus every fill since.
+- `galata_wire::exec::checks::check_client`, with `ClientLimits` and
+  `ClientView`: the gates, the order limit, the instrument limit against the
+  account's position, and reduce-only against the account, run by
+  galata-markets and again by galata-exec.
+- A client's outcomes are published under `strategies.<venue>.<alias>.
+  client-<name>.<kind>` (`exec::window::CLIENT_KINDS`), with a new kind,
+  `order_updates` (`exec::window::OrderUpdate`). `client-<name>` is refused
+  as a strategy's name.
+- galata-markets gains the client `mcp` (`GALATA_MARKETS_TOKEN_MCP`, without
+  which it refuses to start): account, risk and paper reads, paper writes,
+  and real orders on the shared accounts named for it, through
+  `/v1/exec/{venue}/{alias}/orders`, with a price band against the newest
+  mid and a rate. `GET /v1/exec/{venue}/{alias}/orders` and
+  `.../orders/{client_order_id}` read what became of a client's orders. An
+  algo's record naming a shared account is refused.
+- galata-exec's report states each account's `kind`, and no longer a
+  refusal's reason, which may name an order's worth or a limit: it is on the
+  strategy window's refusals and in the log.
+- **Breaking:** `galata_wire::exec::Message` gains `client`, and `Place` and
+  `Command::Amend` gain `venue_reduce_only`; each is absent from a stored
+  command and defaults, so `SCHEMA` stays 1.
+
 **An algo declares params, and galata-markets keeps their values**
 (`galata-wire`, `galata-algo`, `galata-markets`, `add-algo-params`)
 

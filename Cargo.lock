@@ -1587,6 +1587,7 @@ dependencies = [
  "galata-book",
  "galata-broker",
  "galata-datawatch",
+ "galata-exec",
  "galata-paper",
  "galata-quant 0.5.0",
  "galata-segments",

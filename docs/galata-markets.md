@@ -10,9 +10,21 @@ watchlist's entries, and links no venue transport
 
 **Every request but `/health` and `/v1/health` carries a client's token**, as
 `Authorization: Bearer <token>`. The clients are a table in the code
-(`controlboard`, `watcher`, `operator`, `risk`), each token held in the vault as
-`GALATA_MARKETS_TOKEN_<CLIENT>`. No token and a token not issued are refused
-alike, and the refusal names no client.
+(`controlboard`, `watcher`, `operator`, `risk`, `mcp`), each token held in the
+vault as `GALATA_MARKETS_TOKEN_<CLIENT>`. No token and a token not issued are
+refused alike, and the refusal names no client. galata-markets refuses to
+start without every client's token.
+
+Every client reads market data, the watchlist and health. What else each is
+granted (`crates/galata-markets/src/access.rs`):
+
+| Client | Who | Account and risk data | Paper accounts | Watchlist and strategy writes | Algo writes | Real orders |
+|---|---|---|---|---|---|---|
+| `controlboard` | galata-desk | reads | reads, writes | both | switches | none |
+| `watcher` | galata-watcher | reads | reads | none | none | none |
+| `operator` | the owner's scripts | reads | reads, writes | both | records, switches | halts and resumes; reads client orders |
+| `risk` | galata-risk | reads | reads | adds to the watchlist | none | none |
+| `mcp` | galata-mcp (`add-exec-shared-accounts`) | reads | reads, writes | none | none | places on the shared accounts named for it, and reads its own ([below](#real-orders-by-hand-a-client-on-a-shared-account)) |
 
 | Route | Answers | As |
 |---|---|---|
@@ -96,8 +108,9 @@ curl -sH "$T" "$M/v1/watchlist/candidates/derive-xyz/BTC/2026-12-25"
     read, is `503`; past the venue's own subscription limit, as its capture
     reports it, is `409`. An option with no such terms is refused with the
     strikes listed on that expiry.
-  - **Writing needs the grant**: `controlboard` (galata-desk) and `operator`.
-    The watcher and galata-risk read it; their writes are `403`.
+  - **Writing needs the grant**: `controlboard` (galata-desk), `operator`,
+    and `risk` (galata-risk, which adds each option the book holds). The
+    watcher and `mcp` read it; their writes are `403`.
   - Adding an entry already watched, pinned or not, changes nothing and says
     `already_watched`; removing one that is absent changes nothing.
   - An option's row carries its underlying, strike, the venue's expiry and its
@@ -222,8 +235,9 @@ are too. The ledger's record, which holds the venues' answers with
 addresses in them, is not mounted.
 
 **Only clients granted account data are answered**: `watcher`,
-`controlboard` and `operator` (`ACCOUNT_CLIENTS`, beside the clients). Any
-other client's valid token is refused with `403`, which names no account.
+`controlboard`, `operator`, `risk` and `mcp` (`ACCOUNT_CLIENTS`, beside the
+clients). Any other client's valid token, an algo's among them, is refused
+with `403`, which names no account.
 
 | Route | Answers |
 |---|---|
@@ -295,9 +309,10 @@ The one write galata-markets makes to account data, and it reaches no venue
 `paper.orders.<alias>` and answered once the broker has stored it; galata-paper
 executes it ([Paper trading](paper-trading.md#paper-trading)), and its outcome is read on the
 account routes as `paper/<alias>`. **Paper reads and writes are granted
-apart** (`add-strategy-risk`): `controlboard`, `operator` and `risk` read paper
-accounts, and only `controlboard` and `operator` write (create, reset, place,
-cancel), so galata-risk meets 403 on every write. To every other client a
+apart** (`add-strategy-risk`): `controlboard`, `operator`, `risk`, `watcher`
+and `mcp` read paper accounts, and only `controlboard`, `operator` and `mcp`
+write (create, reset, place, cancel), so galata-risk meets 403 on every
+write. To every other client a
 paper account does not exist, in the listing, `now`, history and the live
 stream alike.
 
@@ -453,6 +468,151 @@ POST   /v1/strategies/{venue}/{alias}/rename  {from, to}                 move ev
 That is 0.05 BTC bought at 1,001 under `trend`, marked at the 1,000/1,001
 mid, from galata-markets' own test (`tests/strategies_live.rs`); the figures
 are synthetic.
+
+## Real orders by hand: a client on a shared account
+
+A **shared account** is one the owner also trades by hand: the master, or one
+of its sub-accounts, declared under `[exec.<venue>] shared`
+([Shared accounts](execution.md#shared-accounts-an-account-the-owner-also-trades-by-hand)).
+No algo places there. A client granted real orders (`mcp`, `ORDER_CLIENTS`)
+places on the shared accounts `[exec.<venue>.clients.<name>]` names for it,
+through the routes an algo uses on its own account
+(`add-exec-shared-accounts`). galata-markets checks the order and publishes
+it; galata-exec checks it again, signs it, and reports what became of it.
+
+```text
+POST   /v1/exec/{venue}/{alias}/orders                      place    {client_order_id, ticker, dex?, side,
+                                                                      size, price, time_in_force?,
+                                                                      reduce_only?, strategy?, type?}
+PATCH  /v1/exec/{venue}/{alias}/orders/{client_order_id}    amend    {price?, size?}
+DELETE /v1/exec/{venue}/{alias}/orders/{client_order_id}    cancel one of its own
+DELETE /v1/exec/{venue}/{alias}/orders                      cancel every one of its own
+GET    /v1/exec/{venue}/{alias}/orders                      its open orders
+GET    /v1/exec/{venue}/{alias}/orders/{client_order_id}    what became of one
+```
+
+```sh
+T="Authorization: Bearer $GALATA_MARKETS_TOKEN_MCP"
+J='Content-Type: application/json'
+E="$M/v1/exec/hyperliquid/example"
+
+# A limit buy that rests until cancelled, under the venue's name as its strategy.
+curl -X POST -H "$T" -H "$J" "$E/orders" \
+  -d '{"client_order_id": "o-1", "ticker": "BTC", "side": "buy", "size": "1", "price": "100"}'
+
+# A market sell: fill at once or not at all, at no worse than 99, only reducing the position.
+curl -X POST -H "$T" -H "$J" "$E/orders" \
+  -d '{"client_order_id": "o-2", "ticker": "BTC", "side": "sell", "size": "2", "price": "99",
+       "time_in_force": "ioc", "reduce_only": true, "strategy": "basis-carry"}'
+
+# Move the first order's price; cancel it; cancel every order of the client's own.
+curl -X PATCH -H "$T" -H "$J" "$E/orders/o-1" -d '{"price": "99"}'
+curl -X DELETE -H "$T" "$E/orders/o-1"
+curl -X DELETE -H "$T" "$E/orders"
+
+# What became of an order, and what rests.
+curl -sH "$T" "$E/orders/o-2"
+curl -sH "$T" "$E/orders"
+```
+
+A command that passes is answered `202` with `{"cloid", "stored": true,
+"repeat": false}` once the broker stored it: **stored, not placed**. What the
+venue made of it is read back by its id.
+
+- **Who is admitted.** A client without the grant is `403`. The granted
+  client on an algo account is `403`, on a shared account the configuration
+  does not name it for `403`, and on an account galata-exec does not trade
+  `404`. An algo asking for a shared account is `403`, and an algo's record
+  naming one is refused (`422`).
+- **A limit order, and no other.** `size` and `price` are decimal text; a
+  JSON number is refused, naming the field. `side` is `buy` or `sell`.
+  `time_in_force` is `gtc` (rest until cancelled, the default), `ioc` (fill
+  at once or not at all) or `alo` (post-only). **A market order is an `ioc`
+  order at the worst price the client accepts.** `type` may be left out or
+  `limit`; any other, a stop or a take-profit among them, is refused as
+  unsupported (`422`), and a trigger price is no field of an order here.
+- **`client_order_id` is the client's own id**, letters, digits, `-` and `_`,
+  at most 64. With the client's number it gives the venue's client id
+  (`galata_wire::client_id`), which marks the order as galata's and names the
+  client for good. **An id places once**: a placement repeated under an id
+  already used is answered `202` with `"repeat": true` and the first order's
+  `status`, and nothing is published again, so a retry after a lost answer is
+  safe. An order refused here left no trace, and its id may be used again.
+- **Each order names a strategy**, the venue's name where it names none. The
+  strategy is stored by the order's venue client id before the command is
+  published, so its fills are attributed in the
+  [drill-down](#strategies) as a desk order's are. A strategy an algo holds
+  is refused (`409`, naming the algo), and `client-<name>` is no strategy's
+  name anywhere: not an order's, an algo's, a move's or a rename's (`422`).
+- **The limits are the configuration's** (`order_usd`, `instrument_usd`),
+  read at start and checked here and again by galata-exec
+  (`galata_wire::exec::checks`):
+  - an order worth more than `order_usd` is refused;
+  - an order that would leave the **account's** position in the instrument
+    worth more than `instrument_usd`, what was opened by hand and the
+    client's own resting orders on that side counted, is refused; one that
+    leaves the position smaller always passes;
+  - a reduce-only order is taken only opposite the account's position and
+    for no more than it, is sent with the venue's own reduce-only flag, and
+    is held to neither limit;
+  - a limit the configuration leaves out refuses every order, naming it.
+- **Nothing new on an untrusted view**: while the account is halted,
+  galata-exec's heartbeat is older than a minute, the ledger's stream is
+  down or its fills lost, galata-exec has not recorded the account's
+  positions since it started, or the instrument is mismatched. The refusal
+  (`409`) names the case. **A cancel passes every one of these.**
+- **The price band** is galata-markets' alone, since galata-exec holds no
+  market data. A buy priced above the instrument's newest mid by more than
+  `price_band_pct` percent, or a sell below it by more, is refused (`409`,
+  `price_band`), naming the band and the mid. With no quote of the instrument
+  in the market window younger than a minute, every order on it is refused
+  (`no_mid`). A price behind the mid is never refused on this ground.
+- **The rate** is `orders_per_minute` placements and amendments in a rolling
+  minute; one more is refused as `rate_limited` (`429`). A refused order is
+  not counted. A cancel is never counted and never refused for the rate.
+- **A client amends and cancels its own orders alone.** An id names only what
+  the client itself placed under it, so no route reaches an order placed by
+  hand or by another client. An amendment states the new `price`, `size` or
+  both, keeps the rest, and is held to the limits, the band and the rate as
+  an order is. An order no longer open is refused naming its status (`409`),
+  one never seen is `404`. Cancelling every order is one command naming the
+  client: galata-exec cancels the orders carrying the client's number and
+  leaves every other resting.
+- **Halting is the operator's**: `POST /v1/exec/{venue}/{alias}/halt` and
+  `/resume` take a shared account as they take an algo account.
+
+**What became of an order** is read from the strategy window, where
+galata-exec publishes it under the client's reserved name
+(`strategies.<venue>.<alias>.client-<name>.*`, kept seven days), never from
+the venue. Only the client that placed an order and `operator` read it; any
+other client is `403`.
+
+```json
+{ "client": "mcp", "client_order_id": "o-2", "cloid": "0x6763…",
+  "status": "filled", "order_id": "502", "coin": "BTC", "side": "ask",
+  "size": "2", "price": "101", "remaining": null, "reduce_only": false,
+  "filled": "2", "average_price": "102",
+  "refused_by": null, "reason": null, "last_refusal": null, "updated_ms": 14 }
+```
+
+- `status` is `submitted` (stored, and galata-exec has not said yet), `open`,
+  `filled`, `cancelled`, `rejected`, or `refused`; a word of the venue's that
+  is none of these is passed on as it is.
+  galata-exec states a placement, an amendment and a single cancel itself;
+  the venue's own word follows through the ledger. A cancel of every order
+  names none, so each such order reads `open` until the venue's word on it
+  arrives, a moment later.
+- `filled` is the sum of its fills and `average_price` their size-weighted
+  price, `null` while nothing filled.
+- A refused order says who refused it, `refused_by`: `exec` (before it was
+  signed, with the check as `reason`) or `venue` (with the venue's own
+  reason). `last_refusal` is the newest refusal naming the order, a refused
+  amendment of an order that still stands included.
+- The list gives `as_of_ms`, the time of the ledger's complete set, and each
+  open order's `client`, `client_order_id` (where galata-markets still holds
+  the id it was placed under), `cloid`, `order_id`, `coin`, `side`,
+  `remaining` and `price`.
+- No answer holds an address.
 
 ## Algos
 

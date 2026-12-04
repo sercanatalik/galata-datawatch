@@ -373,7 +373,7 @@ fn subject(venue: &str, ticker: &str, kind: Kind) -> String {
 }
 
 /// The instrument's newest quote received within the last minute.
-async fn flowing_quote(markets: &Shared, venue: &str, ticker: &str) -> Option<Quote> {
+pub(crate) async fn flowing_quote(markets: &Shared, venue: &str, ticker: &str) -> Option<Quote> {
     let envelope = newest(markets, subject(venue, ticker, Kind::Quotes)).await?;
     let fresh = crate::now_micros() - envelope.recv_micros <= FLOWING_MICROS;
     match envelope.event {
@@ -619,6 +619,7 @@ async fn place(
         None => named.unwrap_or_else(|| venue_name.clone()),
     };
     token("the strategy", &strategy)?;
+    crate::strategies::not_a_clients_name(&strategy)?;
     let dex = text(body, "dex", false)?;
     if let (Some(record), Some(name)) = (&algo, algos::algo_of(who)) {
         algos::in_scope(record, name, &venue_name, ticker.as_str())?;

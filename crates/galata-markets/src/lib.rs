@@ -20,6 +20,7 @@ pub mod algo_status;
 pub mod algos;
 pub mod backup;
 pub mod exec;
+pub mod exec_client;
 pub mod fill;
 pub mod health;
 pub mod history;
@@ -120,10 +121,18 @@ pub struct Markets {
     /// accounts` (`add-hyperliquid-algo-execution`): the only real accounts an
     /// algo's record may name.
     pub exec_accounts: BTreeMap<String, BTreeSet<String>>,
+    /// The shared accounts galata-exec trades and the clients granted real
+    /// orders on them, by venue, from `[exec.<venue>] shared` and
+    /// `[exec.<venue>.clients.<name>]` (`shared-account-orders`): read by the
+    /// parser galata-exec reads them with, so the two hold the same limits.
+    pub exec_shared: BTreeMap<String, galata_wire::shared::Shared>,
     /// The instrument of each order routed to galata-exec lately, by client
     /// id: a cancel names the order alone, and one placed a moment ago is
     /// not in the strategy's window yet.
     pub routed: exec::Routed,
+    /// Each granted client's placements and amendments in the last minute
+    /// (`shared-account-orders`): its rate is its configuration's.
+    pub client_rates: exec_client::Rates,
     /// Where every change to the broker's authoritative buckets is kept
     /// (`add-state-backup`); `None` where none is open, as in a test.
     pub state: Option<state::StateLog>,
@@ -165,7 +174,9 @@ impl Markets {
             algo_params: algo_params::Declarations::default(),
             signals: signals::Signals::default(),
             exec_accounts: BTreeMap::new(),
+            exec_shared: BTreeMap::new(),
             routed: exec::Routed::default(),
+            client_rates: exec_client::Rates::default(),
             state: None,
             state_sync: None,
             backup_copy: backup::CopyWatch::default(),
@@ -177,6 +188,31 @@ impl Markets {
         self.exec_accounts
             .get(venue)
             .is_some_and(|aliases| aliases.contains(alias))
+    }
+
+    /// Whether galata-exec places on `venue`/`alias` at all: an algo account
+    /// or a shared one. What a halt names.
+    pub fn trades(&self, venue: &str, alias: &str) -> bool {
+        self.executes(venue, alias) || self.shared_account(venue, alias)
+    }
+
+    /// Whether `venue`/`alias` is a shared account: one the owner also trades
+    /// by hand, which takes a granted client's orders and never an algo's.
+    pub fn shared_account(&self, venue: &str, alias: &str) -> bool {
+        self.exec_shared
+            .get(venue)
+            .is_some_and(|shared| shared.is_shared(alias))
+    }
+
+    /// The rules of `client` on the shared account `venue`/`alias`, where the
+    /// configuration names it for that account.
+    pub fn client_rules(
+        &self,
+        venue: &str,
+        alias: &str,
+        client: &str,
+    ) -> Option<&galata_wire::shared::ClientRules> {
+        self.exec_shared.get(venue)?.rules(client, alias)
     }
 }
 
@@ -216,6 +252,52 @@ pub fn exec_accounts_of(
             aliases.insert(alias.to_string());
         }
         out.insert(venue.clone(), aliases);
+    }
+    Ok(out)
+}
+
+/// **The shared accounts and their clients**, from `[exec.<venue>] shared` and
+/// `[exec.<venue>.clients.<name>]`, by venue: handed to `galata_wire::shared`,
+/// the one parser galata-exec reads them with, so a limit cannot differ
+/// between the service that checks an order first and the one that signs it.
+/// A malformed limit, an alias under both lists or a client named for an
+/// account that is not shared is refused, naming it.
+pub fn exec_shared_of(
+    table: Option<&toml::Table>,
+) -> Result<BTreeMap<String, galata_wire::shared::Shared>, String> {
+    use galata_wire::shared::{ClientTable, Shared};
+    let algo_accounts = exec_accounts_of(table)?;
+    let mut out = BTreeMap::new();
+    let Some(table) = table else {
+        return Ok(out);
+    };
+    for (venue, value) in table {
+        let venue_table = value
+            .as_table()
+            .ok_or_else(|| format!("[exec.{venue}] is not a table"))?;
+        let shared: Vec<String> = match venue_table.get("shared") {
+            None => Vec::new(),
+            Some(list) => list
+                .clone()
+                .try_into()
+                .map_err(|_| format!("[exec.{venue}] shared is not a list of aliases"))?,
+        };
+        let clients: BTreeMap<String, ClientTable> = match venue_table.get("clients") {
+            None => BTreeMap::new(),
+            Some(tables) => tables
+                .clone()
+                .try_into()
+                .map_err(|e: toml::de::Error| format!("[exec.{venue}.clients]: {}", e.message()))?,
+        };
+        let accounts: Vec<String> = algo_accounts
+            .get(venue)
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        let resolved =
+            Shared::resolve(venue, &accounts, &shared, &clients).map_err(|e| e.to_string())?;
+        out.insert(venue.clone(), resolved);
     }
     Ok(out)
 }
@@ -403,6 +485,69 @@ mod tests {
                 .contains("acct.s2")
         );
     }
+    #[test]
+    fn shared_accounts_and_clients_are_read_per_venue() {
+        let table: toml::Table = toml::from_str(
+            r#"
+[hyperliquid]
+network = "mainnet"
+accounts = ["acct_s1"]
+shared = ["acct"]
+
+[hyperliquid.clients.mcp]
+accounts = ["acct"]
+order_usd = "1000"
+instrument_usd = "5000"
+price_band_pct = "2.5"
+orders_per_minute = 10
+"#,
+        )
+        .unwrap();
+        let read = super::exec_shared_of(Some(&table)).unwrap();
+        let shared = &read["hyperliquid"];
+        assert!(shared.is_shared("acct") && !shared.is_shared("acct_s1"));
+        let rules = shared.rules("mcp", "acct").unwrap();
+        assert_eq!(rules.price_band_pct.to_string(), "2.5");
+        assert_eq!(rules.limits.order_usd.unwrap().to_string(), "1000");
+        // The algo accounts are still the algo accounts alone.
+        let algo = super::exec_accounts_of(Some(&table)).unwrap();
+        assert!(algo["hyperliquid"].contains("acct_s1"));
+        assert!(!algo["hyperliquid"].contains("acct"));
+        // Neither key: no shared account, as before the keys existed.
+        let before: toml::Table =
+            toml::from_str("[hyperliquid]\naccounts = [\"acct_s1\"]\n").unwrap();
+        assert_eq!(
+            super::exec_shared_of(Some(&before)).unwrap()["hyperliquid"],
+            galata_wire::shared::Shared::default()
+        );
+        assert!(super::exec_shared_of(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_malformed_limit_refuses_the_start_naming_it() {
+        let doc = |limit: &str| -> toml::Table {
+            toml::from_str(&format!(
+                "[hyperliquid]\naccounts = []\nshared = [\"acct\"]\n\
+                 [hyperliquid.clients.mcp]\naccounts = [\"acct\"]\n{limit}\n\
+                 instrument_usd = \"5000\"\nprice_band_pct = 5\norders_per_minute = 10\n"
+            ))
+            .unwrap()
+        };
+        let e = super::exec_shared_of(Some(&doc("order_usd = \"1e\""))).unwrap_err();
+        assert!(e.contains("order_usd") && e.contains("1e"), "{e}");
+        assert!(e.contains("[exec.hyperliquid.clients.mcp]"), "{e}");
+        // Money is text: a number is refused where the table is read.
+        let e = super::exec_shared_of(Some(&doc("order_usd = 1000"))).unwrap_err();
+        assert!(e.contains("[exec.hyperliquid.clients]"), "{e}");
+        // A limit left out loads: each order is then refused, naming it.
+        assert!(super::exec_shared_of(Some(&doc(""))).is_ok());
+        let both: toml::Table =
+            toml::from_str("[hyperliquid]\naccounts = [\"acct_s1\"]\nshared = [\"acct_s1\"]\n")
+                .unwrap();
+        let e = super::exec_shared_of(Some(&both)).unwrap_err();
+        assert!(e.contains("`acct_s1` under both"), "{e}");
+    }
+
     use super::*;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};

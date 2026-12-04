@@ -234,7 +234,87 @@ fn strategy_name(value: &str) -> Result<(), Response> {
             "{value:?} is a word the routes use, not a strategy"
         )));
     }
+    not_a_clients_name(value)
+}
+
+/// **`client-<name>` is no strategy's name** (`add-exec-shared-accounts`,
+/// design D10): galata-exec publishes what became of a client's own orders
+/// under it, on the strategy window. Refused wherever a strategy is named.
+pub(crate) fn not_a_clients_name(value: &str) -> Result<(), Response> {
+    if galata_wire::client_id::is_window_name(value) {
+        return Err(invalid(format!(
+            "{value:?} is reserved for a client's own orders, not a strategy's name"
+        )));
+    }
     Ok(())
+}
+
+/// **The strategy a client order names** (`shared-account-orders`, "A client
+/// order names its strategy"): a strategy's name, and none an algo's record
+/// holds, whose book is its own orders alone. The refusal names the algo.
+pub(crate) fn client_strategy(markets: &Shared, strategy: &str) -> Result<(), Response> {
+    strategy_name(strategy)?;
+    match markets
+        .algos
+        .all()
+        .into_iter()
+        .find(|(_, record)| record.strategy == strategy)
+    {
+        Some((algo, _)) => Err(refuse(
+            StatusCode::CONFLICT,
+            format!("{strategy} is algo {algo}'s strategy: a client order names another"),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// **Store a client order's strategy by its venue client id**, before its
+/// command is published (design D8): an order whose answer is lost is still
+/// attributed, as an order the desk named is. The client's own id is kept
+/// beside it, since the venue's is a hash of it.
+pub(crate) async fn name_client_order(
+    markets: &Shared,
+    venue: &str,
+    alias: &str,
+    cloid: &str,
+    client_order_id: &str,
+    strategy: &str,
+    by: &str,
+) -> Result<(), Response> {
+    let store = bucket(markets).await?;
+    let value = Override {
+        strategy: Some(strategy.to_string()),
+        from: venue.to_string(),
+        by: by.to_string(),
+        at: crate::now_micros(),
+        client_order_id: Some(client_order_id.to_string()),
+    };
+    store_value(markets, &store, &client_key(venue, alias, cloid), &value)
+        .await
+        .map_err(|e| refuse(StatusCode::SERVICE_UNAVAILABLE, format!("not placed: {e}")))
+}
+
+/// The client's own id of each of these venue client ids, where the bucket
+/// still holds the entry its placement stored.
+pub(crate) async fn client_order_ids(
+    markets: &Shared,
+    venue: &str,
+    alias: &str,
+    cloids: &[String],
+) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let Ok(store) = bucket(markets).await else {
+        return out;
+    };
+    for cloid in cloids {
+        if let Ok(Some(bytes)) = store.get(client_key(venue, alias, cloid)).await
+            && let Ok(held) = serde_json::from_slice::<Override>(&bytes)
+            && let Some(id) = held.client_order_id
+        {
+            out.insert(cloid.clone(), id);
+        }
+    }
+    out
 }
 
 // ---- the labels --------------------------------------------------------------
@@ -250,6 +330,11 @@ pub struct Override {
     pub by: String,
     /// When.
     pub at: i64,
+    /// The `client_order_id` a granted client placed it under
+    /// (`shared-account-orders`): the venue client id the key names is a hash
+    /// of it, and this is what the client amends and cancels it by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_order_id: Option<String>,
 }
 
 /// An order's key in the bucket.
@@ -1810,8 +1895,21 @@ async fn store_override(
         from: from.to_string(),
         by: by.to_string(),
         at: crate::now_micros(),
+        client_order_id: None,
     };
-    let bytes = axum::body::Bytes::from(serde_json::to_vec(&value).expect("serialises"));
+    store_value(markets, store, key, &value).await
+}
+
+/// Store one override as it is given.
+async fn store_value(
+    markets: &Shared,
+    store: &kv::Store,
+    key: &str,
+    value: &Override,
+) -> Result<(), String> {
+    let strategy = value.strategy.as_deref();
+    let by = value.by.as_str();
+    let bytes = axum::body::Bytes::from(serde_json::to_vec(value).expect("serialises"));
     // Kept on the host first: a change not recorded is not made
     // (`add-state-backup`). A cleared override is a deleted key.
     let seq = crate::state::before(

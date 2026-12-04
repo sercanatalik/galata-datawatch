@@ -6,7 +6,8 @@
 //! network = "mainnet"            # or "testnet"
 //! allow_mainnet = true           # mainnet needs it said
 //! master = "acct"                # the ledger's declared master alias
-//! accounts = ["acct_s1"]         # the sub-accounts algos trade; never the master
+//! accounts = ["acct_s1"]         # algo accounts: the sub-accounts algos trade; never the master
+//! shared = ["acct"]              # optional: shared accounts, the master or its sub-accounts
 //! agent_key_var = "GALATA_EXEC_HL_AGENT_KEY"
 //! agent_key_warn_days = 14
 //! exec_share = 0.25              # with the ledger's and capture's, at most 1
@@ -14,13 +15,28 @@
 //! heartbeat_stale_secs = 20      # the guard cancels past this
 //! books_from_ms = 1796330000000  # optional: the window counts fills from here
 //! action_cap_share = 0.9         # new orders stop at this share of the venue's daily cap
+//!
+//! [exec.hyperliquid.clients.mcp] # optional: a client granted real orders
+//! accounts = ["acct"]            # shared accounts alone
+//! order_usd = "..."              # each a positive decimal, as text
+//! instrument_usd = "..."
+//! price_band_pct = 5
+//! orders_per_minute = 10
 //! ```
+//!
+//! **Two kinds of account** (`execution-gateway`, `shared-account-orders`). On
+//! an algo account galata-exec owns every order. A shared account is one the
+//! owner also trades by hand: galata-exec touches only the orders it placed
+//! there, and takes them from granted clients, never from an algo. An alias is
+//! under one list or the other, never both. `shared` and `clients` are read by
+//! `galata_wire::shared`, the parser galata-markets reads them with.
 //!
 //! Every variable named here holds a secret; the table holds only names.
 
 use std::collections::BTreeMap;
 
 use galata_datawatch::config::Config;
+use galata_wire::shared::{ClientTable, Shared, SharedError};
 use serde::Deserialize;
 
 /// The network an execution venue is traded on.
@@ -44,8 +60,17 @@ pub struct ExecVenue {
     pub allow_mainnet: bool,
     /// The ledger's declared master alias whose API wallet signs.
     pub master: String,
-    /// The sub-accounts algos trade, by the ledger's aliases.
+    /// The algo accounts: the sub-accounts algos trade, by the ledger's
+    /// aliases. May be empty only where `shared` names an account.
     pub accounts: Vec<String>,
+    /// **The shared accounts**: the master or its sub-accounts, which the
+    /// owner also trades by hand. Absent, none.
+    #[serde(default)]
+    pub shared: Vec<String>,
+    /// Each client granted real orders on this venue's shared accounts, with
+    /// its accounts and limits. Absent, none.
+    #[serde(default)]
+    pub clients: BTreeMap<String, ClientTable>,
     /// The variable holding galata-exec's API wallet key.
     pub agent_key_var: String,
     /// Days before the API wallet expires from which the status warns.
@@ -158,6 +183,23 @@ pub enum ExecConfigError {
         /// Their sum.
         sum: f64,
     },
+    /// A shared account that is neither the master nor one of its
+    /// sub-account aliases.
+    #[error(
+        "[exec.{venue}] shared names `{alias}`, which is neither `{master}` nor a sub-account \
+         alias of it (`{master}_s<n>`)"
+    )]
+    NotOfMaster {
+        /// Which venue.
+        venue: String,
+        /// The alias.
+        alias: String,
+        /// The master.
+        master: String,
+    },
+    /// The shared accounts or their clients, refused by their one parser.
+    #[error(transparent)]
+    Shared(#[from] SharedError),
     /// A value out of its bounds.
     #[error("[exec.{venue}] {field} = {value} is outside {bounds}")]
     Bounds {
@@ -235,7 +277,7 @@ impl ExecVenue {
                 "above 0, at most 1",
             ));
         }
-        if self.accounts.is_empty() {
+        if self.accounts.is_empty() && self.shared.is_empty() {
             return Err(ExecConfigError::Shape {
                 venue: v(),
                 detail: "accounts names no sub-account".into(),
@@ -251,6 +293,12 @@ impl ExecVenue {
                 master: self.master.clone(),
             });
         }
+        let is_sub = |alias: &str| {
+            alias
+                .strip_prefix(&format!("{}_s", self.master))
+                .and_then(|n| n.parse::<u32>().ok())
+                .is_some_and(|n| n != 0)
+        };
         for alias in &self.accounts {
             if *alias == self.master {
                 return Err(ExecConfigError::TheMaster {
@@ -258,10 +306,7 @@ impl ExecVenue {
                     alias: alias.clone(),
                 });
             }
-            let ordinal = alias
-                .strip_prefix(&format!("{}_s", self.master))
-                .and_then(|n| n.parse::<u32>().ok());
-            if ordinal.is_none_or(|n| n == 0) {
+            if !is_sub(alias) {
                 return Err(ExecConfigError::NotASub {
                     venue: v(),
                     alias: alias.clone(),
@@ -269,6 +314,18 @@ impl ExecVenue {
                 });
             }
         }
+        // The master is traded only where it is declared shared: never as an
+        // algo account, which the loop above refuses by name.
+        for alias in &self.shared {
+            if *alias != self.master && !is_sub(alias) {
+                return Err(ExecConfigError::NotOfMaster {
+                    venue: v(),
+                    alias: alias.clone(),
+                    master: self.master.clone(),
+                });
+            }
+        }
+        self.shared(venue)?;
         let walk = config.capture.walk_share;
         let ledger_share = ledger.map(|l| l.ledger_share).unwrap_or(0.0);
         let sum = walk + ledger_share + self.exec_share;
@@ -282,6 +339,22 @@ impl ExecVenue {
             });
         }
         Ok(())
+    }
+
+    /// **The shared accounts and their clients**, as `galata_wire::shared`
+    /// reads them: the answer galata-markets derives from the same document.
+    pub fn shared(&self, venue: &str) -> Result<Shared, SharedError> {
+        Shared::resolve(venue, &self.accounts, &self.shared, &self.clients)
+    }
+
+    /// Whether `alias` is the master itself: signed for with no vault.
+    pub fn is_master(&self, alias: &str) -> bool {
+        alias == self.master
+    }
+
+    /// Every account galata-exec trades: the algo accounts, then the shared.
+    pub fn every_account(&self) -> Vec<String> {
+        self.accounts.iter().chain(&self.shared).cloned().collect()
     }
 
     /// The master's address variable, from the ledger's declaration.
@@ -384,6 +457,118 @@ guard_key_var = "GUARD_KEY"
         assert!(matches!(e, ExecConfigError::NotASub { .. }), "{e}");
         let e = exec(&GOOD.replace(r#"master = "acct""#, r#"master = "nope""#)).unwrap_err();
         assert!(matches!(e, ExecConfigError::MasterNotLedgers { .. }), "{e}");
+    }
+
+    /// The two new keys, as a machine's overlay would add them.
+    const SHARED: &str = r#"shared = ["acct"]
+
+[exec.hyperliquid.clients.mcp]
+accounts = ["acct"]
+order_usd = "1000"
+instrument_usd = "5000"
+price_band_pct = 5
+orders_per_minute = 10
+"#;
+
+    #[test]
+    fn neither_new_key_loads_exactly_as_before() {
+        let e = exec(GOOD).unwrap();
+        assert!(e.shared.is_empty());
+        assert!(e.clients.is_empty());
+        assert_eq!(e.shared("hyperliquid"), Ok(Shared::default()));
+        assert_eq!(e.every_account(), vec!["acct_s1"]);
+        // Still refused: no account at all.
+        let e = exec(&GOOD.replace(r#"["acct_s1"]"#, "[]")).unwrap_err();
+        assert!(
+            e.to_string().contains("accounts names no sub-account"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn the_master_under_shared_loads_and_under_accounts_is_still_refused() {
+        let e = exec(&format!("{GOOD}{SHARED}")).unwrap();
+        assert_eq!(e.accounts, vec!["acct_s1"]);
+        assert_eq!(e.shared, vec!["acct"]);
+        assert!(e.is_master("acct") && !e.is_master("acct_s1"));
+        assert_eq!(e.every_account(), vec!["acct_s1", "acct"]);
+        let shared = e.shared("hyperliquid").unwrap();
+        assert!(shared.is_shared("acct") && !shared.is_shared("acct_s1"));
+        let rules = shared.rules("mcp", "acct").unwrap();
+        assert_eq!(rules.orders_per_minute, 10);
+        assert_eq!(
+            rules.limits.order_usd,
+            Some(rust_decimal::Decimal::from(1000))
+        );
+        // The master is never an algo account, shared or not.
+        let both = format!("{GOOD}{SHARED}").replace(r#"["acct_s1"]"#, r#"["acct"]"#);
+        let e = exec(&both).unwrap_err();
+        assert!(matches!(e, ExecConfigError::TheMaster { .. }), "{e}");
+        // A shared account may be the only kind declared.
+        let only = format!("{GOOD}{SHARED}").replace(r#"["acct_s1"]"#, "[]");
+        assert!(exec(&only).unwrap().accounts.is_empty());
+        // A shared sub-account is the master's.
+        let sub = format!("{GOOD}{SHARED}").replace(r#""acct"]"#, r#""acct_s2"]"#);
+        assert_eq!(exec(&sub).unwrap().shared, vec!["acct_s2"]);
+    }
+
+    #[test]
+    fn an_alias_in_both_lists_is_refused_by_name() {
+        let both = format!("{GOOD}{SHARED}")
+            .replace(r#"shared = ["acct"]"#, r#"shared = ["acct", "acct_s1"]"#);
+        let e = exec(&both).unwrap_err();
+        assert!(
+            matches!(&e, ExecConfigError::Shared(SharedError::InBoth { alias, .. }) if alias == "acct_s1"),
+            "{e}"
+        );
+        assert!(e.to_string().contains("`acct_s1`"), "{e}");
+    }
+
+    #[test]
+    fn a_shared_account_that_is_not_the_masters_is_refused() {
+        let other = format!("{GOOD}{SHARED}").replace(r#""acct"]"#, r#""other"]"#);
+        let e = exec(&other).unwrap_err();
+        assert!(matches!(e, ExecConfigError::NotOfMaster { .. }), "{e}");
+    }
+
+    #[test]
+    fn a_client_named_for_an_account_that_is_not_shared_is_refused() {
+        let algo = format!("{GOOD}{SHARED}")
+            .replace(r#"accounts = ["acct"]"#, r#"accounts = ["acct_s1"]"#);
+        let e = exec(&algo).unwrap_err();
+        assert!(
+            matches!(&e, ExecConfigError::Shared(SharedError::NotShared { alias, .. }) if alias == "acct_s1"),
+            "{e}"
+        );
+        // A client with no shared account declared at all.
+        let none = format!("{GOOD}{SHARED}").replace("shared = [\"acct\"]\n", "");
+        let e = exec(&none).unwrap_err();
+        assert!(
+            matches!(e, ExecConfigError::Shared(SharedError::NotShared { .. })),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_malformed_limit_and_an_unknown_client_key_are_refused_naming_them() {
+        let bad =
+            format!("{GOOD}{SHARED}").replace(r#"order_usd = "1000""#, r#"order_usd = "lots""#);
+        let e = exec(&bad).unwrap_err();
+        assert!(
+            e.to_string().contains("order_usd") && e.to_string().contains("lots"),
+            "{e}"
+        );
+        let number = format!("{GOOD}{SHARED}").replace(r#"order_usd = "1000""#, "order_usd = 1000");
+        assert!(exec(&number).is_err(), "money is text");
+        let unknown = format!("{GOOD}{SHARED}gross_usd = \"1\"\n");
+        let e = exec(&unknown).unwrap_err();
+        assert!(e.to_string().contains("gross_usd"), "{e}");
+        let stranger = format!("{GOOD}{SHARED}").replace("clients.mcp", "clients.watcher");
+        let e = exec(&stranger).unwrap_err();
+        assert!(
+            e.to_string().contains("not a client granted real orders"),
+            "{e}"
+        );
     }
 
     #[test]

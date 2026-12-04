@@ -56,6 +56,12 @@ tracing-subscriber.workspace = true
 # The engine, run in paper_live.rs behind galata-markets' paper routes
 # (add-paper-trading). By path only: it is never published.
 galata-paper = { path = "../galata-paper" }
+# The service that signs what this one publishes (add-exec-shared-accounts):
+# a test loads one document through both and holds them to the same shared
+# accounts and limits. A test dependency alone: galata-markets links no venue
+# transport, and `check-markets-no-transport.sh` asks cargo for its normal
+# dependencies. By path only: it is never published.
+galata-exec = { path = "../galata-exec" }
 # Asking the router in-process, with no socket.
 http-body-util = "0.1"
 tempfile = "3"

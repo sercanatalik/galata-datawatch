@@ -180,20 +180,49 @@ impl Started {
         })
     }
 
-    /// Resolve the accounts and read the instruments, on `venue`.
+    /// **Resolve the accounts and read the instruments**, on `venue`: every
+    /// sub-account, an algo account or a shared one, by the ledger's binding
+    /// of its alias; and the master, by its own address, only where the
+    /// configuration declares it shared. A master that is not declared shared
+    /// resolves to nothing, so nothing can be sent for it.
     pub async fn resolve<V: Venue>(&self, venue: &V) -> Result<(Resolved, Assets), String> {
-        let resolved = accounts::resolve(
+        let subs: Vec<String> = self
+            .exec
+            .every_account()
+            .into_iter()
+            .filter(|alias| !self.exec.is_master(alias))
+            .collect();
+        let mut resolved = accounts::resolve(
             venue,
             &self.master,
             self.master_address,
             &self.fingerprint_key,
             &self.bindings,
-            &self.exec.accounts,
+            &subs,
         )
         .await
         .map_err(|e| e.to_string())?;
+        if let Some(master) = self.shared_master() {
+            resolved.0.insert(master.to_string(), self.master_address);
+        }
         let assets = Assets::load(venue, &self.dexes).await?;
         Ok((resolved, assets))
+    }
+
+    /// The master's alias, where the configuration declares it shared: the
+    /// one account signed for with no vault.
+    pub fn shared_master(&self) -> Option<&str> {
+        self.exec
+            .shared
+            .iter()
+            .find(|alias| self.exec.is_master(alias))
+            .map(String::as_str)
+    }
+
+    /// The shared accounts and their clients, as the configuration declares
+    /// them: checked when it was read.
+    pub fn shared(&self, venue: &str) -> galata_wire::shared::Shared {
+        self.exec.shared(venue).unwrap_or_default()
     }
 }
 
@@ -231,6 +260,91 @@ mod tests {
         .await
         .expect("2 more weight fits")
         .unwrap();
+    }
+
+    const MASTER: &str = "0x1111111111111111111111111111111111111111";
+    const SUB1: &str = "0x2222222222222222222222222222222222222222";
+    const SUB2: &str = "0x3333333333333333333333333333333333333333";
+
+    /// What `Started::read` gives for `[exec.hyperliquid]` holding `exec`,
+    /// with the master's two sub-accounts bound by the ledger.
+    fn started(exec: &str) -> Started {
+        use galata_datawatch::config::Secret;
+        use galata_datawatch::ledger::accounts::fingerprint;
+        let exec: ExecVenue = toml::from_str(&format!(
+            "network = \"mainnet\"\nmaster = \"acct\"\nagent_key_var = \"K\"\n\
+             exec_share = 0.5\nguard_key_var = \"G\"\n{exec}"
+        ))
+        .unwrap();
+        let key = FingerprintKey::new(Secret::new("test-fingerprint-key"));
+        let master = Account::new("acct").unwrap();
+        let bindings = Bindings::from_seen([(SUB1, 1), (SUB2, 2)].into_iter().map(
+            |(address, ordinal)| galata_wire::AccountSeen {
+                master: master.clone(),
+                ordinal,
+                fingerprint: fingerprint(&key, address),
+                name: None,
+            },
+        ));
+        Started {
+            exec,
+            status: PathBuf::from("unused"),
+            master,
+            master_address: Address::parse(MASTER).unwrap(),
+            fingerprint_key: key,
+            bindings,
+            dexes: Vec::new(),
+        }
+    }
+
+    fn venue() -> Standin {
+        let v = Standin::default();
+        v.with(|s| s.subs = vec![SUB1.into(), SUB2.into()]);
+        v
+    }
+
+    #[tokio::test]
+    async fn the_master_resolves_to_its_address_only_where_it_is_declared_shared() {
+        // Algo accounts alone: the master resolves to nothing.
+        let algo = started("accounts = [\"acct_s1\"]");
+        let (resolved, _) = algo.resolve(&venue()).await.unwrap();
+        assert_eq!(resolved.0.len(), 1);
+        assert_eq!(resolved.0["acct_s1"], Address::parse(SUB1).unwrap());
+        assert!(!resolved.0.contains_key("acct"));
+        assert_eq!(algo.shared_master(), None);
+        assert!(algo.shared("hyperliquid").accounts.is_empty());
+
+        // The master declared shared beside it: its own address, by no
+        // binding, and the sub-account's as before.
+        let shared = started("accounts = [\"acct_s1\"]\nshared = [\"acct\"]");
+        let (resolved, _) = shared.resolve(&venue()).await.unwrap();
+        assert_eq!(resolved.0["acct"], Address::parse(MASTER).unwrap());
+        assert_eq!(resolved.0["acct_s1"], Address::parse(SUB1).unwrap());
+        assert_eq!(shared.shared_master(), Some("acct"));
+        assert!(shared.shared("hyperliquid").is_shared("acct"));
+        assert_eq!(
+            format!("{resolved:?}"),
+            r#"["acct", "acct_s1"]"#,
+            "no address prints"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_shared_sub_account_resolves_by_its_binding_and_the_master_does_not() {
+        let s = started("accounts = [\"acct_s1\"]\nshared = [\"acct_s2\"]");
+        let (resolved, _) = s.resolve(&venue()).await.unwrap();
+        assert_eq!(resolved.0["acct_s2"], Address::parse(SUB2).unwrap());
+        assert!(!resolved.0.contains_key("acct"));
+        assert_eq!(
+            s.shared_master(),
+            None,
+            "a shared sub-account names its vault"
+        );
+        // A shared sub-account the venue no longer lists refuses the start,
+        // as an algo account's does.
+        let gone = Standin::default();
+        gone.with(|s| s.subs = vec![SUB1.into()]);
+        assert!(s.resolve(&gone).await.is_err());
     }
 
     #[test]

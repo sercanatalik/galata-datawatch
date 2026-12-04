@@ -23,6 +23,22 @@
 //! The fold is galata-exec's own, kept small: position and average entry per
 //! strategy and coin. Realised PnL, fees and funding by strategy are
 //! galata-markets' drill-down's, which folds the same fills.
+//!
+//! # A shared account (`add-exec-shared-accounts`)
+//!
+//! An account the owner also trades by hand has no history galata-exec could
+//! attribute: most of its fills are no algo's and no client's. So it is not
+//! rebuilt. It is reconciled **against its position at start**:
+//!
+//! ```text
+//!   the venue's positions when galata-exec started  (the baseline)
+//!   + every fill the account window states since, whoever placed it
+//!   == the venue's position as last stated ?  --> mismatched where not
+//! ```
+//!
+//! A mismatch there means what it means on an algo account: the venue saw a
+//! fill that galata's history did not. A position opened or changed by hand
+//! is not one. Restarting takes a new baseline.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -113,9 +129,82 @@ pub struct Window {
     pub no_algo: BTreeMap<String, u64>,
     /// When the account window last delivered, in ms.
     pub last_frame_ms: Option<u64>,
+    /// **A shared account's position at start**, by coin, and the venue's
+    /// time of it. `None` on an algo account, whose history is rebuilt.
+    baseline: Option<Baseline>,
+}
+
+/// What a shared account held when galata-exec started.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Baseline {
+    /// Signed size, by coin; a coin left out was flat.
+    held: BTreeMap<String, Decimal>,
+    /// The venue's time of that statement, in ms: a fill at or before it is
+    /// already in `held`.
+    at_ms: u64,
 }
 
 impl Window {
+    /// **A shared account's window**, from the venue's positions at start:
+    /// rebuilt at once, with no history read (`strategy-window`, "A shared
+    /// account needs no rebuilt history").
+    pub fn shared(held: BTreeMap<String, Decimal>, at_ms: u64) -> Window {
+        Window {
+            baseline: Some(Baseline { held, at_ms }),
+            rebuilt: true,
+            ..Window::default()
+        }
+    }
+
+    /// A shared account's window whose position at start could not be read:
+    /// not rebuilt, so no order is taken, until [`Window::record`] is given
+    /// one.
+    pub fn shared_unrecorded() -> Window {
+        Window {
+            baseline: Some(Baseline::default()),
+            ..Window::default()
+        }
+    }
+
+    /// Record a shared account's position, as [`Window::shared`] would: what
+    /// a window that could not be recorded at start is given once it can.
+    pub fn record(&mut self, held: BTreeMap<String, Decimal>, at_ms: u64) {
+        *self = Window {
+            cloid_of: std::mem::take(&mut self.cloid_of),
+            last_frame_ms: self.last_frame_ms,
+            ..Window::shared(held, at_ms)
+        };
+    }
+
+    /// Whether this is a shared account's window.
+    pub fn is_shared(&self) -> bool {
+        self.baseline.is_some()
+    }
+
+    /// Whether `at_ms` is before a shared account's position was recorded:
+    /// a statement from then says nothing about what has happened since.
+    pub fn before_baseline(&self, at_ms: u64) -> bool {
+        self.baseline.as_ref().is_some_and(|b| at_ms < b.at_ms)
+    }
+
+    /// **A shared account's own position in each coin**: what it held at
+    /// start and every fill since, whoever placed it. What a client's order
+    /// is checked against, and what is reconciled with the venue's.
+    pub fn account_positions(&self) -> BTreeMap<String, Decimal> {
+        let mut sums = self
+            .baseline
+            .as_ref()
+            .map(|b| b.held.clone())
+            .unwrap_or_default();
+        for coins in self.held.values() {
+            for (coin, h) in coins {
+                *sums.entry(coin.clone()).or_default() += h.size;
+            }
+        }
+        sums.retain(|_, size| !size.is_zero());
+        sums
+    }
+
     /// Learn an order's client id.
     pub fn learn(&mut self, order_id: &str, cloid: &str) {
         self.cloid_of
@@ -138,6 +227,15 @@ impl Window {
         if !self.seen.insert(fill.trade_id.clone()) {
             return None;
         }
+        // A shared account's fill at or before its position was recorded is
+        // already in that position: counting it would count it twice.
+        if self
+            .baseline
+            .as_ref()
+            .is_some_and(|b| fill.time_ms <= b.at_ms)
+        {
+            return None;
+        }
         let cloid = fill
             .cloid
             .clone()
@@ -151,7 +249,9 @@ impl Window {
             Side::Ask => -fill.size,
         };
         let key = strategy.clone().unwrap_or_else(|| NO_ALGO.to_string());
-        if strategy.is_none() {
+        // On a shared account a fill placed by hand is the owner's own
+        // trading: nothing to state, and no mismatch.
+        if strategy.is_none() && self.baseline.is_none() {
             self.no_algo.insert(fill.coin.clone(), fill.time_ms);
         }
         self.held
@@ -217,7 +317,15 @@ impl Window {
             return false;
         };
         let mut sums: BTreeMap<String, Decimal> = BTreeMap::new();
+        if self.baseline.is_some() {
+            // A shared account: its position at start and every fill since,
+            // whoever placed it, against the venue's.
+            sums = self.account_positions();
+        }
         for (strategy, coins) in &self.held {
+            if self.baseline.is_some() {
+                break;
+            }
             for (coin, h) in coins {
                 // No algo's fills move the venue's position and no
                 // strategy's: a coin with any is mismatched until a hand
@@ -329,6 +437,44 @@ pub async fn rebuild<V: crate::venue::Venue>(
     }
     window.rebuilt = true;
     Ok(taken)
+}
+
+/// **A shared account's positions as the venue states them now**
+/// (`clearinghouseState`), on every dex `assets` lists, and the venue's time
+/// of the statement: the baseline of [`Window::shared`]. Where the venue
+/// states no time, `now_ms`.
+pub async fn baseline<V: crate::venue::Venue>(
+    venue: &V,
+    account: crate::sign::Address,
+    assets: &crate::exec::Assets,
+    now_ms: u64,
+) -> Result<(BTreeMap<String, Decimal>, u64), String> {
+    let mut held = BTreeMap::new();
+    let mut at_ms = 0;
+    for dex in assets.dexes() {
+        let mut ask = serde_json::json!({"type": "clearinghouseState", "user": account.text()});
+        if !dex.is_empty() {
+            ask["dex"] = serde_json::json!(dex);
+        }
+        let state = venue.info(ask).await.map_err(|e| e.to_string())?;
+        let positions = state["assetPositions"].as_array().ok_or_else(|| {
+            "the venue stated no positions: the account's position is not recorded".to_string()
+        })?;
+        for p in positions {
+            let coin = p["position"]["coin"].as_str();
+            let size = p["position"]["szi"]
+                .as_str()
+                .and_then(|s| s.parse::<Decimal>().ok());
+            let (Some(coin), Some(size)) = (coin, size) else {
+                return Err("the venue stated a position with no coin or size".into());
+            };
+            if !size.is_zero() {
+                held.insert(coin.to_string(), size);
+            }
+        }
+        at_ms = at_ms.max(state["time"].as_u64().unwrap_or(0));
+    }
+    Ok((held, if at_ms == 0 { now_ms } else { at_ms }))
 }
 
 /// **A fill from the account window**, as galata-exec reads it.
@@ -515,6 +661,192 @@ mod tests {
         w.take(fill("2", None, Side::Ask, "0.1", "3000"), &of);
         assert!(w.venue_holds(BTreeMap::new(), SETTLE_MS + 1));
         assert!(w.mismatched.is_empty());
+    }
+
+    // --- A shared account: reconciled against its position at start.
+
+    /// A fill at `time_ms`, of a hand order unless `cloid` says otherwise.
+    fn at(tid: &str, time_ms: u64, cloid: Option<&str>, side: Side, size: &str) -> FillIn {
+        FillIn {
+            time_ms,
+            ..fill(tid, cloid, side, size, "100")
+        }
+    }
+
+    fn holds(size: &str) -> BTreeMap<String, Decimal> {
+        BTreeMap::from([("BTC".to_string(), d(size))])
+    }
+
+    /// No algo and no client: every fill here is as a hand order's is.
+    fn nobody(_: &str) -> Option<String> {
+        None
+    }
+
+    #[test]
+    fn a_hand_position_at_start_is_no_mismatch() {
+        // +3 BTC opened by hand before galata-exec started.
+        let mut w = Window::shared(holds("3"), 1_000);
+        assert!(w.rebuilt, "rebuilt with no history read");
+        assert!(w.is_shared());
+        assert!(!w.venue_holds(holds("3"), 2_000));
+        assert!(!w.reconcile(2_000 + SETTLE_MS * 2));
+        assert!(w.mismatched.is_empty());
+        assert_eq!(w.account_positions(), holds("3"));
+    }
+
+    #[test]
+    fn a_stated_hand_fill_is_no_mismatch_and_states_no_algo_fill() {
+        let mut w = Window::shared(holds("3"), 1_000);
+        w.venue_holds(holds("3"), 1_500);
+        // An order placed from the desk fills 0.1, and the history states it.
+        let (strategy, _) = w
+            .take(at("1", 2_000, None, Side::Bid, "0.1"), nobody)
+            .unwrap();
+        assert_eq!(strategy, None);
+        assert!(w.no_algo.is_empty(), "a hand fill here is the owner's own");
+        assert_eq!(w.account_positions(), holds("3.1"));
+        assert!(!w.venue_holds(holds("3.1"), 2_300));
+        assert!(!w.reconcile(2_300 + SETTLE_MS * 2));
+        assert!(w.mismatched.is_empty());
+    }
+
+    #[test]
+    fn an_unstated_move_mismatches_its_coin_and_clears_when_the_fill_arrives() {
+        let mut w = Window::shared(holds("3"), 1_000);
+        // The venue's position moves by 0.1 and no fill is stated for it.
+        assert!(!w.venue_holds(holds("3.1"), 2_000), "not yet: on its way");
+        assert!(w.reconcile(2_000 + SETTLE_MS), "once it has lasted");
+        assert_eq!(w.mismatched, BTreeSet::from(["BTC".to_string()]));
+        // Another coin is untouched by it.
+        assert!(!w.mismatched.contains("ETH"));
+        // The history catches up: matched again at once, with no wait.
+        w.take(at("1", 2_100, None, Side::Bid, "0.1"), nobody);
+        assert!(w.reconcile(2_000 + SETTLE_MS + 1));
+        assert!(w.mismatched.is_empty());
+    }
+
+    #[test]
+    fn a_fill_before_the_position_was_recorded_is_not_counted_twice() {
+        // The account window is replayed from before the start: a fill from
+        // then is already in the position recorded.
+        let mut w = Window::shared(holds("3"), 10_000);
+        assert!(
+            w.take(at("1", 9_000, None, Side::Bid, "1"), nobody)
+                .is_none()
+        );
+        assert!(
+            w.take(at("2", 10_000, None, Side::Bid, "1"), nobody)
+                .is_none(),
+            "at the very time of the statement: in it"
+        );
+        assert_eq!(w.account_positions(), holds("3"));
+        // And a statement from before it says nothing about now.
+        assert!(w.before_baseline(9_999));
+        assert!(!w.before_baseline(10_000));
+        // Handed again later, it is still not taken.
+        assert!(
+            w.take(at("1", 9_000, None, Side::Bid, "1"), nobody)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_clients_fill_and_a_hand_fill_both_move_the_accounts_position() {
+        let client = galata_wire::client_id::ClientId::derive(1, "o-1")
+            .unwrap()
+            .to_cloid();
+        let of = |cloid: &str| (cloid == client).then(|| "client-mcp".to_string());
+        let mut w = Window::shared(holds("3"), 1_000);
+        let (who, published) = w
+            .take(at("1", 2_000, Some(&client), Side::Ask, "2"), of)
+            .unwrap();
+        assert_eq!(who.as_deref(), Some("client-mcp"));
+        assert_eq!(published.cloid, client);
+        w.take(at("2", 2_001, None, Side::Ask, "1"), of);
+        assert!(
+            w.account_positions().is_empty(),
+            "flat: a coin held is left out"
+        );
+        assert!(!w.venue_holds(BTreeMap::new(), 2_500));
+        assert!(!w.reconcile(2_500 + SETTLE_MS * 2));
+    }
+
+    #[test]
+    fn a_window_that_could_not_be_recorded_takes_no_order_until_it_is() {
+        let mut w = Window::shared_unrecorded();
+        assert!(w.is_shared() && !w.rebuilt);
+        w.learn("o9", "0xabc");
+        w.record(holds("3"), 5_000);
+        assert!(w.rebuilt);
+        assert_eq!(w.account_positions(), holds("3"));
+        assert_eq!(w.cloid_of("o9"), Some("0xabc"), "what it learnt is kept");
+    }
+
+    #[tokio::test]
+    async fn the_baseline_is_the_venues_positions_on_every_dex_at_the_venues_time() {
+        let v = crate::standin::Standin::default();
+        let master = crate::sign::Address([0x11; 20]);
+        v.with(|s| {
+            s.positions.insert(
+                master.text(),
+                vec![
+                    ("BTC".into(), "3".into()),
+                    ("ETH".into(), "0.0".into()),
+                    ("xyz:XYZ100".into(), "-12.5".into()),
+                ],
+            );
+            s.time_ms = 7_000;
+        });
+        let assets = crate::exec::Assets::load(&v, &["xyz".to_string()])
+            .await
+            .unwrap();
+        let (held, at_ms) = baseline(&v, master, &assets, 9_999).await.unwrap();
+        assert_eq!(at_ms, 7_000, "the venue's time, not ours");
+        assert_eq!(
+            held,
+            BTreeMap::from([
+                ("BTC".to_string(), d("3")),
+                ("xyz:XYZ100".to_string(), d("-12.5")),
+            ]),
+            "a flat coin is left out, and the named dex is read"
+        );
+        // The venue states no time: ours.
+        v.with(|s| s.time_ms = 0);
+        assert_eq!(baseline(&v, master, &assets, 9_999).await.unwrap().1, 9_999);
+        // The venue down: not recorded.
+        v.with(|s| s.down = true);
+        assert!(baseline(&v, master, &assets, 9_999).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_account_with_more_fills_than_the_venue_returns_still_takes_orders() {
+        // Its history is past what the venue keeps: an algo account's window
+        // could not be rebuilt from it.
+        let v = crate::standin::Standin::default();
+        let master = crate::sign::Address([0x11; 20]);
+        let many: Vec<serde_json::Value> = (0..VENUE_FILLS_KEPT as u64)
+            .map(|i| {
+                serde_json::json!({"coin": "BTC", "side": "B", "sz": "1", "px": "100",
+                    "oid": i, "cloid": null, "tid": i, "time": i + 1, "fee": "0"})
+            })
+            .collect();
+        v.with(|s| {
+            s.fills.insert(master.text(), many);
+            s.positions
+                .insert(master.text(), vec![("BTC".into(), "3".into())]);
+        });
+        let mut algo = Window::default();
+        assert!(
+            rebuild(&v, master, &mut algo, nobody, 0).await.is_err(),
+            "an algo account: not rebuilt"
+        );
+        assert!(!algo.rebuilt);
+        // A shared account reads no history at all.
+        let assets = crate::exec::Assets::load(&v, &[]).await.unwrap();
+        let (held, at_ms) = baseline(&v, master, &assets, 50_000).await.unwrap();
+        let shared = Window::shared(held, at_ms);
+        assert!(shared.rebuilt, "rebuilt: orders are taken");
+        assert_eq!(shared.account_positions(), holds("3"));
     }
 
     #[test]

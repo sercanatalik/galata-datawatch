@@ -6767,3 +6767,24 @@ until the sub-account has traded $1M, galata-exec cancels every open order
 on its account when it starts, a separate guard with its own API wallet
 cancels them when galata-exec's heartbeat stops, and galata-exec sets the
 venue deadline once the venue accepts it.
+
+## The Hyperliquid master signed for with no vault, probed on mainnet — 2026-12-04
+
+`add-exec-shared-accounts`, task 5.4 (design D4). `crates/galata-exec/examples/probe.rs`,
+step `master`, signed by galata-exec's own API wallet, the one the master
+approved and that already signs for its sub-account. No new key or wallet,
+and no algo, was involved. The answers are kept in
+`crates/galata-exec/tests/fixtures/probe/`, with no address, price or size.
+
+| Fact | Measured |
+|---|---|
+| An order signed by the API wallet with **no `vaultAddress`** | **Rests on the master** (`order_on_master.json`): the venue acts on the account that approved the wallet. It was listed among the master's open orders. |
+| A client-marked client id (`galata_wire::client_id`) on such an order | Accepted, and the master's open orders list the order under it, so galata-exec can tell its own orders there by the id alone. |
+| A cancel by order id, signed the same way with no vault | `success` (`cancel_on_master.json`); the venue then states the order `canceled` (`order_status_on_master.json`). |
+| The master's other open orders | As many after as before: nothing else was touched. |
+
+The probe order was post-only, at the minimum size, 30% below mid; it did
+not fill, and it was cancelled about a second after it was placed.
+
+**What follows**: a shared master needs no key of its own. galata-exec signs
+for it by leaving `vaultAddress` out, as `[exec.<venue>] shared` is built to.

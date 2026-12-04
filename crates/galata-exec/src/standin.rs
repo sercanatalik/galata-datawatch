@@ -3,6 +3,12 @@
 //! Hyperliquid gives to what galata-exec sends. It checks no signature: the
 //! signing is pinned by the venue's own vectors and was proven on mainnet
 //! (`design/measured.md`, 2026-12-02).
+//!
+//! **A request with no `vaultAddress` is the master's**
+//! (`add-exec-shared-accounts`): the stand-in acts on the account at
+//! [`State::master`], as the venue acts on the account that approved the
+//! API wallet. With no master set, such a request is refused, as the venue
+//! refuses a wallet no account approved.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -61,6 +67,16 @@ pub struct State {
     pub down: bool,
     /// Each sub-account's fill history, as `userFillsByTime` answers it.
     pub fills: BTreeMap<String, Vec<Value>>,
+    /// The master's address text: where a request naming no vault lands.
+    pub master: Option<String>,
+    /// Each account's positions, by address text: coin and signed size, as
+    /// `clearinghouseState` answers them.
+    pub positions: BTreeMap<String, Vec<(String, String)>>,
+    /// The venue's time, as `clearinghouseState` states it; 0 states none.
+    pub time_ms: u64,
+    /// Why the venue refuses every new order, while set: the order's own
+    /// status carries it, as the venue's does.
+    pub refusing: Option<String>,
     next_oid: u64,
 }
 
@@ -82,6 +98,13 @@ impl Standin {
     /// The same, on the `xyz` dex (`xyz:XYZ100`).
     pub fn rest_xyz(&self, sub: &str, cloid: Option<&str>) -> u64 {
         self.rest_on(sub, cloid, 110_000)
+    }
+
+    /// **Rest a stop placed from the desk**: a trigger order, which the desk
+    /// places with no client id. To galata-exec it is an open order like any
+    /// other, and never one of its own.
+    pub fn rest_stop(&self, sub: &str) -> u64 {
+        self.rest_on(sub, None, 0)
     }
 
     fn rest_on(&self, sub: &str, cloid: Option<&str>, asset: u32) -> u64 {
@@ -150,7 +173,23 @@ impl Venue for Standin {
                 "coin": "USDC",
                 "total": s.spot_usdc.get(&user).cloned().unwrap_or("0.0".into()),
             }]}),
-            "clearinghouseState" => json!({"withdrawable": "0.0", "assetPositions": []}),
+            "clearinghouseState" => {
+                // As the venue answers: one dex, the main one unless named.
+                let dex = body["dex"].as_str().unwrap_or_default();
+                let held: Vec<Value> = s
+                    .positions
+                    .get(&user)
+                    .into_iter()
+                    .flatten()
+                    .filter(|(coin, _)| dex_of(coin) == dex)
+                    .map(|(coin, size)| json!({"position": {"coin": coin, "szi": size}}))
+                    .collect();
+                let mut state = json!({"withdrawable": "0.0", "assetPositions": held});
+                if s.time_ms != 0 {
+                    state["time"] = json!(s.time_ms);
+                }
+                state
+            }
             "meta" if body["dex"].as_str().unwrap_or_default() == "xyz" => json!({"universe": [
                 {"name": "xyz:XYZ100", "szDecimals": 4},
             ]}),
@@ -200,16 +239,29 @@ impl Venue for Standin {
             .unwrap_or_default()
             .to_string();
         self.down(&kind)?;
-        let vault = body["vaultAddress"]
-            .as_str()
-            .unwrap_or_default()
-            .to_lowercase();
         Ok(self.with(|s| {
             s.sent.push(body.clone());
+            // No vault named: the account that approved the wallet.
+            let vault = match body["vaultAddress"].as_str() {
+                Some(vault) => vault.to_lowercase(),
+                None => match &s.master {
+                    Some(master) => master.to_lowercase(),
+                    None => {
+                        return json!({
+                            "status": "err",
+                            "response": "User or API Wallet does not exist.",
+                        });
+                    }
+                },
+            };
             match kind.as_str() {
                 "order" => {
                     let mut statuses = Vec::new();
                     for order in body["action"]["orders"].as_array().into_iter().flatten() {
+                        if let Some(why) = &s.refusing {
+                            statuses.push(json!({"error": why}));
+                            continue;
+                        }
                         s.next_oid += 1;
                         let oid = 1_000 + s.next_oid;
                         s.open.entry(vault.clone()).or_default().push(Resting {

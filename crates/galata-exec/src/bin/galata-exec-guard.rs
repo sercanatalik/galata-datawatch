@@ -1,7 +1,8 @@
-//! **galata-exec-guard `<venue>`**: cancels every open order on the accounts
-//! galata-exec trades while galata-exec's heartbeat is stale
-//! (`add-hyperliquid-algo-execution`). Signs with an API wallet of its own,
-//! and cancels alone.
+//! **galata-exec-guard `<venue>`**: cancels every open order on the algo
+//! accounts galata-exec trades while galata-exec's heartbeat is stale
+//! (`add-hyperliquid-algo-execution`), and on its shared accounts the orders
+//! bearing a galata mark and no other (`add-exec-shared-accounts`). Signs
+//! with an API wallet of its own, and cancels alone.
 
 use std::process::ExitCode;
 use std::time::Duration;
@@ -89,7 +90,13 @@ async fn start(venue: &str) -> Result<(), String> {
         assets,
         started.exec.heartbeat_stale_secs,
     );
-    tracing::info!(venue, "guarding");
+    // On a shared account it cancels galata's orders alone
+    // (add-exec-shared-accounts): what was placed by hand still rests.
+    guard.set_shared(
+        started.exec.shared.iter().cloned().collect(),
+        started.shared_master(),
+    );
+    tracing::info!(venue, shared = ?started.exec.shared, "guarding");
     let mut tick = tokio::time::interval(EVERY);
     loop {
         tokio::select! {

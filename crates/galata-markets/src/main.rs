@@ -130,6 +130,10 @@ async fn serve(listen: &str) -> Result<(), String> {
     // The real accounts galata-exec trades: the only ones an algo's record may
     // name (add-hyperliquid-algo-execution).
     markets.exec_accounts = galata_markets::exec_accounts_of(config.exec.as_ref())?;
+    // The shared accounts and the clients granted real orders on them, read
+    // as galata-exec reads them (add-exec-shared-accounts): a malformed limit
+    // refuses the start.
+    markets.exec_shared = galata_markets::exec_shared_of(config.exec.as_ref())?;
     // Every change to the broker's authoritative buckets, kept on the host
     // (add-state-backup): a folder that is not there, or that others can
     // read, refuses the start.

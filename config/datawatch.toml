@@ -435,6 +435,50 @@ instruments = []
 #   derive-xyz = ["purse_s3"]
 #   hyperliquid = ["acct"]
 
+# REAL ORDERS ARE NOT DECLARED HERE: THEY ARE THIS MACHINE'S.
+#
+# `galata-exec <venue>` is the one process that holds a venue trading key
+# (docs/execution.md). Which accounts it trades, and every limit, are this
+# machine's, in its overlay (var/datawatch.overlay.toml), never here: an
+# alias names the operator's account, and a limit says how large the book is.
+# Absent, no real account takes an order.
+#
+#   [exec.hyperliquid]
+#   network = "mainnet"            # or "testnet"
+#   allow_mainnet = true           # mainnet needs it said
+#   # The ledger's declared master alias, whose API wallet signs.
+#   master = "example"
+#   # ALGO ACCOUNTS: the sub-accounts algos trade. galata-exec owns every
+#   # order there: it cancels all of them at start, and its guard does while
+#   # its heartbeat is stale. Never the master.
+#   accounts = ["example_s1"]
+#   # SHARED ACCOUNTS: the master or its sub-accounts, which the owner also
+#   # trades by hand. galata-exec touches only the orders it placed there,
+#   # takes them from the clients named below and never from an algo, and
+#   # asks the venue for no cancel deadline. An alias is under `accounts` or
+#   # under `shared`, never both. Optional: absent, none.
+#   shared = ["example"]
+#   agent_key_var = "GALATA_EXEC_HL_AGENT_KEY"
+#   exec_share = 0.25              # with the ledger's and capture's, at most 1
+#   guard_key_var = "GALATA_EXEC_HL_AGENT_KEY"
+#
+#   # A CLIENT GRANTED REAL ORDERS, on the shared accounts it is named for.
+#   # galata-markets checks each of its orders against these before it
+#   # publishes it, and galata-exec again before it signs: both read this
+#   # table with one parser. Optional: absent, no client places a real order.
+#   [exec.hyperliquid.clients.mcp]
+#   accounts = ["example"]         # shared accounts alone
+#   # The most one order may be worth, and the most the account's position
+#   # in one instrument may be worth after it, in USD: each a positive
+#   # decimal, as text. While either is left out, the client places nothing.
+#   # A reduce-only order is held to neither.
+#   order_usd = "<USD>"
+#   instrument_usd = "<USD>"
+#   # How far through the mid a price may be, in percent, and how many
+#   # placements and amendments are taken in a rolling minute.
+#   price_band_pct = 5
+#   orders_per_minute = 10
+
 # --- The book's risk (galata-risk) ---------------------------------------
 #
 # How galata-risk names the assets an account holds as spot balances and

@@ -1,17 +1,28 @@
 //! **One venue's execution** (`execution-gateway`, tasks 6.5 to 6.8): each
 //! command from the order stream turned into one signed request on its
-//! sub-account, once; the start cancel; the venue deadline when the venue
+//! account, once; the start cancel; the venue deadline when the venue
 //! allows it; the halts; the daily action cap of a unified account; and the
 //! report the guard and the health judge read.
 //!
-//! Every request names its sub-account ([`Signer::request`]); nothing here
-//! can act on the master, move funds, or name an address in what it reports.
+//! **Two kinds of account** (`add-exec-shared-accounts`). On an **algo
+//! account** galata-exec owns every order: it cancels them all at start and
+//! on a halt, and asks the venue for a cancel deadline. A **shared account**
+//! is one the owner also trades by hand: there it cancels only the orders
+//! whose client id bears a galata mark, asks for no deadline, and takes a
+//! granted client's orders and no algo's.
+//!
+//! Every request names its sub-account ([`Signer::request`]), except one for
+//! the master where the configuration declares it shared
+//! ([`Signer::request_master`]). Nothing here can move funds, or name an
+//! address in what it reports.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use galata_wire::Side;
 use galata_wire::algo_id::AlgoId;
+use galata_wire::client_id::{self, Placed};
 use galata_wire::exec::{Command, Message, SCHEMA, TimeInForce, checks};
+use galata_wire::shared::Shared;
 use rust_decimal::Decimal;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -20,7 +31,7 @@ use crate::accounts::{Resolved, Wallet};
 use crate::sign::{
     Action, Address, CancelByCloid, CancelOne, Grouping, Modify, Oid, OrderKind, OrderWire,
 };
-use crate::venue::{Signer, Venue, now_ms};
+use crate::venue::{Signer, Venue, now_ms, signing_of};
 
 /// The actions a unified (or portfolio-margin) account may take in a day
 /// (`design/measured.md`, 2026-12-02).
@@ -43,6 +54,23 @@ pub enum Outcome {
     VenueRefused(String),
     /// Sent, and no answer could be read.
     Failed(String),
+}
+
+/// What the report says in place of a refusal's reason.
+pub const REASON_ELSEWHERE: &str = "the reason is on the strategy window's refusals";
+
+impl Outcome {
+    /// **The outcome as the report states it.** A refusal's reason may name
+    /// what an order is worth or a limit's value, and the report holds no
+    /// cash amount (`execution-gateway`, "galata-exec reports its state"):
+    /// the reason is on the strategy window's refusals and in the log.
+    pub fn stated(&self) -> Outcome {
+        match self {
+            Outcome::Refused(_) => Outcome::Refused(REASON_ELSEWHERE.into()),
+            Outcome::VenueRefused(_) => Outcome::VenueRefused(REASON_ELSEWHERE.into()),
+            other => other.clone(),
+        }
+    }
 }
 
 /// **A venue's instruments**: asset number and size decimals, by the coin
@@ -151,10 +179,42 @@ fn wire(n: Decimal) -> String {
     n.normalize().to_string()
 }
 
+/// **Whether galata-exec owns every order on an account.**
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountKind {
+    /// An algo account: every order on it is galata-exec's.
+    #[default]
+    Algo,
+    /// A shared account: the owner also trades it by hand.
+    Shared,
+}
+
+/// Why no venue deadline is asked for on a shared account.
+pub const NO_DEADLINE_ON_SHARED: &str =
+    "a shared account: the venue's deadline would cancel the orders placed by hand";
+
+/// **Whose an open order is, by its client id**: galata's where it bears an
+/// algo's mark with one of `algo_numbers`, or a client's mark with a number
+/// galata gave a client. What the start cancel, the guard and a halt cancel
+/// on a shared account, and all they cancel there.
+pub fn galatas(algo_numbers: BTreeSet<u16>) -> impl Fn(Option<&str>) -> bool {
+    move |cloid| {
+        Placed::of(cloid).is_galatas(
+            |n| algo_numbers.contains(&n),
+            |n| client_id::name_of(n).is_some(),
+        )
+    }
+}
+
 /// **What galata-exec states of one account** in its report: no size,
 /// price, cash amount or address.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct AccountReport {
+    /// Whether it is an algo account or a shared one.
+    pub kind: AccountKind,
+    /// Why no venue deadline is asked for, where none is: a shared account.
+    pub deadline_unused: Option<String>,
     /// Whether it is halted.
     pub halted: bool,
     /// Who halted it, while it is.
@@ -211,10 +271,15 @@ pub struct Report {
 pub struct Book {
     /// Each strategy's positions.
     pub positions: BTreeMap<String, Vec<galata_wire::exec::window::StrategyPosition>>,
-    /// Every strategy's open orders.
+    /// Every strategy's open orders; on a shared account, each client's, by
+    /// its window name.
     pub open_orders: BTreeMap<String, Vec<galata_wire::exec::window::OpenOrder>>,
     /// Why the ledger's history cannot be trusted, where it cannot.
     pub untrusted: Option<String>,
+    /// **A shared account's own position in each coin**, signed: what it held
+    /// when galata-exec started, and every fill since, whoever placed it.
+    /// What a client's order is checked against. Empty on an algo account.
+    pub account: BTreeMap<String, Decimal>,
 }
 
 /// **A check a command must pass before it is signed** (`algo-pretrade-checks`):
@@ -241,6 +306,14 @@ pub struct Exec<V: Venue> {
     cap_share: f64,
     day: u64,
     gate: Option<Gate>,
+    /// The shared accounts and their clients; none unless set.
+    shared: Shared,
+    /// The master's alias, where it is declared shared: the one account
+    /// signed for with no vault.
+    master: Option<String>,
+    /// The venue's order id of each client order placed since last asked,
+    /// with its client id: what tells a later fill whose it is.
+    learned: Vec<(String, String)>,
     /// What it reports.
     pub report: Report,
 }
@@ -277,7 +350,77 @@ impl<V: Venue> Exec<V> {
             cap_share,
             day: now_ms() / 86_400_000,
             gate: None,
+            shared: Shared::default(),
+            master: None,
+            learned: Vec::new(),
             report,
+        }
+    }
+
+    /// The venue's instruments, as read at start.
+    pub fn assets(&self) -> &Assets {
+        &self.assets
+    }
+
+    /// The clients the configuration names for the shared account `alias`.
+    pub fn clients_of(&self, alias: &str) -> Vec<String> {
+        self.shared
+            .clients
+            .iter()
+            .filter(|(_, rules)| rules.accounts.contains(alias))
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// **The venue's order id of each client order placed since last asked**,
+    /// with its client id. A client's fill names its order by the venue's id
+    /// alone; this is how it is told a client's without asking the venue.
+    pub fn take_learned(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.learned)
+    }
+
+    /// **The shared accounts and their clients**, as the configuration
+    /// declares them, and the master's alias where the master is one of
+    /// them. Until this is called every account is an algo account, and no
+    /// request can be signed for the master.
+    pub fn set_shared(&mut self, shared: Shared, master: Option<&str>) {
+        self.master = master.filter(|m| shared.is_shared(m)).map(str::to_string);
+        for (alias, account) in &mut self.report.accounts {
+            if shared.is_shared(alias) {
+                account.kind = AccountKind::Shared;
+                account.deadline_unused = Some(NO_DEADLINE_ON_SHARED.into());
+            }
+        }
+        self.shared = shared;
+    }
+
+    /// Whether `alias` is a shared account.
+    pub fn is_shared(&self, alias: &str) -> bool {
+        self.shared.is_shared(alias)
+    }
+
+    /// Whose an open order is, as the records now stand ([`galatas`]).
+    fn galatas(&self) -> impl Fn(Option<&str>) -> bool + use<V> {
+        galatas(self.numbers.values().copied().collect())
+    }
+
+    /// **The view a client's command on the shared account `alias` is
+    /// checked against**: the account's own position, the client's resting
+    /// orders, and what stops new orders.
+    pub fn client_view(&self, alias: &str, client: &str) -> checks::ClientView {
+        let book = self.books.get(alias);
+        let account = self.report.accounts.get(alias);
+        checks::ClientView {
+            positions: book.map(|b| b.account.clone()).unwrap_or_default(),
+            open_orders: book
+                .and_then(|b| b.open_orders.get(&client_id::window_name(client)).cloned())
+                .unwrap_or_default(),
+            mismatched: account.map(|a| a.mismatched.clone()).unwrap_or_default(),
+            baseline: account.is_some_and(|a| a.window_rebuilt),
+            untrusted: book.and_then(|b| b.untrusted.clone()),
+            halted: self.halted.contains(alias),
+            // galata-exec is the one running this.
+            exec_stale: false,
         }
     }
 
@@ -386,7 +529,8 @@ impl<V: Venue> Exec<V> {
             }
         }
         self.account(alias).actions_today += 1;
-        let body = self.signer.request(action, sub);
+        let how = signing_of(alias, sub, self.master.as_deref());
+        let body = self.signer.request_as(action, how);
         self.venue.exchange(body).await.map_err(|e| e.to_string())
     }
 
@@ -408,7 +552,7 @@ impl<V: Venue> Exec<V> {
     /// before, so it may have been sent: the venue is asked first.
     pub async fn handle(&mut self, message: &Message, redelivered: bool) -> Outcome {
         let outcome = self.execute(message, redelivered).await;
-        self.report.last_command = Some((message.message_id(), outcome.clone()));
+        self.report.last_command = Some((message.message_id(), outcome.stated()));
         if let Outcome::Failed(why) = &outcome {
             self.fail(why.clone());
         }
@@ -426,7 +570,55 @@ impl<V: Venue> Exec<V> {
                 self.accounts.0.keys().collect::<Vec<_>>()
             ));
         };
-        if m.command.adds() {
+        // An account takes an algo's orders or a client's, by its kind
+        // (`shared-account-orders`): what reached the stream for the other
+        // kind is not signed.
+        let client = match (&m.client, self.shared.is_shared(alias)) {
+            (Some(_), false) => {
+                return Outcome::Refused(format!(
+                    "`{alias}` is not a shared account: a client's order is taken on a \
+                     shared account alone"
+                ));
+            }
+            (None, true) => {
+                return Outcome::Refused(format!(
+                    "`{alias}` is a shared account: it takes a granted client's orders, and \
+                     no algo's"
+                ));
+            }
+            (Some(client), true) => {
+                let Some(rules) = self.shared.rules(client, alias) else {
+                    return Outcome::Refused(format!(
+                        "the configuration names `{client}` for no order on {alias}"
+                    ));
+                };
+                Some((client.as_str(), rules.number, rules.limits))
+            }
+            (None, false) => None,
+        };
+        if let Some((client, number, limits)) = client {
+            // The order is the client's own: its id bears the client's mark
+            // and number, so it is none placed by hand and no other client's.
+            if let Some(cloid) = m.command.cloid()
+                && !matches!(Placed::of(Some(cloid)), Placed::Client(id) if id.number == number)
+            {
+                return Outcome::Refused(format!("{cloid} is not a client order of {client}'s"));
+            }
+            if m.command.adds() {
+                if self.halted.contains(alias) {
+                    return Outcome::Refused(format!("{alias} is halted: cancels alone are sent"));
+                }
+                if let Some(why) = self.capped(alias) {
+                    return Outcome::Refused(why);
+                }
+                // The same checks galata-markets made, against galata-exec's
+                // own state and the same configuration.
+                let view = self.client_view(alias, client);
+                if let Err(why) = checks::check_client(&m.command, &limits, &view) {
+                    return Outcome::Refused(why);
+                }
+            }
+        } else if m.command.adds() {
             if self.halted.contains(alias) {
                 return Outcome::Refused(format!("{alias} is halted: cancels alone are sent"));
             }
@@ -466,9 +658,12 @@ impl<V: Venue> Exec<V> {
                     b: p.side == Side::Bid,
                     p: wire(p.price),
                     s: wire(p.size),
-                    // Reduce-only is the strategy's, checked before; never
-                    // the venue's, which nets every strategy (`algo-pretrade-checks`).
-                    r: false,
+                    // An algo's reduce-only is the strategy's, checked
+                    // before; never the venue's, which nets every strategy
+                    // (`algo-pretrade-checks`). A client's on a shared account
+                    // is the account's, and the venue enforces it
+                    // (`shared-account-orders`).
+                    r: client.is_some() && (p.reduce_only || p.venue_reduce_only),
                     t: OrderKind::limit(match p.time_in_force {
                         TimeInForce::Gtc => "Gtc",
                         TimeInForce::Ioc => "Ioc",
@@ -481,6 +676,9 @@ impl<V: Venue> Exec<V> {
                     grouping: Grouping::Na,
                 };
                 self.executed.insert(p.cloid.clone());
+                if client.is_some() {
+                    return self.placed(alias, &action, &p.cloid).await;
+                }
                 self.answered(alias, &action).await
             }
             Command::Amend {
@@ -490,6 +688,7 @@ impl<V: Venue> Exec<V> {
                 side,
                 price,
                 size,
+                venue_reduce_only,
             } => {
                 let coin = Assets::coin(ticker.as_str(), dex.as_deref());
                 let Some((asset, _)) = self.assets.of(&coin) else {
@@ -503,7 +702,7 @@ impl<V: Venue> Exec<V> {
                             b: *side == Side::Bid,
                             p: wire(*price),
                             s: wire(*size),
-                            r: false,
+                            r: client.is_some() && *venue_reduce_only,
                             t: OrderKind::limit("Gtc"),
                             c: Some(cloid.clone()),
                         },
@@ -525,6 +724,15 @@ impl<V: Venue> Exec<V> {
                 self.answered(alias, &action).await
             }
             Command::CancelStrategy => {
+                // A client's cancel-all: its own client orders, and no order
+                // placed by hand or by another client.
+                if let Some((_, number, _)) = client {
+                    return self
+                        .cancel_open(alias, move |cloid| {
+                            matches!(Placed::of(cloid), Placed::Client(id) if id.number == number)
+                        })
+                        .await;
+                }
                 let Some(number) = self.numbers.get(&m.strategy).copied() else {
                     return Outcome::Refused(format!(
                         "no algo record holds {}: nothing of it to cancel",
@@ -554,6 +762,24 @@ impl<V: Venue> Exec<V> {
         match self.send(alias, action).await {
             Err(why) => Outcome::Failed(why),
             Ok(answer) => read(&answer),
+        }
+    }
+
+    /// Send a client's placement, and keep the venue's id of the order it
+    /// made beside its client id.
+    async fn placed(&mut self, alias: &str, action: &Action, cloid: &str) -> Outcome {
+        match self.send(alias, action).await {
+            Err(why) => Outcome::Failed(why),
+            Ok(answer) => {
+                let status = &answer["response"]["data"]["statuses"][0];
+                let oid = status["resting"]["oid"]
+                    .as_u64()
+                    .or_else(|| status["filled"]["oid"].as_u64());
+                if let Some(oid) = oid {
+                    self.learned.push((oid.to_string(), cloid.to_string()));
+                }
+                read(&answer)
+            }
         }
     }
 
@@ -598,21 +824,27 @@ impl<V: Venue> Exec<V> {
     }
 
     /// **The start cancel** (`execution-gateway`): every open order on every
-    /// account cancelled, and asked again until none is open. Nothing new is
-    /// sent before this returns `Ok`.
+    /// algo account cancelled, and on every shared account each open order
+    /// bearing a galata mark and no other; asked again until none of those is
+    /// open. Nothing new is sent before this returns `Ok`.
     pub async fn start_cancel(&mut self) -> Result<(), String> {
         let aliases: Vec<String> = self.accounts.0.keys().cloned().collect();
         for alias in aliases {
             let sub = self.sub(&alias).expect("listed");
+            // On a shared account, what was placed by hand is left resting
+            // and is not waited for.
+            let shared = self.shared.is_shared(&alias);
+            let galatas = self.galatas();
+            let mine = |cloid: Option<&str>| !shared || galatas(cloid);
             let mut clean = false;
             for _ in 0..5 {
                 let open = self.open_on(sub).await?;
-                if open.is_empty() {
+                if !open.iter().any(|o| mine(o["cloid"].as_str())) {
                     clean = true;
                     break;
                 }
                 if let Outcome::Failed(why) | Outcome::VenueRefused(why) =
-                    self.cancel_open(&alias, |_| true).await
+                    self.cancel_open(&alias, &mine).await
                 {
                     self.fail(why);
                 }
@@ -627,11 +859,20 @@ impl<V: Venue> Exec<V> {
         Ok(())
     }
 
-    /// **Ask for, or renew, the venue deadline** on each account. A refusal
-    /// is stated in the report and does not stop trading.
+    /// **Ask for, or renew, the venue deadline** on each algo account. A
+    /// refusal is stated in the report and does not stop trading. None is
+    /// asked for on a shared account: the venue's deadline cancels every
+    /// order on the account, the ones placed by hand with it.
     pub async fn deadline(&mut self) {
         let aliases: Vec<String> = self.accounts.0.keys().cloned().collect();
         for alias in aliases {
+            if self.shared.is_shared(&alias) {
+                let a = self.account(&alias);
+                a.deadline_until_ms = None;
+                a.deadline_refused = None;
+                a.deadline_unused = Some(NO_DEADLINE_ON_SHARED.into());
+                continue;
+            }
             let until = now_ms() + DEADLINE_AHEAD_MS;
             let action = Action::ScheduleCancel { time: Some(until) };
             let outcome = self.answered(&alias, &action).await;
@@ -708,13 +949,18 @@ impl<V: Venue> Exec<V> {
     }
 
     /// **A halt or a resume** (`execution-gateway`): a halt cancels every open
-    /// order on the account and refuses new ones until resumed.
+    /// order on an algo account, on a shared account each one bearing a
+    /// galata mark and no other, and refuses new ones until resumed.
     pub async fn set_halt(&mut self, alias: &str, halted: bool) -> Option<Outcome> {
         self.sub(alias)?;
         self.account(alias).halted = halted;
         if halted {
             let first = self.halted.insert(alias.to_string());
             if first {
+                if self.shared.is_shared(alias) {
+                    let mine = self.galatas();
+                    return Some(self.cancel_open(alias, mine).await);
+                }
                 return Some(self.cancel_open(alias, |_| true).await);
             }
         } else {
@@ -798,6 +1044,7 @@ mod tests {
             venue: VenueName::new("hyperliquid").unwrap(),
             alias: Account::new(alias).unwrap(),
             algo: "a1".into(),
+            client: None,
             strategy: strategy.into(),
             received_micros: 1,
             command,
@@ -814,6 +1061,7 @@ mod tests {
             price: Decimal::from_str("41000.0").unwrap(),
             time_in_force: TimeInForce::Alo,
             reduce_only: false,
+            venue_reduce_only: false,
         })
     }
 
@@ -1140,5 +1388,666 @@ mod tests {
         let text = serde_json::to_string(&e.report).unwrap();
         assert!(!text.contains(&SUB[2..]), "{text}");
         assert!(!text.contains("41000") && !text.contains("0.001"), "{text}");
+    }
+
+    /// **Shared accounts** (`add-exec-shared-accounts`): the master declared
+    /// shared beside an algo account, with the client `mcp` named for it.
+    mod shared {
+        use super::*;
+        use galata_wire::client_id::ClientId;
+        use galata_wire::shared::{ClientTable, Written};
+
+        const MASTER: &str = "0x1111111111111111111111111111111111111111";
+        /// A limit order placed from the desk, under an id of its own.
+        const DESK: &str = "0x9f3c00000000000000000000000000ab";
+
+        fn rules(accounts: &[&str]) -> Shared {
+            let table = ClientTable {
+                accounts: accounts.iter().map(|a| a.to_string()).collect(),
+                order_usd: Some("1000".into()),
+                instrument_usd: Some("5000".into()),
+                price_band_pct: Written::Whole(5),
+                orders_per_minute: 10,
+            };
+            Shared::resolve(
+                "hyperliquid",
+                &["acct_s1".to_string()],
+                &["acct".to_string()],
+                &BTreeMap::from([("mcp".to_string(), table)]),
+            )
+            .unwrap()
+        }
+
+        /// An executor of the algo account `acct_s1` and the master `acct`,
+        /// with `shared` declared.
+        async fn exec_with(v: &Standin, shared: Shared) -> Exec<Standin> {
+            v.with(|s| s.master = Some(MASTER.into()));
+            let accounts = Resolved(BTreeMap::from([
+                ("acct_s1".to_string(), Address::parse(SUB).unwrap()),
+                ("acct".to_string(), Address::parse(MASTER).unwrap()),
+            ]));
+            let assets = Assets::load(v, &["xyz".to_string()]).await.unwrap();
+            let signer = Signer::new(ApiKey::parse(&"ab".repeat(32)).unwrap(), Network::Mainnet);
+            let mut e = Exec::new("hyperliquid", v.clone(), signer, accounts, assets, 0.9);
+            e.set_shared(shared, Some("acct"));
+            e.set_numbers(BTreeMap::from([("s1".to_string(), 7)]));
+            let roomy = checks::Limits {
+                order_usd: Decimal::from(1_000_000),
+                instrument_usd: Decimal::from(1_000_000),
+                gross_usd: Decimal::from(1_000_000),
+            };
+            e.set_limits(BTreeMap::from([(
+                "s1".to_string(),
+                checks::AlgoLimits::flat(roomy),
+            )]));
+            for alias in ["acct", "acct_s1"] {
+                e.report.accounts.get_mut(alias).unwrap().window_rebuilt = true;
+            }
+            e
+        }
+
+        async fn exec(v: &Standin) -> Exec<Standin> {
+            exec_with(v, rules(&["acct"])).await
+        }
+
+        /// The venue client id of `mcp`'s order `order`.
+        fn mine(order: &str) -> String {
+            ClientId::derive(1, order).unwrap().to_cloid()
+        }
+
+        fn from_client(alias: &str, command: Command) -> Message {
+            Message {
+                algo: String::new(),
+                client: Some("mcp".into()),
+                strategy: "hyperliquid".into(),
+                ..message(alias, "hyperliquid", command)
+            }
+        }
+
+        /// A limit order of `mcp`'s on BTC: `size` at `price`.
+        fn order(c: &str, side: Side, size: &str, price: &str, reduce: bool) -> Command {
+            Command::Place(Place {
+                cloid: c.into(),
+                ticker: Ticker::new("BTC").unwrap(),
+                dex: None,
+                side,
+                size: Decimal::from_str(size).unwrap(),
+                price: Decimal::from_str(price).unwrap(),
+                time_in_force: TimeInForce::Gtc,
+                reduce_only: reduce,
+                venue_reduce_only: reduce,
+            })
+        }
+
+        fn buy(c: &str) -> Command {
+            order(c, Side::Bid, "1", "100", false)
+        }
+
+        fn refused(outcome: Outcome) -> String {
+            match outcome {
+                Outcome::Refused(why) => why,
+                other => panic!("not refused: {other:?}"),
+            }
+        }
+
+        fn sent(v: &Standin) -> Vec<Value> {
+            v.with(|s| s.sent.clone())
+        }
+
+        // --- 3.1: the master is signed for only where it is declared shared
+
+        #[tokio::test]
+        async fn a_clients_order_on_the_shared_master_names_no_vault() {
+            let v = Standin::default();
+            let mut e = exec(&v).await;
+            let m = from_client("acct", buy(&mine("o-1")));
+            assert_eq!(e.handle(&m, false).await, Outcome::Sent("resting".into()));
+            let all = sent(&v);
+            assert_eq!(all.len(), 1);
+            assert!(all[0]["vaultAddress"].is_null(), "{}", all[0]);
+            assert_eq!(all[0]["action"]["orders"][0]["c"], mine("o-1"));
+            assert_eq!(v.open_on(MASTER).len(), 1, "it rests on the master");
+            // The algo account beside it is signed for as before.
+            let algo = message("acct_s1", "s1", place(&cloid(7, 1), "BTC", None));
+            assert_eq!(
+                e.handle(&algo, false).await,
+                Outcome::Sent("resting".into())
+            );
+            assert_eq!(sent(&v)[1]["vaultAddress"], SUB);
+        }
+
+        #[tokio::test]
+        async fn a_master_not_declared_shared_takes_nothing_whatever_a_command_asks() {
+            let v = Standin::default();
+            // The master resolves to no address unless it is declared shared.
+            let mut e = super::exec(&v).await;
+            for m in [
+                from_client("acct", buy(&mine("o-1"))),
+                message("acct", "s1", place(&cloid(7, 1), "BTC", None)),
+            ] {
+                let why = refused(e.handle(&m, false).await);
+                assert!(why.contains("`acct` is not an execution account"), "{why}");
+            }
+            assert!(sent(&v).is_empty());
+        }
+
+        // --- 3.2: the start cancel
+
+        #[tokio::test]
+        async fn the_start_cancel_on_a_shared_account_cancels_galatas_orders_alone() {
+            let v = Standin::default();
+            let client = v.rest(MASTER, Some(&mine("o-1")));
+            let desk_limit = v.rest(MASTER, Some(DESK));
+            let desk_stop = v.rest_stop(MASTER);
+            // The algo account: an algo's order and one placed by hand.
+            v.rest(SUB, Some(&cloid(7, 1)));
+            v.rest(SUB, None);
+            let mut e = exec(&v).await;
+            e.start_cancel().await.unwrap();
+
+            let left: Vec<u64> = v.open_on(MASTER).iter().map(|o| o.oid).collect();
+            assert_eq!(left, vec![desk_limit, desk_stop], "the desk's still rest");
+            assert!(!left.contains(&client), "the client order is cancelled");
+            assert!(
+                v.open_on(SUB).is_empty(),
+                "an algo account is cleared whole"
+            );
+            // Clean with the desk's orders resting: they are not waited for.
+            assert!(e.report.accounts["acct"].started_clean);
+            assert!(e.report.accounts["acct_s1"].started_clean);
+            // The master's cancel names no vault, the sub-account's its own.
+            let all = sent(&v);
+            assert!(all.iter().all(|b| b["action"]["type"] == "cancel"));
+            assert!(all.iter().any(|b| b["vaultAddress"].is_null()));
+            assert!(all.iter().any(|b| b["vaultAddress"] == SUB));
+            // New client orders are then taken.
+            let m = from_client("acct", buy(&mine("o-2")));
+            assert_eq!(e.handle(&m, false).await, Outcome::Sent("resting".into()));
+        }
+
+        #[tokio::test]
+        async fn a_mark_with_a_number_galata_never_gave_is_left_resting() {
+            let v = Standin::default();
+            // A known algo's order, should one rest there: galata's.
+            v.rest(MASTER, Some(&cloid(7, 1)));
+            // The marks with numbers nobody holds: the desk's, by chance.
+            let unknown_algo = v.rest(MASTER, Some(&cloid(99, 1)));
+            let unknown_client = v.rest(MASTER, Some("0x6763ffff000000000000000000000001"));
+            let mut e = exec(&v).await;
+            e.start_cancel().await.unwrap();
+            let left: Vec<u64> = v.open_on(MASTER).iter().map(|o| o.oid).collect();
+            assert_eq!(left, vec![unknown_algo, unknown_client]);
+        }
+
+        #[tokio::test]
+        async fn the_start_cancel_with_only_desk_orders_sends_nothing() {
+            let v = Standin::default();
+            v.rest(MASTER, Some(DESK));
+            v.rest_stop(MASTER);
+            let mut e = exec(&v).await;
+            e.start_cancel().await.unwrap();
+            assert!(sent(&v).is_empty());
+            assert_eq!(v.open_on(MASTER).len(), 2);
+            assert!(e.report.accounts["acct"].started_clean);
+        }
+
+        // --- 3.4: no venue deadline on a shared account
+
+        #[tokio::test]
+        async fn no_deadline_is_asked_for_on_a_shared_account() {
+            let v = Standin::default();
+            let mut e = exec(&v).await;
+            e.deadline().await;
+            // Renewed, as the serving loop does while one is set.
+            assert!(e.deadline_set());
+            e.deadline().await;
+
+            let all = sent(&v);
+            assert_eq!(
+                all.len(),
+                2,
+                "asked and renewed, for the algo account alone"
+            );
+            assert!(all.iter().all(|b| b["action"]["type"] == "scheduleCancel"));
+            assert!(all.iter().all(|b| b["vaultAddress"] == SUB), "{all:?}");
+            assert!(v.with(|s| !s.deadlines.contains_key(MASTER)));
+
+            let shared = &e.report.accounts["acct"];
+            assert_eq!(shared.kind, AccountKind::Shared);
+            assert_eq!(shared.deadline_until_ms, None);
+            assert_eq!(shared.deadline_refused, None, "not refused: never asked");
+            assert_eq!(
+                shared.deadline_unused.as_deref(),
+                Some(NO_DEADLINE_ON_SHARED)
+            );
+            let algo = &e.report.accounts["acct_s1"];
+            assert_eq!(algo.kind, AccountKind::Algo);
+            assert!(algo.deadline_until_ms.is_some());
+            assert_eq!(algo.deadline_unused, None);
+        }
+
+        #[tokio::test]
+        async fn a_shared_account_alone_sets_no_deadline_to_renew() {
+            let v = Standin::default();
+            v.with(|s| s.master = Some(MASTER.into()));
+            let accounts = Resolved(BTreeMap::from([(
+                "acct".to_string(),
+                Address::parse(MASTER).unwrap(),
+            )]));
+            let assets = Assets::load(&v, &[]).await.unwrap();
+            let signer = Signer::new(ApiKey::parse(&"ab".repeat(32)).unwrap(), Network::Mainnet);
+            let mut e = Exec::new("hyperliquid", v.clone(), signer, accounts, assets, 0.9);
+            e.set_shared(rules(&["acct"]), Some("acct"));
+            e.deadline().await;
+            assert!(!e.deadline_set(), "nothing to renew");
+            assert!(sent(&v).is_empty());
+        }
+
+        // --- 3.6: a client's commands
+
+        #[tokio::test]
+        async fn a_client_on_an_algo_account_and_an_algo_on_a_shared_one_are_refused() {
+            let v = Standin::default();
+            let mut e = exec(&v).await;
+            let why = refused(
+                e.handle(&from_client("acct_s1", buy(&mine("o-1"))), false)
+                    .await,
+            );
+            assert!(why.contains("`acct_s1` is not a shared account"), "{why}");
+            let algo = message("acct", "s1", place(&cloid(7, 1), "BTC", None));
+            let why = refused(e.handle(&algo, false).await);
+            assert!(why.contains("`acct` is a shared account"), "{why}");
+            assert!(why.contains("no algo's"), "{why}");
+            // An algo's cancel-all is no more taken there than its orders.
+            let why = refused(
+                e.handle(&message("acct", "s1", Command::CancelStrategy), false)
+                    .await,
+            );
+            assert!(why.contains("is a shared account"), "{why}");
+            assert!(sent(&v).is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_client_the_configuration_does_not_name_for_the_account_is_refused() {
+            let v = Standin::default();
+            // `mcp` is granted real orders, and named for no account.
+            let mut e = exec_with(&v, rules(&[])).await;
+            let why = refused(
+                e.handle(&from_client("acct", buy(&mine("o-1"))), false)
+                    .await,
+            );
+            assert!(why.contains("names `mcp` for no order on acct"), "{why}");
+            // A client the configuration does not hold at all.
+            let mut stranger = from_client("acct", buy(&mine("o-1")));
+            stranger.client = Some("watcher".into());
+            let why = refused(e.handle(&stranger, false).await);
+            assert!(why.contains("names `watcher` for no order"), "{why}");
+            assert!(sent(&v).is_empty());
+        }
+
+        #[tokio::test]
+        async fn an_order_that_is_not_the_clients_own_is_refused() {
+            let v = Standin::default();
+            let desk = v.rest(MASTER, Some(DESK));
+            let mut e = exec(&v).await;
+            for c in [
+                DESK.to_string(),
+                cloid(7, 1),
+                // Another client's number.
+                ClientId::derive(2, "o-1").unwrap().to_cloid(),
+            ] {
+                let why = refused(e.handle(&from_client("acct", buy(&c)), false).await);
+                assert!(why.contains("is not a client order of mcp's"), "{why}");
+                let cancel = Command::Cancel {
+                    cloid: c.clone(),
+                    ticker: Ticker::new("BTC").unwrap(),
+                    dex: None,
+                };
+                let why = refused(e.handle(&from_client("acct", cancel), false).await);
+                assert!(why.contains("is not a client order of mcp's"), "{why}");
+            }
+            assert!(sent(&v).is_empty());
+            assert_eq!(v.open_on(MASTER)[0].oid, desk, "the desk's order rests");
+        }
+
+        #[tokio::test]
+        async fn the_clients_limits_are_checked_again_before_signing() {
+            let v = Standin::default();
+            let mut e = exec(&v).await;
+            // 12 at 100 is 1,200 USD against an order limit of 1,000.
+            let big = from_client("acct", order(&mine("o-1"), Side::Bid, "12", "100", false));
+            let why = refused(e.handle(&big, false).await);
+            assert!(why.contains("order_usd"), "{why}");
+            // 48 held by hand is 4,800 USD: 5 more would pass 5,000.
+            e.book_mut("acct")
+                .account
+                .insert("BTC".into(), Decimal::from(48));
+            let more = from_client("acct", order(&mine("o-2"), Side::Bid, "5", "100", false));
+            let why = refused(e.handle(&more, false).await);
+            assert!(why.contains("instrument_usd"), "{why}");
+            assert!(sent(&v).is_empty(), "neither was signed");
+            // Selling to reduce is taken.
+            let less = from_client("acct", order(&mine("o-3"), Side::Ask, "5", "100", false));
+            assert_eq!(
+                e.handle(&less, false).await,
+                Outcome::Sent("resting".into())
+            );
+        }
+
+        #[tokio::test]
+        async fn a_missing_limit_refuses_the_order_naming_it_and_cancels_still_go() {
+            let v = Standin::default();
+            let table = ClientTable {
+                accounts: vec!["acct".into()],
+                order_usd: Some("1000".into()),
+                instrument_usd: None,
+                price_band_pct: Written::Whole(5),
+                orders_per_minute: 10,
+            };
+            let shared = Shared::resolve(
+                "hyperliquid",
+                &["acct_s1".to_string()],
+                &["acct".to_string()],
+                &BTreeMap::from([("mcp".to_string(), table)]),
+            )
+            .unwrap();
+            v.rest(MASTER, Some(&mine("o-0")));
+            let mut e = exec_with(&v, shared).await;
+            let why = refused(
+                e.handle(&from_client("acct", buy(&mine("o-1"))), false)
+                    .await,
+            );
+            assert!(why.contains("no instrument_usd limit"), "{why}");
+            let cancel = Command::Cancel {
+                cloid: mine("o-0"),
+                ticker: Ticker::new("BTC").unwrap(),
+                dex: None,
+            };
+            assert_eq!(
+                e.handle(&from_client("acct", cancel), false).await,
+                Outcome::Sent("cancelled".into())
+            );
+        }
+
+        #[tokio::test]
+        async fn reduce_only_is_the_accounts_and_is_sent_with_the_venues_flag() {
+            let v = Standin::default();
+            let mut e = exec(&v).await;
+            // +300 BTC opened by hand: 30,000 USD, above both limits.
+            e.book_mut("acct")
+                .account
+                .insert("BTC".into(), Decimal::from(300));
+            let close = from_client("acct", order(&mine("o-1"), Side::Ask, "200", "100", true));
+            assert_eq!(
+                e.handle(&close, false).await,
+                Outcome::Sent("resting".into())
+            );
+            let wire = &sent(&v)[0]["action"]["orders"][0];
+            assert_eq!(wire["r"], true, "the venue's reduce-only flag: {wire}");
+            assert_eq!(wire["b"], false);
+            assert_eq!(wire["s"], "200");
+            // More than the account holds.
+            let over = from_client("acct", order(&mine("o-2"), Side::Ask, "301", "100", true));
+            let why = refused(e.handle(&over, false).await);
+            assert!(
+                why.contains("exceeds the account's position of 300"),
+                "{why}"
+            );
+            // Flat on another coin: nothing to reduce.
+            e.book_mut("acct").account.clear();
+            let flat = from_client("acct", order(&mine("o-3"), Side::Ask, "1", "100", true));
+            let why = refused(e.handle(&flat, false).await);
+            assert!(why.contains("no position to reduce"), "{why}");
+            assert_eq!(sent(&v).len(), 1);
+            // An order that is not reduce-only carries no flag.
+            let plain = from_client("acct", buy(&mine("o-4")));
+            e.handle(&plain, false).await;
+            assert_eq!(sent(&v)[1]["action"]["orders"][0]["r"], false);
+        }
+
+        #[tokio::test]
+        async fn an_amendment_keeps_the_venues_reduce_only_flag() {
+            let v = Standin::default();
+            let mut e = exec(&v).await;
+            e.book_mut("acct")
+                .account
+                .insert("BTC".into(), Decimal::from(300));
+            let amend = |reduce: bool| Command::Amend {
+                cloid: mine("o-1"),
+                ticker: Ticker::new("BTC").unwrap(),
+                dex: None,
+                side: Side::Ask,
+                price: Decimal::from(101),
+                size: Decimal::from(200),
+                venue_reduce_only: reduce,
+            };
+            assert!(matches!(
+                e.handle(&from_client("acct", amend(true)), false).await,
+                Outcome::Sent(_)
+            ));
+            let modify = &sent(&v)[0]["action"]["modifies"][0]["order"];
+            assert_eq!(modify["r"], true, "{modify}");
+            // Not reduce-only, it is held to the limits: 200 at 101 is 20,200 USD.
+            let why = refused(e.handle(&from_client("acct", amend(false)), false).await);
+            assert!(why.contains("order_usd"), "{why}");
+        }
+
+        #[tokio::test]
+        async fn an_algos_order_never_carries_the_venues_flag_whatever_it_says() {
+            let v = Standin::default();
+            let mut e = exec(&v).await;
+            let mut command = place(&cloid(7, 1), "BTC", None);
+            let Command::Place(p) = &mut command else {
+                unreachable!()
+            };
+            p.venue_reduce_only = true;
+            e.handle(&message("acct_s1", "s1", command), false).await;
+            assert_eq!(sent(&v)[0]["action"]["orders"][0]["r"], false);
+        }
+
+        #[tokio::test]
+        async fn a_refusals_figures_never_reach_the_report() {
+            let v = Standin::default();
+            let mut e = exec(&v).await;
+            // 12 at 100 is 1,200 USD against an order limit of 1,000.
+            let big = from_client("acct", order(&mine("o-1"), Side::Bid, "12", "100", false));
+            let why = refused(e.handle(&big, false).await);
+            assert!(why.contains("1200") && why.contains("1000"), "{why}");
+            let (id, outcome) = e.report.last_command.clone().unwrap();
+            assert!(id.ends_with(&mine("o-1")));
+            assert_eq!(outcome, Outcome::Refused(REASON_ELSEWHERE.into()));
+            let text = serde_json::to_string(&e.report).unwrap();
+            assert!(!text.contains("1200") && !text.contains("1000"), "{text}");
+            // An algo's refusal is stated the same way.
+            let tight = checks::AlgoLimits::flat(checks::Limits {
+                order_usd: Decimal::from(10),
+                instrument_usd: Decimal::from(1_000_000),
+                gross_usd: Decimal::from(1_000_000),
+            });
+            e.set_limits(BTreeMap::from([("s1".to_string(), tight)]));
+            let algo = message("acct_s1", "s1", place(&cloid(7, 1), "BTC", None));
+            refused(e.handle(&algo, false).await);
+            let text = serde_json::to_string(&e.report).unwrap();
+            assert!(!text.contains("41"), "{text}");
+        }
+
+        #[tokio::test]
+        async fn a_clients_placement_teaches_its_venue_order_id() {
+            let v = Standin::default();
+            let mut e = exec(&v).await;
+            e.handle(&from_client("acct", buy(&mine("o-1"))), false)
+                .await;
+            let oid = v.open_on(MASTER)[0].oid.to_string();
+            assert_eq!(e.take_learned(), vec![(oid, mine("o-1"))]);
+            assert!(e.take_learned().is_empty(), "handed over once");
+            assert_eq!(e.clients_of("acct"), vec!["mcp"]);
+            assert!(e.clients_of("acct_s1").is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_repeated_client_order_is_answered_once() {
+            let v = Standin::default();
+            let mut e = exec(&v).await;
+            let m = from_client("acct", buy(&mine("o-1")));
+            assert_eq!(e.handle(&m, false).await, Outcome::Sent("resting".into()));
+            assert_eq!(e.handle(&m, false).await, Outcome::Repeat);
+            assert_eq!(sent(&v).len(), 1, "one order reached the venue");
+            // After a restart, the stream hands it again: the venue knows it.
+            let mut again = exec(&v).await;
+            assert_eq!(again.handle(&m, true).await, Outcome::Repeat);
+            assert_eq!(sent(&v).len(), 1);
+            assert_eq!(v.open_on(MASTER).len(), 1);
+        }
+
+        #[tokio::test]
+        async fn untrusted_views_stop_a_clients_orders_and_never_its_cancels() {
+            let v = Standin::default();
+            v.rest(MASTER, Some(&mine("o-0")));
+            let mut e = exec(&v).await;
+            let cancel = || Command::Cancel {
+                cloid: mine("o-0"),
+                ticker: Ticker::new("BTC").unwrap(),
+                dex: None,
+            };
+            // No position recorded since the start.
+            e.report.accounts.get_mut("acct").unwrap().window_rebuilt = false;
+            let why = refused(
+                e.handle(&from_client("acct", buy(&mine("o-1"))), false)
+                    .await,
+            );
+            assert!(
+                why.contains("has not recorded the account's positions"),
+                "{why}"
+            );
+            e.report.accounts.get_mut("acct").unwrap().window_rebuilt = true;
+            // The coin mismatched.
+            e.report.accounts.get_mut("acct").unwrap().mismatched = vec!["BTC".into()];
+            let why = refused(
+                e.handle(&from_client("acct", buy(&mine("o-2"))), false)
+                    .await,
+            );
+            assert!(why.contains("BTC is mismatched"), "{why}");
+            e.report
+                .accounts
+                .get_mut("acct")
+                .unwrap()
+                .mismatched
+                .clear();
+            // The ledger's history lost.
+            e.book_mut("acct").untrusted = Some("the ledger states acct's fills lost".into());
+            let why = refused(
+                e.handle(&from_client("acct", buy(&mine("o-3"))), false)
+                    .await,
+            );
+            assert!(why.contains("cannot be trusted"), "{why}");
+            assert!(sent(&v).is_empty());
+            // The cancel passes them all.
+            assert_eq!(
+                e.handle(&from_client("acct", cancel()), false).await,
+                Outcome::Sent("cancelled".into())
+            );
+        }
+
+        #[tokio::test]
+        async fn a_clients_cancel_all_leaves_the_desks_orders() {
+            let v = Standin::default();
+            v.rest(MASTER, Some(&mine("o-1")));
+            v.rest(MASTER, Some(&mine("o-2")));
+            let desk_limit = v.rest(MASTER, Some(DESK));
+            let desk_stop = v.rest_stop(MASTER);
+            let mut e = exec(&v).await;
+            let all = from_client("acct", Command::CancelStrategy);
+            assert_eq!(
+                e.handle(&all, false).await,
+                Outcome::Sent("2 cancelled".into())
+            );
+            let left: Vec<u64> = v.open_on(MASTER).iter().map(|o| o.oid).collect();
+            assert_eq!(left, vec![desk_limit, desk_stop]);
+        }
+
+        #[tokio::test]
+        async fn a_halt_cancels_galatas_orders_refuses_new_ones_and_survives_a_restart() {
+            let v = Standin::default();
+            v.rest(MASTER, Some(&mine("o-1")));
+            v.rest(MASTER, Some(&mine("o-2")));
+            let desk_stop = v.rest_stop(MASTER);
+            let mut e = exec(&v).await;
+            assert_eq!(
+                e.set_halt("acct", true).await,
+                Some(Outcome::Sent("2 cancelled".into()))
+            );
+            let left: Vec<u64> = v.open_on(MASTER).iter().map(|o| o.oid).collect();
+            assert_eq!(left, vec![desk_stop], "the desk's stop still rests");
+            assert!(e.report.accounts["acct"].halted);
+            let why = refused(
+                e.handle(&from_client("acct", buy(&mine("o-3"))), false)
+                    .await,
+            );
+            assert!(why.contains("acct is halted"), "{why}");
+            // The algo account beside it is not halted.
+            let algo = message("acct_s1", "s1", place(&cloid(7, 1), "BTC", None));
+            assert_eq!(
+                e.handle(&algo, false).await,
+                Outcome::Sent("resting".into())
+            );
+
+            // A restart: the halt is read back before any order is taken, as
+            // the serving loop reads it from its bucket, and the start cancel
+            // still leaves the desk's stop.
+            let mut again = exec(&v).await;
+            again.set_halt("acct", true).await;
+            again.start_cancel().await.unwrap();
+            assert_eq!(v.open_on(MASTER)[0].oid, desk_stop);
+            let why = refused(
+                again
+                    .handle(&from_client("acct", buy(&mine("o-4"))), false)
+                    .await,
+            );
+            assert!(why.contains("acct is halted"), "{why}");
+            // Resumed, orders are taken again.
+            again.set_halt("acct", false).await;
+            assert_eq!(
+                again
+                    .handle(&from_client("acct", buy(&mine("o-5"))), false)
+                    .await,
+                Outcome::Sent("resting".into())
+            );
+            assert_eq!(v.open_on(MASTER).len(), 2);
+        }
+
+        // --- 3.7: the report
+
+        #[tokio::test]
+        async fn the_report_states_each_accounts_kind_and_no_address_size_or_price() {
+            let v = Standin::default();
+            let mut e = exec(&v).await;
+            e.book_mut("acct")
+                .account
+                .insert("BTC".into(), Decimal::from_str("3.14159").unwrap());
+            e.handle(
+                &from_client(
+                    "acct",
+                    order(&mine("o-1"), Side::Bid, "0.777", "101.5", false),
+                ),
+                false,
+            )
+            .await;
+            e.report.accounts.get_mut("acct").unwrap().mismatched = vec!["ETH".into()];
+            e.deadline().await;
+            e.beat();
+            let report = serde_json::to_value(&e.report).unwrap();
+            assert_eq!(report["accounts"]["acct"]["kind"], "shared");
+            assert_eq!(report["accounts"]["acct_s1"]["kind"], "algo");
+            assert_eq!(report["accounts"]["acct"]["halted"], false);
+            assert_eq!(report["accounts"]["acct"]["mismatched"][0], "ETH");
+            let text = report.to_string();
+            assert!(
+                !text.contains(&MASTER[2..]) && !text.contains(&SUB[2..]),
+                "{text}"
+            );
+            for figure in ["3.14159", "0.777", "101.5"] {
+                assert!(!text.contains(figure), "{figure} in {text}");
+            }
+        }
     }
 }

@@ -167,6 +167,15 @@ prove "check-container-launch (galata-markets mounts the ledger's record)" \
     replace '            root_mounts_readonly ledger.tape' \
     '            root_mounts_readonly ledger.tape ledger.root'
 
+# A shared account handed a secret of its own (add-exec-shared-accounts): the
+# master is signed for by the API wallet galata-exec already holds, so
+# declaring `shared` must change nothing a launch hands over.
+prove "check-container-launch (a shared account is handed a secret of its own)" \
+    "$ROOT/scripts/check-container-launch.sh" \
+    "$ROOT/scripts/lib/exec_vars.py" \
+    replace 'names = [key, master.get("address_var"), ledger.get("fingerprint_key_var")]' \
+    'names = [key, master.get("address_var"), ledger.get("fingerprint_key_var")] + (["GALATA_EXEC_SHARED_KEY"] if table.get("shared") else [])'
+
 # galata-markets given the ledger's projection writable.
 prove "check-container-launch (galata-markets mounts the projection writable)" \
     "$ROOT/scripts/check-container-launch.sh" \

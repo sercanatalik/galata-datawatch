@@ -743,6 +743,44 @@ fn projected_newest(
     }
 }
 
+/// **An account's position in each coin, as the venue last stated it**: the
+/// newest complete set on the account window, by the venue's coin name
+/// (`BTC`, `xyz:XYZ100`), signed, a flat coin left out. What a client order is
+/// checked against (`shared-account-orders`): the same set galata-exec
+/// reconciles with. `Ok(None)` where the window holds no set yet.
+pub(crate) async fn positions_now(
+    markets: &Shared,
+    venue: &str,
+    alias: &str,
+) -> Result<Option<BTreeMap<String, galata_wire::Num>>, String> {
+    let bus = markets
+        .bus
+        .clone()
+        .ok_or("galata-markets is not connected to the bus")?;
+    let js = jetstream::new(bus);
+    let newest = newest_on(&js, &subject(venue, alias, Kind::Positions))
+        .await
+        .map_err(|_| "the account window could not be asked for the positions".to_string())?;
+    let Some((_, envelope)) = newest else {
+        return Ok(None);
+    };
+    let Event::StateSet(set) = envelope.event else {
+        return Ok(None);
+    };
+    let mut held = BTreeMap::new();
+    for row in &set.rows {
+        if let Event::Position(p) = row
+            && !p.size.is_zero()
+        {
+            held.insert(
+                galata_wire::exec::checks::coin(p.ticker.as_str(), p.dex.as_deref()),
+                p.size,
+            );
+        }
+    }
+    Ok(Some(held))
+}
+
 pub(crate) async fn now(markets: &Shared, venue: &str, alias: &str) -> Result<Value, Refused> {
     name("venue", venue)?;
     name("alias", alias)?;

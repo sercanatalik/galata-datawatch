@@ -37,11 +37,13 @@ POST   /v1/exec/{venue}/{alias}/halt | resume              operator
 galata-exec is **the one process that holds a venue trading key**
 (`add-hyperliquid-algo-execution`). It reads only `exec.orders.<venue>.<alias>`,
 which galata-markets alone publishes, and signs only orders, amendments,
-cancels and the venue's cancel deadline, always naming a sub-account
-(`vaultAddress`): it cannot act on the master, move funds or change leverage.
+cancels and the venue's cancel deadline, naming a sub-account
+(`vaultAddress`): it cannot move funds or change leverage, and it acts on the
+master only where the configuration declares the master a shared account
+([below](#shared-accounts-an-account-the-owner-also-trades-by-hand)).
 Its guard, `galata-exec-guard`, signs with an API wallet of its own and only
 cancels: while galata-exec's heartbeat is more than `heartbeat_stale_secs`
-old, it cancels every open order on the accounts.
+old, it cancels every open order on the algo accounts.
 
 ```text
 algo runners --> galata-markets (checks) --exec.orders--> galata-exec (checks again, signs)
@@ -113,3 +115,147 @@ container still running under a service's name with no agent (TWIN).
 **Small size first.** A new algo on a real account starts with limits sized to
 lose little, and post-only orders, until a week of clean reconciliation,
 no mismatched coin and no hand fill, says the account is what galata says it is.
+
+## Shared accounts: an account the owner also trades by hand
+
+An account under `accounts` is an **algo account**: galata-exec owns every
+order on it, and cancels them all. An account under `shared`
+(`add-exec-shared-accounts`) is one the owner also trades by hand, from the
+venue's interface or the desk: the master, or one of its sub-accounts.
+galata-exec places there only what a **client** galata-markets grants real
+orders asks for, and touches no order it did not place.
+
+```text
+client (mcp) --> galata-markets (checks) --exec.orders--> galata-exec (checks again, signs)
+                                                              |  the master: no vaultAddress
+                                                              |  a shared sub-account: its vaultAddress
+ledger's account window --> galata-exec --strategies.<v>.<a>.client-<name>.*--> galata-markets
+```
+
+**Configuration**, in the machine's overlay only. The limits are the owner's,
+stated there and nowhere else:
+
+```toml
+[exec.hyperliquid]
+network = "mainnet"
+allow_mainnet = true
+master = "example"
+accounts = ["example_s1"]      # algo accounts: sub-accounts alone
+shared = ["example"]           # the master, or a sub-account; never one of `accounts`
+agent_key_var = "GALATA_EXEC_HL_AGENT_KEY"
+guard_key_var = "GALATA_EXEC_GUARD_HL_AGENT_KEY"
+exec_share = 0.25
+
+[exec.hyperliquid.clients.mcp]
+accounts = ["example"]         # shared accounts alone
+order_usd = "<USD>"            # the most one order may be worth
+instrument_usd = "<USD>"       # the most the position in one instrument may be worth
+price_band_pct = 5             # how far past the mid a price may be, in percent
+orders_per_minute = 10         # placements and amendments; a cancel is never counted
+```
+
+No new key or wallet is needed: the API wallets the master approved sign for
+the master as they do for its sub-accounts, by naming no vault (measured on
+mainnet, 2026-12-04, `design/measured.md`). galata-exec, its guard and
+galata-markets all read these tables at start, so a change needs all three
+restarted. A start is refused, naming it, for the master under `accounts`, an
+alias in both lists, a client named for an account that is not shared, and a
+limit that is not a decimal amount. A client with no limit stated places
+nothing, and still cancels. With no `shared` key, every account is an algo
+account and nothing here applies.
+
+**Who places there.** Only a client the table names for the account, through
+galata-markets. No algo: an algo's record naming a shared account is refused,
+and so is a command for one. Each client order names a strategy, so its fills
+are attributed in the drill-down as a desk order's are.
+
+**What is checked**, by galata-markets before a command is published and by
+galata-exec again before it is signed (`galata_wire::exec::checks`):
+
+- `order_usd`: size times price.
+- `instrument_usd`: the **account's** position after the order, counting the
+  client's own resting orders on the same side. An order that leaves the
+  position smaller always passes it.
+- Reduce-only: only opposite the account's position, and for no more than it.
+  It is sent with the venue's own reduce-only flag, and is held to neither
+  limit, so a position larger than the limits can always be closed.
+- No new order while the account is halted, galata-exec's heartbeat is stale,
+  the ledger's stream is down or its fills lost, the account's position has
+  not been recorded since galata-exec started, or the coin is mismatched.
+  Cancels pass all of these.
+
+The price band and the rate are galata-markets' alone. The routes, each
+refusal and the reads are in
+[galata-markets](galata-markets.md#real-orders-by-hand-a-client-on-a-shared-account).
+
+**What is and is not cancelled.** galata-exec tells its own orders by their
+client id: an algo's mark with a number an algo holds, or a client's mark with
+a client's number (`galata_wire::client_id`). On a shared account that is all
+it selects on:
+
+| | algo account | shared account |
+|---|---|---|
+| start cancel | every open order | galata's orders; a hand limit or stop still rests |
+| guard, on a stale heartbeat | every open order | client orders; a hand limit or stop still rests |
+| halt | every open order | galata's orders; a hand limit or stop still rests |
+| venue cancel deadline | asked and renewed | **never asked** |
+| a client's cancel-all | (none) | that client's orders alone |
+
+galata-exec waits at start only for the orders it was to cancel, so hand orders
+resting on the account do not hold it back.
+
+**There is no dead-man's switch on a shared account.** The venue's deadline
+cancels every order on an account, the owner's stops among them, so it is
+never asked for there; the report states `deadline_unused` with the reason.
+While this machine runs, the start cancel and the guard still cover a stopped
+galata-exec. **A Mac that is off is covered by nothing**: a client order
+resting then stays until it is cancelled from the venue's own interface. A
+client that wants no order left behind places orders that fill at once or not
+at all (`ioc`).
+
+**The halt is the switch.** `POST /v1/exec/hyperliquid/<alias>/halt`
+(operator) cancels galata's orders on the account, leaves the owner's, and
+takes nothing new but cancels, across restarts, until `/resume`. The limits
+are read at start and a wrong one needs a restart to correct; a halt stops the
+client's orders at once.
+
+**The account's position is recorded at start, not rebuilt.** Most fills on
+such an account are the owner's own, so there is no history to attribute and
+the venue's 10,000-fill limit and `books_from_ms` do not apply. At start
+galata-exec records the venue's position in each coin; from then on it
+expects that position plus every fill the ledger states, whoever placed it.
+A position opened by hand, or a hand fill the ledger stated, is no mismatch. A
+move with no fill stated for it mismatches that coin, and stops new client
+orders on it, until the fill arrives. Restarting records the position anew.
+If the venue cannot be asked at start, the account takes no order until it
+can, and the report says why (`window_unbuilt`).
+
+**What became of a client's order** is published under a name reserved for the
+client, never under the strategy the order names, and galata-markets answers
+the client's reads from there:
+
+```text
+strategies.<venue>.<alias>.client-<name>.order_updates   galata-exec's word, then the venue's
+                                        .fills           the client's fills alone
+                                        .open_orders     its complete set, as the ledger states it
+                                        .refusals        by exec (before signing) or by venue
+```
+
+`client-<name>` is refused as a strategy's name. galata-exec's report
+(`exec-<venue>.json`) states each account's `kind`, `algo` or `shared`, and as
+before no size, price, cash amount or address: a refusal's reason, which may
+name a limit, is on the refusals subject and in the log.
+
+**Bringing it up**, in this order:
+
+1. Deploy galata-markets and galata-exec from one image, with no `shared` key.
+   The algo accounts trade as before and the report states each as `algo`.
+2. Add `shared` and the client's table to the overlay, with small limits, and
+   restart galata-exec, its guard and galata-markets. The report states the
+   account as `shared`, with `deadline_unused` and `window_rebuilt`, and the
+   orders resting on it by hand are still there.
+3. Place and cancel one client order through galata-markets.
+
+**Rolling back**: halt the shared account, which cancels galata's orders
+there; remove `shared` and the client's table; restart the three. galata-exec
+and its guard then resolve no address for the master and send nothing for it.

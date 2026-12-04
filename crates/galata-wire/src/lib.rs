@@ -17,11 +17,13 @@
 //!
 //! ```text
 //!   algo_id    AlgoId                       a real algo order's client id
+//!   client_id  ClientId · Placed            a client order's client id, and who placed an order
 //!   exec       Message · Command           a real algo order, for galata-exec
 //!   identity   Venue · Ticker · Market · Account   validated once, at construction
 //!   params     ParamSpec · Values · resolve   an algo's declared params, its record's values
 //!   dataset    Series · Kind · Addressing   what may be declared, what is written
 //!   event      Envelope · Event · Gap       two clocks, and a stream position
+//!   shared     Shared · ClientRules         shared accounts, and the clients that place on them
 //!   token      Token · Num                  numbers as the venue spelled them
 //!   watchlist  Entry · Listing · key        what is watched, and what could be
 //! ```
@@ -31,12 +33,14 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod algo_id;
+pub mod client_id;
 pub mod dataset;
 pub mod event;
 pub mod exec;
 pub mod identity;
 pub mod paper;
 pub mod params;
+pub mod shared;
 pub mod token;
 pub mod watchlist;
 

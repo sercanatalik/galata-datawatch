@@ -131,8 +131,8 @@ impl Signer {
     }
 
     /// **The request for `action` on the sub-account `vault`**, signed now.
-    /// There is no request without a sub-account: galata-exec never acts
-    /// on the master (`execution-gateway`).
+    /// Every sub-account's request names it, an algo account's and a shared
+    /// sub-account's alike (`execution-gateway`).
     pub fn request(&self, action: &Action, vault: Address) -> Value {
         let nonce = self.nonce(now_ms());
         let signature = sign(&self.key, action, nonce, Some(vault), self.network);
@@ -142,6 +142,51 @@ impl Signer {
             "signature": signature,
             "vaultAddress": vault.text(),
         })
+    }
+
+    /// **The request for `action` on the master itself**, signed now with no
+    /// vault: the API wallet acts for the account that approved it. Built
+    /// only where the configuration declares the master a shared account
+    /// ([`Signing`]); the venue is sent a null `vaultAddress`, the form
+    /// galata-desk's orders on the master are sent in.
+    pub fn request_master(&self, action: &Action) -> Value {
+        let nonce = self.nonce(now_ms());
+        let signature = sign(&self.key, action, nonce, None, self.network);
+        json!({
+            "action": action,
+            "nonce": nonce,
+            "signature": signature,
+            "vaultAddress": Value::Null,
+        })
+    }
+
+    /// The request for `action` on an account signed for as `how`.
+    pub fn request_as(&self, action: &Action, how: Signing) -> Value {
+        match how {
+            Signing::Vault(sub) => self.request(action, sub),
+            Signing::Master => self.request_master(action),
+        }
+    }
+}
+
+/// **How an account's requests are signed.**
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Signing {
+    /// A sub-account: named as the request's `vaultAddress`.
+    Vault(Address),
+    /// The master itself, declared shared: no `vaultAddress`.
+    Master,
+}
+
+/// **How `alias` is signed for**: as the master only where `master` names it,
+/// which a start sets only for a master declared shared; as the sub-account
+/// at `address` otherwise. So a master that is not declared shared has no
+/// way to be signed for: it resolves to no address at all.
+pub fn signing_of(alias: &str, address: Address, master: Option<&str>) -> Signing {
+    if master == Some(alias) {
+        Signing::Master
+    } else {
+        Signing::Vault(address)
     }
 }
 
@@ -178,5 +223,65 @@ mod tests {
         assert_eq!(request["vaultAddress"], vault.text());
         assert_eq!(request["action"]["type"], "cancel");
         assert!(!request.to_string().contains(&"ab".repeat(32)));
+    }
+
+    fn cancel() -> Action {
+        Action::Cancel {
+            cancels: vec![CancelOne { a: 0, o: 1 }],
+        }
+    }
+
+    /// The address a signature recovers to is the venue's test of it; here,
+    /// that the digest signed is the one with, or without, the vault.
+    fn signed_over(request: &Value, vault: Option<Address>) -> bool {
+        let signer = Signer::new(ApiKey::parse(&"ab".repeat(32)).unwrap(), Network::Mainnet);
+        let nonce = request["nonce"].as_u64().unwrap();
+        let again = sign(&signer.key, &cancel(), nonce, vault, Network::Mainnet);
+        serde_json::to_value(again).unwrap() == request["signature"]
+    }
+
+    #[test]
+    fn a_shared_masters_request_carries_no_vault_and_is_signed_with_none() {
+        let signer = Signer::new(ApiKey::parse(&"ab".repeat(32)).unwrap(), Network::Mainnet);
+        let request = signer.request_master(&cancel());
+        assert!(request["vaultAddress"].is_null(), "{request}");
+        assert_eq!(request["action"]["type"], "cancel");
+        assert!(signed_over(&request, None), "signed with no vault");
+        assert!(
+            !signed_over(&request, Some(Address([0x11; 20]))),
+            "not the signature of a sub-account's request"
+        );
+        assert!(!request.to_string().contains(&"ab".repeat(32)));
+    }
+
+    #[test]
+    fn an_algo_accounts_request_is_unchanged() {
+        let signer = Signer::new(ApiKey::parse(&"ab".repeat(32)).unwrap(), Network::Mainnet);
+        let vault = Address([0x11; 20]);
+        let request = signer.request_as(&cancel(), Signing::Vault(vault));
+        assert_eq!(request["vaultAddress"], vault.text());
+        assert!(signed_over(&request, Some(vault)), "signed for its vault");
+        assert!(!signed_over(&request, None));
+        // The same four keys as before, and no other.
+        let keys: Vec<&String> = request.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["action", "nonce", "signature", "vaultAddress"]);
+    }
+
+    #[test]
+    fn only_a_master_declared_shared_is_signed_for_with_no_vault() {
+        let address = Address([0x11; 20]);
+        // Declared shared: the start names it as the master to sign for.
+        assert_eq!(signing_of("acct", address, Some("acct")), Signing::Master);
+        // Its sub-accounts, shared or not, are always named.
+        assert_eq!(
+            signing_of("acct_s1", address, Some("acct")),
+            Signing::Vault(address)
+        );
+        // Not declared shared: no alias is ever signed for as the master.
+        assert_eq!(signing_of("acct", address, None), Signing::Vault(address));
+        assert_eq!(
+            signing_of("acct_s1", address, None),
+            Signing::Vault(address)
+        );
     }
 }

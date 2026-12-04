@@ -12,11 +12,15 @@
 //!             API wallet: galata-exec must not be able to
 //!   cloid     read only: whether the master's recorded orders and fills carry
 //!             the client id
+//!   master    one post-only buy far below mid on the MASTER, signed with no
+//!             vault and under a client's mark, cancelled at once
+//!             (`add-exec-shared-accounts`, task 5.4)
 //! ```
 //!
 //! Reads `GALATA_LEDGER_HL_MAIN` (the master's address) and
 //! `GALATA_EXEC_HL_AGENT_KEY` (the API wallet's key) from its environment.
-//! The master must have exactly one sub-account. Prints no address and no
+//! The master must have exactly one sub-account, for every step but
+//! `master`. Prints no address and no
 //! key; each venue answer is written to `<out-dir>` with every address
 //! replaced by `<master>`, `<sub>` or `<agent>`, and no price or size.
 
@@ -265,6 +269,85 @@ impl Probe {
         self.keep("schedule_cancel_cleared", &cleared);
     }
 
+    /// **The master signed for with no vault** (`add-exec-shared-accounts`,
+    /// design D4): the API wallet the master approved places on the master
+    /// itself where the request names no `vaultAddress`, under a client's
+    /// mark, and cancels the order the same way.
+    async fn master(&self) {
+        let agents = self
+            .info(json!({"type": "extraAgents", "user": self.master.text()}))
+            .await;
+        let approved = agents.as_array().into_iter().flatten().any(|a| {
+            a["address"].as_str().map(str::to_lowercase) == Some(self.key.address().text())
+        });
+        if !approved {
+            println!("the API wallet is NOT approved by the master: nothing was sent");
+            return;
+        }
+        let open_before = self.open_on_master().await;
+        let (asset, price, size) = self.planned().await;
+        let cloid = galata_wire::client_id::ClientId::derive(1, &format!("probe-{}", now_ms()))
+            .expect("a client id")
+            .to_cloid();
+        let order = Action::Order {
+            orders: vec![OrderWire {
+                a: asset,
+                b: true,
+                p: price,
+                s: size,
+                r: false,
+                t: OrderKind::limit("Alo"),
+                c: Some(cloid.clone()),
+            }],
+            grouping: Grouping::Na,
+        };
+        // No vault: the account that approved the wallet.
+        let placed = self.exchange(&order, None).await;
+        self.keep("order_on_master", &placed);
+        let oid = placed["response"]["data"]["statuses"][0]["resting"]["oid"].as_u64();
+        let Some(oid) = oid else {
+            println!("the order did not rest: {}", self.scrub(&placed));
+            return;
+        };
+        let resting = self.open_on_master().await;
+        let seen = resting
+            .iter()
+            .any(|o| o["oid"].as_u64() == Some(oid) && o["cloid"].as_str() == Some(&cloid));
+        println!("resting on the master, listed among its open orders under its client id: {seen}");
+        let cancel = Action::Cancel {
+            cancels: vec![CancelOne { a: asset, o: oid }],
+        };
+        let done = self.exchange(&cancel, None).await;
+        self.keep("cancel_on_master", &done);
+        println!("cancel answer: {}", self.scrub(&done));
+        let mut gone = false;
+        for _ in 0..10 {
+            let open = self.open_on_master().await;
+            if !open.iter().any(|o| o["oid"].as_u64() == Some(oid)) {
+                gone = open.len() == open_before.len();
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        println!(
+            "the order is gone and the master's other open orders are as many as before: {gone}"
+        );
+        let mut status = self
+            .info(json!({"type": "orderStatus", "user": self.master.text(), "oid": oid}))
+            .await;
+        strip_figures(&mut status);
+        self.keep("order_status_on_master", &status);
+    }
+
+    /// The master's open orders on the main dex.
+    async fn open_on_master(&self) -> Vec<Value> {
+        self.info(json!({"type": "openOrders", "user": self.master.text()}))
+            .await
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    }
+
     async fn transfer(&self) {
         let transfer = SubAccountTransfer {
             kind: "subAccountTransfer",
@@ -341,7 +424,7 @@ async fn main() {
     let mut args = std::env::args().skip(1);
     let step = args
         .next()
-        .expect("a step: check, deadline, transfer or cloid");
+        .expect("a step: check, deadline, transfer, cloid or master");
     let out = std::path::PathBuf::from(args.next().expect("an out-dir"));
     let master = Address::parse(&env("GALATA_LEDGER_HL_MAIN")).expect("the master's address");
     let key = ApiKey::parse(&env("GALATA_EXEC_HL_AGENT_KEY")).expect("the API wallet's key");
@@ -356,13 +439,18 @@ async fn main() {
         .await
         .unwrap();
     let subs = subs.as_array().cloned().unwrap_or_default();
-    assert_eq!(
-        subs.len(),
-        1,
-        "the master must have exactly one sub-account (<master>_s1); it has {}",
-        subs.len()
-    );
-    let sub = Address::parse(subs[0]["subAccountUser"].as_str().unwrap()).unwrap();
+    // The master's own step needs no sub-account, and names none.
+    let sub = if step == "master" {
+        master
+    } else {
+        assert_eq!(
+            subs.len(),
+            1,
+            "the master must have exactly one sub-account (<master>_s1); it has {}",
+            subs.len()
+        );
+        Address::parse(subs[0]["subAccountUser"].as_str().unwrap()).unwrap()
+    };
     let probe = Probe {
         http,
         master,
@@ -375,6 +463,7 @@ async fn main() {
         "deadline" => probe.deadline().await,
         "transfer" => probe.transfer().await,
         "cloid" => probe.cloid().await,
+        "master" => probe.master().await,
         other => panic!("no step {other}"),
     }
 }

@@ -6,6 +6,10 @@
 //! Every order is named by its client id (`algo_id`), which galata-markets
 //! derives from the runner's id and the algo's number, so an amendment or a
 //! cancel needs no venue id, and a repeat is told by its client id alone.
+//!
+//! The same stream carries **a client's orders on a shared account**
+//! (`shared-account-orders`): a message naming its [`Message::client`], whose
+//! order is named by a client id of its own mark (`client_id`).
 
 use serde::{Deserialize, Serialize};
 
@@ -47,6 +51,17 @@ pub struct Place {
     /// Whether it may only reduce the strategy's own position: checked
     /// against the strategy, never sent to the venue.
     pub reduce_only: bool,
+    /// Whether the venue's own reduce-only flag is sent with it: a client's
+    /// reduce-only order on a shared account, which is measured against the
+    /// account's position and enforced by the venue. Never an algo's, since
+    /// the venue nets every strategy. Absent is `false`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub venue_reduce_only: bool,
+}
+
+/// What serde leaves out: a flag that is not set.
+fn is_false(flag: &bool) -> bool {
+    !*flag
 }
 
 /// What galata-exec is asked to do.
@@ -70,6 +85,11 @@ pub enum Command {
         price: Num,
         /// The new total size.
         size: Num,
+        /// Whether the order was placed with the venue's reduce-only flag,
+        /// which an amendment then keeps: a client's reduce-only order.
+        /// Absent is `false`, as every algo's is.
+        #[serde(default, skip_serializing_if = "is_false")]
+        venue_reduce_only: bool,
     },
     /// Cancel one order.
     Cancel {
@@ -112,8 +132,13 @@ pub struct Message {
     pub venue: Venue,
     /// The execution account, by alias.
     pub alias: Account,
-    /// The algo that sent it.
+    /// The algo that sent it. Empty where a client did.
     pub algo: String,
+    /// **The client that sent it**, where no algo did: a client's order on a
+    /// shared account (`shared-account-orders`). Absent for an algo's, so a
+    /// command stored before the field existed reads as it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
     /// Its strategy.
     pub strategy: String,
     /// When galata-markets received it.
@@ -240,6 +265,51 @@ pub mod window {
 
     /// The kinds a strategy's window carries, as their subjects name them.
     pub const KINDS: [&str; 4] = ["fills", "positions", "open_orders", "refusals"];
+
+    /// `order_updates`: what became of one of a client's orders on a shared
+    /// account (`shared-account-orders`), published under the client's
+    /// reserved name, `strategies.<venue>.<alias>.client-<name>.order_updates`.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct OrderUpdate {
+        /// The order's venue client id.
+        pub cloid: String,
+        /// The venue's order id, once known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub order_id: Option<String>,
+        /// Who says so: `exec` for what galata-exec did with a command,
+        /// `venue` for the venue's own word on the order.
+        pub by: String,
+        /// galata-exec's word (`resting`, `filled`, `amended`, `cancelled`),
+        /// or the venue's own status (`open`, `filled`, `canceled`, ...).
+        pub status: String,
+        /// The coin, where stated.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub coin: Option<String>,
+        /// Its side, where stated.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub side: Option<Side>,
+        /// The size as placed, where stated.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub size: Option<Num>,
+        /// What is left of it, where stated.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub remaining: Option<Num>,
+        /// Its limit price, where stated.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub price: Option<Num>,
+        /// Whether it was sent with the venue's reduce-only flag: stated by
+        /// galata-exec on a placement or an amendment, so that a later
+        /// amendment keeps it.
+        #[serde(default, skip_serializing_if = "super::is_false")]
+        pub reduce_only: bool,
+        /// When, in ms.
+        pub at_ms: u64,
+    }
+
+    /// The kinds a client's reserved name carries. No positions: a client's
+    /// orders are checked against the account's own position, and the
+    /// strategies' books are galata-markets' drill-down's.
+    pub const CLIENT_KINDS: [&str; 4] = ["order_updates", "fills", "open_orders", "refusals"];
 }
 
 /// **The checks a real algo order passes before it is signed**
@@ -522,6 +592,7 @@ pub mod checks {
                 side,
                 price,
                 size,
+                ..
             } => (
                 coin(ticker.as_str(), dex.as_deref()),
                 *side,
@@ -622,6 +693,175 @@ pub mod checks {
         }
         Ok(())
     }
+
+    /// **A client's limits on a shared account**, in US dollars
+    /// (`shared-account-orders`). Each is stated or missing; while one is
+    /// missing, the client's placements and amendments are refused.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    pub struct ClientLimits {
+        /// The most one order may be worth.
+        pub order_usd: Option<Num>,
+        /// The most the account's position in one instrument may be worth
+        /// after an order of the client's.
+        pub instrument_usd: Option<Num>,
+    }
+
+    /// **What a shared account looks like to a client's command.** The
+    /// position is the account's own, whoever opened it: a client's order is
+    /// sized against what the account holds, not against a strategy.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct ClientView {
+        /// The account's position in each coin, signed, as the venue states
+        /// it. A coin left out is flat.
+        pub positions: BTreeMap<String, Num>,
+        /// The client's own resting orders.
+        pub open_orders: Vec<OpenOrder>,
+        /// Coins whose fills do not sum to the venue's position.
+        pub mismatched: Vec<String>,
+        /// Whether galata-exec has recorded the account's positions since it
+        /// started.
+        pub baseline: bool,
+        /// Why the account's history cannot be trusted, where it cannot.
+        pub untrusted: Option<String>,
+        /// Whether the account is halted.
+        pub halted: bool,
+        /// Whether galata-exec's heartbeat is stale.
+        pub exec_stale: bool,
+    }
+
+    /// **The gates of a client's command** (`shared-account-orders`,
+    /// "Untrusted views stop new client orders"). A cancel always passes.
+    pub fn client_gates(command: &Command, view: &ClientView) -> Result<(), String> {
+        if !command.adds() {
+            return Ok(());
+        }
+        if view.halted {
+            return Err("the account is halted: cancels alone are taken".into());
+        }
+        if view.exec_stale {
+            return Err("galata-exec is not running: its heartbeat is stale".into());
+        }
+        if !view.baseline {
+            return Err(
+                "galata-exec has not recorded the account's positions since it started".into(),
+            );
+        }
+        if let Some(why) = &view.untrusted {
+            return Err(format!("the account's history cannot be trusted: {why}"));
+        }
+        if let Some(c) = command_coin(command)
+            && view.mismatched.contains(&c)
+        {
+            return Err(format!(
+                "{c} is mismatched: the account's fills do not sum to the venue's position"
+            ));
+        }
+        Ok(())
+    }
+
+    /// **Everything a client's command on a shared account must pass**
+    /// (`shared-account-orders`): the gates, its limits each stated, and
+    /// either reduce-only against the account's position or the order and
+    /// instrument limits. The same at galata-markets and again at
+    /// galata-exec. No crossing check: galata does not know the orders placed
+    /// by hand, and the venue prevents a self-trade.
+    pub fn check_client(
+        command: &Command,
+        limits: &ClientLimits,
+        view: &ClientView,
+    ) -> Result<(), String> {
+        client_gates(command, view)?;
+        let (c, side, size, price, amended, reduce_only) = match command {
+            Command::Place(Place {
+                ticker,
+                dex,
+                side,
+                size,
+                price,
+                reduce_only,
+                ..
+            }) => (
+                coin(ticker.as_str(), dex.as_deref()),
+                *side,
+                *size,
+                *price,
+                None,
+                *reduce_only,
+            ),
+            Command::Amend {
+                cloid,
+                ticker,
+                dex,
+                side,
+                price,
+                size,
+                venue_reduce_only,
+            } => (
+                coin(ticker.as_str(), dex.as_deref()),
+                *side,
+                *size,
+                *price,
+                Some(cloid.as_str()),
+                *venue_reduce_only,
+            ),
+            _ => return Ok(()),
+        };
+        let order_usd = limits
+            .order_usd
+            .ok_or("the client states no order_usd limit: it places no order")?;
+        let instrument_usd = limits
+            .instrument_usd
+            .ok_or("the client states no instrument_usd limit: it places no order")?;
+        let held = view.positions.get(&c).copied().unwrap_or_default();
+
+        // Reduce-only is the account's, and the venue enforces it as well:
+        // a position larger than the limits can always be closed.
+        if reduce_only {
+            if held.is_zero() {
+                return Err(format!(
+                    "reduce-only: the account holds no {c}: there is no position to reduce"
+                ));
+            }
+            if held.is_sign_positive() == (side == Side::Bid) {
+                return Err(format!(
+                    "reduce-only: the account holds {held} {c}, and this order would not reduce it"
+                ));
+            }
+            if size > held.abs() {
+                return Err(format!(
+                    "reduce-only: {size} {c} exceeds the account's position of {}",
+                    held.abs()
+                ));
+            }
+            return Ok(());
+        }
+
+        let worth = size * price;
+        if worth > order_usd {
+            return Err(format!(
+                "the order is worth {} USD, above the order_usd limit of {order_usd}",
+                worth.round_dp(2)
+            ));
+        }
+        // The worst the account's position in the coin could reach: what it
+        // holds, the client's own resting orders on this side, and this order.
+        let resting: Num = view
+            .open_orders
+            .iter()
+            .filter(|o| o.coin == c && o.side == side && Some(o.cloid.as_str()) != amended)
+            .map(|o| o.remaining.unwrap_or_default())
+            .sum();
+        let worst = (held + signed(side, resting + size)).abs();
+        let exposure = worst * price;
+        if exposure > instrument_usd && worst > held.abs() {
+            return Err(format!(
+                "the account's {c} could reach {} USD, above the instrument_usd limit of \
+                 {instrument_usd}",
+                exposure.round_dp(2)
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -635,6 +875,7 @@ mod tests {
             venue: Venue::new("hyperliquid").unwrap(),
             alias: Account::new("acct_s1").unwrap(),
             algo: "a1".into(),
+            client: None,
             strategy: "s1".into(),
             received_micros: 7,
             command: Command::Place(Place {
@@ -646,6 +887,7 @@ mod tests {
                 price: Num::from_str("90000").unwrap(),
                 time_in_force: TimeInForce::Alo,
                 reduce_only: false,
+                venue_reduce_only: false,
             }),
         }
     }
@@ -661,6 +903,58 @@ mod tests {
         assert_eq!(
             m.message_id(),
             "acct_s1:place:0x67610007000000010000000000000029"
+        );
+    }
+
+    /// An algo's command exactly as the stream stored it before the message
+    /// could name a client: `SCHEMA` is unchanged, so it must still read.
+    const STORED_BEFORE: &str = r#"{"schema":1,"venue":"hyperliquid","alias":"acct_s1","algo":"a1","strategy":"s1","received_micros":7,"command":"place","cloid":"0x67610007000000010000000000000029","ticker":"BTC","side":"bid","size":"0.001","price":"90000","time_in_force":"alo","reduce_only":false}"#;
+
+    #[test]
+    fn an_algo_command_stored_before_the_client_field_reads_and_writes_as_it_was() {
+        let read: Message = serde_json::from_str(STORED_BEFORE).unwrap();
+        assert_eq!(read, place());
+        assert_eq!(read.client, None);
+        assert_eq!(read.schema, 1);
+        // Byte for byte: an algo's command gains nothing on the stream.
+        assert_eq!(serde_json::to_string(&read).unwrap(), STORED_BEFORE);
+        assert_eq!(serde_json::to_string(&place()).unwrap(), STORED_BEFORE);
+    }
+
+    #[test]
+    fn an_amendment_stored_before_the_flag_reads_and_writes_as_it_was() {
+        let stored = r#"{"schema":1,"venue":"hyperliquid","alias":"acct_s1","algo":"a1","strategy":"s1","received_micros":7,"command":"amend","cloid":"0x67610007000000010000000000000029","ticker":"BTC","side":"bid","price":"90000","size":"0.001"}"#;
+        let read: Message = serde_json::from_str(stored).unwrap();
+        assert!(matches!(
+            read.command,
+            Command::Amend {
+                venue_reduce_only: false,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_string(&read).unwrap(), stored);
+    }
+
+    #[test]
+    fn a_clients_command_names_the_client_and_the_venue_flag() {
+        let mut m = place();
+        m.algo = String::new();
+        m.client = Some("mcp".into());
+        let Command::Place(p) = &mut m.command else {
+            unreachable!()
+        };
+        p.cloid = "0x67630001d08b5822836dbc79c3582dbb".into();
+        p.reduce_only = true;
+        p.venue_reduce_only = true;
+        let json = serde_json::to_value(&m).unwrap();
+        assert_eq!(json["client"], "mcp");
+        assert_eq!(json["venue_reduce_only"], true);
+        assert_eq!(json["schema"], 1);
+        let back: Message = serde_json::from_value(json).unwrap();
+        assert_eq!(back, m);
+        assert_eq!(
+            m.message_id(),
+            "acct_s1:place:0x67630001d08b5822836dbc79c3582dbb"
         );
     }
 
@@ -705,6 +999,7 @@ mod tests {
                 price: n(price),
                 time_in_force: tif,
                 reduce_only: reduce,
+                venue_reduce_only: false,
             })
         }
 
@@ -956,6 +1251,268 @@ mod tests {
                 )
                 .is_err()
             );
+        }
+    }
+
+    mod client_checks_tests {
+        use super::super::checks::{ClientLimits, ClientView, check_client};
+        use super::super::window::OpenOrder;
+        use super::super::*;
+        use std::collections::BTreeMap;
+        use std::str::FromStr;
+
+        fn n(s: &str) -> Num {
+            Num::from_str(s).unwrap()
+        }
+
+        fn limits() -> ClientLimits {
+            ClientLimits {
+                order_usd: Some(n("1000")),
+                instrument_usd: Some(n("5000")),
+            }
+        }
+
+        /// The account holding `held` BTC, opened by hand or not.
+        fn view(held: &str) -> ClientView {
+            ClientView {
+                positions: BTreeMap::from([("BTC".to_string(), n(held))]),
+                baseline: true,
+                ..ClientView::default()
+            }
+        }
+
+        fn order(side: Side, size: &str, price: &str, reduce: bool) -> Command {
+            Command::Place(Place {
+                cloid: "0x67630001d08b5822836dbc79c3582dbb".into(),
+                ticker: Ticker::new("BTC").unwrap(),
+                dex: None,
+                side,
+                size: n(size),
+                price: n(price),
+                time_in_force: TimeInForce::Gtc,
+                reduce_only: reduce,
+                venue_reduce_only: reduce,
+            })
+        }
+
+        fn amend(side: Side, size: &str, price: &str, reduce: bool) -> Command {
+            Command::Amend {
+                cloid: "0x67630001d08b5822836dbc79c3582dbb".into(),
+                ticker: Ticker::new("BTC").unwrap(),
+                dex: None,
+                side,
+                price: n(price),
+                size: n(size),
+                venue_reduce_only: reduce,
+            }
+        }
+
+        fn resting(side: Side, size: &str) -> OpenOrder {
+            OpenOrder {
+                coin: "BTC".into(),
+                side,
+                cloid: "0x67630001d08b5822836dbc79c3582dbb".into(),
+                order_id: "1".into(),
+                remaining: Some(n(size)),
+                price: Some(n("100")),
+            }
+        }
+
+        fn cancels() -> [Command; 2] {
+            [
+                Command::Cancel {
+                    cloid: "0x67630001d08b5822836dbc79c3582dbb".into(),
+                    ticker: Ticker::new("BTC").unwrap(),
+                    dex: None,
+                },
+                Command::CancelStrategy,
+            ]
+        }
+
+        #[test]
+        fn the_order_limit_refuses_naming_itself() {
+            // 12 at 100 is 1,200 USD against 1,000.
+            let e = check_client(&order(Side::Bid, "12", "100", false), &limits(), &view("0"))
+                .unwrap_err();
+            assert!(e.contains("order_usd") && e.contains("1200"), "{e}");
+            assert!(
+                check_client(&order(Side::Bid, "10", "100", false), &limits(), &view("0")).is_ok()
+            );
+            let e = check_client(&amend(Side::Bid, "12", "100", false), &limits(), &view("0"))
+                .unwrap_err();
+            assert!(e.contains("order_usd"), "{e}");
+        }
+
+        #[test]
+        fn the_instrument_limit_counts_what_was_opened_by_hand() {
+            // 48 held at 100 is 4,800 USD; 5 more would make 5,300 against 5,000.
+            let e = check_client(&order(Side::Bid, "5", "100", false), &limits(), &view("48"))
+                .unwrap_err();
+            assert!(e.contains("instrument_usd") && e.contains("5300"), "{e}");
+            assert!(
+                check_client(&order(Side::Bid, "2", "100", false), &limits(), &view("48")).is_ok()
+            );
+            // A short counts the same way.
+            let e = check_client(
+                &order(Side::Ask, "5", "100", false),
+                &limits(),
+                &view("-48"),
+            )
+            .unwrap_err();
+            assert!(e.contains("instrument_usd"), "{e}");
+        }
+
+        #[test]
+        fn the_instrument_limit_counts_the_clients_resting_orders_on_the_same_side() {
+            let mut v = view("40");
+            v.open_orders = vec![resting(Side::Bid, "8")];
+            // 40 held, 8 resting, 5 more: 5,300 USD.
+            let e = check_client(&order(Side::Bid, "5", "100", false), &limits(), &v).unwrap_err();
+            assert!(e.contains("instrument_usd"), "{e}");
+            // The other side's resting order adds nothing to a buy.
+            v.open_orders = vec![resting(Side::Ask, "8")];
+            assert!(check_client(&order(Side::Bid, "5", "100", false), &limits(), &v).is_ok());
+            // An amendment does not count the order it replaces.
+            v.open_orders = vec![resting(Side::Bid, "8")];
+            assert!(check_client(&amend(Side::Bid, "9", "100", false), &limits(), &v).is_ok());
+            let e =
+                check_client(&amend(Side::Bid, "10.5", "100", false), &limits(), &v).unwrap_err();
+            assert!(e.contains("order_usd"), "{e}");
+        }
+
+        #[test]
+        fn an_order_that_reduces_passes_the_instrument_limit() {
+            // 80 held at 100 is 8,000 USD, already above 5,000: selling 9 is
+            // not refused by the instrument limit.
+            assert!(
+                check_client(&order(Side::Ask, "9", "100", false), &limits(), &view("80")).is_ok()
+            );
+            // The order limit still holds for an order that is not reduce-only.
+            let e = check_client(
+                &order(Side::Ask, "12", "100", false),
+                &limits(),
+                &view("80"),
+            )
+            .unwrap_err();
+            assert!(e.contains("order_usd"), "{e}");
+        }
+
+        #[test]
+        fn reduce_only_is_the_accounts_and_passes_both_limits() {
+            // +300 held is 30,000 USD: closing 200 reduce-only is worth 20,000,
+            // above both limits, and passes.
+            assert!(
+                check_client(
+                    &order(Side::Ask, "200", "100", true),
+                    &limits(),
+                    &view("300")
+                )
+                .is_ok()
+            );
+            assert!(
+                check_client(
+                    &amend(Side::Ask, "300", "101", true),
+                    &limits(),
+                    &view("300")
+                )
+                .is_ok()
+            );
+            let e = check_client(&order(Side::Ask, "4", "100", true), &limits(), &view("3"))
+                .unwrap_err();
+            assert!(e.contains("exceeds the account's position of 3"), "{e}");
+            let e = check_client(&order(Side::Ask, "1", "100", true), &limits(), &view("0"))
+                .unwrap_err();
+            assert!(e.contains("no position to reduce"), "{e}");
+            let e = check_client(&order(Side::Bid, "1", "100", true), &limits(), &view("3"))
+                .unwrap_err();
+            assert!(e.contains("would not reduce"), "{e}");
+            // A short is reduced by buying.
+            assert!(
+                check_client(&order(Side::Bid, "3", "100", true), &limits(), &view("-3")).is_ok()
+            );
+        }
+
+        #[test]
+        fn a_missing_limit_refuses_naming_it_and_cancels_still_pass() {
+            let no_instrument = ClientLimits {
+                order_usd: Some(n("1000")),
+                instrument_usd: None,
+            };
+            let e = check_client(
+                &order(Side::Bid, "1", "100", false),
+                &no_instrument,
+                &view("0"),
+            )
+            .unwrap_err();
+            assert!(e.contains("no instrument_usd limit"), "{e}");
+            let no_order = ClientLimits {
+                order_usd: None,
+                instrument_usd: Some(n("5000")),
+            };
+            let e = check_client(&amend(Side::Bid, "1", "100", false), &no_order, &view("0"))
+                .unwrap_err();
+            assert!(e.contains("no order_usd limit"), "{e}");
+            // Every placement, a reduce-only one as well.
+            assert!(
+                check_client(&order(Side::Ask, "1", "100", true), &no_order, &view("3")).is_err()
+            );
+            for cancel in cancels() {
+                assert!(check_client(&cancel, &ClientLimits::default(), &view("0")).is_ok());
+            }
+        }
+
+        #[test]
+        fn each_gate_refuses_naming_its_case() {
+            let buy = order(Side::Bid, "1", "100", false);
+            type Set = fn(&mut ClientView);
+            let cases: [(Set, &str); 5] = [
+                (|v| v.halted = true, "halted"),
+                (|v| v.exec_stale = true, "galata-exec is not running"),
+                (
+                    |v| v.baseline = false,
+                    "has not recorded the account's positions",
+                ),
+                (
+                    |v| v.untrusted = Some("the ledger states its fills lost".into()),
+                    "cannot be trusted: the ledger states its fills lost",
+                ),
+                (|v| v.mismatched = vec!["BTC".into()], "BTC is mismatched"),
+            ];
+            for (set, names) in cases {
+                let mut v = view("0");
+                set(&mut v);
+                let e = check_client(&buy, &limits(), &v).unwrap_err();
+                assert!(e.contains(names), "{names}: {e}");
+                let e =
+                    check_client(&amend(Side::Bid, "1", "100", false), &limits(), &v).unwrap_err();
+                assert!(e.contains(names), "{names}: {e}");
+                // A reduce-only order is a new order too.
+                let mut held = view("3");
+                set(&mut held);
+                assert!(
+                    check_client(&order(Side::Ask, "1", "100", true), &limits(), &held).is_err()
+                );
+            }
+            // Another coin's mismatch stops nothing on this one.
+            let mut v = view("0");
+            v.mismatched = vec!["ETH".into()];
+            assert!(check_client(&buy, &limits(), &v).is_ok());
+        }
+
+        #[test]
+        fn a_cancel_passes_every_gate() {
+            let v = ClientView {
+                positions: BTreeMap::new(),
+                open_orders: Vec::new(),
+                mismatched: vec!["BTC".into()],
+                baseline: false,
+                untrusted: Some("the ledger's stream is not connected".into()),
+                halted: true,
+                exec_stale: true,
+            };
+            for cancel in cancels() {
+                assert_eq!(check_client(&cancel, &limits(), &v), Ok(()));
+            }
         }
     }
 
