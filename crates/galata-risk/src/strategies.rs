@@ -101,6 +101,27 @@ pub fn measure(
     };
     // Each strategy's exposure over the book's factors, in Σ's order.
     let order = &risk.factors;
+    // Each factor's units over every strategy: a factor the book does not
+    // hold whose strategies' units cancel (one's record of a holding the
+    // venue has closed, offset by the account's remainder) is no exposure
+    // of the book, and is left out rather than refusing every strategy.
+    let mut across: BTreeMap<&String, f64> = BTreeMap::new();
+    for held in units.values().filter_map(|u| u.as_ref().ok()) {
+        for (f, u) in held {
+            *across.entry(f).or_default() += u;
+        }
+    }
+    let offset = |f: &String| {
+        let gross: f64 = units
+            .values()
+            .filter_map(|u| u.as_ref().ok())
+            .filter_map(|h| h.get(f))
+            .map(|u| u.abs())
+            .sum();
+        across
+            .get(f)
+            .is_some_and(|net| net.abs() <= 1e-9 * gross.max(1.0))
+    };
     let mut rows: Vec<(String, Vec<f64>)> = Vec::new();
     for (name, held) in units {
         let Ok(held) = held else { continue };
@@ -112,6 +133,9 @@ pub fn measure(
             let (Some(i), Some(price)) =
                 (order.iter().position(|f| f == factor), prices.get(factor))
             else {
+                if !book.exposures.contains_key(factor) && offset(factor) {
+                    continue;
+                }
                 unmeasured.push(Unmeasured::new(
                     name.clone(),
                     format!("it holds {factor}, which the book does not value"),
@@ -219,6 +243,35 @@ mod tests {
 
     fn units(pairs: &[(&str, f64)]) -> Result<BTreeMap<String, f64>, Vec<Unmeasured>> {
         Ok(pairs.iter().map(|(f, u)| (f.to_string(), *u)).collect())
+    }
+
+    #[test]
+    fn a_factor_the_book_does_not_hold_whose_strategies_cancel_is_left_out() {
+        // The account is flat GOLD; one strategy's record says +0.25, the
+        // remainder -0.25. The book holds BTC only.
+        let b = book(
+            &[holding("hyperliquid", "BTC", Leg::Perp, 1.0, None)],
+            &prices(),
+            &Assets::default(),
+        );
+        let risk = btc_risk(&b);
+        let u: Units = [
+            ("algo".to_string(), units(&[("BTC", 1.0), ("GOLD", 0.25)])),
+            ("rest".to_string(), units(&[("GOLD", -0.25)])),
+        ]
+        .into();
+        let s = measure(&b, &risk, &prices(), &u);
+        assert!(s.unmeasured.is_empty(), "{:?}", s.unmeasured);
+        assert_eq!(
+            s.rows
+                .iter()
+                .map(|r| r.strategy.as_str())
+                .collect::<Vec<_>>(),
+            ["algo", "rest"]
+        );
+        // Not cancelling: still refused.
+        let u: Units = [("algo".to_string(), units(&[("BTC", 1.0), ("GOLD", 0.25)]))].into();
+        assert!(!measure(&b, &risk, &prices(), &u).unmeasured.is_empty());
     }
 
     #[test]

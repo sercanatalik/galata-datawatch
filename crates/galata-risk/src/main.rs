@@ -68,6 +68,8 @@ struct Config {
     /// The ladders' relative spot shocks (`option-risk`).
     spot_shocks: Vec<f64>,
     assets: Assets,
+    /// The owner's sub-books (`risk-by-book`).
+    groups: galata_risk::books::Groups,
 }
 
 fn config() -> Result<Config, String> {
@@ -89,12 +91,14 @@ fn config() -> Result<Config, String> {
     let vega_shock_points = limits::vega_shock_points(risk);
     let spot_shocks = limits::spot_shocks(risk)?;
     let assets = Assets::parse(doc.get("risk_assets").and_then(|r| r.as_table()))?;
+    let groups = galata_risk::books::Groups::parse(risk.and_then(|r| r.get("books")))?;
     Ok(Config {
         broker_url,
         limits,
         vega_shock_points,
         spot_shocks,
         assets,
+        groups,
     })
 }
 
@@ -308,21 +312,34 @@ async fn measure_once(
         .collect();
     accounts.sort();
     accounts.dedup();
-    let units = strategy_units(markets, &accounts).await;
+    let (units, by_account) = strategy_units(markets, &accounts).await;
     message::add_strategies(
         &mut measurement,
         &strategies::measure(&book, &risk, &prices, &units),
     );
+    // Each sub-book's risk, and each strategy's within it (`risk-by-book`).
+    message::add_books(
+        &mut measurement,
+        &galata_risk::books::measure(&cfg.groups, &book, &risk, &prices, &by_account),
+    );
     Ok((measurement, states))
 }
 
-/// Every account's strategies, summed by name; an account whose strategies
-/// could not be read is a reason, never a strategy left out.
-async fn strategy_units(markets: &Markets, accounts: &[(&str, &str)]) -> Units {
+/// Every account's strategies, summed by name, and as read per account
+/// (`venue/alias`); an account whose strategies could not be read is a
+/// reason, never a strategy left out.
+async fn strategy_units(
+    markets: &Markets,
+    accounts: &[(&str, &str)],
+) -> (Units, BTreeMap<String, galata_risk::markets::StrategyUnits>) {
     let mut units = Units::new();
+    let mut by_account = BTreeMap::new();
     for (venue, alias) in accounts {
         match markets.strategy_units(venue, alias).await {
-            Ok(account) => strategies::add(&mut units, account),
+            Ok(account) => {
+                by_account.insert(format!("{venue}/{alias}"), account.clone());
+                strategies::add(&mut units, account)
+            }
             Err(e) => {
                 units.insert(
                     format!("{venue}/{alias}"),
@@ -334,7 +351,7 @@ async fn strategy_units(markets: &Markets, accounts: &[(&str, &str)]) -> Units {
             }
         }
     }
-    units
+    (units, by_account)
 }
 
 /// **A paper account measured as a book of its own** (`add-strategy-risk`,
@@ -376,7 +393,7 @@ async fn measure_paper(
         .iter()
         .filter_map(|f| history.get(f).map(|(_, h)| (f.clone(), h.clone())))
         .collect();
-    let units = strategy_units(markets, &[("paper", alias)]).await;
+    let (units, _) = strategy_units(markets, &[("paper", alias)]).await;
     Ok(galata_risk::paper::measurement(
         &galata_risk::paper::Inputs {
             alias,
