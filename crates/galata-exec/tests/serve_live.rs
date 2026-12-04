@@ -162,8 +162,10 @@ async fn start(
     stop
 }
 
+/// Waits up to 15 s: a mismatch is stated once it has lasted `SETTLE_MS`,
+/// at the next heartbeat.
 async fn until(what: &str, ok: impl Fn() -> bool) {
-    for _ in 0..100 {
+    for _ in 0..300 {
         if ok() {
             return;
         }

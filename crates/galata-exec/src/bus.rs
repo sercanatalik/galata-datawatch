@@ -433,6 +433,11 @@ pub async fn serve<V: Venue>(
                                 publish_positions(&js, venue_name, &alias, &strategy, window).await;
                                 keep_positions(&mut exec, &alias, &strategy, window);
                             }
+                            // The fill may be the one the venue's position
+                            // was waiting for, or the position is on its way.
+                            if window.reconcile(now_ms()) {
+                                tracing::warn!(alias, mismatched = ?window.mismatched, "strategies against the venue");
+                            }
                         }
                         Event::StateSet(set) if set.kind == Kind::Orders => {
                             let of = strategy_by_number(exec.numbers());
@@ -471,7 +476,7 @@ pub async fn serve<V: Venue>(
                                     _ => None,
                                 })
                                 .collect();
-                            if window.reconcile(&venue_held) {
+                            if window.venue_holds(venue_held, now_ms()) {
                                 tracing::warn!(alias, mismatched = ?window.mismatched, "strategies against the venue");
                             }
                         }
@@ -503,6 +508,14 @@ pub async fn serve<V: Venue>(
                     write(&exec);
                 }
                 _ = heartbeat.tick() => {
+                    // A difference that has lasted is a mismatch from now.
+                    for (alias, window) in windows.iter_mut() {
+                        if window.reconcile(now_ms()) {
+                            tracing::warn!(alias, mismatched = ?window.mismatched, "strategies against the venue");
+                            let unbuilt = exec.report.accounts.get(alias).and_then(|a| a.window_unbuilt.clone());
+                            exec.set_window(alias, window, unbuilt);
+                        }
+                    }
                     read_trust(&mut exec, &status, venue_name, aliases);
                     exec.beat();
                     write(&exec);

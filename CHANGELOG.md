@@ -665,6 +665,15 @@ take tens of seconds.
 
 ### Fixed
 
+- **A fill no longer leaves its coin mismatched for a moment** (`galata-exec`).
+  The venue's positions and its fills arrive apart, and the books were
+  compared with the venue only when positions arrived, so a position stated
+  before its fill left the coin mismatched until the next statement, and the
+  algo's next order was refused. A coin is now mismatched once the two have
+  disagreed for 5 s, compared again after each fill and on the heartbeat,
+  and matched again as soon as they agree. A hand trade is therefore stated
+  up to 10 s after it, not at once.
+
 - **An algo on a real account hears the fills of an order that never rested**
   (`galata-algo`). A fill bears the venue's order id, which an algo learns
   from an order update; an order that filled at once (immediate or cancelled,

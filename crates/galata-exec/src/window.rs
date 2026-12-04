@@ -14,6 +14,12 @@
 //! apart, and its coin's strategies no longer sum to the venue's position,
 //! so the coin is mismatched until they do again.
 //!
+//! The venue's positions and its fills arrive apart, in either order, so
+//! after every fill the two disagree for a moment. A coin is called
+//! mismatched only once they have disagreed for [`SETTLE_MS`]: until
+//! 2026-12-04 it was called so at once, and an algo's next order after its
+//! own fill was refused.
+//!
 //! The fold is galata-exec's own, kept small: position and average entry per
 //! strategy and coin. Realised PnL, fees and funding by strategy are
 //! galata-markets' drill-down's, which folds the same fills.
@@ -82,6 +88,11 @@ impl Held {
 /// under.
 pub const NO_ALGO: &str = "";
 
+/// How long a coin's strategies and the venue's position may disagree before
+/// the coin is mismatched: the time a fill and the position it made take to
+/// both arrive.
+pub const SETTLE_MS: u64 = 5_000;
+
 /// **One account's window.**
 #[derive(Debug, Clone, Default)]
 pub struct Window {
@@ -94,6 +105,10 @@ pub struct Window {
     pub rebuilt: bool,
     /// Coins whose strategies do not sum to the venue's position.
     pub mismatched: BTreeSet<String>,
+    /// The venue's positions as last stated, by coin; none before the first.
+    venue: Option<BTreeMap<String, Decimal>>,
+    /// Since when each coin's strategies have not summed to the venue's.
+    differs: BTreeMap<String, u64>,
     /// The coins of no algo's fills seen, with when.
     pub no_algo: BTreeMap<String, u64>,
     /// When the account window last delivered, in ms.
@@ -185,10 +200,22 @@ impl Window {
             .collect()
     }
 
-    /// **Reconcile with the venue's positions** by coin: a coin is
-    /// mismatched while its strategies' sizes, no algo's included, do not sum
-    /// to the venue's. Whether the set changed.
-    pub fn reconcile(&mut self, venue: &BTreeMap<String, Decimal>) -> bool {
+    /// **The venue's positions, stated**: kept, and reconciled with.
+    /// Whether the mismatched set changed.
+    pub fn venue_holds(&mut self, venue: BTreeMap<String, Decimal>, now_ms: u64) -> bool {
+        self.venue = Some(venue);
+        self.reconcile(now_ms)
+    }
+
+    /// **Reconcile with the venue's positions as last stated** by coin: a
+    /// coin is mismatched once its strategies' sizes, no algo's excluded,
+    /// have not summed to the venue's for [`SETTLE_MS`], and no longer as
+    /// soon as they do. Called at each statement of the venue's positions,
+    /// after each fill and on a tick. Whether the set changed.
+    pub fn reconcile(&mut self, now_ms: u64) -> bool {
+        let Some(venue) = &self.venue else {
+            return false;
+        };
         let mut sums: BTreeMap<String, Decimal> = BTreeMap::new();
         for (strategy, coins) in &self.held {
             for (coin, h) in coins {
@@ -201,14 +228,20 @@ impl Window {
             }
         }
         let coins: BTreeSet<&String> = sums.keys().chain(venue.keys()).collect();
-        let mismatched: BTreeSet<String> = coins
+        let differs: BTreeMap<String, u64> = coins
             .into_iter()
             .filter(|c| {
                 sums.get(*c).copied().unwrap_or_default()
                     != venue.get(*c).copied().unwrap_or_default()
             })
-            .cloned()
+            .map(|c| (c.clone(), self.differs.get(c).copied().unwrap_or(now_ms)))
             .collect();
+        let mismatched: BTreeSet<String> = differs
+            .iter()
+            .filter(|(_, since)| now_ms.saturating_sub(**since) >= SETTLE_MS)
+            .map(|(c, _)| c.clone())
+            .collect();
+        self.differs = differs;
         let changed = mismatched != self.mismatched;
         self.mismatched = mismatched;
         changed
@@ -360,7 +393,8 @@ mod tests {
         assert_eq!(w.positions("s1")[0].size, d("2"));
         assert_eq!(w.positions("s2")[0].size, d("-1.5"));
         let venue = BTreeMap::from([("BTC".to_string(), d("0.5"))]);
-        w.reconcile(&venue);
+        w.venue_holds(venue, 0);
+        w.reconcile(SETTLE_MS);
         assert!(w.mismatched.is_empty());
     }
 
@@ -446,7 +480,8 @@ mod tests {
         rebuild(&v, sub, &mut whole, strategy_by_number(&numbers()), 0)
             .await
             .unwrap();
-        whole.reconcile(&flat);
+        whole.venue_holds(flat.clone(), 0);
+        whole.reconcile(SETTLE_MS);
         assert!(
             whole.mismatched.contains("BTC"),
             "its whole history: mismatched"
@@ -458,7 +493,8 @@ mod tests {
         assert_eq!(n, 0, "no fill since its books started");
         assert!(fresh.rebuilt);
         assert!(fresh.positions("s1").is_empty());
-        fresh.reconcile(&flat);
+        fresh.venue_holds(flat, 0);
+        fresh.reconcile(SETTLE_MS);
         assert!(fresh.mismatched.is_empty());
     }
 
@@ -471,11 +507,49 @@ mod tests {
             .unwrap();
         assert_eq!(strategy, None);
         assert!(w.no_algo.contains_key("BTC"));
-        assert!(w.reconcile(&BTreeMap::from([("BTC".to_string(), d("0.1"))])));
+        assert!(!w.venue_holds(BTreeMap::from([("BTC".to_string(), d("0.1"))]), 0));
+        assert!(w.reconcile(SETTLE_MS), "once it has lasted");
         assert_eq!(w.mismatched, BTreeSet::from(["BTC".to_string()]));
-        // Closed by hand: the venue is flat, as its strategies are.
+        // Closed by hand: the venue is flat, as its strategies are. Matched
+        // again at once, with no wait.
         w.take(fill("2", None, Side::Ask, "0.1", "3000"), &of);
-        assert!(w.reconcile(&BTreeMap::new()));
+        assert!(w.venue_holds(BTreeMap::new(), SETTLE_MS + 1));
         assert!(w.mismatched.is_empty());
+    }
+
+    #[test]
+    fn a_fill_and_the_position_it_made_may_arrive_apart_in_either_order() {
+        // 2026-12-04: the venue's new position arrived before the fill that
+        // made it; the coin was called mismatched at once and stayed so
+        // until the next statement, and the algo's next order was refused.
+        let of = strategy_by_number(&numbers());
+        let held = |size: &str| BTreeMap::from([("BTC".to_string(), d(size))]);
+        // The position first, then its fill.
+        let mut w = Window::default();
+        assert!(!w.venue_holds(held("0.1"), 1_000));
+        assert!(
+            w.mismatched.is_empty(),
+            "not yet: it may be a fill on its way"
+        );
+        w.take(fill("1", Some(&c(7)), Side::Bid, "0.1", "3000"), &of);
+        assert!(!w.reconcile(1_200));
+        assert!(
+            !w.reconcile(1_000 + SETTLE_MS * 2),
+            "they agree: never mismatched"
+        );
+        // The fill first, then its position.
+        let mut w = Window::default();
+        w.venue_holds(BTreeMap::new(), 0);
+        w.take(fill("1", Some(&c(7)), Side::Bid, "0.1", "3000"), &of);
+        assert!(!w.reconcile(1_000));
+        assert!(!w.venue_holds(held("0.1"), 1_300));
+        assert!(!w.reconcile(1_000 + SETTLE_MS * 2));
+        // A difference that lasts is a mismatch, and a later one starts its
+        // own wait.
+        let mut w = Window::default();
+        w.venue_holds(held("0.1"), 1_000);
+        assert!(!w.reconcile(1_000 + SETTLE_MS - 1));
+        assert!(w.reconcile(1_000 + SETTLE_MS));
+        assert!(w.mismatched.contains("BTC"));
     }
 }
