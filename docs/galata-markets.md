@@ -557,10 +557,12 @@ venue made of it is read back by its id.
     is held to neither limit;
   - a limit the configuration leaves out refuses every order, naming it.
 - **Nothing new on an untrusted view**: while the account is halted,
-  galata-exec's heartbeat is older than a minute, the ledger's stream is
-  down or its fills lost, galata-exec has not recorded the account's
-  positions since it started, or the instrument is mismatched. The refusal
-  (`409`) names the case. **A cancel passes every one of these.**
+  galata-exec's heartbeat is older than a minute, the ledger's stream of the
+  account is down, galata-exec has not recorded the account's positions
+  since it started, or the instrument is mismatched. The refusal (`409`)
+  names the case. **A cancel passes every one of these.** The ledger's
+  verdict on how far back the account's fills reach (`lost`, for a master
+  with years of history) is not a ground here, as it is on an algo account.
 - **The price band** is galata-markets' alone, since galata-exec holds no
   market data. A buy priced above the instrument's newest mid by more than
   `price_band_pct` percent, or a sell below it by more, is refused (`409`,

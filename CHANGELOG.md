@@ -44,7 +44,9 @@ trades by hand** (`galata-wire`, `galata-exec`, `galata-markets`,
 - `galata_wire::exec::checks::check_client`, with `ClientLimits` and
   `ClientView`: the gates, the order limit, the instrument limit against the
   account's position, and reduce-only against the account, run by
-  galata-markets and again by galata-exec.
+  galata-markets and again by galata-exec. `ledger_untrusted_shared`: a
+  shared account is refused for a ledger stream that is down, never for how
+  far back its fills reach.
 - A client's outcomes are published under `strategies.<venue>.<alias>.
   client-<name>.<kind>` (`exec::window::CLIENT_KINDS`), with a new kind,
   `order_updates` (`exec::window::OrderUpdate`). `client-<name>` is refused

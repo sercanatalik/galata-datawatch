@@ -180,9 +180,13 @@ galata-exec again before it is signed (`galata_wire::exec::checks`):
   It is sent with the venue's own reduce-only flag, and is held to neither
   limit, so a position larger than the limits can always be closed.
 - No new order while the account is halted, galata-exec's heartbeat is stale,
-  the ledger's stream is down or its fills lost, the account's position has
+  the ledger's stream of the account is down, the account's position has
   not been recorded since galata-exec started, or the coin is mismatched.
-  Cancels pass all of these.
+  Cancels pass all of these. **How far back the ledger's fills reach is not
+  asked here**, as it is of an algo account: a master traded by hand for
+  years reads `lost` for good, since the venue no longer serves fills as old
+  as its positions, and nothing here is rebuilt from history. A fill missed
+  after galata-exec started mismatches its coin instead.
 
 The price band and the rate are galata-markets' alone. The routes, each
 refusal and the reads are in

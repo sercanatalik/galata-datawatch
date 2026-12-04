@@ -170,8 +170,13 @@ async fn start(
         "stream_connected": true, "events": {"fills": {"reach": "unknown"}}});
     std::fs::write(
         status.join("ledger-hyperliquid.json"),
-        serde_json::to_vec(&serde_json::json!({"accounts": {"acct_s1": trusted, "acct": trusted}}))
-            .unwrap(),
+        // The master's fills read `lost`, as a master traded by hand for
+        // years does: not asked of a shared account.
+        serde_json::to_vec(
+            &serde_json::json!({"accounts": {"acct_s1": trusted, "acct": {
+            "stream_connected": true, "events": {"fills": {"reach": "lost"}}}}}),
+        )
+        .unwrap(),
     )
     .unwrap();
     let client = as_identity(broker, GALATA_EXEC, GALATA_EXEC_INBOX).await;

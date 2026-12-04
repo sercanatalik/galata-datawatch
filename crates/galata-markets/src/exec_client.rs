@@ -212,7 +212,8 @@ async fn view(
     let exec = status_report(markets, &format!("exec-{venue}.json"));
     let account = exec.as_ref().map(|e| e["accounts"][alias].clone());
     let ledger = status_report(markets, &format!("ledger-{venue}.json"));
-    let mut untrusted = checks::ledger_untrusted(ledger.as_ref(), alias);
+    // A shared account's old history is not asked: only its stream.
+    let mut untrusted = checks::ledger_untrusted_shared(ledger.as_ref(), alias);
     if positions.is_none() && untrusted.is_none() {
         untrusted = Some(format!("the ledger has stated no positions of {alias} yet"));
     }

@@ -312,7 +312,14 @@ fn read_trust<V: Venue>(
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
     for alias in aliases {
-        exec.book_mut(alias).untrusted = checks::ledger_untrusted(report.as_ref(), alias);
+        // A shared account is not rebuilt from history, so how far back the
+        // ledger's fills reach is not asked of it.
+        let untrusted = if exec.is_shared(alias) {
+            checks::ledger_untrusted_shared(report.as_ref(), alias)
+        } else {
+            checks::ledger_untrusted(report.as_ref(), alias)
+        };
+        exec.book_mut(alias).untrusted = untrusted;
     }
 }
 

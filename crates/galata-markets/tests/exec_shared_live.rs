@@ -1028,7 +1028,7 @@ async fn untrusted_views_stop_new_orders_and_never_a_cancel() {
         expected += if i == 0 { 2 } else { 1 };
         assert_eq!(rig.commands().await.len(), expected, "{naming}");
     }
-    // The ledger's history lost: stated by the ledger's own report.
+    // The ledger's stream of the account down: stated by its own report.
     rig.reports(Report::default());
     std::fs::write(
         rig.dir.path().join("status/ledger-hyperliquid.json"),
@@ -1040,6 +1040,24 @@ async fn untrusted_views_stop_new_orders_and_never_a_cancel() {
     let (status, body) = rig.place(buy("g-9")).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert!(error(&body).contains("cannot be trusted"), "{body}");
+    assert!(error(&body).contains("is not connected"), "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_master_whose_old_fills_the_venue_no_longer_serves_still_takes_orders() {
+    let rig = rig().await;
+    // As a master traded by hand for years reads, for good: its stream
+    // connected, and its fills' reach stated lost.
+    std::fs::write(
+        rig.dir.path().join("status/ledger-hyperliquid.json"),
+        serde_json::to_vec(&json!({"accounts": {"acct": {
+            "stream_connected": true, "events": {"fills": {"reach": "lost"}}}}}))
+        .unwrap(),
+    )
+    .unwrap();
+    let (status, body) = rig.place(buy("o-1")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(rig.commands().await.len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

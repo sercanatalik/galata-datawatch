@@ -354,6 +354,32 @@ pub mod checks {
     /// ledger's status report: its account stream connected, and its fills'
     /// history not stated lost. `Some(why)` where it cannot.
     pub fn ledger_untrusted(report: Option<&serde_json::Value>, alias: &str) -> Option<String> {
+        if let Some(why) = ledger_untrusted_shared(report, alias) {
+            return Some(why);
+        }
+        let account = &report?["accounts"][alias];
+        if account["events"]["fills"]["reach"] == "lost" {
+            return Some(format!("the ledger states {alias}'s fills lost"));
+        }
+        None
+    }
+
+    /// **Whether the ledger's view of a shared account can be trusted**
+    /// (`add-exec-shared-accounts`): its status read, the account named in
+    /// it, and its account stream connected. `Some(why)` where it cannot.
+    ///
+    /// **Its fills' reach is not asked.** The ledger states a history `lost`
+    /// where the venue no longer serves fills as old as the account's
+    /// positions, which is a statement about the past and, for a master
+    /// traded by hand for years, a permanent one (found at the first
+    /// deployment, 2026-12-04). A shared account's book is not rebuilt from
+    /// history: galata-exec records the position at start and expects it
+    /// plus every fill since, so a fill missed after that mismatches its
+    /// coin, and a mismatched coin takes no new order.
+    pub fn ledger_untrusted_shared(
+        report: Option<&serde_json::Value>,
+        alias: &str,
+    ) -> Option<String> {
         let Some(report) = report else {
             return Some("the ledger's status cannot be read".into());
         };
@@ -363,9 +389,6 @@ pub mod checks {
         }
         if account["stream_connected"] != true {
             return Some(format!("the ledger's stream of {alias} is not connected"));
-        }
-        if account["events"]["fills"]["reach"] == "lost" {
-            return Some(format!("the ledger states {alias}'s fills lost"));
         }
         None
     }
@@ -1209,6 +1232,38 @@ mod tests {
             );
             assert!(ledger_untrusted(None, "acct_s1").is_some());
             assert!(ledger_untrusted(Some(&ok), "acct_s2").is_some());
+        }
+
+        #[test]
+        fn a_shared_accounts_old_history_is_not_asked_and_its_stream_is() {
+            use super::super::checks::{ledger_untrusted, ledger_untrusted_shared};
+            // The venue no longer serves fills as old as the account's
+            // positions: the ledger states that for good.
+            let lost = serde_json::json!({"accounts": {"acct": {
+                "stream_connected": true, "events": {"fills": {"reach": "lost"}}}}});
+            assert_eq!(ledger_untrusted_shared(Some(&lost), "acct"), None);
+            assert!(
+                ledger_untrusted(Some(&lost), "acct").is_some(),
+                "an algo account's is"
+            );
+            // Everything else refuses a shared account as it does any other.
+            let down = serde_json::json!({"accounts": {"acct": {
+                "stream_connected": false, "events": {"fills": {"reach": "consistent"}}}}});
+            assert!(
+                ledger_untrusted_shared(Some(&down), "acct")
+                    .unwrap()
+                    .contains("not connected")
+            );
+            assert!(
+                ledger_untrusted_shared(None, "acct")
+                    .unwrap()
+                    .contains("cannot be read")
+            );
+            assert!(
+                ledger_untrusted_shared(Some(&lost), "acct_s9")
+                    .unwrap()
+                    .contains("names no acct_s9")
+            );
         }
 
         #[test]

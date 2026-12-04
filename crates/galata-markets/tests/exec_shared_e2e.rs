@@ -221,11 +221,14 @@ async fn rig(venue: Standin) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let status = dir.path().join("status");
     std::fs::create_dir_all(&status).unwrap();
-    // The ledger's report: both accounts' streams connected, no fill lost.
+    // The ledger's report: both accounts' streams connected. The master's
+    // fills read `lost`, as a master traded by hand for years does: the venue
+    // no longer serves fills as old as its positions. The algo account's do not.
     let trusted = json!({"stream_connected": true, "events": {"fills": {"reach": "unknown"}}});
+    let master = json!({"stream_connected": true, "events": {"fills": {"reach": "lost"}}});
     std::fs::write(
         status.join("ledger-hyperliquid.json"),
-        serde_json::to_vec(&json!({"accounts": {"acct": trusted, "acct_s2": trusted}})).unwrap(),
+        serde_json::to_vec(&json!({"accounts": {"acct": master, "acct_s2": trusted}})).unwrap(),
     )
     .unwrap();
 
