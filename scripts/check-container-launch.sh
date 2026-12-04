@@ -311,7 +311,7 @@ root = "var/ledger"
 tape = "var/ledger-tape"
 fingerprint_key_var = "GALATA_LEDGER_FINGERPRINT_KEY"
 
-[ledger.account.main]
+[ledger.account.acct]
 venue = "hyperliquid"
 address_var = "GALATA_LEDGER_ADDRESS_MAIN"
 LEDGER
@@ -374,8 +374,8 @@ cat >> "$scratch/var/datawatch.overlay.toml" <<'EXEC'
 [exec.hyperliquid]
 network = "mainnet"
 allow_mainnet = true
-master = "main"
-accounts = ["main_s1"]
+master = "acct"
+accounts = ["acct_s1"]
 agent_key_var = "GALATA_EXEC_HL_AGENT_KEY"
 exec_share = 0.25
 guard_key_var = "GALATA_EXEC_GUARD_HL_AGENT_KEY"

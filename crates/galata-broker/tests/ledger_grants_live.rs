@@ -131,7 +131,7 @@ async fn an_account_message_is_acknowledged_once_by_its_id() {
             .await
             .expect("the ledger connects as itself");
     let venue = Venue::new("hyperliquid").unwrap();
-    let main = Account::new("main").unwrap();
+    let main = Account::new("acct").unwrap();
     let set = Envelope::for_account(
         venue.clone(),
         main.clone(),
@@ -141,14 +141,14 @@ async fn an_account_message_is_acknowledged_once_by_its_id() {
     );
     let subject = Subject::account(&venue, &main, Kind::Positions).unwrap();
     let first = publisher
-        .publish_acked(&subject, "hyperliquid:main:positions:set:5", &set)
+        .publish_acked(&subject, "hyperliquid:acct:positions:set:5", &set)
         .await
         .expect("acknowledged");
     assert!(!first.duplicate);
     // The same id again, as a resend after a lost acknowledgement is: the
     // stream keeps the one it has.
     let again = publisher
-        .publish_acked(&subject, "hyperliquid:main:positions:set:5", &set)
+        .publish_acked(&subject, "hyperliquid:acct:positions:set:5", &set)
         .await
         .expect("acknowledged");
     assert!(again.duplicate);

@@ -655,7 +655,7 @@ mod tests {
         let mut archive = Archive::open(dir.path());
         let address = PayloadAddress::Account(AccountAddress {
             venue: "hyperliquid".into(),
-            account: "main".into(),
+            account: "acct".into(),
             fingerprint: "0123456789abcdef".into(),
         });
         archive

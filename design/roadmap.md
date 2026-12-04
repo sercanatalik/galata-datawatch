@@ -664,7 +664,7 @@ before any code.*
   merge two accounts' histories without a trace. A changed fingerprint under
   an alias is refused by name.
 - **Hyperliquid sub-accounts are discovered** under each declared master, at
-  boot and on a timer. Each is given a stable ordinal (`main.s1`) on first
+  boot and on a timer. Each is given a stable ordinal (`acct.s1`) on first
   sight, bound to its fingerprint and rebuilt from the record at every boot,
   with no cursor file (the rule `capture/walk.rs` already keeps). The venue's
   sub-account name is a label, because the owner can rename it. A sub-account

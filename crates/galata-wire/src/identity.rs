@@ -34,8 +34,8 @@ pub struct Market(String);
 ///
 /// The address identifies its owner on a public chain, and a partition path,
 /// a subject or a status field is somewhere it would be read by anyone who can
-/// list a directory. So the record knows `main`, and only the vault knows what
-/// `main` resolves to. A discovered sub-account is `<master>_s<n>`, which is
+/// list a directory. So the record knows `acct`, and only the vault knows what
+/// `acct` resolves to. A discovered sub-account is `<master>_s<n>`, which is
 /// why a declared alias may not hold a `_` — a rule of the configuration, not
 /// of this token.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
@@ -233,14 +233,14 @@ mod tests {
         // something a token refuses. `0x…` is alphanumeric, so the token cannot
         // be the guard — the configuration refuses a literal address, and this
         // test records that the token alone would not.
-        assert!(Account::new("main").is_ok());
-        assert!(Account::new("main_s1").is_ok());
+        assert!(Account::new("acct").is_ok());
+        assert!(Account::new("acct_s1").is_ok());
         assert!(
             Account::new("0x3f9aa0c1").is_ok(),
             "the token is not the guard"
         );
         assert!(
-            Account::new("main/s1").is_err(),
+            Account::new("acct/s1").is_err(),
             "a slash would nest a directory"
         );
     }

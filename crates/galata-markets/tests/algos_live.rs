@@ -219,7 +219,7 @@ async fn rig_with(rate: u32) -> Rig {
         .exec_accounts
         .entry("hyperliquid".into())
         .or_default()
-        .insert("main_s2".into());
+        .insert("acct_s2".into());
     // The status folder galata-exec's and the ledger's reports are read from.
     let status = dir.path().join("status");
     std::fs::create_dir_all(&status).unwrap();
@@ -1454,17 +1454,17 @@ async fn algos_share_a_real_account_with_numbers_never_reused_and_limits_to_enab
         .op(
             "PUT",
             "/v1/algos/a1",
-            Some(real("s1", "main_s2", A1, btc.clone(), Value::Null)),
+            Some(real("s1", "acct_s2", A1, btc.clone(), Value::Null)),
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{a1}");
-    assert_eq!(a1["account"], "hyperliquid/main_s2");
+    assert_eq!(a1["account"], "hyperliquid/acct_s2");
     assert_eq!(a1["number"], 1);
     let (status, a2) = rig
         .op(
             "PUT",
             "/v1/algos/a2",
-            Some(real("s2", "main_s2", A2, btc.clone(), Value::Null)),
+            Some(real("s2", "acct_s2", A2, btc.clone(), Value::Null)),
         )
         .await;
     assert_eq!(
@@ -1479,7 +1479,7 @@ async fn algos_share_a_real_account_with_numbers_never_reused_and_limits_to_enab
         .op(
             "PUT",
             "/v1/algos/a3",
-            Some(real("s1", "main_s2", "t3", btc.clone(), Value::Null)),
+            Some(real("s1", "acct_s2", "t3", btc.clone(), Value::Null)),
         )
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
@@ -1489,7 +1489,7 @@ async fn algos_share_a_real_account_with_numbers_never_reused_and_limits_to_enab
         .op(
             "PUT",
             "/v1/algos/a3",
-            Some(real("s3", "main", "t3", btc.clone(), Value::Null)),
+            Some(real("s3", "acct", "t3", btc.clone(), Value::Null)),
         )
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
@@ -1497,7 +1497,7 @@ async fn algos_share_a_real_account_with_numbers_never_reused_and_limits_to_enab
         body["error"]
             .as_str()
             .unwrap()
-            .contains("galata-exec does not trade hyperliquid/main"),
+            .contains("galata-exec does not trade hyperliquid/acct"),
         "{body}"
     );
     let derive = json!([{"venue": "derive-xyz", "ticker": "HYPE-20261225-40-C"}]);
@@ -1505,7 +1505,7 @@ async fn algos_share_a_real_account_with_numbers_never_reused_and_limits_to_enab
         .op(
             "PUT",
             "/v1/algos/a3",
-            Some(real("s3", "main_s2", "t3", derive, Value::Null)),
+            Some(real("s3", "acct_s2", "t3", derive, Value::Null)),
         )
         .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
@@ -1524,7 +1524,7 @@ async fn algos_share_a_real_account_with_numbers_never_reused_and_limits_to_enab
             "/v1/algos/a1",
             Some(real(
                 "s1",
-                "main_s2",
+                "acct_s2",
                 A1,
                 btc.clone(),
                 json!({"order_usd": "-5"}),
@@ -1540,7 +1540,7 @@ async fn algos_share_a_real_account_with_numbers_never_reused_and_limits_to_enab
             "/v1/algos/a1",
             Some(real(
                 "s1",
-                "main_s2",
+                "acct_s2",
                 A1,
                 btc.clone(),
                 json!({"order_usd": "100", "gross_usd": "1000"}),
@@ -1562,7 +1562,7 @@ async fn algos_share_a_real_account_with_numbers_never_reused_and_limits_to_enab
         .op(
             "PUT",
             "/v1/algos/a1",
-            Some(real("s1", "main_s2", A1, btc.clone(), limits)),
+            Some(real("s1", "acct_s2", A1, btc.clone(), limits)),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -1577,7 +1577,7 @@ async fn algos_share_a_real_account_with_numbers_never_reused_and_limits_to_enab
         .op(
             "PUT",
             "/v1/algos/a4",
-            Some(real("s4", "main_s2", "t4", btc.clone(), Value::Null)),
+            Some(real("s4", "acct_s2", "t4", btc.clone(), Value::Null)),
         )
         .await;
     assert_eq!(status, StatusCode::CREATED, "{a4}");
@@ -1615,14 +1615,14 @@ fn reports(rig: &Rig, mismatched: &[&str], heartbeat_ms: u64) {
         status.join("exec-hyperliquid.json"),
         serde_json::to_vec(&json!({
             "heartbeat_ms": heartbeat_ms,
-            "accounts": {"main_s2": {"window_rebuilt": true, "mismatched": mismatched}},
+            "accounts": {"acct_s2": {"window_rebuilt": true, "mismatched": mismatched}},
         }))
         .unwrap(),
     )
     .unwrap();
     std::fs::write(
         status.join("ledger-hyperliquid.json"),
-        serde_json::to_vec(&json!({"accounts": {"main_s2": {
+        serde_json::to_vec(&json!({"accounts": {"acct_s2": {
             "stream_connected": true, "events": {"fills": {"reach": "unknown"}}}}}))
         .unwrap(),
     )
@@ -1646,7 +1646,7 @@ async fn window(rig: &Rig, strategy: &str, kind: &str, value: Value) {
     .await;
     async_nats::jetstream::new(exec)
         .publish(
-            streams::strategy_subject("hyperliquid", "main_s2", strategy, kind),
+            streams::strategy_subject("hyperliquid", "acct_s2", strategy, kind),
             serde_json::to_vec(&value).unwrap().into(),
         )
         .await
@@ -1712,7 +1712,7 @@ async fn real_orders_come_from_their_algo_alone_and_pass_the_checks() {
                 "PUT",
                 &format!("/v1/algos/{name}"),
                 Some(json!({
-                    "strategy": strategy, "venue": "hyperliquid", "alias": "main_s2",
+                    "strategy": strategy, "venue": "hyperliquid", "alias": "acct_s2",
                     "token_sha256": digest(token.as_bytes()),
                     "scope": [{"venue": "hyperliquid", "ticker": "BTC"}],
                     "limits": limits,
@@ -1723,7 +1723,7 @@ async fn real_orders_come_from_their_algo_alone_and_pass_the_checks() {
         let (status, body) = rig.switch(name, true, Who::Client("controlboard")).await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
-    let path = "/v1/exec/hyperliquid/main_s2/orders";
+    let path = "/v1/exec/hyperliquid/acct_s2/orders";
     let run = "r1";
 
     // Nobody else places a real order.
@@ -1885,19 +1885,19 @@ async fn real_orders_come_from_their_algo_alone_and_pass_the_checks() {
     let (status, _) = rig
         .ask(
             "POST",
-            "/v1/exec/hyperliquid/main_s2/halt",
+            "/v1/exec/hyperliquid/acct_s2/halt",
             Who::Client("controlboard"),
             None,
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, body) = rig
-        .op("POST", "/v1/exec/hyperliquid/main_s2/halt", None)
+        .op("POST", "/v1/exec/hyperliquid/acct_s2/halt", None)
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["halted"], true);
     let (status, body) = rig
-        .op("POST", "/v1/exec/hyperliquid/main_s2/resume", None)
+        .op("POST", "/v1/exec/hyperliquid/acct_s2/resume", None)
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     // Each kept in the state folder before the bucket was written
@@ -1913,8 +1913,8 @@ async fn real_orders_come_from_their_algo_alone_and_pass_the_checks() {
     assert_eq!(
         halts,
         vec![
-            ("hyperliquid.main_s2", true),
-            ("hyperliquid.main_s2", false)
+            ("hyperliquid.acct_s2", true),
+            ("hyperliquid.acct_s2", false)
         ]
     );
 
@@ -1941,7 +1941,7 @@ async fn a_paused_algo_on_a_real_account_may_only_reduce_its_position() {
             "PUT",
             "/v1/algos/a1",
             Some(json!({
-                "strategy": "s1", "venue": "hyperliquid", "alias": "main_s2",
+                "strategy": "s1", "venue": "hyperliquid", "alias": "acct_s2",
                 "token_sha256": digest(A1.as_bytes()),
                 "scope": [{"venue": "hyperliquid", "ticker": "BTC"}],
                 "limits": {"order_usd": "1000", "instrument_usd": "5000", "gross_usd": "8000"},
@@ -2004,7 +2004,7 @@ async fn a_paused_algo_on_a_real_account_may_only_reduce_its_position() {
         "a pause never cancels the whole strategy"
     );
 
-    let path = "/v1/exec/hyperliquid/main_s2/orders";
+    let path = "/v1/exec/hyperliquid/acct_s2/orders";
     let before = commands(&rig).await.len();
     for (id, side, size) in [("a1-r1-1", "buy", "1"), ("a1-r1-2", "sell", "3")] {
         let (status, body) = rig
@@ -2470,7 +2470,7 @@ async fn a_class_figure_limits_its_instruments_lowered_while_enabled_raised_whil
             "PUT",
             "/v1/algos/a1",
             Some(json!({
-                "strategy": "s1", "venue": "hyperliquid", "alias": "main_s2",
+                "strategy": "s1", "venue": "hyperliquid", "alias": "acct_s2",
                 "token_sha256": digest(A1.as_bytes()),
                 "scope": [{"venue": "hyperliquid", "ticker": "BTC", "class": "majors"}],
                 "limits": defaults,
@@ -2531,7 +2531,7 @@ async fn a_class_figure_limits_its_instruments_lowered_while_enabled_raised_whil
     );
 
     // Admission takes the class's figure, and names the class.
-    let path = "/v1/exec/hyperliquid/main_s2/orders";
+    let path = "/v1/exec/hyperliquid/acct_s2/orders";
     let (status, body) = rig
         .ask(
             "POST",

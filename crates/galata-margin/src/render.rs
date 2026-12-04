@@ -317,8 +317,8 @@ mod tests {
             option_size: d("-1"),
             option_price: d("2100"),
             hedge_size: d("-0.47"),
-            derive_account: "owner_s3".into(),
-            hyperliquid_account: "main".into(),
+            derive_account: "purse_s3".into(),
+            hyperliquid_account: "acct".into(),
         };
         let label = EstimateLabel {
             disagreement: Some(d("-0.00006")),
@@ -371,7 +371,7 @@ mod tests {
             estimates: vec![
                 VenueEstimate::Estimate(Estimate {
                     venue: Venue::Derive,
-                    account: "owner_s3".into(),
+                    account: "purse_s3".into(),
                     mode: "PM2".into(),
                     before: margins("100000", "120000", Origin::Venue, None, at),
                     after: margins("93635.175426635943", "115501.32", Origin::Venue, None, at),
@@ -379,7 +379,7 @@ mod tests {
                 }),
                 VenueEstimate::Estimate(Estimate {
                     venue: Venue::Hyperliquid,
-                    account: "main".into(),
+                    account: "acct".into(),
                     mode: "portfolio_margin".into(),
                     before: margins("0", "0", Origin::Computed, Some(label.clone()), NOW - 200_000_000),
                     after: margins("704.6475", "352.32375", Origin::Computed, Some(label.clone()), NOW - 200_000_000),
@@ -395,7 +395,7 @@ mod tests {
             netting_reason: None,
             proposal: Proposal::Placement { derive_pct: 100, rests_on_estimate: false, estimate: None },
             cap_cost: None,
-            notes: vec!["`main` holds no BTC on Hyperliquid, so its hedge is taken at the market's maximum leverage, 40x".into()],
+            notes: vec!["`acct` holds no BTC on Hyperliquid, so its hedge is taken at the market's maximum leverage, 40x".into()],
         };
         (request, advice)
     }

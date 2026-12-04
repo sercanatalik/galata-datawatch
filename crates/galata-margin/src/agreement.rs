@@ -138,17 +138,17 @@ mod tests {
     #[test]
     fn agreement_inside_the_tolerance_labels_nothing() {
         let mut book = Agreements::default();
-        let c = book.compare("main", 10, &state(), d("0.031")).unwrap();
+        let c = book.compare("acct", 10, &state(), d("0.031")).unwrap();
         assert_eq!(c.computed, d("0.03"));
         assert_eq!(c.disagreement(), d("-0.001"));
-        assert_eq!(book.label("main", d(TOLERANCE)), None);
+        assert_eq!(book.label("acct", d(TOLERANCE)), None);
     }
 
     #[test]
     fn disagreement_outside_it_labels_with_the_disagreement_and_its_time() {
         let mut book = Agreements::default();
-        book.compare("main", 10, &state(), d("0.04")).unwrap();
-        let label = book.label("main", d(TOLERANCE)).expect("labelled");
+        book.compare("acct", 10, &state(), d("0.04")).unwrap();
+        let label = book.label("acct", d(TOLERANCE)).expect("labelled");
         assert_eq!(label.disagreement, Some(d("-0.01")));
         assert_eq!(label.measured_at_micros, Some(10));
     }
@@ -156,7 +156,7 @@ mod tests {
     #[test]
     fn no_comparison_yet_is_labelled_with_no_disagreement() {
         let book = Agreements::default();
-        let label = book.label("main", d(TOLERANCE)).expect("labelled");
+        let label = book.label("acct", d(TOLERANCE)).expect("labelled");
         assert_eq!(label.disagreement, None);
         assert_eq!(label.measured_at_micros, None);
     }
@@ -164,10 +164,10 @@ mod tests {
     #[test]
     fn the_latest_comparison_is_held_whatever_order_they_arrive_in() {
         let mut book = Agreements::default();
-        book.compare("main", 20, &state(), d("0.031")).unwrap();
-        book.compare("main", 10, &state(), d("0.09")).unwrap();
-        assert_eq!(book.latest("main").unwrap().at_micros, 20);
-        assert_eq!(book.label("main", d(TOLERANCE)), None);
+        book.compare("acct", 20, &state(), d("0.031")).unwrap();
+        book.compare("acct", 10, &state(), d("0.09")).unwrap();
+        assert_eq!(book.latest("acct").unwrap().at_micros, 20);
+        assert_eq!(book.label("acct", d(TOLERANCE)), None);
         // Accounts are held apart.
         assert!(book.latest("other").is_none());
     }
@@ -182,7 +182,7 @@ mod tests {
         };
         let mut estimate = Estimate {
             venue: Venue::Hyperliquid,
-            account: "main".into(),
+            account: "acct".into(),
             mode: "portfolio_margin".into(),
             before: Margins {
                 initial: figure(Origin::Computed),
@@ -195,8 +195,8 @@ mod tests {
             snapshot_micros: 30,
         };
         let mut book = Agreements::default();
-        book.compare("main", 10, &state(), d("0.04")).unwrap();
-        label_estimate(&mut estimate, &book.label("main", d(TOLERANCE)));
+        book.compare("acct", 10, &state(), d("0.04")).unwrap();
+        label_estimate(&mut estimate, &book.label("acct", d(TOLERANCE)));
         let shown = estimate.before.initial.estimate.clone().expect("labelled");
         assert_eq!(shown.disagreement, Some(d("-0.01")));
         assert!(estimate.after.initial.estimate.is_some());
@@ -206,8 +206,8 @@ mod tests {
         );
 
         // A newer comparison agrees: the label goes.
-        book.compare("main", 20, &state(), d("0.0301")).unwrap();
-        label_estimate(&mut estimate, &book.label("main", d(TOLERANCE)));
+        book.compare("acct", 20, &state(), d("0.0301")).unwrap();
+        label_estimate(&mut estimate, &book.label("acct", d(TOLERANCE)));
         assert!(estimate.before.initial.estimate.is_none());
         assert!(estimate.after.initial.estimate.is_none());
     }

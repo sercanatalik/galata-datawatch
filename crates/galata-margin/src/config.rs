@@ -20,8 +20,8 @@
 //! venue_cap_pct = 100
 //!
 //! [margin.accounts]
-//! derive-xyz = ["owner_s3"]
-//! hyperliquid = ["main"]
+//! derive-xyz = ["purse_s3"]
+//! hyperliquid = ["acct"]
 //! ```
 
 use std::str::FromStr;
@@ -34,8 +34,8 @@ use serde::Deserialize;
 #[derive(Debug, Clone, PartialEq)]
 pub struct MarginConfig {
     /// The accounts a placement may land in, per venue, by the ledger's
-    /// aliases: a Derive subaccount (`owner_s3`) or a Hyperliquid account
-    /// (`main`). A request names one of each (design D6).
+    /// aliases: a Derive subaccount (`purse_s3`) or a Hyperliquid account
+    /// (`acct`). A request names one of each (design D6).
     pub accounts: Accounts,
     /// The name of the variable holding the Derive session key: the ledger's,
     /// since one key serves both (design D11).
@@ -276,8 +276,8 @@ funding_hours = 168
 venue_cap_pct = 100
 
 [accounts]
-derive-xyz = ["owner_s3"]
-hyperliquid = ["main"]
+derive-xyz = ["purse_s3"]
+hyperliquid = ["acct"]
 "#;
 
     fn table(text: &str) -> toml::Table {
@@ -293,8 +293,8 @@ hyperliquid = ["main"]
     #[test]
     fn a_valid_block_is_read_as_written() {
         let config = MarginConfig::from_table(&table(VALID), Some(300)).unwrap();
-        assert_eq!(config.accounts.derive, ["owner_s3"]);
-        assert_eq!(config.accounts.hyperliquid, ["main"]);
+        assert_eq!(config.accounts.derive, ["purse_s3"]);
+        assert_eq!(config.accounts.hyperliquid, ["acct"]);
         assert_eq!(config.session_key_var, "GALATA_LEDGER_DERIVE_SESSION_KEY");
         assert_eq!(config.agreement_tolerance.to_string(), "0.005");
         assert_eq!(config.snapshot_age_secs, 900);
@@ -336,8 +336,8 @@ hyperliquid = ["main"]
         assert!(problems.iter().any(|p| p.contains("extra")), "{problems:?}");
         let problems = refused(
             &VALID.replace(
-                "hyperliquid = [\"main\"]",
-                "hyperliquid = [\"main\"]\nbinance = [\"x\"]",
+                "hyperliquid = [\"acct\"]",
+                "hyperliquid = [\"acct\"]\nbinance = [\"x\"]",
             ),
             None,
         );
@@ -366,9 +366,9 @@ hyperliquid = ["main"]
                 "venue_cap_pct = 101",
                 "venue_cap_pct",
             ),
-            ("[\"owner_s3\"]", "[]", "accounts.derive-xyz"),
-            ("[\"main\"]", "[\"main\", \"main\"]", "accounts.hyperliquid"),
-            ("[\"main\"]", "[\"0xabc def\"]", "accounts.hyperliquid"),
+            ("[\"purse_s3\"]", "[]", "accounts.derive-xyz"),
+            ("[\"acct\"]", "[\"acct\", \"acct\"]", "accounts.hyperliquid"),
+            ("[\"acct\"]", "[\"0xabc def\"]", "accounts.hyperliquid"),
             (
                 "\"GALATA_LEDGER_DERIVE_SESSION_KEY\"",
                 "\"a key\"",

@@ -64,6 +64,6 @@ funding_hours = 168
 venue_cap_pct = 100
 
 [margin.accounts]
-derive-xyz = ["owner_s3"]
-hyperliquid = ["main"]
+derive-xyz = ["purse_s3"]
+hyperliquid = ["acct"]
 ```

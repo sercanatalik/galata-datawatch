@@ -163,7 +163,7 @@ mod tests {
     }
 
     fn bindings(subs: &[(&str, u32)]) -> Bindings {
-        let master = Account::new("main").unwrap();
+        let master = Account::new("acct").unwrap();
         Bindings::from_seen(subs.iter().map(|(address, ordinal)| AccountSeen {
             master: master.clone(),
             ordinal: *ordinal,
@@ -182,7 +182,7 @@ mod tests {
         let aliases: Vec<String> = aliases.iter().map(|a| a.to_string()).collect();
         resolve(
             v,
-            &Account::new("main").unwrap(),
+            &Account::new("acct").unwrap(),
             Address::parse(MASTER).unwrap(),
             &key(),
             b,
@@ -194,11 +194,11 @@ mod tests {
     #[tokio::test]
     async fn an_alias_resolves_to_the_sub_account_its_fingerprint_was_bound_to() {
         let b = bindings(&[(SUB1, 1), (SUB2, 2)]);
-        let resolved = run(&venue(&[SUB2, SUB1]), &b, &["main_s1"]).await.unwrap();
-        assert_eq!(resolved.0["main_s1"], Address::parse(SUB1).unwrap());
+        let resolved = run(&venue(&[SUB2, SUB1]), &b, &["acct_s1"]).await.unwrap();
+        assert_eq!(resolved.0["acct_s1"], Address::parse(SUB1).unwrap());
         assert_eq!(
             format!("{resolved:?}"),
-            r#"["main_s1"]"#,
+            r#"["acct_s1"]"#,
             "no address prints"
         );
     }
@@ -206,10 +206,10 @@ mod tests {
     #[tokio::test]
     async fn an_unbound_alias_and_a_vanished_sub_are_refused_naming_the_alias() {
         let b = bindings(&[(SUB1, 1)]);
-        let e = run(&venue(&[SUB1]), &b, &["main_s2"]).await.unwrap_err();
-        assert_eq!(e, StartRefusal::Unbound("main_s2".into()));
-        let e = run(&venue(&[]), &b, &["main_s1"]).await.unwrap_err();
-        assert_eq!(e, StartRefusal::NotASub("main_s1".into()));
+        let e = run(&venue(&[SUB1]), &b, &["acct_s2"]).await.unwrap_err();
+        assert_eq!(e, StartRefusal::Unbound("acct_s2".into()));
+        let e = run(&venue(&[]), &b, &["acct_s1"]).await.unwrap_err();
+        assert_eq!(e, StartRefusal::NotASub("acct_s1".into()));
         assert!(!e.to_string().contains("0x"), "{e}");
     }
 

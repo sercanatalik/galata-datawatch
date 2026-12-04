@@ -125,12 +125,12 @@ fold_relative_tolerance = 0.00002
 ledger_share = 0.25
 fingerprint_key_var = \"GALATA_LEDGER_FINGERPRINT_KEY\"
 
-[ledger.account.main]
+[ledger.account.acct]
 venue = \"hyperliquid\"
 address_var = \"GALATA_LEDGER_HL_MAIN\"
 dexes = [\"\", \"xyz\"]
 
-[ledger.account.owner]
+[ledger.account.purse]
 venue = \"derive-xyz\"
 address_var = \"GALATA_LEDGER_DERIVE_WALLET\"
 session_key_var = \"GALATA_LEDGER_DERIVE_SESSION_KEY\"

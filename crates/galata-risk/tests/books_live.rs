@@ -3,7 +3,7 @@
 //! galata-risk's own binary measuring them.
 //!
 //! ```text
-//!   ledger: hyperliquid/main holds 0.5 BTC ──┐
+//!   ledger: hyperliquid/acct holds 0.5 BTC ──┐
 //!   operator buys 0.05 BTC on paper/alpha ───┼─> galata-markets <── galata-risk ─> risk.book.figures
 //!   capture: BTC quoted at 1000/1001 ────────┘                                  └─> risk.paper.alpha.figures
 //! ```
@@ -101,7 +101,7 @@ async fn capture(broker: &Broker) {
     client.flush().await.unwrap();
 }
 
-/// The ledger stating `hyperliquid/main` holds `size` BTC.
+/// The ledger stating `hyperliquid/acct` holds `size` BTC.
 async fn real_btc(broker: &Broker, size: &str) {
     let js = async_nats::jetstream::new(connect(broker, TEST_LEDGER).await);
     let position: galata_wire::Position =
@@ -109,7 +109,7 @@ async fn real_btc(broker: &Broker, size: &str) {
     let at = now();
     let envelope = Envelope::for_account(
         Venue::new("hyperliquid").unwrap(),
-        galata_wire::Account::new("main").unwrap(),
+        galata_wire::Account::new("acct").unwrap(),
         Some(at),
         at,
         Event::StateSet(
@@ -120,7 +120,7 @@ async fn real_btc(broker: &Broker, size: &str) {
             .unwrap(),
         ),
     );
-    let subject = format!("accounts.hyperliquid.main.{}", envelope.kind().as_str());
+    let subject = format!("accounts.hyperliquid.acct.{}", envelope.kind().as_str());
     js.publish(subject, galata_broker::encode(&envelope).unwrap().into())
         .await
         .unwrap()
@@ -271,7 +271,7 @@ async fn a_paper_account_is_measured_apart_from_the_real_book() {
                 .is_some_and(|r| r.iter().any(|p| p["ticker"] == "BTC"))
     })
     .await;
-    http.until("/v1/accounts/hyperliquid/main/now", 10, |s, _| s == 200)
+    http.until("/v1/accounts/hyperliquid/acct/now", 10, |s, _| s == 200)
         .await;
 
     // galata-risk's own binary. The real book's gross is ~500, and ~550 with
@@ -311,7 +311,7 @@ async fn a_paper_account_is_measured_apart_from_the_real_book() {
     let book = &book["measurement"];
     assert_eq!(
         btc_legs(book),
-        vec![("hyperliquid".into(), "main".into(), 0.5)],
+        vec![("hyperliquid".into(), "acct".into(), 0.5)],
         "the book's BTC is the real account's alone: {book}"
     );
     assert_eq!(book["limits"]["gross"]["state"], "within", "{book}");

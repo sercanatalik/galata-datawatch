@@ -678,13 +678,13 @@ mod tests {
     fn an_order_update_stated_again_is_one_row() {
         // Read again on the next pass: another receipt, the same change.
         let first = on(
-            "owner_s3",
+            "purse_s3",
             Some(500),
             10,
             Event::OrderUpdate(order("a1", Some("open"), "2")),
         );
         let again = on(
-            "owner_s3",
+            "purse_s3",
             Some(500),
             99,
             Event::OrderUpdate(order("a1", Some("open"), "2")),
@@ -694,25 +694,25 @@ mod tests {
         // change of its own.
         for other in [
             on(
-                "owner_s3",
+                "purse_s3",
                 Some(500),
                 10,
                 Event::OrderUpdate(order("a1", Some("filled"), "0")),
             ),
             on(
-                "owner_s3",
+                "purse_s3",
                 Some(600),
                 10,
                 Event::OrderUpdate(order("a1", Some("open"), "1")),
             ),
             on(
-                "owner_s3",
+                "purse_s3",
                 Some(500),
                 10,
                 Event::OrderUpdate(order("b2", Some("open"), "2")),
             ),
             on(
-                "owner_s4",
+                "purse_s4",
                 Some(500),
                 10,
                 Event::OrderUpdate(order("a1", Some("open"), "2")),
@@ -724,17 +724,17 @@ mod tests {
 
     #[test]
     fn a_pnl_point_stated_again_is_one_row() {
-        let first = on("main", Some(1_000), 10, point("day", "1520.25"));
-        let again = on("main", Some(1_000), 70, point("day", "1520.25"));
+        let first = on("acct", Some(1_000), 10, point("day", "1520.25"));
+        let again = on("acct", Some(1_000), 70, point("day", "1520.25"));
         assert_eq!(identity(&first), identity(&again));
         // Revised at the same point, the first is kept: identity is the window
         // and the time (design D5).
-        let revised = on("main", Some(1_000), 70, point("day", "1521"));
+        let revised = on("acct", Some(1_000), 70, point("day", "1521"));
         assert_eq!(identity(&first), identity(&revised));
         for other in [
-            on("main", Some(2_000), 10, point("day", "1520.25")),
-            on("main", Some(1_000), 10, point("perpDay", "1520.25")),
-            on("main_s1", Some(1_000), 10, point("day", "1520.25")),
+            on("acct", Some(2_000), 10, point("day", "1520.25")),
+            on("acct", Some(1_000), 10, point("perpDay", "1520.25")),
+            on("acct_s1", Some(1_000), 10, point("day", "1520.25")),
         ] {
             assert_ne!(identity(&first), identity(&other), "{other:?}");
         }
@@ -745,13 +745,13 @@ mod tests {
         // State, as a position is: each read says it rests, told apart by
         // receipt, so the newest set can be found.
         let one = on(
-            "owner_s3",
+            "purse_s3",
             None,
             10,
             Event::Order(order("a1", Some("open"), "2")),
         );
         let two = on(
-            "owner_s3",
+            "purse_s3",
             None,
             20,
             Event::Order(order("a1", Some("open"), "2")),
@@ -769,7 +769,7 @@ mod tests {
         fn hl(at: i64, recv: i64, event: Event) -> Envelope {
             Envelope::for_account(
                 Venue::new("hyperliquid").unwrap(),
-                Account::new("main").unwrap(),
+                Account::new("acct").unwrap(),
                 Some(at),
                 recv,
                 event,

@@ -429,7 +429,7 @@ mod tests {
         Venue::new("hyperliquid").unwrap()
     }
     fn main() -> Account {
-        Account::new("main").unwrap()
+        Account::new("acct").unwrap()
     }
     fn n(s: &str) -> Num {
         Num::from_str(s).unwrap()
@@ -534,7 +534,7 @@ mod tests {
         let page = br#"[{"coin":"@107","px":"25.1","sz":"2.0","side":"B","time":1790332213000,"startPosition":"0.0","dir":"Buy","closedPnl":"0.0","hash":"0xdeadbeef","oid":5,"crossed":true,"fee":"0.01","builderFee":"0.0","tid":6,"feeToken":"HYPE","twapId":null},{"coin":"PURR/USDC","px":"0.2","sz":"10.0","side":"A","time":1790332214000,"startPosition":"10.0","dir":"Sell","closedPnl":"0.1","hash":"0xdeadbeef","oid":7,"crossed":false,"fee":"0.0","builderFee":"0.0","tid":8,"feeToken":"USDC","twapId":null},{"coin":"BTC","px":"81213.5","sz":"0.01","side":"B","time":1790332215000,"startPosition":"0.0","dir":"Open Long","closedPnl":"0.0","hash":"0xdeadbeef","oid":9,"crossed":true,"fee":"0.3","builderFee":"0.0","tid":10,"feeToken":"USDC","twapId":null}]"#;
         let rows = fill_rows(
             &Venue::new("hyperliquid").unwrap(),
-            &Account::new("main").unwrap(),
+            &Account::new("acct").unwrap(),
             None,
             "",
             1,

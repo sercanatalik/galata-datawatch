@@ -114,7 +114,7 @@ async fn a_halt_is_copied() {
         .await
         .unwrap()
         .put(
-            "hyperliquid.main_s1",
+            "hyperliquid.acct_s1",
             r#"{"halted":true,"by":"operator","at":1}"#.into(),
         )
         .await
@@ -132,7 +132,7 @@ async fn a_halt_is_copied() {
     run.abort();
     let copied = lines(&path);
     assert_eq!(copied.len(), 1, "{copied:?}");
-    assert_eq!(copied[0].subject, "$KV.EXEC.hyperliquid.main_s1");
+    assert_eq!(copied[0].subject, "$KV.EXEC.hyperliquid.acct_s1");
     assert_eq!(copied[0].operation, "put");
     assert_eq!(copied[0].payload["halted"], true);
 }

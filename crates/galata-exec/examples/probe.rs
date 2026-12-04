@@ -359,7 +359,7 @@ async fn main() {
     assert_eq!(
         subs.len(),
         1,
-        "the master must have exactly one sub-account (main_s1); it has {}",
+        "the master must have exactly one sub-account (<master>_s1); it has {}",
         subs.len()
     );
     let sub = Address::parse(subs[0]["subAccountUser"].as_str().unwrap()).unwrap();

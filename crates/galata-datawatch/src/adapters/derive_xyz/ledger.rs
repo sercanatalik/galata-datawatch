@@ -972,7 +972,7 @@ mod tests {
             FingerprintKey::new(Secret::new("fingerprint-key"))
         }
 
-        /// The fixture's three subaccounts, bound to `owner_s1` to `_s3`.
+        /// The fixture's three subaccounts, bound to `purse_s1` to `_s3`.
         fn bound(answer: &[u8]) -> Vec<u8> {
             let aliases = (1..=3)
                 .map(|n| {
@@ -1054,7 +1054,7 @@ mod tests {
         );
 
         /// A one-page window of `channel`, composed as the ledger archives it,
-        /// the fixture's subaccounts bound to `owner_s1` to `_s3`.
+        /// the fixture's subaccounts bound to `purse_s1` to `_s3`.
         fn window(channel: &str, period: Option<i64>, page: &[u8]) -> Vec<Envelope> {
             let aliases = (1..=3)
                 .map(|n| {
@@ -1145,7 +1145,7 @@ mod tests {
             let page = br#"{"id":"x","result":{"events":[{"funding":"-0.25","instrument_name":"ETH-PERP","pnl":"1.5","subaccount_id":1002,"timestamp":1790000000000}],"pagination":{"count":1,"num_pages":1}}}"#;
             let rows = window(FUNDING_HISTORY_CHANNEL, None, page);
             assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].account().map(|a| a.as_str()), Some("owner_s2"));
+            assert_eq!(rows[0].account().map(|a| a.as_str()), Some("purse_s2"));
             let Event::FundingPayment(p) = &rows[0].event else {
                 panic!("{:?}", rows[0].event)
             };
@@ -1223,7 +1223,7 @@ mod tests {
         }
 
         fn streamed_rows(ws: &str, frame: &[u8]) -> Vec<Envelope> {
-            let composed = stream_bytes("1001", &Account::new("owner_s1").unwrap(), frame);
+            let composed = stream_bytes("1001", &Account::new("purse_s1").unwrap(), frame);
             stream_rows(&Venue::new(VENUE).unwrap(), ws, 7, &composed).unwrap()
         }
 
@@ -1234,7 +1234,7 @@ mod tests {
             let rows = streamed_rows(WS_ORDERS, &frame("1001.orders", listed.clone()));
             assert_eq!(rows.len(), listed.as_array().unwrap().len());
             for (row, o) in rows.iter().zip(listed.as_array().unwrap()) {
-                assert_eq!(row.account().map(|a| a.as_str()), Some("owner_s1"));
+                assert_eq!(row.account().map(|a| a.as_str()), Some("purse_s1"));
                 assert_eq!(
                     row.at_micros,
                     Some(millis_to_micros(
@@ -1313,7 +1313,7 @@ mod tests {
                 .collect();
             assert_eq!(orders.len(), 1, "the one open order the answer holds");
             let row = orders[0];
-            assert_eq!(row.account().map(|a| a.as_str()), Some("owner_s3"));
+            assert_eq!(row.account().map(|a| a.as_str()), Some("purse_s3"));
             assert_eq!(row.recv_micros, 42, "the snapshot's own read");
             let Event::Order(o) = &row.event else {
                 unreachable!()
@@ -1364,7 +1364,7 @@ mod tests {
             let answer: Value = serde_json::from_slice(PORTFOLIOS).unwrap();
             let held = &answer["result"][2];
             let rows = read(PORTFOLIOS);
-            let events = of(&rows, "owner_s3");
+            let events = of(&rows, "purse_s3");
             assert_eq!(
                 events.len(),
                 4,
@@ -1453,7 +1453,7 @@ mod tests {
         #[test]
         fn a_flat_subaccount_gives_its_margin_row_and_no_position_row() {
             let rows = read(PORTFOLIOS);
-            for flat in ["owner_s1", "owner_s2"] {
+            for flat in ["purse_s1", "purse_s2"] {
                 let events = of(&rows, flat);
                 assert_eq!(events.len(), 1, "{flat}: {events:?}");
                 assert!(matches!(events[0], Event::MarginState(_)), "{flat}");
@@ -1469,7 +1469,7 @@ mod tests {
             held["positions"][0]["liquidation_price"] = Value::String(String::new());
             held["positions"][0]["delta"] = Value::String("not a number".into());
             let rows = read(answer.to_string().as_bytes());
-            let events = of(&rows, "owner_s3");
+            let events = of(&rows, "purse_s3");
             assert_eq!(events.len(), 4, "the snapshot survives, its open order too");
             let (Event::MarginState(m), Event::PositionState(p)) = (&events[0], &events[1]) else {
                 panic!("{events:?}")
@@ -1483,12 +1483,12 @@ mod tests {
         #[test]
         fn an_unbound_subaccount_has_no_rows_and_a_payload_without_aliases_is_refused() {
             let key = key();
-            let one = [(fingerprint(&key, "1003"), Account::new("owner_s3").unwrap())].into();
+            let one = [(fingerprint(&key, "1003"), Account::new("purse_s3").unwrap())].into();
             let composed = wallet_bytes(&key, &one, PORTFOLIOS);
             let rows = wallet_rows(&Venue::new(VENUE).unwrap(), 0, &composed).unwrap();
             assert!(
                 rows.iter()
-                    .all(|e| e.account().unwrap().as_str() == "owner_s3")
+                    .all(|e| e.account().unwrap().as_str() == "purse_s3")
             );
             assert_eq!(rows.len(), 4, "margin, position, collateral, open order");
 

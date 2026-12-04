@@ -1258,10 +1258,10 @@ mod tests {
         json!({
             "venue": "derive-xyz", "at_micros": at,
             "accounts": {
-                "owner": {"polled": true, "answered_micros": {"": at}, "missed": 0,
+                "purse": {"polled": true, "answered_micros": {"": at}, "missed": 0,
                           "key_expires_micros": T + 90 * 86_400 * S},
-                "owner_s1": {"master": "owner", "polled": true, "answered_micros": {"": at}, "missed": 0},
-                "owner_s2": {"master": "owner", "polled": true, "answered_micros": {"": at}, "missed": 0}
+                "purse_s1": {"master": "purse", "polled": true, "answered_micros": {"": at}, "missed": 0},
+                "purse_s2": {"master": "purse", "polled": true, "answered_micros": {"": at}, "missed": 0}
             },
             "discovery": {}, "role_unverified": [], "dex_unverified": []
         })
@@ -1292,11 +1292,11 @@ mod tests {
         }
     }
 
-    /// The ledger's report at `T - 100 s`, `owner_s1`'s stream as given.
+    /// The ledger's report at `T - 100 s`, `purse_s1`'s stream as given.
     fn streaming(connected: bool, down: Option<i64>, last_connected: Option<i64>) -> Reports {
         let mut reports = well();
         let status = reports.ledgers[0].status.as_mut().unwrap();
-        let account = &mut status["accounts"]["owner_s1"];
+        let account = &mut status["accounts"]["purse_s1"];
         account["stream_connected"] = connected.into();
         if let Some(down) = down {
             account["stream_down_micros"] = down.into();
@@ -1310,8 +1310,8 @@ mod tests {
     #[test]
     fn a_stream_down_for_two_minutes_is_a_finding_naming_the_account_and_its_last_connection() {
         let j = judge(&streaming(false, Some(T - 120 * S), Some(T - 3_600 * S)), T);
-        let f = finding(&j, "ledger:derive-xyz/stream-down/owner_s1");
-        assert!(f.observed.contains("`owner_s1`"), "{}", f.observed);
+        let f = finding(&j, "ledger:derive-xyz/stream-down/purse_s1");
+        assert!(f.observed.contains("`purse_s1`"), "{}", f.observed);
         assert!(f.observed.contains("last connected at"), "{}", f.observed);
         assert_eq!(f.since_micros, Some(T - 3_600 * S));
     }
@@ -1337,7 +1337,7 @@ mod tests {
     #[test]
     fn a_stream_never_connected_says_so() {
         let j = judge(&streaming(false, Some(T - 90 * S), None), T);
-        let f = finding(&j, "ledger:derive-xyz/stream-down/owner_s1");
+        let f = finding(&j, "ledger:derive-xyz/stream-down/purse_s1");
         assert!(
             f.observed.contains("last connected never"),
             "{}",
@@ -1717,10 +1717,10 @@ mod tests {
         let mut reports = well();
         let expiry = T + 5 * 86_400 * S;
         let status = reports.ledgers[0].status.as_mut().unwrap();
-        status["accounts"]["owner"]["key_expires_micros"] = json!(expiry);
-        status["accounts"]["owner"]["key_warning"] = json!("the session key expires in 5 days");
+        status["accounts"]["purse"]["key_expires_micros"] = json!(expiry);
+        status["accounts"]["purse"]["key_warning"] = json!("the session key expires in 5 days");
         let judged = judge(&reports, T);
-        let f = finding(&judged, "ledger:derive-xyz/key-expiry/owner");
+        let f = finding(&judged, "ledger:derive-xyz/key-expiry/purse");
         assert!(
             f.observed.contains("expires in 5 days") && f.observed.contains(&time_of(expiry)),
             "{f:?}"
@@ -1734,7 +1734,7 @@ mod tests {
         // Its status is old too: stopped is the fact, not-reporting follows.
         let mut status = ledger_status(T - 3_600 * S);
         status["stopped"] = json!(
-            "`owner`: the session key holds `withdraw`, which the ledger does not read with. \
+            "`purse`: the session key holds `withdraw`, which the ledger does not read with. \
              Nothing is read with it until the key is fixed"
         );
         reports.ledgers[0].status = Some(status);
@@ -1769,19 +1769,19 @@ mod tests {
 
     #[test]
     fn an_account_without_an_answer_is_named_by_its_alias() {
-        // The ledger reported at T - 100 s; owner_s2 had not answered for
+        // The ledger reported at T - 100 s; purse_s2 had not answered for
         // 700 s by then.
         let mut reports = well();
-        reports.ledgers[0].status.as_mut().unwrap()["accounts"]["owner_s2"]["answered_micros"] =
+        reports.ledgers[0].status.as_mut().unwrap()["accounts"]["purse_s2"]["answered_micros"] =
             json!({"": T - 800 * S});
         let judged = judge(&reports, T);
-        let f = finding(&judged, "ledger:derive-xyz/no-answer/owner_s2");
+        let f = finding(&judged, "ledger:derive-xyz/no-answer/purse_s2");
         assert!(
-            f.observed.contains("`owner_s2`") && f.observed.contains("700 s"),
+            f.observed.contains("`purse_s2`") && f.observed.contains("700 s"),
             "{f:?}"
         );
         // 600 s before the report is within twice the cadence.
-        reports.ledgers[0].status.as_mut().unwrap()["accounts"]["owner_s2"]["answered_micros"] =
+        reports.ledgers[0].status.as_mut().unwrap()["accounts"]["purse_s2"]["answered_micros"] =
             json!({"": T - 700 * S});
         assert!(
             !ids(&judge(&reports, T))
@@ -1794,12 +1794,12 @@ mod tests {
     fn the_folds_unread_accounts_and_its_silence_are_findings() {
         let mut reports = well();
         reports.ledgers[0].fold =
-            Some(json!({"venue": "derive-xyz", "at_micros": T - 800 * S, "unread": ["owner_s1"]}));
+            Some(json!({"venue": "derive-xyz", "at_micros": T - 800 * S, "unread": ["purse_s1"]}));
         let judged = judge(&reports, T);
         assert!(
-            finding(&judged, "ledger:derive-xyz/fold-unread/owner_s1")
+            finding(&judged, "ledger:derive-xyz/fold-unread/purse_s1")
                 .observed
-                .contains("`owner_s1`")
+                .contains("`purse_s1`")
         );
         let f = finding(&judged, "ledger:derive-xyz/fold-not-reporting");
         assert!(f.observed.contains("700 s"), "{f:?}");
@@ -1905,18 +1905,18 @@ mod tests {
         let status = reports.ledgers[0].status.as_mut().unwrap();
         // Fields a report may hold that the judge must never repeat.
         status["wallet"] = json!("0x0009000900090009000900090009000900090009");
-        status["accounts"]["owner_s2"]["subaccount_id"] = json!(424_242_001);
-        status["accounts"]["owner_s2"]["initial_margin"] = json!("932.2013060107");
-        status["accounts"]["owner_s2"]["answered_micros"] = json!({"": T - 700 * S});
+        status["accounts"]["purse_s2"]["subaccount_id"] = json!(424_242_001);
+        status["accounts"]["purse_s2"]["initial_margin"] = json!("932.2013060107");
+        status["accounts"]["purse_s2"]["answered_micros"] = json!({"": T - 700 * S});
         status["held_until_micros"] = json!(T + S);
-        reports.ledgers[0].fold = Some(json!({"at_micros": T - 700 * S, "unread": ["owner_s2"],
-                                             "accounts": {"owner_s2": {"value": "932.2013060107"}}}));
+        reports.ledgers[0].fold = Some(json!({"at_micros": T - 700 * S, "unread": ["purse_s2"],
+                                             "accounts": {"purse_s2": {"value": "932.2013060107"}}}));
         let judged = judge(&reports, T);
         let text = serde_json::to_string(&judged).unwrap();
         for private in ["0x0009", "424242001", "932.2013"] {
             assert!(!text.contains(private), "{private} in {text}");
         }
-        assert!(text.contains("owner_s2"), "the alias is what names it");
+        assert!(text.contains("purse_s2"), "the alias is what names it");
     }
 
     #[test]
@@ -1960,7 +1960,7 @@ mod tests {
             json!({
                 "heartbeat_ms": now_ms - 3_000,
                 "wallet_warn": true, "wallet_valid_until_ms": now_ms + 86_400_000 * 9,
-                "accounts": {"main_s1": {
+                "accounts": {"acct_s1": {
                     "halted": true, "halted_by": "operator", "halted_at_micros": T - 60 * S,
                     "deadline_until_ms": now_ms - 30_000,
                     "window_rebuilt": true, "mismatched": ["BTC"],
@@ -1972,11 +1972,11 @@ mod tests {
         let j = judge(&reports, T);
         let exec = findings_of(&j, "exec:hyperliquid");
         for id in [
-            "exec:hyperliquid/halted/main_s1",
+            "exec:hyperliquid/halted/acct_s1",
             "exec:hyperliquid/wallet-expiring",
-            "exec:hyperliquid/deadline-lapsed/main_s1",
-            "exec:hyperliquid/mismatched/main_s1/BTC",
-            "exec:hyperliquid/no-algo-fill/main_s1/ETH",
+            "exec:hyperliquid/deadline-lapsed/acct_s1",
+            "exec:hyperliquid/mismatched/acct_s1/BTC",
+            "exec:hyperliquid/no-algo-fill/acct_s1/ETH",
         ] {
             assert!(exec.contains(&id.to_string()), "{id} in {exec:?}");
         }
@@ -2033,7 +2033,7 @@ mod tests {
         let reports = Reports {
             state_sync: Some(json!({
                 "seeded": {}, "rebuilt": {"ALGOS": 2, "STRATEGIES": 40},
-                "differing": ["STRATEGIES/hyperliquid.main.7"], "failed": null,
+                "differing": ["STRATEGIES/hyperliquid.acct.7"], "failed": null,
             })),
             ..Reports::default()
         };
@@ -2043,7 +2043,7 @@ mod tests {
         assert_eq!(
             ids,
             vec![
-                "markets/state-differs/STRATEGIES/hyperliquid.main.7",
+                "markets/state-differs/STRATEGIES/hyperliquid.acct.7",
                 "markets/state-rebuilt"
             ]
         );

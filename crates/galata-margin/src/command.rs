@@ -44,8 +44,8 @@ pub struct Advised {
     pub asked_at_micros: i64,
 }
 
-/// The ledger account a Derive subaccount alias belongs to: `owner_s3`'s is
-/// `owner`, or the one Derive account the ledger keeps.
+/// The ledger account a Derive subaccount alias belongs to: `purse_s3`'s is
+/// `purse`, or the one Derive account the ledger keeps.
 fn derive_master<'a>(
     config: &'a Config,
     alias: &str,

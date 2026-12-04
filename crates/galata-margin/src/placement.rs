@@ -610,8 +610,8 @@ mod tests {
 
     fn accounts() -> Accounts {
         Accounts {
-            derive: vec!["owner_s3".into()],
-            hyperliquid: vec!["main".into()],
+            derive: vec!["purse_s3".into()],
+            hyperliquid: vec!["acct".into()],
         }
     }
 
@@ -622,8 +622,8 @@ mod tests {
             option_price: d("2100"),
             hedge: None,
             hedge_size: d("-0.47"),
-            derive_account: "owner_s3".into(),
-            hyperliquid_account: "main".into(),
+            derive_account: "purse_s3".into(),
+            hyperliquid_account: "acct".into(),
         }
     }
 
@@ -685,10 +685,10 @@ mod tests {
             ),
             (
                 RawRequest {
-                    derive_account: "owner_s9".into(),
+                    derive_account: "purse_s9".into(),
                     ..raw()
                 },
-                "owner_s9",
+                "purse_s9",
             ),
             (
                 RawRequest {
@@ -876,7 +876,7 @@ mod tests {
                     split: s,
                     derive: VenueEstimate::Estimate(Estimate {
                         venue: Venue::Derive,
-                        account: "owner_s3".into(),
+                        account: "purse_s3".into(),
                         mode: "PM2".into(),
                         before: margins("100000", Origin::Venue, None),
                         after: margins(&(d("100000") - used).to_string(), Origin::Venue, None),
@@ -884,7 +884,7 @@ mod tests {
                     }),
                     hyperliquid: VenueEstimate::Estimate(Estimate {
                         venue: Venue::Hyperliquid,
-                        account: "main".into(),
+                        account: "acct".into(),
                         mode: "portfolio_margin".into(),
                         before: margins("0", Origin::Computed, None),
                         after: margins(&hl_added.to_string(), Origin::Computed, None),
@@ -1027,7 +1027,7 @@ mod tests {
         for p in &mut g {
             p.hyperliquid = VenueEstimate::Missing {
                 venue: Venue::Hyperliquid,
-                account: "main".into(),
+                account: "acct".into(),
                 reason: "its snapshot is 1200 s old".into(),
             };
         }

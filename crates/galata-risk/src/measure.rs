@@ -283,7 +283,7 @@ mod tests {
     fn holdings() -> Vec<Holding> {
         let h = |i: &str, a: f64| Holding {
             venue: "hyperliquid".into(),
-            account: "main".into(),
+            account: "acct".into(),
             instrument: i.into(),
             amount: a,
             ..Default::default()
@@ -468,7 +468,7 @@ mod tests {
     fn one_factor_is_its_own_variance() {
         let h = Holding {
             venue: "hyperliquid".into(),
-            account: "main".into(),
+            account: "acct".into(),
             instrument: "BTC".into(),
             amount: 1.0,
             ..Default::default()

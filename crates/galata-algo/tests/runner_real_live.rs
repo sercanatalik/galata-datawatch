@@ -112,7 +112,7 @@ async fn two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone() {
     std::fs::create_dir_all(&status).unwrap();
     std::fs::write(
         status.join("ledger-hyperliquid.json"),
-        serde_json::to_vec(&json!({"accounts": {"main_s1": {
+        serde_json::to_vec(&json!({"accounts": {"acct_s1": {
             "stream_connected": true, "events": {"fills": {"reach": "unknown"}}}}}))
         .unwrap(),
     )
@@ -166,7 +166,7 @@ async fn two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone() {
     markets.health.status = status.clone();
     markets
         .exec_accounts
-        .insert("hyperliquid".into(), ["main_s1".to_string()].into());
+        .insert("hyperliquid".into(), ["acct_s1".to_string()].into());
     tokio::spawn(galata_markets::watchlist::follow_listings(
         bus.clone(),
         markets.listings.clone(),
@@ -210,7 +210,7 @@ async fn two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone() {
             reqwest::Method::PUT,
             format!("/v1/algos/{name}"),
             Some(json!({
-                "strategy": strategy, "venue": "hyperliquid", "alias": "main_s1",
+                "strategy": strategy, "venue": "hyperliquid", "alias": "acct_s1",
                 "token_sha256": digest(token(name).as_bytes()),
                 "scope": [{"venue": "hyperliquid", "ticker": "BTC"}],
                 "limits": {"order_usd": "100", "instrument_usd": "100", "gross_usd": "100"},
@@ -239,7 +239,7 @@ async fn two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone() {
         )]
     });
     let accounts = Resolved(BTreeMap::from([(
-        "main_s1".to_string(),
+        "acct_s1".to_string(),
         Address::parse(SUB).unwrap(),
     )]));
     let assets = Assets::load(&venue, &[]).await.unwrap();
@@ -259,7 +259,7 @@ async fn two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone() {
                 client,
                 Serving {
                     venue: "hyperliquid".into(),
-                    aliases: vec!["main_s1".into()],
+                    aliases: vec!["acct_s1".into()],
                     status,
                     wallet: WalletCheck {
                         master: Address::parse(MASTER).unwrap(),
@@ -391,14 +391,14 @@ async fn two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone() {
     ] {
         let envelope = Envelope::for_account(
             Venue::new("hyperliquid").unwrap(),
-            Account::new("main_s1").unwrap(),
+            Account::new("acct_s1").unwrap(),
             Some(at),
             at,
             event,
         );
         ledger
             .publish(
-                format!("accounts.hyperliquid.main_s1.{}", envelope.kind().as_str()),
+                format!("accounts.hyperliquid.acct_s1.{}", envelope.kind().as_str()),
                 galata_broker::encode(&envelope).unwrap().into(),
             )
             .await

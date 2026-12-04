@@ -633,7 +633,7 @@ mod tests {
         Message {
             schema: SCHEMA,
             venue: Venue::new("hyperliquid").unwrap(),
-            alias: Account::new("main_s1").unwrap(),
+            alias: Account::new("acct_s1").unwrap(),
             algo: "a1".into(),
             strategy: "s1".into(),
             received_micros: 7,
@@ -660,7 +660,7 @@ mod tests {
         assert_eq!(back, m);
         assert_eq!(
             m.message_id(),
-            "main_s1:place:0x67610007000000010000000000000029"
+            "acct_s1:place:0x67610007000000010000000000000029"
         );
     }
 
@@ -896,24 +896,24 @@ mod tests {
         #[test]
         fn the_ledgers_status_says_whether_an_account_is_trusted() {
             use super::super::checks::ledger_untrusted;
-            let ok = serde_json::json!({"accounts": {"main_s1": {
+            let ok = serde_json::json!({"accounts": {"acct_s1": {
                 "stream_connected": true, "events": {"fills": {"reach": "unknown"}}}}});
-            assert_eq!(ledger_untrusted(Some(&ok), "main_s1"), None);
-            let lost = serde_json::json!({"accounts": {"main_s1": {
+            assert_eq!(ledger_untrusted(Some(&ok), "acct_s1"), None);
+            let lost = serde_json::json!({"accounts": {"acct_s1": {
                 "stream_connected": true, "events": {"fills": {"reach": "lost"}}}}});
             assert!(
-                ledger_untrusted(Some(&lost), "main_s1")
+                ledger_untrusted(Some(&lost), "acct_s1")
                     .unwrap()
                     .contains("lost")
             );
-            let down = serde_json::json!({"accounts": {"main_s1": {"stream_connected": false}}});
+            let down = serde_json::json!({"accounts": {"acct_s1": {"stream_connected": false}}});
             assert!(
-                ledger_untrusted(Some(&down), "main_s1")
+                ledger_untrusted(Some(&down), "acct_s1")
                     .unwrap()
                     .contains("not connected")
             );
-            assert!(ledger_untrusted(None, "main_s1").is_some());
-            assert!(ledger_untrusted(Some(&ok), "main_s2").is_some());
+            assert!(ledger_untrusted(None, "acct_s1").is_some());
+            assert!(ledger_untrusted(Some(&ok), "acct_s2").is_some());
         }
 
         #[test]

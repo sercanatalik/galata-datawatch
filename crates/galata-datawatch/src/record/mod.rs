@@ -725,7 +725,7 @@ mod tests {
     fn main_account() -> AccountAddress {
         AccountAddress {
             venue: "hyperliquid".into(),
-            account: "main".into(),
+            account: "acct".into(),
             fingerprint: "0123456789abcdef".into(),
         }
     }
@@ -736,7 +736,7 @@ mod tests {
         let p = partition_of(&address, "margin", 1_758_326_400_000_000);
         assert_eq!(
             p,
-            PathBuf::from("venue=hyperliquid/account=main/kind=margin/date=2025-09-20")
+            PathBuf::from("venue=hyperliquid/account=acct/kind=margin/date=2025-09-20")
         );
         assert!(!p.to_string_lossy().contains("0123456789abcdef"));
         assert_eq!(
@@ -764,7 +764,7 @@ mod tests {
             .unwrap();
         let dir = dir
             .path()
-            .join("venue=hyperliquid/account=main/kind=margin/date=2025-09-20");
+            .join("venue=hyperliquid/account=acct/kind=margin/date=2025-09-20");
         let segment = std::fs::read_dir(&dir)
             .unwrap()
             .next()
@@ -775,7 +775,7 @@ mod tests {
             galata_segments::label(&segment, ACCOUNT_LABEL)
                 .unwrap()
                 .as_deref(),
-            Some("main")
+            Some("acct")
         );
         assert_eq!(
             galata_segments::label(&segment, ACCOUNT_FP_LABEL)
@@ -801,7 +801,7 @@ mod tests {
         archive.flush().unwrap();
         assert!(
             dir.path()
-                .join("venue=hyperliquid/account=main/kind=margin/date=2025-09-20/failures")
+                .join("venue=hyperliquid/account=acct/kind=margin/date=2025-09-20/failures")
                 .is_dir()
         );
     }

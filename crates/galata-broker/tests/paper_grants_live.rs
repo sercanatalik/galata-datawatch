@@ -134,7 +134,7 @@ async fn the_engine_publishes_paper_accounts_and_nothing_else() {
     let (broker, admin) = applied().await;
     assert!(acknowledged(paper(&broker).await, "accounts.paper.alpha.fills").await);
     // The paper engine publishes a real venue's subject: refused.
-    assert!(!acknowledged(paper(&broker).await, "accounts.hyperliquid.main.fills").await);
+    assert!(!acknowledged(paper(&broker).await, "accounts.hyperliquid.acct.fills").await);
     // Nor may it place a paper order: only galata-markets checks them.
     assert!(!acknowledged(paper(&broker).await, "paper.orders.alpha").await);
     assert_eq!(held(&admin, streams::ACCOUNT_STREAM).await, 1);

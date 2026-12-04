@@ -63,19 +63,19 @@ async fn a_restored_state_folder_rebuilds_empty_buckets_to_its_key_counts() {
     let log = galata_markets::state::StateLog::open(&state).unwrap();
     log.change(
         STRATEGIES_BUCKET,
-        "hyperliquid.main.1",
+        "hyperliquid.acct.1",
         Some(json!({"strategy": "trend"})),
         "operator",
     )
     .unwrap();
     log.change(
         STRATEGIES_BUCKET,
-        "hyperliquid.main.2",
+        "hyperliquid.acct.2",
         Some(json!({"strategy": "carry"})),
         "operator",
     )
     .unwrap();
-    log.change(STRATEGIES_BUCKET, "hyperliquid.main.2", None, "operator")
+    log.change(STRATEGIES_BUCKET, "hyperliquid.acct.2", None, "operator")
         .unwrap();
     log.change(
         WATCHLIST_BUCKET,

@@ -59,7 +59,7 @@ fn on(venue: &str, alias: &str, recv: i64, event: Event) -> Envelope {
 fn fill(tid: u64, recv: i64) -> Envelope {
     let mut envelope = on(
         "hyperliquid",
-        "main",
+        "acct",
         recv,
         Event::Fill(Fill {
             instrument_venue: None,
@@ -265,15 +265,15 @@ async fn now_is_each_kinds_newest_set_from_the_stream_else_the_projection() {
     project::write(
         &h.root,
         "hyperliquid",
-        "main",
-        &[on("hyperliquid", "main", 100, margin("10"))],
+        "acct",
+        &[on("hyperliquid", "acct", 100, margin("10"))],
     )
     .unwrap();
     // The stream: an older positions set, then the newest, which holds none —
     // the account is flat.
     h.publish(&set(
         "hyperliquid",
-        "main",
+        "acct",
         150,
         Kind::Positions,
         Vec::new(),
@@ -281,14 +281,14 @@ async fn now_is_each_kinds_newest_set_from_the_stream_else_the_projection() {
     .await;
     h.publish(&set(
         "hyperliquid",
-        "main",
+        "acct",
         200,
         Kind::Positions,
         Vec::new(),
     ))
     .await;
 
-    let now = h.json("/v1/accounts/hyperliquid/main/now").await;
+    let now = h.json("/v1/accounts/hyperliquid/acct/now").await;
     assert_eq!(now["stream_reached"], true);
     let positions = &now["kinds"]["positions"];
     assert_eq!(positions["source"], "stream", "{now}");
@@ -317,10 +317,10 @@ async fn now_is_each_kinds_newest_set_from_the_stream_else_the_projection() {
 #[tokio::test]
 async fn the_accounts_listed_join_the_projection_and_the_stream() {
     let h = Harness::start().await;
-    project::write(&h.root, "hyperliquid", "main", &[fill(1, 100)]).unwrap();
+    project::write(&h.root, "hyperliquid", "acct", &[fill(1, 100)]).unwrap();
     h.publish(&set(
         "derive-xyz",
-        "owner_s3",
+        "purse_s3",
         300,
         Kind::PositionState,
         Vec::new(),
@@ -342,8 +342,8 @@ async fn the_accounts_listed_join_the_projection_and_the_stream() {
     assert_eq!(
         named,
         [
-            ("derive-xyz".to_string(), "owner_s3".to_string()),
-            ("hyperliquid".to_string(), "main".to_string()),
+            ("derive-xyz".to_string(), "purse_s3".to_string()),
+            ("hyperliquid".to_string(), "acct".to_string()),
         ]
     );
     assert_eq!(accounts[0]["kinds"]["position_state"], 300);
@@ -355,13 +355,13 @@ async fn the_accounts_listed_join_the_projection_and_the_stream() {
 async fn history_then_live_gives_each_fill_once() {
     let h = Harness::start().await;
     // The projection holds fills 1 and 2, received by 100.
-    project::write(&h.root, "hyperliquid", "main", &[fill(1, 90), fill(2, 100)]).unwrap();
+    project::write(&h.root, "hyperliquid", "acct", &[fill(1, 90), fill(2, 100)]).unwrap();
     // The stream holds fill 2 too, and fill 3, received after the bound.
     h.publish(&fill(2, 100)).await;
     h.publish(&fill(3, 300)).await;
 
     let history = h
-        .json("/v1/accounts/hyperliquid/main/fills?from=0&to=100000")
+        .json("/v1/accounts/hyperliquid/acct/fills?from=0&to=100000")
         .await;
     assert_eq!(trades(&history["rows"]), ["1", "2", "3"], "{history}");
     assert_eq!(history["bound_micros"], 100);
@@ -372,7 +372,7 @@ async fn history_then_live_gives_each_fill_once() {
     h.publish(&fill(4, 400)).await;
     let (status, mut body) = h
         .get(
-            &format!("/v1/accounts/live?accounts=hyperliquid/main&kinds=fills&after={position}"),
+            &format!("/v1/accounts/live?accounts=hyperliquid/acct&kinds=fills&after={position}"),
             None,
         )
         .await;
@@ -414,13 +414,13 @@ async fn a_reconnection_resumes_with_nothing_missed_or_repeated() {
     // A state set on the same account: not asked for, so not sent.
     h.publish(&set(
         "hyperliquid",
-        "main",
+        "acct",
         150,
         Kind::Positions,
         Vec::new(),
     ))
     .await;
-    let path = "/v1/accounts/live?accounts=hyperliquid/main&kinds=fills&after=0";
+    let path = "/v1/accounts/live?accounts=hyperliquid/acct&kinds=fills&after=0";
     let (status, mut body) = h.get(path, None).await;
     assert_eq!(status, StatusCode::OK);
     let mut carried = String::new();
@@ -438,7 +438,7 @@ async fn a_reconnection_resumes_with_nothing_missed_or_repeated() {
     }
     let (status, mut body) = h
         .get(
-            "/v1/accounts/live?accounts=hyperliquid/main&kinds=fills",
+            "/v1/accounts/live?accounts=hyperliquid/acct&kinds=fills",
             Some(last),
         )
         .await;
@@ -476,8 +476,8 @@ async fn a_position_older_than_the_stream_holds_is_refused_naming_the_oldest() {
         h.publish(&fill(tid, 100 * tid as i64)).await;
     }
     for (path, last) in [
-        ("/v1/accounts/live?accounts=hyperliquid/main", Some(2)),
-        ("/v1/accounts/live?accounts=hyperliquid/main&after=2", None),
+        ("/v1/accounts/live?accounts=hyperliquid/acct", Some(2)),
+        ("/v1/accounts/live?accounts=hyperliquid/acct&after=2", None),
     ] {
         let (status, body) = h.get(path, last).await;
         assert_eq!(status, StatusCode::GONE, "{path}");
@@ -487,7 +487,7 @@ async fn a_position_older_than_the_stream_holds_is_refused_naming_the_oldest() {
     }
     // Still held: served.
     let (status, mut body) = h
-        .get("/v1/accounts/live?accounts=hyperliquid/main", Some(8))
+        .get("/v1/accounts/live?accounts=hyperliquid/acct", Some(8))
         .await;
     assert_eq!(status, StatusCode::OK);
     let mut carried = String::new();
@@ -513,13 +513,13 @@ async fn the_oldest_rows_of_a_kind_come_first_and_only_as_many_as_asked() {
         (200, "2", "92000"),
     ]
     .into_iter()
-    .map(|(at, size, entry)| on("hyperliquid", "main", at, position(size, entry)))
+    .map(|(at, size, entry)| on("hyperliquid", "acct", at, position(size, entry)))
     .collect();
-    project::write(&h.root, "hyperliquid", "main", &sets).unwrap();
+    project::write(&h.root, "hyperliquid", "acct", &sets).unwrap();
     let rows = galata_markets::accounts::oldest_rows(
         &h.markets,
         "hyperliquid",
-        "main",
+        "acct",
         Kind::Positions,
         2,
     )

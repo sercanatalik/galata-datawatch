@@ -1594,7 +1594,7 @@ mod tests {
         let b = batch(
             Kind::Fills,
             "hyperliquid",
-            "main",
+            "acct",
             &[marked, ordinary, unsaid],
         )
         .unwrap();
@@ -1627,8 +1627,8 @@ mod tests {
         // projection writes what it was given, typed, and nothing twice.
         let root = owner_only();
         let rows = vec![fill(7, 100, 10), fill(7, 101, 11)];
-        write(root.path(), "hyperliquid", "main", &rows).unwrap();
-        let path = path_of(root.path(), "hyperliquid", "main", Kind::Fills);
+        write(root.path(), "hyperliquid", "acct", &rows).unwrap();
+        let path = path_of(root.path(), "hyperliquid", "acct", Kind::Fills);
         let batch = galata_segments::read_segment(&path).unwrap().remove(0);
         assert_eq!(batch.num_rows(), 2);
         let names: Vec<String> = batch
@@ -1658,7 +1658,7 @@ mod tests {
     fn resting(order_id: &str, recv: i64) -> Envelope {
         Envelope::for_account(
             Venue::new("hyperliquid").unwrap(),
-            galata_wire::Account::new("main").unwrap(),
+            galata_wire::Account::new("acct").unwrap(),
             None,
             recv,
             Event::Order(Order {
@@ -1688,7 +1688,7 @@ mod tests {
     }
 
     fn rows_of(root: &Path, kind: Kind) -> usize {
-        galata_segments::read_segment(&path_of(root, "hyperliquid", "main", kind))
+        galata_segments::read_segment(&path_of(root, "hyperliquid", "acct", kind))
             .unwrap()
             .iter()
             .map(|b| b.num_rows())
@@ -1703,7 +1703,7 @@ mod tests {
         write_kinds(
             root.path(),
             "hyperliquid",
-            "main",
+            "acct",
             &rows,
             &[Kind::Orders],
             Some(20),
@@ -1737,7 +1737,7 @@ mod tests {
         write_kinds(
             root.path(),
             "hyperliquid",
-            "main",
+            "acct",
             &rows,
             &[Kind::Orders],
             Some(30),
@@ -1754,14 +1754,14 @@ mod tests {
         let written = write_kinds(
             root.path(),
             "hyperliquid",
-            "main",
+            "acct",
             &rows,
             &[Kind::Orders],
             None,
         )
         .unwrap();
         assert!(written.is_empty());
-        assert!(!path_of(root.path(), "hyperliquid", "main", Kind::Orders).exists());
+        assert!(!path_of(root.path(), "hyperliquid", "acct", Kind::Orders).exists());
     }
 
     #[test]
@@ -1779,7 +1779,7 @@ mod tests {
         }
         let point = Envelope::for_account(
             Venue::new("hyperliquid").unwrap(),
-            galata_wire::Account::new("main").unwrap(),
+            galata_wire::Account::new("acct").unwrap(),
             Some(8),
             10,
             Event::PnlPoint(PnlPoint {
@@ -1793,7 +1793,7 @@ mod tests {
         write_kinds(
             root.path(),
             "hyperliquid",
-            "main",
+            "acct",
             &[update, point],
             &[Kind::OrderUpdates, Kind::PnlHistory],
             None,
@@ -1813,8 +1813,8 @@ mod tests {
     #[test]
     fn a_kind_with_no_rows_still_writes_its_file() {
         let root = owner_only();
-        write(root.path(), "hyperliquid", "main", &[fill(1, 1, 5)]).unwrap();
-        let path = path_of(root.path(), "hyperliquid", "main", Kind::FundingPayments);
+        write(root.path(), "hyperliquid", "acct", &[fill(1, 1, 5)]).unwrap();
+        let path = path_of(root.path(), "hyperliquid", "acct", Kind::FundingPayments);
         assert!(path.exists(), "no funding payments is a file saying so");
         let rows: usize = galata_segments::read_segment(&path)
             .unwrap()
@@ -1830,7 +1830,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-        let err = write(root.path(), "hyperliquid", "main", &[]).unwrap_err();
+        let err = write(root.path(), "hyperliquid", "acct", &[]).unwrap_err();
         assert!(matches!(err, ProjectError::Root(_)), "{err}");
     }
 
@@ -1879,7 +1879,7 @@ mod tests {
 
     fn read_kind(root: &Path, kind: Kind) -> RecordBatch {
         let batches =
-            galata_segments::read_segment(&path_of(root, "hyperliquid", "main", kind)).unwrap();
+            galata_segments::read_segment(&path_of(root, "hyperliquid", "acct", kind)).unwrap();
         arrow::compute::concat_batches(&schema_for(kind).unwrap(), &batches).unwrap()
     }
 
@@ -1915,7 +1915,7 @@ mod tests {
         write(
             root.path(),
             "hyperliquid",
-            "main",
+            "acct",
             &[margin(None, "0"), margin(Some("xyz"), "238.85")],
         )
         .unwrap();
@@ -1961,7 +1961,7 @@ mod tests {
             }),
             5,
         );
-        write(root.path(), "hyperliquid", "main", &[position]).unwrap();
+        write(root.path(), "hyperliquid", "acct", &[position]).unwrap();
         let b = read_kind(root.path(), Kind::Positions);
         assert_eq!(strings(&b, "ticker"), [Some("GOLD".into())]);
         assert_eq!(decimals(&b, "size"), [Some(-2 * ONE)], "signed");
@@ -1985,7 +1985,7 @@ mod tests {
                 usdc: Num::from_str("10").unwrap(),
             },
         ]);
-        write(root.path(), "hyperliquid", "main", &[update(moved, None)]).unwrap();
+        write(root.path(), "hyperliquid", "acct", &[update(moved, None)]).unwrap();
         let b = read_kind(root.path(), Kind::LedgerUpdates);
         assert_eq!(strings(&b, "dex"), [None, Some("xyz".into())]);
         assert_eq!(
@@ -2007,7 +2007,7 @@ mod tests {
         write(
             root.path(),
             "hyperliquid",
-            "main",
+            "acct",
             &[update(Effect::Known(vec![]), None)],
         )
         .unwrap();
@@ -2023,7 +2023,7 @@ mod tests {
         write(
             root.path(),
             "hyperliquid",
-            "main",
+            "acct",
             &[update(Effect::Unknown, None)],
         )
         .unwrap();
@@ -2043,7 +2043,7 @@ mod tests {
         let ours = update(
             Effect::Known(vec![]),
             Some(Counterparty::Account(
-                crate::ledger::accounts::sub_alias(&galata_wire::Account::new("main").unwrap(), 1)
+                crate::ledger::accounts::sub_alias(&galata_wire::Account::new("acct").unwrap(), 1)
                     .unwrap(),
             )),
         );
@@ -2051,7 +2051,7 @@ mod tests {
             Effect::Known(vec![]),
             Some(Counterparty::Fingerprint("fp_3a9c".into())),
         );
-        write(root.path(), "hyperliquid", "main", &[ours, theirs]).unwrap();
+        write(root.path(), "hyperliquid", "acct", &[ours, theirs]).unwrap();
         let b = read_kind(root.path(), Kind::LedgerUpdates);
         assert_eq!(
             strings(&b, "counterparty_kind"),
@@ -2059,22 +2059,22 @@ mod tests {
         );
         assert_eq!(
             strings(&b, "counterparty"),
-            [Some("main_s1".into()), Some("fp_3a9c".into())]
+            [Some("acct_s1".into()), Some("fp_3a9c".into())]
         );
     }
 
     #[test]
     fn a_second_pass_replaces_the_first() {
         let root = owner_only();
-        write(root.path(), "hyperliquid", "main", &[fill(1, 1, 5)]).unwrap();
+        write(root.path(), "hyperliquid", "acct", &[fill(1, 1, 5)]).unwrap();
         write(
             root.path(),
             "hyperliquid",
-            "main",
+            "acct",
             &[fill(1, 1, 5), fill(2, 2, 6)],
         )
         .unwrap();
-        let path = path_of(root.path(), "hyperliquid", "main", Kind::Fills);
+        let path = path_of(root.path(), "hyperliquid", "acct", Kind::Fills);
         let rows: usize = galata_segments::read_segment(&path)
             .unwrap()
             .iter()
@@ -2110,7 +2110,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let full = batch(Kind::Fills, "hyperliquid", "main", &[fill(1, 1, 10)]).unwrap();
+        let full = batch(Kind::Fills, "hyperliquid", "acct", &[fill(1, 1, 10)]).unwrap();
         let older_schema = Arc::new(Schema::new(
             full.schema()
                 .fields()
@@ -2129,17 +2129,17 @@ mod tests {
             .collect();
         let older = full.project(&kept).unwrap();
         assert_eq!(older.schema(), older_schema);
-        let path = path_of(dir.path(), "hyperliquid", "main", Kind::Fills);
+        let path = path_of(dir.path(), "hyperliquid", "acct", Kind::Fills);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         galata_segments::write_file(&path, &older, galata_segments::Codec::Zstd).unwrap();
-        let read = read(dir.path(), "hyperliquid", "main", Kind::Fills)
+        let read = read(dir.path(), "hyperliquid", "acct", Kind::Fills)
             .unwrap()
             .unwrap();
         assert_eq!(read.num_rows(), 1);
         assert!(read.column_by_name("fill_model").unwrap().is_null(0));
         assert!(read.column_by_name("instrument_venue").unwrap().is_null(0));
         assert!(
-            newest(dir.path(), "hyperliquid", "main", Kind::Fills)
+            newest(dir.path(), "hyperliquid", "acct", Kind::Fills)
                 .unwrap()
                 .is_some()
         );
@@ -2156,7 +2156,7 @@ mod tests {
         fn balance(asset: &str, total: &str, recv: i64) -> Envelope {
             Envelope::for_account(
                 Venue::new("hyperliquid").unwrap(),
-                Account::new("main").unwrap(),
+                Account::new("acct").unwrap(),
                 None,
                 recv,
                 Event::Balance(Balance {
@@ -2182,12 +2182,12 @@ mod tests {
                 .to_vec()
         }
         fn read_all(root: &Path) -> Option<Vec<i64>> {
-            read(root, "hyperliquid", "main", Kind::Balances)
+            read(root, "hyperliquid", "acct", Kind::Balances)
                 .unwrap()
                 .map(|b| recvs(&b))
         }
         fn writer(root: &Path) -> StateWriter {
-            StateWriter::new(root, "hyperliquid", "main", false)
+            StateWriter::new(root, "hyperliquid", "acct", false)
         }
 
         #[test]
@@ -2195,11 +2195,11 @@ mod tests {
             let root = owner_only();
             assert_eq!(read_all(root.path()), None);
             assert!(!matches!(
-                newest(root.path(), "hyperliquid", "main", Kind::Balances),
+                newest(root.path(), "hyperliquid", "acct", Kind::Balances),
                 Ok(Some(_))
             ));
             assert_eq!(
-                mark(root.path(), "hyperliquid", "main", Kind::Balances).unwrap(),
+                mark(root.path(), "hyperliquid", "acct", Kind::Balances).unwrap(),
                 None
             );
         }
@@ -2210,17 +2210,17 @@ mod tests {
             write(
                 root.path(),
                 "hyperliquid",
-                "main",
+                "acct",
                 &[balance("USDC", "1", 10), balance("USDC", "2", 20)],
             )
             .unwrap();
             assert_eq!(read_all(root.path()), Some(vec![10, 20]));
-            let (at, rows) = newest(root.path(), "hyperliquid", "main", Kind::Balances)
+            let (at, rows) = newest(root.path(), "hyperliquid", "acct", Kind::Balances)
                 .unwrap()
                 .unwrap();
             assert_eq!((at, rows.num_rows()), (20, 1));
             assert_eq!(
-                mark(root.path(), "hyperliquid", "main", Kind::Balances).unwrap(),
+                mark(root.path(), "hyperliquid", "acct", Kind::Balances).unwrap(),
                 Some(20)
             );
         }
@@ -2235,7 +2235,7 @@ mod tests {
             let mut rows = vec![balance("USDC", "3", 30), balance("ETH", "2", 30)];
             w.write(&mut rows).unwrap();
             assert_eq!(read_all(root.path()), Some(vec![10, 10, 30, 30]));
-            let (at, newest_rows) = newest(root.path(), "hyperliquid", "main", Kind::Balances)
+            let (at, newest_rows) = newest(root.path(), "hyperliquid", "acct", Kind::Balances)
                 .unwrap()
                 .unwrap();
             assert_eq!(
@@ -2244,7 +2244,7 @@ mod tests {
                 "the 30 read's set, whole"
             );
             assert!(
-                !path_of(root.path(), "hyperliquid", "main", Kind::Balances).exists(),
+                !path_of(root.path(), "hyperliquid", "acct", Kind::Balances).exists(),
                 "no whole file"
             );
         }
@@ -2256,7 +2256,7 @@ mod tests {
             write(
                 root.path(),
                 "hyperliquid",
-                "main",
+                "acct",
                 &[balance("USDC", "1", 10), balance("USDC", "2", 20)],
             )
             .unwrap();
@@ -2271,7 +2271,7 @@ mod tests {
             assert_eq!(w.write(&mut rows).unwrap(), 1);
             assert_eq!(read_all(root.path()), Some(vec![10, 20, 30]));
             assert_eq!(
-                mark(root.path(), "hyperliquid", "main", Kind::Balances).unwrap(),
+                mark(root.path(), "hyperliquid", "acct", Kind::Balances).unwrap(),
                 Some(30)
             );
         }
@@ -2282,7 +2282,7 @@ mod tests {
             write(
                 root.path(),
                 "hyperliquid",
-                "main",
+                "acct",
                 &[balance("USDC", "1", 10)],
             )
             .unwrap();
@@ -2293,7 +2293,7 @@ mod tests {
             let windowed = read_window(
                 root.path(),
                 "hyperliquid",
-                "main",
+                "acct",
                 Kind::Balances,
                 Some((150, 250)),
             )
@@ -2303,7 +2303,7 @@ mod tests {
             let empty = read_window(
                 root.path(),
                 "hyperliquid",
-                "main",
+                "acct",
                 Kind::Balances,
                 Some((1_000, 2_000)),
             )
@@ -2378,7 +2378,7 @@ mod tests {
             w.write(&mut vec![balance("USDC", "2", monday + DAY)])
                 .unwrap();
             let before = read_all(root.path()).unwrap();
-            let day_dir = path_of(root.path(), "hyperliquid", "main", Kind::Balances)
+            let day_dir = path_of(root.path(), "hyperliquid", "acct", Kind::Balances)
                 .parent()
                 .unwrap()
                 .join(format!("date={}", crate::calendar::date_of(monday)));
@@ -2410,7 +2410,7 @@ mod tests {
                 )])
                 .unwrap();
             }
-            let day_dir = path_of(root.path(), "hyperliquid", "main", Kind::Balances)
+            let day_dir = path_of(root.path(), "hyperliquid", "acct", Kind::Balances)
                 .parent()
                 .unwrap()
                 .join(format!("date={}", crate::calendar::date_of(monday)));
@@ -2432,10 +2432,10 @@ mod tests {
         #[test]
         fn an_empty_state_kind_is_a_statement() {
             let root = owner_only();
-            assert!(ensure_kind(root.path(), "hyperliquid", "main", Kind::Balances).unwrap());
+            assert!(ensure_kind(root.path(), "hyperliquid", "acct", Kind::Balances).unwrap());
             assert_eq!(read_all(root.path()), Some(vec![]), "read, and none");
             assert!(
-                !ensure_kind(root.path(), "hyperliquid", "main", Kind::Balances).unwrap(),
+                !ensure_kind(root.path(), "hyperliquid", "acct", Kind::Balances).unwrap(),
                 "once"
             );
         }

@@ -176,7 +176,7 @@ mod tests {
                 // A field no finding may repeat.
                 "wallet": "0x0009000900090009000900090009000900090009",
                 "held_until_micros": now + 60_000_000,
-                "accounts": {"owner_s1": {"polled": true, "answered_micros": {"": now - 10_000_000}}}
+                "accounts": {"purse_s1": {"polled": true, "answered_micros": {"": now - 10_000_000}}}
             })
             .to_string(),
         )

@@ -5,8 +5,8 @@
 //! [exec.hyperliquid]
 //! network = "mainnet"            # or "testnet"
 //! allow_mainnet = true           # mainnet needs it said
-//! master = "main"                # the ledger's declared master alias
-//! accounts = ["main_s1"]         # the sub-accounts algos trade; never the master
+//! master = "acct"                # the ledger's declared master alias
+//! accounts = ["acct_s1"]         # the sub-accounts algos trade; never the master
 //! agent_key_var = "GALATA_EXEC_HL_AGENT_KEY"
 //! agent_key_warn_days = 14
 //! exec_share = 0.25              # with the ledger's and capture's, at most 1
@@ -332,7 +332,7 @@ discover_secs = 600
 ledger_share = 0.25
 fingerprint_key_var = "FP"
 
-[ledger.account.main]
+[ledger.account.acct]
 venue = "hyperliquid"
 address_var = "ADDR_MAIN"
 dexes = [""]
@@ -353,8 +353,8 @@ dexes = [""]
     const GOOD: &str = r#"
 network = "mainnet"
 allow_mainnet = true
-master = "main"
-accounts = ["main_s1"]
+master = "acct"
+accounts = ["acct_s1"]
 agent_key_var = "EXEC_KEY"
 exec_share = 0.25
 guard_key_var = "GUARD_KEY"
@@ -364,7 +364,7 @@ guard_key_var = "GUARD_KEY"
     fn a_whole_table_loads_with_its_defaults() {
         let e = exec(GOOD).unwrap();
         assert_eq!(e.network, Network::Mainnet);
-        assert_eq!(e.accounts, vec!["main_s1"]);
+        assert_eq!(e.accounts, vec!["acct_s1"]);
         assert_eq!(e.agent_key_warn_days, 14);
         assert_eq!(e.heartbeat_stale_secs, 20);
         assert_eq!(e.action_cap_share, 0.9);
@@ -378,11 +378,11 @@ guard_key_var = "GUARD_KEY"
 
     #[test]
     fn the_master_and_a_non_sub_are_refused() {
-        let e = exec(&GOOD.replace(r#"["main_s1"]"#, r#"["main"]"#)).unwrap_err();
+        let e = exec(&GOOD.replace(r#"["acct_s1"]"#, r#"["acct"]"#)).unwrap_err();
         assert!(matches!(e, ExecConfigError::TheMaster { .. }), "{e}");
-        let e = exec(&GOOD.replace(r#"["main_s1"]"#, r#"["other"]"#)).unwrap_err();
+        let e = exec(&GOOD.replace(r#"["acct_s1"]"#, r#"["other"]"#)).unwrap_err();
         assert!(matches!(e, ExecConfigError::NotASub { .. }), "{e}");
-        let e = exec(&GOOD.replace(r#"master = "main""#, r#"master = "nope""#)).unwrap_err();
+        let e = exec(&GOOD.replace(r#"master = "acct""#, r#"master = "nope""#)).unwrap_err();
         assert!(matches!(e, ExecConfigError::MasterNotLedgers { .. }), "{e}");
     }
 

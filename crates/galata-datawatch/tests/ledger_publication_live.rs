@@ -154,14 +154,14 @@ impl AccountBus for Acked {
     }
 }
 
-/// Record one Hyperliquid answer under `main`, as the ledger records it.
+/// Record one Hyperliquid answer under `acct`, as the ledger records it.
 fn record(archive: &mut Archive, channel: &str, kind: &str, recv: i64, bytes: Vec<u8>) {
     let payload = Payload {
         seq: 0,
         recv_micros: recv,
         address: PayloadAddress::Account(AccountAddress {
             venue: "hyperliquid".into(),
-            account: "main".into(),
+            account: "acct".into(),
             fingerprint: "0123456789abcdef".into(),
         }),
         channel: channel.into(),
@@ -282,7 +282,7 @@ async fn what_the_record_holds_reaches_the_stream_once_in_order_across_a_broker_
         .filter(|(id, ..)| id.contains(":fill:"))
         .collect();
     let expected: Vec<String> = (1..6)
-        .map(|t| format!("hyperliquid:main:fill:{t}:{}", 1000 + t))
+        .map(|t| format!("hyperliquid:acct:fill:{t}:{}", 1000 + t))
         .collect();
     assert_eq!(
         fills.iter().map(|(id, ..)| id).collect::<Vec<_>>(),
@@ -312,12 +312,12 @@ async fn what_the_record_holds_reaches_the_stream_once_in_order_across_a_broker_
     );
     assert!(
         seen.iter()
-            .all(|(_, subject, ..)| subject.starts_with("accounts.hyperliquid.main.")),
+            .all(|(_, subject, ..)| subject.starts_with("accounts.hyperliquid.acct.")),
         "{seen:?}"
     );
     assert!(
         seen.iter()
-            .any(|(_, subject, ..)| subject == "accounts.hyperliquid.main.positions")
+            .any(|(_, subject, ..)| subject == "accounts.hyperliquid.acct.positions")
     );
     stop(&mut broker);
 }

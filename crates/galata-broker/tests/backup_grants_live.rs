@@ -39,7 +39,7 @@ async fn the_backup_host_fetches_its_consumer_and_nothing_else() {
         .get_key_value(STRATEGIES_BUCKET)
         .await
         .unwrap()
-        .put("hyperliquid.main.1", r#"{"strategy":"trend"}"#.into())
+        .put("hyperliquid.acct.1", r#"{"strategy":"trend"}"#.into())
         .await
         .unwrap();
 
