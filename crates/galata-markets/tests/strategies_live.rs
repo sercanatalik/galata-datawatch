@@ -382,7 +382,7 @@ async fn orders_are_grouped_by_strategy_moved_renamed_and_drilled_into_fills() {
         (Some("24h"), first["strategies"][0]["realised"].as_str()),
         "{day}"
     );
-    // The README's example is this answer: its fields, and its figures for
+    // docs/galata-markets.md's example is this answer: its fields, and its figures for
     // 0.05 BTC bought at 1,001 against a 1,000/1,001 quote, with no fee.
     let trend = &first["strategies"][0];
     assert_eq!(
@@ -418,7 +418,7 @@ async fn orders_are_grouped_by_strategy_moved_renamed_and_drilled_into_fills() {
             "unresolved_pairs",
             "venue"
         ],
-        "the README's example names these"
+        "docs/galata-markets.md's example names these"
     );
     assert_eq!(names(&first), ["trend"]);
     rig.filled("102", json!({"size": "0.03"})).await;

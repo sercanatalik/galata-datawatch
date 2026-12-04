@@ -1,5 +1,5 @@
 # galata-datawatch's binaries, for a service that runs in a container of its
-# own (README, "Services in containers"). Built from the repository root:
+# own (docs/operations.md, "Services in containers"). Built from the repository root:
 #
 #   scripts/build-images.sh
 #   container build -t galata-datawatch -f deploy/container/Containerfile .

@@ -4,7 +4,7 @@
 #
 # Every service runs in a container, and needs a line here: a
 # service with no line does not start, and the refusal names the service and
-# the missing limit (scripts/run-service.sh, README "Services in containers").
+# the missing limit (scripts/run-service.sh, docs/operations.md, "Services in containers").
 # There is no native start to fall back to.
 #
 # Both limits, always. A container given neither gets 4 CPUs and 1 GiB
