@@ -70,8 +70,8 @@ galata-exec-guard: heartbeat stale --> cancel every open order on the sub-accoun
 [exec.hyperliquid]
 network = "mainnet"
 allow_mainnet = true           # mainnet is refused without it
-master = "owner"               # the ledger's declared master
-accounts = ["owner_s1"]        # sub-accounts alone; never the master
+master = "example"             # the ledger's declared master
+accounts = ["example_s1"]      # sub-accounts alone; never the master
 agent_key_var = "GALATA_EXEC_HL_AGENT_KEY"
 guard_key_var = "GALATA_EXEC_GUARD_HL_AGENT_KEY"
 exec_share = 0.25              # capture's walk_share + ledger_share + this <= 1

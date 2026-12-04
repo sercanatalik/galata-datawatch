@@ -239,13 +239,13 @@ T="Authorization: Bearer $GALATA_MARKETS_TOKEN_WATCHER"
 curl -sH "$T" "$M/v1/accounts"
 
 # main's state now: positions, margin, balances, open orders, …
-curl -sH "$T" "$M/v1/accounts/hyperliquid/owner/now"
+curl -sH "$T" "$M/v1/accounts/hyperliquid/example/now"
 
-# owner_s3's fills over a day.
-curl -sH "$T" "$M/v1/accounts/derive-xyz/owner_s3/fills?from=1795564800000000&to=1795651200000000"
+# example_derive_s3's fills over a day.
+curl -sH "$T" "$M/v1/accounts/derive-xyz/example_derive_s3/fills?from=1795564800000000&to=1795651200000000"
 
 # Continue that answer live, after its position.
-curl -NsH "$T" "$M/v1/accounts/live?accounts=derive-xyz/owner_s3&kinds=fills&after=4211"
+curl -NsH "$T" "$M/v1/accounts/live?accounts=derive-xyz/example_derive_s3&kinds=fills&after=4211"
 ```
 
 - **Rows are the projection's columns**: `venue`, `account`, `dex`, `ticker`,

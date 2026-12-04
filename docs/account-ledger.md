@@ -49,8 +49,8 @@ session key ([below](#derive-a-wallet-read-with-a-session-key)).
   of the venue's budget, and a configuration that cannot afford its cadences
   is refused at load. Open orders cost 20 a dex each snapshot, and the order
   and PnL history 40 an account each events pass.
-- **An address never names anything**: accounts are aliases (`owner`, and
-  `owner_s1` for a discovered sub-account) in every path, subject and log.
+- **An address never names anything**: accounts are aliases (`example`, and
+  `example_s1` for a discovered sub-account) in every path, subject and log.
 
 **Real time** (`add-realtime-account-ledger`). Each ledger also holds its
 venue's account stream, one connection for every account, and publishes what
@@ -97,7 +97,7 @@ names the Derive wallet and the session key that signs its reads, and no
 dexes:
 
 ```toml
-[ledger.account.owner]
+[ledger.account.example_derive]
 venue = "derive-xyz"
 # The Derive wallet the key is registered to. NOT the address the owner signs
 # in with: a request naming that one is refused by Derive's gateway with a bare
@@ -111,7 +111,7 @@ session_key_warn_days = 14
 ```text
   boot, and every discover_secs   public/get_wallets_from_session_key  the key is the wallet's, or nothing is signed
                                   private/session_keys                 its scopes and expiry
-                                  private/get_subaccounts              subaccounts, bound to owner_s1, owner_s2, …
+                                  private/get_subaccounts              subaccounts, bound to example_derive_s1, example_derive_s2, …
   every snapshot_secs             private/get_all_portfolios           ──▶ margin_state, position_state, collateral,
                                   ONE request per wallet                   orders, per subaccount
   every events_secs               private/get_order_history            ──▶ order_updates
@@ -142,13 +142,13 @@ session_key_warn_days = 14
   headroom; a position's and a collateral's are each one's contribution
   (measured 2026-11-27, `design/measured.md`).
 - **A subaccount's identifier never names anything**: it stays inside the
-  archived answers, and the subaccount is `owner_s1` in every path and status.
+  archived answers, and the subaccount is `example_derive_s1` in every path and status.
   The wallet's answer is recorded under the wallet, and projected under each
   subaccount.
 - **A subaccount's label is its name**: each snapshot gives each bound
   subaccount's label as the owner set it on derive.xyz, recorded as a rename
   of its binding when it changes and projected as its `accounts` dataset,
-  which galata-markets serves as the account's `name`. The alias `owner_s1`
+  which galata-markets serves as the account's `name`. The alias `example_derive_s1`
   never changes with it. Discovery's listing carries no labels, and keeps the
   name a snapshot gave.
 - **Its history is read a whole window at a time**: every page of the window,

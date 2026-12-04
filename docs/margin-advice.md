@@ -11,8 +11,8 @@ holds.
 ```sh
 gv run --env galata-datawatch/mainnet \
   --only GALATA_LEDGER_DERIVE_WALLET,GALATA_LEDGER_DERIVE_SESSION_KEY,GALATA_LEDGER_FINGERPRINT_KEY -- \
-  target/release/galata-margin advise --option BTC-20261225-60000-P --size -1 --price 2100 \
-    --hedge-size -0.47 --derive owner_s3 --hyperliquid main          # --json for the same figures, exactly
+  target/release/galata-margin advise --option BTC-20261225-60000-P --size -1 --price 2000 \
+    --hedge-size -0.5 --derive example_derive_s3 --hyperliquid example   # --json for the same figures, exactly
 ```
 
 | Term | Where it comes from |
@@ -50,6 +50,6 @@ funding_hours = 168             # the holding period funding is counted over
 venue_cap_pct = 100             # the largest share of the hedge one venue may hold
 
 [margin.accounts]
-derive-xyz = ["owner_s3"]       # subaccounts, by the ledger's aliases
-hyperliquid = ["owner"]
+derive-xyz = ["example_derive_s3"]   # subaccounts, by the ledger's aliases
+hyperliquid = ["example"]
 ```

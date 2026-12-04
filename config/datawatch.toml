@@ -381,7 +381,7 @@ instruments = []
 #   # ledger has written under it, it can never be another.
 #   fingerprint_key_var = "GALATA_LEDGER_FINGERPRINT_KEY"
 #
-#   [ledger.account.main]
+#   [ledger.account.example]
 #   venue = "hyperliquid"
 #   # The variable holding the account's address: never the address.
 #   address_var = "GALATA_LEDGER_HL_MAIN"
@@ -393,7 +393,7 @@ instruments = []
 #   # (docs/account-ledger.md): every subaccount in one request a
 #   # snapshot, each read signed by a session key that may trade and may not
 #   # move funds.
-#   [ledger.account.owner]
+#   [ledger.account.example_derive]
 #   venue = "derive-xyz"
 #   # The Derive wallet the key is registered to, NOT the address its owner
 #   # signs in with: never the address.
