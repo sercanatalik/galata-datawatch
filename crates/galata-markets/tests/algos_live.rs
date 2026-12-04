@@ -2297,3 +2297,311 @@ async fn an_algos_activity_is_counted_and_its_account_resets_only_while_it_is_di
     let (status, _) = rig.op("GET", "/v1/algos/a1/activity?epoch=7", None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+/// A runner's report declaring three params (`add-algo-params`): one per
+/// class, riskier when higher; one for the algo, riskier when higher; one
+/// taken at start, of neither direction.
+fn declaring(enabled: bool) -> Value {
+    json!({
+        "name": "a1", "run": "r1", "enabled": enabled, "paused": false,
+        "phase": if enabled { "running" } else { "disabled" },
+        "counters": {}, "written_at_micros": galata_markets::now_micros(),
+        "params": {
+            "declared": [
+                {"name": "budget", "kind": "usd", "default": "200", "min": "50", "max": "400",
+                 "per": "class", "riskier": "higher"},
+                {"name": "stop_levels", "kind": "int", "default": 3, "min": "2", "max": "6",
+                 "riskier": "higher"},
+                {"name": "widen", "kind": "decimal", "default": "0", "min": "0", "max": "1",
+                 "applies": "at_start", "riskier": "neither"}
+            ],
+            "in_use": {"budget": {"crypto": "200"}, "stop_levels": 3, "widen": "0"}
+        }
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_algos_params_are_checked_lowered_while_enabled_raised_while_disabled_and_kept() {
+    let rig = rig().await;
+    rig.account("p1").await;
+    let (status, body) = rig
+        .record_in(
+            "a1",
+            "s1",
+            "p1",
+            A1,
+            json!([{"venue": "hyperliquid", "ticker": "BTC", "class": "crypto"}]),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["scope"][0]["class"], "crypto", "{body}");
+    let params = |who: Who<'static>, body: Value| {
+        let rig = &rig;
+        async move { rig.ask("PUT", "/v1/algos/a1/params", who, Some(body)).await }
+    };
+    let cb = Who::Client("controlboard");
+
+    // Before its runner has reported, nothing can be checked.
+    let (status, body) = params(cb, json!({"set": {"stop_levels": 2}})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("never reported"),
+        "{body}"
+    );
+
+    // Its runner reports while disabled.
+    let report = rig._dir.path().join("status").join("algo-a1.json");
+    std::fs::write(&report, declaring(false).to_string()).unwrap();
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let (_, read) = rig.ask("GET", "/v1/algos/a1", cb, None).await;
+    assert_eq!(read["status"]["params"]["reported"], "yes", "{read}");
+    assert_eq!(
+        read["status"]["params"]["declared"][1]["name"],
+        "stop_levels"
+    );
+    assert_eq!(read["status"]["params"]["in_use"]["stop_levels"], 3);
+
+    // Disabled: any change the declaration takes, riskier ones included.
+    let (status, body) = params(
+        cb,
+        json!({"set": {"budget": {"crypto": "300"}, "widen": "0.2"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["params"]["budget"]["crypto"], "300", "{body}");
+
+    // The declaration's checks, each naming the param.
+    for (change, word) in [
+        (json!({"set": {"stop_levels": 9}}), "stop_levels"),
+        (json!({"set": {"stop_levels": "2"}}), "stop_levels"),
+        (json!({"set": {"nothing": 1}}), "nothing"),
+        (json!({"set": {"budget": {"equities": "100"}}}), "equities"),
+        (json!({"set": {"budget": "100"}}), "budget"),
+    ] {
+        let (status, body) = params(cb, change.clone()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{change}: {body}");
+        assert!(
+            body["error"].as_str().unwrap().contains(word),
+            "{change}: {body}"
+        );
+    }
+
+    // Enabling keeps them.
+    rig.switch("a1", true, cb).await;
+    std::fs::write(&report, declaring(true).to_string()).unwrap();
+    let (_, read) = rig.ask("GET", "/v1/algos/a1", cb, None).await;
+    assert_eq!(read["params"]["budget"]["crypto"], "300", "{read}");
+    assert_eq!(read["params"]["widen"], "0.2", "{read}");
+
+    // Enabled: a move the safer way is taken.
+    let (status, body) = params(cb, json!({"set": {"stop_levels": 2}})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = params(cb, json!({"set": {"budget": {"crypto": "250"}}})).await;
+    assert_eq!(status, StatusCode::OK, "lowering a class: {body}");
+    // A riskier one, or one of neither direction, waits for a disable.
+    for change in [
+        json!({"set": {"budget": {"crypto": "350"}}}),
+        json!({"set": {"stop_levels": 4}}),
+        json!({"set": {"widen": "0.1"}}),
+        // Clearing crypto would move it from 250 back to the default 200:
+        // safer; clearing stop_levels, from 2 back to 3: riskier.
+        json!({"clear": [{"name": "stop_levels"}]}),
+    ] {
+        let (status, body) = params(cb, change.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{change}: {body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("disable"),
+            "{change}: {body}"
+        );
+    }
+    let (status, body) = params(cb, json!({"clear": [{"name": "budget", "key": "crypto"}]})).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "clearing to a lower default: {body}"
+    );
+    assert!(body["params"].get("budget").is_none(), "{body}");
+
+    // Only controlboard and the operator change params.
+    for who in [Who::Client("watcher"), Who::Token(A1)] {
+        let (status, body) = params(who, json!({"set": {"stop_levels": 2}})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+
+    // Each change is kept, with the values before and after.
+    let (_, changes) = rig.op("GET", "/v1/algos/a1/changes", None).await;
+    let actions: Vec<(&str, &str)> = changes["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["action"].as_str().unwrap(), c["by"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        actions,
+        vec![
+            ("create", "operator"),
+            ("params", "controlboard"),
+            ("enable", "controlboard"),
+            ("params", "controlboard"),
+            ("params", "controlboard"),
+            ("params", "controlboard"),
+        ],
+        "{changes}"
+    );
+    let lowered = &changes["changes"][3];
+    assert_eq!(
+        lowered["before"]["params"]["stop_levels"],
+        Value::Null,
+        "{lowered}"
+    );
+    assert_eq!(lowered["after"]["params"]["stop_levels"], 2, "{lowered}");
+}
+
+/// `add-algo-params`, `algo-limits`: a class's own figures limit its
+/// instruments; lowering is taken while enabled and cancels what the new
+/// figure refuses, raising waits for a disable.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_class_figure_limits_its_instruments_lowered_while_enabled_raised_while_disabled() {
+    let rig = rig().await;
+    reports(&rig, &[], now_ms());
+    let defaults = json!({"order_usd": "1000", "instrument_usd": "5000", "gross_usd": "8000"});
+    let (status, body) = rig
+        .op(
+            "PUT",
+            "/v1/algos/a1",
+            Some(json!({
+                "strategy": "s1", "venue": "hyperliquid", "alias": "main_s2",
+                "token_sha256": digest(A1.as_bytes()),
+                "scope": [{"venue": "hyperliquid", "ticker": "BTC", "class": "majors"}],
+                "limits": defaults,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let cb = Who::Client("controlboard");
+    rig.switch("a1", true, cb).await;
+    // As galata-exec states it: long 45 BTC at 100, a buy of 4 and a sell
+    // of 5 resting.
+    window(
+        &rig,
+        "s1",
+        "positions",
+        json!({"as_of_ms": 1, "positions": [
+            {"coin": "BTC", "size": "45", "entry_price": "100"}]}),
+    )
+    .await;
+    let resting = |n: u8, side: &str, left: &str| {
+        json!({"coin": "BTC", "side": side, "order_id": n.to_string(),
+               "cloid": format!("0x676100010000000100000000000000{n:02x}"),
+               "remaining": left, "price": "100"})
+    };
+    window(
+        &rig,
+        "s1",
+        "open_orders",
+        json!({"as_of_ms": 1, "orders": [resting(1, "bid", "4"), resting(2, "ask", "5")]}),
+    )
+    .await;
+    let limits = |who: Who<'static>, body: Value| {
+        let rig = &rig;
+        async move { rig.ask("PUT", "/v1/algos/a1/limits", who, Some(body)).await }
+    };
+    let with_majors = |figure: &str| {
+        let mut l = defaults.clone();
+        l["classes"] = json!({"majors": {"instrument_usd": figure}});
+        l
+    };
+
+    // Lowering BTC's class to 4,600 while enabled: taken, and the buy that
+    // would take BTC to 4,900 is cancelled; the reducing sell is left.
+    let before = commands(&rig).await.len();
+    let (status, body) = limits(cb, with_majors("4600")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["cancelled"], 1, "{body}");
+    let stored = commands(&rig).await;
+    let cancels: Vec<&str> = stored[before..]
+        .iter()
+        .filter(|c| c["command"] == "cancel")
+        .map(|c| c["cloid"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        cancels,
+        vec!["0x67610001000000010000000000000001"],
+        "{stored:?}"
+    );
+
+    // Admission takes the class's figure, and names the class.
+    let path = "/v1/exec/hyperliquid/main_s2/orders";
+    let (status, body) = rig
+        .ask(
+            "POST",
+            path,
+            Who::Token(A1),
+            Some(real_order("a1-r1-1", "buy", "2", "100", json!({}))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let why = body["error"].as_str().unwrap();
+    assert!(
+        why.contains("instrument_usd") && why.contains("majors"),
+        "{body}"
+    );
+    // Over the new figure, a reducing order is still placed.
+    let (status, body) = rig
+        .ask(
+            "POST",
+            path,
+            Who::Token(A1),
+            Some(real_order("a1-r1-2", "sell", "5", "100", json!({}))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    // A raise, or a class figure removed, waits for a disable.
+    let mut gross = with_majors("4600");
+    gross["gross_usd"] = json!("9000");
+    for change in [with_majors("4800"), defaults.clone(), gross] {
+        let (status, body) = limits(cb, change.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{change}: {body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("disable"),
+            "{body}"
+        );
+    }
+    // A class the scope does not state, and a client not granted.
+    let mut energy = defaults.clone();
+    energy["classes"] = json!({"energy": {"order_usd": "10"}});
+    let (status, body) = limits(cb, energy).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("energy"), "{body}");
+    for who in [Who::Client("watcher"), Who::Token(A1)] {
+        let (status, _) = limits(who, with_majors("4000")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    // Disabled, the raise is taken.
+    rig.switch("a1", false, cb).await;
+    let (status, body) = limits(cb, with_majors("4800")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["limits"]["classes"]["majors"]["instrument_usd"],
+        "4800"
+    );
+
+    // Each change is kept, with the limits before and after.
+    let (_, changes) = rig.op("GET", "/v1/algos/a1/changes", None).await;
+    let kept: Vec<&Value> = changes["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["action"] == "limits")
+        .collect();
+    assert_eq!(kept.len(), 2, "{changes}");
+    assert_eq!(kept[0]["by"], "controlboard");
+    assert_eq!(kept[0]["cancelled"], 1, "{}", kept[0]);
+    assert_eq!(kept[0]["before"]["limits"]["classes"], Value::Null);
+    assert_eq!(
+        kept[0]["after"]["limits"]["classes"]["majors"]["instrument_usd"],
+        "4600"
+    );
+}

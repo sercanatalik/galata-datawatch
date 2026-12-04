@@ -257,9 +257,10 @@ fn held(view: &View, coin: &str) -> Num {
         .unwrap_or_default()
 }
 
-/// The record's limits, as the checks take them.
-fn limits(record: &Record) -> Option<checks::Limits> {
-    checks::limits_of(&json!({ "limits": record.limits.clone()? }))
+/// The record's limits with its classes, as the checks take them
+/// (`add-algo-params`): each scope entry's class picks its class's figures.
+fn limits(record: &Record) -> Option<checks::AlgoLimits> {
+    checks::algo_limits_of(&json!({ "limits": record.limits.clone()?, "scope": record.scope }))
 }
 
 /// **Publish one command**, stored once by its message id, and answer.
@@ -409,7 +410,7 @@ pub async fn place_route(
         });
         let v = view(&markets, &venue, &alias, &strategy).await;
         paused(&name, &record, &command, &v)?;
-        checks::check(&command, &strategy, limits(&record).as_ref(), &v).map_err(refused)?;
+        checks::check_algo(&command, &strategy, limits(&record).as_ref(), &v).map_err(refused)?;
         if let Command::Place(p) = &command {
             markets.routed.routed(&p.cloid, &p.ticker, p.dex.as_deref());
         }
@@ -540,7 +541,8 @@ pub async fn amend_route(
         };
         let v = view(&markets, &venue, &alias, &record.strategy).await;
         paused(&name, &record, &command, &v)?;
-        checks::check(&command, &record.strategy, limits(&record).as_ref(), &v).map_err(refused)?;
+        checks::check_algo(&command, &record.strategy, limits(&record).as_ref(), &v)
+            .map_err(refused)?;
         publish(
             &markets,
             &message(&venue, &alias, &name, &record.strategy, command)?,
@@ -680,6 +682,79 @@ pub async fn cancel_adding(
         }
         let stored = async {
             let (ticker, dex) = ticker_of(&order.coin)?;
+            let command = Command::Cancel {
+                cloid: order.cloid.clone(),
+                ticker,
+                dex,
+            };
+            let m = message(
+                &record.venue,
+                &record.alias,
+                name,
+                &record.strategy,
+                command,
+            )?;
+            publish(markets, &m).await
+        };
+        match stored.await {
+            Ok(_) => cancelled += 1,
+            Err(_) => unacknowledged.push(order.cloid),
+        }
+    }
+    Ok((cancelled, unacknowledged))
+}
+
+/// **Cancel each resting order of an algo's strategy that its limits now
+/// refuse** (`add-algo-params`): every open order judged as admission would
+/// judge it, against the record's limits as they stand, its class's figures
+/// included; one that passes is left. The count cancelled, and those the
+/// broker did not store. An order that states no size or price left is left
+/// alone: it cannot be judged, and galata-exec judges it again if amended.
+pub async fn cancel_over_limits(
+    markets: &Shared,
+    name: &str,
+    record: &Record,
+) -> Result<(usize, Vec<String>), String> {
+    let Some(in_force) = limits(record) else {
+        return Ok((0, Vec::new()));
+    };
+    let subject =
+        |kind: &str| strategy_subject(&record.venue, &record.alias, &record.strategy, kind);
+    let orders = newest::<OpenOrders>(markets, &subject("open_orders"))
+        .await
+        .map(|set| set.orders)
+        .unwrap_or_default();
+    let view = View {
+        positions: newest::<Positions>(markets, &subject("positions"))
+            .await
+            .map(|p| p.positions)
+            .unwrap_or_default(),
+        open_orders: BTreeMap::from([(record.strategy.clone(), orders.clone())]),
+        rebuilt: true,
+        ..View::default()
+    };
+    let mut cancelled = 0;
+    let mut unacknowledged = Vec::new();
+    for order in orders {
+        let (Some(left), Some(price)) = (order.remaining, order.price) else {
+            continue;
+        };
+        let Ok((ticker, dex)) = ticker_of(&order.coin) else {
+            continue;
+        };
+        // The order as admission would see it placed again as it rests.
+        let probe = Command::Amend {
+            cloid: order.cloid.clone(),
+            ticker: ticker.clone(),
+            dex: dex.clone(),
+            side: order.side,
+            price,
+            size: left,
+        };
+        if checks::check_algo(&probe, &record.strategy, Some(&in_force), &view).is_ok() {
+            continue;
+        }
+        let stored = async {
             let command = Command::Cancel {
                 cloid: order.cloid.clone(),
                 ticker,

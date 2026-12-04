@@ -294,6 +294,9 @@ pub fn sample_all(markets: &crate::Markets) {
         if let Some(report) = &files.report {
             markets.algo_activity.sample(name, report, now);
         }
+        // Its newest declared params, kept though nobody reads them
+        // (`add-algo-params`).
+        markets.algo_params.observe(name, files.report.as_ref());
     }
 }
 

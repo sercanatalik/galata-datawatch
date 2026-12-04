@@ -9,7 +9,15 @@
 //!   DELETE /v1/algos/{name}                                      operator, while disabled
 //!   POST   /v1/algos/{name}/enable                               controlboard, operator
 //!   POST   /v1/algos/{name}/disable   -> {cancelled: n}          controlboard, operator
+//!   PUT    /v1/algos/{name}/params  {set?, clear?}                 controlboard, operator
+//!   PUT    /v1/algos/{name}/limits  {order_usd, instrument_usd, gross_usd, classes?}
+//!                                     -> {cancelled: n}          controlboard, operator
 //! ```
+//!
+//! **An algo's params** (`add-algo-params`) are values on its record, checked
+//! against the newest declaration its runner reported. While it is enabled,
+//! a change is taken only when every value it moves moves the safer way, as
+//! the param declares; any other waits for a disable.
 //!
 //! **One record per algo** in the `ALGOS` bucket: the strategy it trades
 //! under, the account it trades on (a paper account, or a real one galata-exec
@@ -95,6 +103,11 @@ pub struct ScopeEntry {
     /// The dex, where the venue has more than one and it is not the main.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dex: Option<String>,
+    /// **Its asset class** (`add-algo-params`), a token the operator states:
+    /// a limit or param set per class takes the class's figure for it. An
+    /// entry kept before classes existed states none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<String>,
 }
 
 impl ScopeEntry {
@@ -108,8 +121,26 @@ impl ScopeEntry {
 /// equal.
 pub fn normalised(mut scope: Vec<ScopeEntry>) -> Vec<ScopeEntry> {
     scope.sort();
-    scope.dedup();
+    // An instrument given twice is kept once, the first class it was given.
+    scope.dedup_by(|b, a| a.venue == b.venue && a.ticker == b.ticker && a.dex == b.dex);
     scope
+}
+
+/// **The classes a scope states**, each once.
+pub fn classes(scope: &[ScopeEntry]) -> Vec<String> {
+    let mut classes: Vec<String> = scope.iter().filter_map(|e| e.class.clone()).collect();
+    classes.sort();
+    classes.dedup();
+    classes
+}
+
+/// **The instruments of a scope as a param set per instrument keys them**:
+/// `<venue>:<ticker>`.
+pub fn instrument_keys(scope: &[ScopeEntry]) -> Vec<String> {
+    scope
+        .iter()
+        .map(|e| galata_wire::params::instrument_key(&e.venue, &e.ticker))
+        .collect()
 }
 
 /// The venue a record names when it names none: one kept before accounts
@@ -133,6 +164,23 @@ pub struct Limits {
     /// The most its positions together may be worth.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gross_usd: Option<String>,
+    /// **Each asset class's own figures** (`add-algo-params`): where stated,
+    /// they take the place of `order_usd` and `instrument_usd` for the
+    /// instruments whose scope entry states that class. Gross has none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub classes: BTreeMap<String, ClassLimits>,
+}
+
+/// **A class's own figures**, each in US dollars as a decimal string.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassLimits {
+    /// The most one order on an instrument of the class may be worth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_usd: Option<String>,
+    /// The most its position in one instrument of the class may be worth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument_usd: Option<String>,
 }
 
 impl Limits {
@@ -156,17 +204,61 @@ impl Limits {
     /// Each stated limit a positive decimal written as text, or the refusal
     /// naming the first that is not.
     fn check(&self) -> Result<(), Response> {
+        let positive = |value: &str| {
+            rust_decimal::Decimal::from_str_exact(value)
+                .is_ok_and(|d| d > rust_decimal::Decimal::ZERO)
+        };
         for (name, value) in self.named() {
             let Some(value) = value else { continue };
-            let ok = rust_decimal::Decimal::from_str_exact(value)
-                .is_ok_and(|d| d > rust_decimal::Decimal::ZERO);
-            if !ok {
+            if !positive(value) {
                 return Err(invalid(format!(
                     "the limit {name} {value:?} is not a positive decimal number of US dollars"
                 )));
             }
         }
+        for (class, figures) in &self.classes {
+            token("a limits class", class)?;
+            for (name, value) in [
+                ("order_usd", &figures.order_usd),
+                ("instrument_usd", &figures.instrument_usd),
+            ] {
+                let Some(value) = value else { continue };
+                if !positive(value) {
+                    return Err(invalid(format!(
+                        "the limit {name} for {class} {value:?} is not a positive decimal \
+                         number of US dollars"
+                    )));
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// **Each figure in force for each instrument of `scope`**, and gross:
+    /// `(instrument or "gross", limit name, figure)`, the class's own figure
+    /// where stated, else the default. What a change of limits is judged by.
+    pub fn in_force(&self, scope: &[ScopeEntry]) -> Vec<(String, &'static str, Option<Num>)> {
+        let n = |v: &Option<String>| v.as_deref().and_then(|s| s.parse::<Num>().ok());
+        let mut out = vec![("gross".to_string(), "gross_usd", n(&self.gross_usd))];
+        for entry in scope {
+            let own = entry.class.as_ref().and_then(|c| self.classes.get(c));
+            for (name, default, class) in [
+                (
+                    "order_usd",
+                    &self.order_usd,
+                    own.and_then(|o| o.order_usd.clone()),
+                ),
+                (
+                    "instrument_usd",
+                    &self.instrument_usd,
+                    own.and_then(|o| o.instrument_usd.clone()),
+                ),
+            ] {
+                let figure = n(&class).or_else(|| n(default));
+                out.push((entry.label(), name, figure));
+            }
+        }
+        out
     }
 }
 
@@ -201,6 +293,12 @@ pub struct Record {
     /// existed reads as not paused; a disabled record is never paused.
     #[serde(default)]
     pub paused: bool,
+    /// **The values set for its params** (`add-algo-params`), by name: a
+    /// value, or an object of values by class or instrument. A param with
+    /// none set takes the default its algo declares. A record kept before
+    /// params existed reads as having none.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub params: galata_wire::params::Values,
     /// The client that made the last change.
     pub changed_by: String,
     /// When, in micros since the epoch.
@@ -221,6 +319,7 @@ impl Record {
             "scope": self.scope,
             "enabled": self.enabled,
             "paused": self.paused,
+            "params": self.params,
             "changed_by": self.changed_by,
             "changed_at": self.changed_at,
         })
@@ -443,6 +542,8 @@ pub fn routes(markets: Shared, grant: AccountGrant) -> Router {
         .route("/v1/algos/{name}/disable", post(disable_route))
         .route("/v1/algos/{name}/pause", post(pause_route))
         .route("/v1/algos/{name}/resume", post(resume_route))
+        .route("/v1/algos/{name}/params", axum::routing::put(params_route))
+        .route("/v1/algos/{name}/limits", axum::routing::put(limits_route))
         .with_state(markets);
     reads.merge(one).layer(Extension(grant))
 }
@@ -498,6 +599,9 @@ pub fn scope_ok(scope: Vec<ScopeEntry>) -> Result<Vec<ScopeEntry>, Response> {
                 "the scope's {} names a ticker paper trading does not take",
                 entry.label()
             )));
+        }
+        if let Some(class) = &entry.class {
+            token(&format!("the scope's {} class", entry.label()), class)?;
         }
         if let Some(dex) = &entry.dex {
             token("the scope's dex", dex)?;
@@ -683,6 +787,15 @@ pub async fn one_route(
 fn served(markets: &crate::Markets, name: &str, record: &Record) -> Value {
     let mut view = record.view(name);
     view["status"] = crate::algo_status::of(markets, name, record);
+    // Its params beside its status, from the same read (`add-algo-params`).
+    let files = markets.algo_status.files(&markets.health.status, name);
+    markets.algo_params.observe(name, files.report.as_ref());
+    view["status"]["params"] = crate::algo_params::served(
+        &markets.algo_params,
+        name,
+        &record.params,
+        files.report.as_ref(),
+    );
     view
 }
 
@@ -958,6 +1071,9 @@ pub fn real_scope_ok(venue: &str, scope: Vec<ScopeEntry>) -> Result<Vec<ScopeEnt
                 entry.label()
             )));
         }
+        if let Some(class) = &entry.class {
+            token(&format!("the scope's {} class", entry.label()), class)?;
+        }
         if let Some(dex) = &entry.dex {
             token("the scope's dex", dex)?;
         }
@@ -1110,6 +1226,11 @@ async fn put(
         scope,
         enabled: false,
         paused: false,
+        // The operator's PUT names no params: those set are kept.
+        params: before
+            .as_ref()
+            .map(|b| b.params.clone())
+            .unwrap_or_default(),
         changed_by: client.name().to_string(),
         changed_at: at,
     };
@@ -1378,6 +1499,360 @@ async fn pause(
     Ok(Json(json!({
         "name": name,
         "paused": true,
+        "changed": true,
+        "cancelled": cancelled,
+        "unacknowledged": unacknowledged,
+    }))
+    .into_response())
+}
+
+// ---- an algo's params ------------------------------------------------------------
+
+/// One value to clear: a param, and the class or instrument where it is set
+/// by one. A whole param is cleared without a key.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Clear {
+    /// The param.
+    pub name: String,
+    /// The class or instrument.
+    #[serde(default)]
+    pub key: Option<String>,
+}
+
+/// `PUT /v1/algos/{name}/params`: values to set, by name (an object of values
+/// by class or instrument for a param set by one, merged into what is
+/// stored), and values to clear back to their default.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParamsBody {
+    /// Values to set.
+    #[serde(default)]
+    pub set: galata_wire::params::Values,
+    /// Values to clear.
+    #[serde(default)]
+    pub clear: Vec<Clear>,
+}
+
+/// **`PUT /v1/algos/{name}/params`** (`add-algo-params`).
+pub async fn params_route(
+    State(markets): State<Shared>,
+    Extension(client): Extension<Client>,
+    Path(name): Path<String>,
+    body: Result<Json<ParamsBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let body = match body {
+        Ok(Json(body)) => body,
+        Err(rejection) => return invalid(format!("the params change cannot be read: {rejection}")),
+    };
+    match set_params(&markets, &client, &name, body).await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+/// **The params a change leaves on the record**, or the refusal naming the
+/// first value the declaration does not take.
+pub fn params_after(
+    declared: &[galata_wire::params::ParamSpec],
+    scope: &[ScopeEntry],
+    stored: &galata_wire::params::Values,
+    body: &ParamsBody,
+) -> Result<galata_wire::params::Values, String> {
+    use galata_wire::params::Per;
+    let classes = classes(scope);
+    let instruments = instrument_keys(scope);
+    let mut after = stored.clone();
+    for (name, value) in &body.set {
+        let spec = declared
+            .iter()
+            .find(|p| &p.name == name)
+            .ok_or_else(|| format!("{name} is not a param the algo declares"))?;
+        match spec.per {
+            Per::Algo => {
+                if value.is_object() {
+                    return Err(format!("{name} is set for the algo, not by key"));
+                }
+                spec.read(value)?;
+                after.insert(name.clone(), value.clone());
+            }
+            Per::Class | Per::Instrument => {
+                let by_key = value.as_object().ok_or_else(|| {
+                    format!("{name} is set by key: give an object of values by key")
+                })?;
+                let known = if spec.per == Per::Class {
+                    &classes
+                } else {
+                    &instruments
+                };
+                let what = if spec.per == Per::Class {
+                    "class"
+                } else {
+                    "instrument"
+                };
+                let entry = after
+                    .entry(name.clone())
+                    .or_insert_with(|| Value::Object(serde_json::Map::new()));
+                if !entry.is_object() {
+                    *entry = Value::Object(serde_json::Map::new());
+                }
+                for (key, v) in by_key {
+                    if !known.contains(key) {
+                        return Err(format!(
+                            "{name} is set per {what}, and {key} is no {what} of the algo's scope"
+                        ));
+                    }
+                    spec.read(v)?;
+                    entry
+                        .as_object_mut()
+                        .expect("an object")
+                        .insert(key.clone(), v.clone());
+                }
+            }
+        }
+    }
+    for clear in &body.clear {
+        match &clear.key {
+            None => {
+                after.remove(&clear.name);
+            }
+            Some(key) => {
+                if let Some(by_key) = after.get_mut(&clear.name).and_then(Value::as_object_mut) {
+                    by_key.remove(key);
+                    if by_key.is_empty() {
+                        after.remove(&clear.name);
+                    }
+                }
+            }
+        }
+    }
+    Ok(after)
+}
+
+async fn set_params(
+    markets: &Shared,
+    client: &Client,
+    name: &str,
+    body: ParamsBody,
+) -> Result<Response, Response> {
+    if !granted(&SWITCH_CLIENTS, client) {
+        return Err(forbidden("algo params"));
+    }
+    name_ok(name)?;
+    let _one_at_a_time = markets.algos.write.lock().await;
+    let before = markets
+        .algos
+        .record(name)
+        .ok_or_else(|| not_recorded(name))?;
+    // The newest declaration: its report's, else the last kept.
+    let files = markets.algo_status.files(&markets.health.status, name);
+    markets.algo_params.observe(name, files.report.as_ref());
+    let Some(declared) = markets.algo_params.of(name) else {
+        return Err(refuse(
+            StatusCode::CONFLICT,
+            format!(
+                "{name} has never reported its params: start its runner, which reports them \
+                 while the algo is disabled"
+            ),
+        ));
+    };
+    let params = params_after(&declared, &before.scope, &before.params, &body).map_err(invalid)?;
+    if params == before.params {
+        return Ok(Json(json!({
+            "name": name,
+            "params": before.params,
+            "changed": false,
+            "note": format!("{name}'s params are already so; nothing changed"),
+        }))
+        .into_response());
+    }
+    let moves = galata_wire::params::moves(
+        &declared,
+        &before.params,
+        &params,
+        &classes(&before.scope),
+        &instrument_keys(&before.scope),
+    );
+    if before.enabled
+        && let Some(riskier) = moves
+            .iter()
+            .find(|m| m.risk == galata_wire::params::Risk::More)
+    {
+        let what = match &riskier.key {
+            Some(key) => format!("{} for {key}", riskier.name),
+            None => riskier.name.clone(),
+        };
+        return Err(refuse(
+            StatusCode::CONFLICT,
+            format!(
+                "{name} is enabled, and the change to {what} does not lower its risk: disable \
+                 {name} first"
+            ),
+        ));
+    }
+    let at = crate::now_micros();
+    let after = Record {
+        params,
+        changed_by: client.name().to_string(),
+        changed_at: at,
+        ..before.clone()
+    };
+    store(markets, name, Some(&after)).await?;
+    keep_change(
+        markets,
+        name,
+        "params",
+        Some(&before),
+        Some(&after),
+        client.name(),
+        at,
+        json!({}),
+    )
+    .await?;
+    Ok(Json(json!({ "name": name, "params": after.params, "changed": true })).into_response())
+}
+
+// ---- an algo's limits ------------------------------------------------------------
+
+/// **`PUT /v1/algos/{name}/limits`** (`add-algo-params`): the record's limits
+/// replaced whole, class figures included.
+pub async fn limits_route(
+    State(markets): State<Shared>,
+    Extension(client): Extension<Client>,
+    Path(name): Path<String>,
+    body: Result<Json<Limits>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let body = match body {
+        Ok(Json(body)) => body,
+        Err(rejection) => return invalid(format!("the limits cannot be read: {rejection}")),
+    };
+    match set_limits(&markets, &client, &name, body).await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+/// **The first figure a change of limits raises**, for an instrument of the
+/// scope or for gross: a figure higher than the one in force before, or one
+/// stated before and stated no longer. `None` where every figure stays or
+/// falls.
+pub fn limits_raised(
+    before: Option<&Limits>,
+    after: &Limits,
+    scope: &[ScopeEntry],
+) -> Option<String> {
+    let none = Limits::default();
+    let old = before.unwrap_or(&none).in_force(scope);
+    let new = after.in_force(scope);
+    for ((what, name, was), (_, _, now)) in old.iter().zip(new.iter()) {
+        let raised = match (was, now) {
+            (Some(was), Some(now)) => now > was,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if raised {
+            return Some(if what == "gross" {
+                format!("{name} to {}", now.map_or("none".into(), |n| n.to_string()))
+            } else {
+                format!(
+                    "{name} for {what} to {}",
+                    now.map_or("none".into(), |n| n.to_string())
+                )
+            });
+        }
+    }
+    None
+}
+
+async fn set_limits(
+    markets: &Shared,
+    client: &Client,
+    name: &str,
+    limits: Limits,
+) -> Result<Response, Response> {
+    if !granted(&SWITCH_CLIENTS, client) {
+        return Err(forbidden("algo limits"));
+    }
+    name_ok(name)?;
+    limits.check()?;
+    let _one_at_a_time = markets.algos.write.lock().await;
+    let before = markets
+        .algos
+        .record(name)
+        .ok_or_else(|| not_recorded(name))?;
+    for class in limits.classes.keys() {
+        if !before
+            .scope
+            .iter()
+            .any(|e| e.class.as_deref() == Some(class))
+        {
+            return Err(invalid(format!(
+                "{class} is no class of {name}'s scope: the operator states an instrument's \
+                 class on its scope entry"
+            )));
+        }
+    }
+    if before.limits.as_ref() == Some(&limits) {
+        return Ok(Json(json!({
+            "name": name,
+            "limits": limits,
+            "changed": false,
+            "note": format!("{name}'s limits are already so; nothing changed"),
+        }))
+        .into_response());
+    }
+    if before.enabled {
+        if !before.on_paper()
+            && let Some(missing) = limits.missing()
+        {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                format!(
+                    "{name} is enabled on {}/{} and would state no {missing} limit",
+                    before.venue, before.alias
+                ),
+            ));
+        }
+        if let Some(raised) = limits_raised(before.limits.as_ref(), &limits, &before.scope) {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                format!("{name} is enabled, and the change raises {raised}: disable {name} first"),
+            ));
+        }
+    }
+    let at = crate::now_micros();
+    let after = Record {
+        limits: Some(limits),
+        changed_by: client.name().to_string(),
+        changed_at: at,
+        ..before.clone()
+    };
+    // The limits first: from here an order beyond them is refused, so
+    // nothing the algo sends while its orders are read slips past.
+    store(markets, name, Some(&after)).await?;
+    let (cancelled, unacknowledged) = if after.enabled && !after.on_paper() {
+        match crate::exec::cancel_over_limits(markets, name, &after).await {
+            Ok(counts) => counts,
+            Err(why) => {
+                tracing::warn!(algo = name, why, "limits lowered and orders not cancelled");
+                (0, vec![format!("<{why}>")])
+            }
+        }
+    } else {
+        (0, Vec::new())
+    };
+    keep_change(
+        markets,
+        name,
+        "limits",
+        Some(&before),
+        Some(&after),
+        client.name(),
+        at,
+        json!({ "cancelled": cancelled, "unacknowledged": unacknowledged }),
+    )
+    .await?;
+    Ok(Json(json!({
+        "name": name,
+        "limits": after.limits,
         "changed": true,
         "cancelled": cancelled,
         "unacknowledged": unacknowledged,
@@ -1859,6 +2334,7 @@ mod tests {
             scope: Vec::new(),
             enabled: false,
             paused: false,
+            params: Default::default(),
             changed_by: "operator".into(),
             changed_at: 0,
         }
@@ -1878,16 +2354,19 @@ mod tests {
                 venue: "hyperliquid".into(),
                 ticker: "HYPE".into(),
                 dex: None,
+                class: None,
             },
             ScopeEntry {
                 venue: "derive-xyz".into(),
                 ticker: "HYPE-20261225-40-C".into(),
                 dex: None,
+                class: None,
             },
             ScopeEntry {
                 venue: "hyperliquid".into(),
                 ticker: "HYPE".into(),
                 dex: None,
+                class: None,
             },
         ]);
         assert_eq!(scoped.scope.len(), 2, "a repeated entry is kept once");
@@ -1905,6 +2384,7 @@ mod tests {
             venue: venue.into(),
             ticker: ticker.into(),
             dex: None,
+            class: None,
         }
     }
 
@@ -2148,9 +2628,25 @@ mod tests {
             order_usd: Some("100".into()),
             instrument_usd: None,
             gross_usd: Some("1000.50".into()),
+            classes: BTreeMap::new(),
         };
         assert_eq!(two.missing(), Some("instrument_usd"));
         assert!(two.check().is_ok());
+        // A class's figures are positive decimals too, under a token.
+        let classed = |class: &str, figure: &str| Limits {
+            classes: [(
+                class.to_string(),
+                ClassLimits {
+                    order_usd: None,
+                    instrument_usd: Some(figure.into()),
+                },
+            )]
+            .into(),
+            ..two.clone()
+        };
+        assert!(classed("commodities", "40").check().is_ok());
+        assert!(classed("commodities", "0").check().is_err());
+        assert!(classed("raw materials", "40").check().is_err());
         for bad in ["-5", "0", "1e3", "ten", ""] {
             let l = Limits {
                 order_usd: Some(bad.into()),
@@ -2158,6 +2654,90 @@ mod tests {
             };
             assert!(l.check().is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_scope_entry_states_its_class_and_one_that_is_not_a_token_is_refused() {
+        let classed = |class: &str| ScopeEntry {
+            class: Some(class.into()),
+            ..entry("hyperliquid", "BTC")
+        };
+        let kept = real_scope_ok("hyperliquid", vec![classed("crypto")]).unwrap();
+        assert_eq!(kept[0].class.as_deref(), Some("crypto"));
+        assert_eq!(classes(&kept), ["crypto"]);
+        assert_eq!(instrument_keys(&kept), ["hyperliquid:BTC"]);
+        let refused = real_scope_ok("hyperliquid", vec![classed("raw materials")]).unwrap_err();
+        assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        // One instrument given twice is kept once.
+        assert_eq!(
+            normalised(vec![classed("crypto"), entry("hyperliquid", "BTC")]).len(),
+            1
+        );
+        // A record from before classes states none, and none is written.
+        let read: ScopeEntry =
+            serde_json::from_value(json!({"venue": "hyperliquid", "ticker": "BTC"})).unwrap();
+        assert_eq!(read.class, None);
+        assert_eq!(
+            serde_json::to_value(&read).unwrap(),
+            json!({"venue": "hyperliquid", "ticker": "BTC"})
+        );
+    }
+
+    #[test]
+    fn a_change_of_limits_is_judged_per_instrument_after_its_class() {
+        let scope = vec![ScopeEntry {
+            class: Some("majors".into()),
+            ..entry("hyperliquid", "BTC")
+        }];
+        let base = Limits {
+            order_usd: Some("10".into()),
+            instrument_usd: Some("50".into()),
+            gross_usd: Some("300".into()),
+            classes: BTreeMap::new(),
+        };
+        let majors = |figure: &str| Limits {
+            classes: [(
+                "majors".to_string(),
+                ClassLimits {
+                    order_usd: None,
+                    instrument_usd: Some(figure.into()),
+                },
+            )]
+            .into(),
+            ..base.clone()
+        };
+        assert_eq!(limits_raised(Some(&base), &majors("40"), &scope), None);
+        assert_eq!(
+            limits_raised(Some(&majors("40")), &majors("40"), &scope),
+            None
+        );
+        let raised = limits_raised(Some(&majors("40")), &majors("45"), &scope).unwrap();
+        assert!(
+            raised.contains("instrument_usd") && raised.contains("BTC"),
+            "{raised}"
+        );
+        assert!(
+            limits_raised(Some(&majors("40")), &base, &scope).is_some(),
+            "back to 50"
+        );
+        let mut gross = base.clone();
+        gross.gross_usd = Some("400".into());
+        assert!(
+            limits_raised(Some(&base), &gross, &scope)
+                .unwrap()
+                .contains("gross")
+        );
+        let mut dropped = base.clone();
+        dropped.order_usd = None;
+        assert!(
+            limits_raised(Some(&base), &dropped, &scope).is_some(),
+            "none is higher"
+        );
+        assert_eq!(
+            limits_raised(None, &base, &scope),
+            None,
+            "limits stated afresh"
+        );
     }
 
     #[test]

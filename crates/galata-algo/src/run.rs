@@ -221,6 +221,14 @@ fn counters_ok(name: &str, counters: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// **Whether an algo's params may be reported** (`add-algo-params`): a
+/// declaration that contradicts itself, a name given twice or a default
+/// outside its range, refuses the start, naming the param.
+fn params_ok(name: &str, params: &[galata_wire::params::ParamSpec]) -> Result<(), String> {
+    galata_wire::params::check_declaration(params)
+        .map_err(|e| format!("{name} declares params that cannot be used: {e}"))
+}
+
 fn restart_for(
     name: &str,
     (venue, alias): (&str, &str),
@@ -292,8 +300,15 @@ pub async fn run(
     let mut core = Core::new(algo, ids, scope.clone());
     let declared = core.declared().clone();
     counters_ok(&name, &declared.counters)?;
+    params_ok(&name, &declared.params)?;
     let mut report = Writer::new(settings.status.as_deref(), &name, core.run());
-    report.update(|r| r.counters = core.counts().clone());
+    report.update(|r| {
+        r.counters = core.counts().clone();
+        r.params = crate::report::Params {
+            declared: declared.params.clone(),
+            in_use: core.params_in_use(),
+        };
+    });
     tracing::info!(
         algo = name,
         run = core.run(),
@@ -460,6 +475,10 @@ pub async fn run(
             if r.counters != *core.counts() {
                 r.counters = core.counts().clone();
             }
+            let in_use = core.params_in_use();
+            if r.params.in_use != in_use {
+                r.params.in_use = in_use;
+            }
         });
         for out in outs {
             match out {
@@ -561,6 +580,7 @@ mod restart_tests {
             limits: None,
             enabled,
             paused: false,
+            params: Default::default(),
         }
     }
 
@@ -624,6 +644,21 @@ mod restart_tests {
         );
         let why = counters_ok("a1", &["stops".into(), "take profit".into()]).unwrap_err();
         assert!(why.contains("a1") && why.contains("take profit"), "{why}");
+    }
+
+    #[test]
+    fn a_declaration_that_contradicts_itself_refuses_the_start() {
+        use galata_wire::params::{ParamSpec, Per, Riskier};
+        let budget = ParamSpec::usd("budget", "228")
+            .range("50", "400")
+            .per(Per::Class)
+            .riskier(Riskier::Higher);
+        assert_eq!(params_ok("a1", std::slice::from_ref(&budget)), Ok(()));
+        let outside = ParamSpec::usd("budget", "500").range("50", "400");
+        let why = params_ok("a1", &[outside]).unwrap_err();
+        assert!(why.contains("a1") && why.contains("budget"), "{why}");
+        let why = params_ok("a1", &[budget.clone(), budget]).unwrap_err();
+        assert!(why.contains("twice"), "{why}");
     }
 
     #[test]
