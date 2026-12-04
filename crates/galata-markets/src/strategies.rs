@@ -1492,6 +1492,14 @@ async fn version(markets: &Shared, venue: &str, alias: &str) -> Version {
 }
 
 /// A real account's whole history: its fills, funding and order updates.
+/// A real account's fills and funding from `start`, micros, on: what came
+/// before is in the opening holdings. Order updates are kept whole, for the
+/// client id and placed strategy of an order filled after `start`.
+fn since(rows: &mut Epoch, start: i64) {
+    rows.fills.retain(|r| time_of(r) >= start);
+    rows.funding.retain(|r| time_of(r) >= start);
+}
+
 async fn history(markets: &Shared, venue: &str, alias: &str) -> Result<Epoch, Response> {
     let read = |kind| accounts::rows_between(markets, venue, alias, kind, (i64::MIN, i64::MAX));
     Ok(Epoch {
@@ -1545,14 +1553,24 @@ async fn folded(
     let (mut rows, from, to) = match span {
         Some(span) => (epoch(markets, alias, span).await?, span.from, span.to),
         None => {
-            let rows = history(markets, venue, alias).await?;
-            let from = rows
-                .fills
-                .iter()
-                .chain(&rows.funding)
-                .map(time_of)
-                .min()
-                .unwrap_or_else(crate::now_micros);
+            let mut rows = history(markets, venue, alias).await?;
+            // Where galata-exec's books begin, the drill-down's do: what was
+            // held then is the opening holding (`exec-books-reset`).
+            let start = markets
+                .books_from
+                .get(&(venue.to_string(), alias.to_string()))
+                .copied();
+            if let Some(start) = start {
+                since(&mut rows, start);
+            }
+            let from = start.unwrap_or_else(|| {
+                rows.fills
+                    .iter()
+                    .chain(&rows.funding)
+                    .map(time_of)
+                    .min()
+                    .unwrap_or_else(crate::now_micros)
+            });
             (rows, from, i64::MAX)
         }
     };
@@ -2412,6 +2430,20 @@ pub async fn opening_history_route(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_real_accounts_fills_are_folded_from_where_its_books_begin() {
+        let row = |at: i64| -> Row { serde_json::from_value(json!({"at_micros": at})).unwrap() };
+        let mut rows = Epoch {
+            updates: vec![row(1), row(5)],
+            fills: vec![row(1), row(4), row(5)],
+            funding: vec![row(2), row(6)],
+        };
+        since(&mut rows, 4);
+        assert_eq!(rows.fills.iter().map(time_of).collect::<Vec<_>>(), [4, 5]);
+        assert_eq!(rows.funding.iter().map(time_of).collect::<Vec<_>>(), [6]);
+        assert_eq!(rows.updates.len(), 2, "every update kept, for client ids");
+    }
 
     fn n(s: &str) -> Num {
         Num::from_str(s).unwrap()

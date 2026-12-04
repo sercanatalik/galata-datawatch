@@ -126,6 +126,11 @@ pub struct Markets {
     /// `[exec.<venue>.clients.<name>]` (`shared-account-orders`): read by the
     /// parser galata-exec reads them with, so the two hold the same limits.
     pub exec_shared: BTreeMap<String, galata_wire::shared::Shared>,
+    /// Where each galata-exec account's books begin, micros, by venue and
+    /// alias, from `[exec.<venue>] books_from_ms`: a real account's strategy
+    /// drill-down folds its fills from there, as galata-exec counts them
+    /// (`exec-books-reset`). None: the account's whole history.
+    pub books_from: BTreeMap<(String, String), i64>,
     /// The instrument of each order routed to galata-exec lately, by client
     /// id: a cancel names the order alone, and one placed a moment ago is
     /// not in the strategy's window yet.
@@ -175,6 +180,7 @@ impl Markets {
             signals: signals::Signals::default(),
             exec_accounts: BTreeMap::new(),
             exec_shared: BTreeMap::new(),
+            books_from: BTreeMap::new(),
             routed: exec::Routed::default(),
             client_rates: exec_client::Rates::default(),
             state: None,
@@ -252,6 +258,30 @@ pub fn exec_accounts_of(
             aliases.insert(alias.to_string());
         }
         out.insert(venue.clone(), aliases);
+    }
+    Ok(out)
+}
+
+/// **Where galata-exec's books begin**, from `[exec.<venue>] books_from_ms`,
+/// for each of that venue's `accounts`, in micros (`exec-books-reset`). A
+/// value that is not a whole number of milliseconds is refused.
+pub fn books_from_of(
+    table: Option<&toml::Table>,
+) -> Result<BTreeMap<(String, String), i64>, String> {
+    let mut out = BTreeMap::new();
+    let accounts = exec_accounts_of(table)?;
+    let Some(table) = table else { return Ok(out) };
+    for (venue, aliases) in accounts {
+        let Some(v) = table.get(&venue).and_then(|t| t.get("books_from_ms")) else {
+            continue;
+        };
+        let ms = v
+            .as_integer()
+            .filter(|ms| *ms > 0)
+            .ok_or_else(|| format!("[exec.{venue}] books_from_ms is not a time in milliseconds"))?;
+        for alias in aliases {
+            out.insert((venue.clone(), alias), ms.saturating_mul(1_000));
+        }
     }
     Ok(out)
 }
@@ -485,6 +515,25 @@ mod tests {
                 .contains("acct.s2")
         );
     }
+    #[test]
+    fn books_from_is_read_for_each_exec_account_in_micros() {
+        let table: toml::Table = toml::from_str(
+            "[hyperliquid]\naccounts = [\"acct_s2\"]\nbooks_from_ms = 1700000000000\n",
+        )
+        .unwrap();
+        let read = super::books_from_of(Some(&table)).unwrap();
+        assert_eq!(
+            read[&("hyperliquid".to_string(), "acct_s2".to_string())],
+            1_700_000_000_000_000
+        );
+        let none: toml::Table =
+            toml::from_str("[hyperliquid]\naccounts = [\"acct_s2\"]\n").unwrap();
+        assert!(super::books_from_of(Some(&none)).unwrap().is_empty());
+        let bad: toml::Table =
+            toml::from_str("[hyperliquid]\naccounts = [\"a\"]\nbooks_from_ms = \"x\"\n").unwrap();
+        assert!(super::books_from_of(Some(&bad)).is_err());
+    }
+
     #[test]
     fn shared_accounts_and_clients_are_read_per_venue() {
         let table: toml::Table = toml::from_str(
