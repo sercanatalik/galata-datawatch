@@ -175,6 +175,9 @@ impl Runner {
 
     /// Write a checkpoint now.
     pub fn checkpoint(&mut self) -> Result<(), StoreError> {
+        // The skip starts with the checkpoint that records it, never between
+        // two, so a replay from any checkpoint numbers outputs as they were.
+        self.engine.skip_unchanged_sets();
         self.store.checkpoint(&Checkpoint {
             market_seq: self.market_seq,
             order_seq: self.order_seq,

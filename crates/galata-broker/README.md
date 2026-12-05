@@ -37,10 +37,17 @@ galata-broker = "0.1"
 
 ```text
   MARKETS   markets.>    two hours, within a byte cap    lossy; every hole declared
-  ACCOUNTS  accounts.>   seven days                      complete; acknowledged
+  ACCOUNTS  accounts.>   seven days, within a byte cap   complete; acknowledged
+  RISK      risk.>       seven days, within a byte cap   complete; acknowledged
   STATUS    status.>     the last message per subject    each venue's latest
 ```
 
+- **Every stream fits the file store.** MARKETS (1 GiB), ACCOUNTS (1.5 GiB)
+  and RISK (256 MiB) are capped beside their age, the oldest removed at
+  whichever limit comes first; each small uncapped stream has a stated
+  allowance, and a test keeps the total under three quarters of the 4 GiB
+  store (`streams::budgeted`). The ledger's record is the complete account
+  history; a read from before what the stream holds is refused as aged.
 - **The market window bridges the tape and now.** The tape is projected
   hourly, so it trails by up to about 65 minutes; a consumer replays the
   window from where the tape ends, then follows live. It drops what it
