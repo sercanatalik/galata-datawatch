@@ -197,6 +197,11 @@ pub struct Engine {
     accepted: u64,
     markets: BTreeMap<Key, Market>,
     accounts: BTreeMap<Alias, Account>,
+    /// **The last set published of each account and kind** (`cap-bus-streams`),
+    /// so a set identical to it is not published again. `None` while the skip
+    /// is off: an engine restored from a checkpoint written before the skip
+    /// existed, which must number its replayed outputs as they were numbered.
+    published: Option<BTreeMap<(Alias, Kind), StateSet>>,
 }
 
 /// What an engine holds, as it is written to a checkpoint.
@@ -210,6 +215,10 @@ pub struct Snapshot {
     markets: BTreeMap<Key, Market>,
     #[serde(with = "pairs")]
     accounts: BTreeMap<Alias, Account>,
+    /// The last set published of each account and kind; absent in a
+    /// checkpoint written before the skip, which restores with it off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    published: Option<Vec<(Alias, StateSet)>>,
 }
 
 /// What one step is collecting.
@@ -226,8 +235,16 @@ impl Engine {
     pub fn new(config: Config) -> Engine {
         Engine {
             config,
+            published: Some(BTreeMap::new()),
             ..Engine::default()
         }
+    }
+
+    /// **Turn the unchanged-set skip on**, at a checkpoint: from here the
+    /// engine and any engine restored from the checkpoint written next skip
+    /// alike, so a replay numbers outputs as they were numbered.
+    pub fn skip_unchanged_sets(&mut self) {
+        self.published.get_or_insert_with(BTreeMap::new);
     }
 
     /// The engine's time: the newest receipt it has been given.
@@ -250,6 +267,11 @@ impl Engine {
             accepted: self.accepted,
             markets: self.markets.clone(),
             accounts: self.accounts.clone(),
+            published: self.published.as_ref().map(|sets| {
+                sets.iter()
+                    .map(|((alias, _), set)| (alias.clone(), set.clone()))
+                    .collect()
+            }),
         }
     }
 
@@ -263,6 +285,11 @@ impl Engine {
             accepted: snapshot.accepted,
             markets: snapshot.markets,
             accounts: snapshot.accounts,
+            published: snapshot.published.map(|sets| {
+                sets.into_iter()
+                    .map(|(alias, set)| ((alias, set.kind), set))
+                    .collect()
+            }),
         }
     }
 
@@ -1298,6 +1325,13 @@ impl Engine {
         for alias in &due {
             let sets = self.state(alias);
             for set in sets {
+                if let Some(published) = &mut self.published {
+                    let key = (alias.clone(), set.kind);
+                    if published.get(&key) == Some(&set) {
+                        continue;
+                    }
+                    published.insert(key, set.clone());
+                }
                 out.envelopes
                     .push(envelope(alias, now, Event::StateSet(set)));
             }

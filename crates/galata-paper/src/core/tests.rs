@@ -316,11 +316,17 @@ fn a_buy_within_the_band_fills_at_the_touch() {
         .map(|e| e.kind().to_string())
         .collect();
     assert_eq!(kinds.iter().filter(|k| *k == "fills").count(), 1);
-    for kind in ["positions", "balances", "margin", "orders"] {
+    for kind in ["positions", "margin"] {
         assert!(
             kinds.iter().any(|k| k == kind),
             "a new {kind} set: {kinds:?}"
         );
+    }
+    // Filled at once, it was never open, and a perpetual's fill leaves the
+    // cash rows as they were: the orders and balances sets are the ones
+    // already published, and are not sent again (`cap-bus-streams`).
+    for kind in ["orders", "balances"] {
+        assert!(!kinds.iter().any(|k| k == kind), "{kind}: {kinds:?}");
     }
 }
 
@@ -933,6 +939,130 @@ fn a_snapshot_read_back_gives_the_same_outputs() {
         )))
     };
     assert_eq!(rig.engine.fold(trade()), restored.fold(trade()));
+}
+
+fn kinds_of(step: &Step) -> Vec<String> {
+    step.envelopes
+        .iter()
+        .map(|e| e.kind().to_string())
+        .collect()
+}
+
+#[test]
+fn a_revaluation_sends_only_the_sets_that_changed() {
+    // `cap-bus-streams`: a paper account in positions was 55% of the account
+    // stream, its unchanged open orders and balances sent with every mark.
+    let mut rig = Rig::new();
+    rig.btc();
+    rig.place("a", "hyperliquid", "BTC", Side::Bid, "1", None);
+    rig.place("b", "hyperliquid", "BTC", Side::Bid, "1", Some("80000"));
+    let at = rig.clock + 2 * SEC;
+    let step = rig.market_at(
+        "hyperliquid",
+        "BTC",
+        Event::Mark(Mark {
+            mark: Some(n("91000")),
+            index: None,
+            oracle: None,
+            open_interest: None,
+            mid: None,
+            premium: None,
+        }),
+        at,
+    );
+    let kinds = kinds_of(&step);
+    for kind in ["positions", "margin"] {
+        assert!(kinds.iter().any(|k| k == kind), "{kind} moved: {kinds:?}");
+    }
+    for kind in ["orders", "balances"] {
+        assert!(
+            !kinds.iter().any(|k| k == kind),
+            "{kind} did not: {kinds:?}"
+        );
+    }
+}
+
+#[test]
+fn a_checkpoint_from_before_the_skip_replays_as_it_was_numbered() {
+    // Written before `cap-bus-streams`, a checkpoint has no published sets: the
+    // engine restored from it sends every set, as the engine that wrote it
+    // did, until the next checkpoint turns the skip on.
+    let mut rig = Rig::new();
+    rig.btc();
+    rig.place("a", "hyperliquid", "BTC", Side::Bid, "1", None);
+    let mut old = serde_json::to_value(rig.engine.snapshot()).unwrap();
+    old.as_object_mut()
+        .unwrap()
+        .remove("published")
+        .expect("written");
+    let snapshot: super::Snapshot = serde_json::from_value(old).unwrap();
+    let mut restored = Engine::restore(Config::default(), snapshot);
+    assert!(
+        !serde_json::to_value(restored.snapshot())
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("published"),
+        "the skip stays off"
+    );
+    let at = rig.clock + 2 * SEC;
+    let mark = |price: &str| {
+        Input::Market(Box::new(Envelope::new(
+            Venue::new("hyperliquid").unwrap(),
+            Ticker::new("BTC").unwrap(),
+            Some(at),
+            at,
+            Event::Mark(Mark {
+                mark: Some(n(price)),
+                index: None,
+                oracle: None,
+                open_interest: None,
+                mid: None,
+                premium: None,
+            }),
+        )))
+    };
+    let kinds = kinds_of(&restored.fold(mark("91000")));
+    for kind in ["positions", "margin", "orders", "balances"] {
+        assert!(kinds.iter().any(|k| k == kind), "{kind}: {kinds:?}");
+    }
+
+    // The checkpoint that turns it on: the engine and one restored from it
+    // number the same outputs from there.
+    restored.skip_unchanged_sets();
+    let mut again = Engine::restore(Config::default(), restored.snapshot());
+    let later = |price: &str, after: i64| {
+        let at = at + after * SEC;
+        Input::Market(Box::new(Envelope::new(
+            Venue::new("hyperliquid").unwrap(),
+            Ticker::new("BTC").unwrap(),
+            Some(at),
+            at,
+            Event::Mark(Mark {
+                mark: Some(n(price)),
+                index: None,
+                oracle: None,
+                open_interest: None,
+                mid: None,
+                premium: None,
+            }),
+        )))
+    };
+    // Its first publication sends every set, which it then remembers.
+    let (a, b) = (
+        restored.fold(later("92000", 2)),
+        again.fold(later("92000", 2)),
+    );
+    assert_eq!(a, b);
+    assert!(kinds_of(&a).iter().any(|k| k == "orders"));
+    let (a, b) = (
+        restored.fold(later("93000", 4)),
+        again.fold(later("93000", 4)),
+    );
+    assert_eq!(a, b);
+    let kinds = kinds_of(&a);
+    assert!(kinds.iter().any(|k| k == "positions"), "{kinds:?}");
+    assert!(!kinds.iter().any(|k| k == "orders"), "{kinds:?}");
 }
 
 #[test]

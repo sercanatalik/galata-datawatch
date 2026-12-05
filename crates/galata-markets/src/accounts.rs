@@ -134,6 +134,17 @@ pub enum Refused {
         /// The oldest position held.
         oldest: u64,
     },
+    /// A moment before the oldest message the account stream holds
+    /// (`cap-bus-streams`): what it holds would not be all there was.
+    #[error(
+        "the account stream holds nothing from before {oldest_micros} (asked from {asked_micros}); read the rest from history"
+    )]
+    AgedFrom {
+        /// The moment asked from, micros.
+        asked_micros: i64,
+        /// The oldest message held, stored at this moment, micros.
+        oldest_micros: i64,
+    },
     /// The bus could not be asked, or did not answer in time.
     #[error("the bus is not reachable: {0}")]
     Bus(String),
@@ -149,7 +160,7 @@ impl IntoResponse for Refused {
                 StatusCode::BAD_REQUEST
             }
             Refused::NotHeld { .. } => StatusCode::NOT_FOUND,
-            Refused::Aged { .. } => StatusCode::GONE,
+            Refused::Aged { .. } | Refused::AgedFrom { .. } => StatusCode::GONE,
             Refused::Bus(_) => StatusCode::SERVICE_UNAVAILABLE,
             Refused::Unreadable(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -463,6 +474,33 @@ pub async fn read_after(
     tokio::time::timeout(wait, read)
         .await
         .map_err(|_| Refused::Bus("the account stream did not answer in time".into()))?
+}
+
+/// **Refuse a live read from before what the stream holds**
+/// (`cap-bus-streams`): the stream's byte cap and age remove its oldest
+/// messages, and a read that starts before the oldest one held would silently
+/// miss what was removed. An empty stream refuses nothing: it holds nothing to
+/// be partial about.
+///
+/// Not applied to [`read_after`]: a history starts its stream read at the
+/// projection's newest row of the kind, which for a quiet account is older
+/// than the stream's oldest message with nothing missing between them.
+pub fn held_from(
+    state: &async_nats::jetstream::stream::State,
+    from_micros: i64,
+) -> Result<(), Refused> {
+    if state.messages == 0 {
+        return Ok(());
+    }
+    let oldest_micros =
+        i64::try_from(state.first_timestamp.unix_timestamp_nanos() / 1_000).unwrap_or(i64::MAX);
+    if from_micros < oldest_micros {
+        return Err(Refused::AgedFrom {
+            asked_micros: from_micros,
+            oldest_micros,
+        });
+    }
+    Ok(())
 }
 
 /// What a history request asks: a window, venue micros, `[from, to)`.
@@ -1182,9 +1220,13 @@ impl Subscription {
 async fn policy(js: &jetstream::Context, start: Start) -> Result<DeliverPolicy, Refused> {
     match start {
         Start::Now => Ok(DeliverPolicy::New),
-        Start::From(micros) => Ok(DeliverPolicy::ByStartTime {
-            start_time: moment(micros)?,
-        }),
+        Start::From(micros) => {
+            let mut stream = js.get_stream(ACCOUNT_STREAM).await.map_err(bus)?;
+            held_from(&stream.info().await.map_err(bus)?.state, micros)?;
+            Ok(DeliverPolicy::ByStartTime {
+                start_time: moment(micros)?,
+            })
+        }
         Start::After(position) => {
             let mut stream = js.get_stream(ACCOUNT_STREAM).await.map_err(bus)?;
             let oldest = stream.info().await.map_err(bus)?.state.first_sequence;

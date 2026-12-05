@@ -41,6 +41,12 @@ key and sends nothing to any venue.
   captured rate and mark. **An option expires** at its stated hour, settled at
   intrinsic against its underlying's index; with no index yet, it waits as
   `awaiting_settlement`.
+- **A state set is sent when it changes** (`cap-bus-streams`): an account's
+  open orders, positions, balances and margin are revalued at most once a
+  second while a price it holds moves, and each set identical to the last one
+  sent is skipped, as the ledgers skip theirs. The sets last sent are part of
+  the checkpoint, so a restart numbers its outputs as they were numbered; a
+  checkpoint written before the skip restores with it off until the next.
 - **Margin is simulated, and says so** (`margin_model: paper-simple-v1`): a
   perpetual takes its notional over its maximum leverage, a short option the
   greater of 10% of its index and its mark per contract, a long option and

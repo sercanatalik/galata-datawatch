@@ -611,6 +611,28 @@ trades by hand** (`galata-wire`, `galata-exec`, `galata-markets`,
 
 ### Changed
 
+**BREAKING (retention): the bus's account and risk streams keep seven days or
+a byte cap, whichever is less** (`galata_broker::streams`, `cap-bus-streams`).
+On 2026-12-05 `ACCOUNTS`, with no cap of its own, held 3.02 GB of the
+broker's 4 GiB file store, about twelve times its projected week, and the
+broker was killed twice at its 1G memory limit.
+- `ACCOUNTS_BYTES` (1.5 GiB, about 3.5 days at the week's rate) and
+  `RISK_BYTES` (256 MiB) cap the two streams; `MARKET_WINDOW_BYTES` falls
+  from 2 GiB to 1 GiB, more than twice the window today's instruments fill. The oldest message is removed at either limit; a new
+  one is always stored and acknowledged.
+- `FILE_STORE_BYTES`, `UNCAPPED_ALLOWANCE` and `budgeted`: the caps and a
+  named allowance for each small uncapped stream must leave a quarter of the
+  store free, and the figure must match `config/nats-server.conf`.
+- galata-markets refuses `/v1/accounts/live?from=` before the oldest message
+  the stream holds (`410`, `Refused::AgedFrom`), as it refused a position;
+  a history read is unchanged, since it starts from the projection.
+- The broker trims ACCOUNTS to its cap at its first start with the new table.
+- **galata-paper sends a state set only when it changed**: one paper account
+  in positions was 55% of the stream's messages, its unchanged open orders and
+  balances sent with every revaluation. The last sets sent are kept in the
+  engine's checkpoint (`Snapshot`, `Engine::skip_unchanged_sets`); a
+  checkpoint from before restores with the skip off until the next one.
+
 **A merged segment states what its inputs stated, and a ledger's start
 restores the account a merge dropped** (`galata-segments`, `galata-datawatch`,
 `keep-segment-labels-through-compaction`)
