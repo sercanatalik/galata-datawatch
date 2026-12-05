@@ -73,7 +73,7 @@ whose flows only call the release binaries as subprocesses.
 | Flow | Runs | When (UTC) |
 |---|---|---|
 | `compact-the-archive` | `galata-compact --closed-hours` | hourly at :20 |
-| `project-the-recent-days` | `galata-tape-rebuild --replace`, today so far, per declared venue; the 00:40 run also the last 3 closed days | hourly at :40 |
+| `project-the-recent-days` | `galata-tape-rebuild --replace`, today so far, per declared venue; the 00:40 run also the last 3 closed days, then `galata-compact --tape-receipt-days` | hourly at :40 |
 | `report-what-retention-would-expire` | `galata-retain`, report only | Sundays 01:30 |
 | `judge-the-record` | `galata-watch`, which writes its report to `var/status/watch.json` | hourly at :05 |
 | `rebuild-one-day` | `galata-tape-rebuild --replace <venue> <date>` | on demand, for backfills |

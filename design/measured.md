@@ -6950,3 +6950,32 @@ hands back the same listing, which it does only while the directory's
 modification time is trusted. A segment replaced at its path renames into the
 directory and moves that time. What is left of the warm bound is the
 directory walk, one `stat` per partition.
+
+
+## Merging the tape's closed receipt days of candles — 2026-12-05
+
+*Behind `compact-tape-candles`.* Every candle partition held one segment per
+receipt day, because capture's history walk re-files each old date daily: on
+a copy of the live tape, 27,540 segments in 2,300 partitions. Merging each
+venue's segments received before 2026-11-28 (seven days kept), in a release
+build on the host's disk:
+
+```
+  merged                    11,438 segments -> 2,291, in 2,291 partitions
+  rows written              2,728,471
+  time                      26.5 s
+  layout problems after     0
+  segments after            18,393 (the merged one, and the last week's)
+```
+
+Six `/v1/candles` answers, built before and after through galata-markets'
+own read, were identical: BTC and ETH 1d over a year, BTC 1h over 7 days,
+HYPE 1h over a day, BTC 1m over a day, SOL 4h over 60 days. Their times fell
+by 9 to 41 percent on the host's disk (BTC 1d over a year 1.07 s to 0.97 s);
+these were measured without `speed-up-market-reads`, so each still carries
+the old bound.
+
+**What follows**: a partition now holds about eight segments, the merged one
+and one per receipt day of the last week, instead of one more every day. The
+nightly run rewrites each partition's merged segment with the day that has
+just closed, about the same 26 s, under the record's hold.

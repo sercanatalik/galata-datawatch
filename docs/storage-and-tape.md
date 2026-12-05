@@ -28,6 +28,15 @@ durable. A segment is only named after its bytes have been synced, so readers
 never see a half-written file. See
 [`galata-segments`](../crates/galata-segments/README.md).
 
+A tape segment holds one venue's rows from one receipt day, as its footer
+labels `galata.venue` and `galata.source_day` state; a replacing rebuild
+removes segments by those labels. Capture's history walk re-files every old
+date's candles on each receipt day, so the night's projection run merges each
+venue's candle segments received more than a week ago into one per partition
+(`galata-compact --tape-receipt-days`). A merged segment also states its last
+receipt day in `galata.source_day_last`; a rebuild replaces it only with all
+of its days, and refuses a range that holds some of them.
+
 ### What a write and a read hold
 
 A segment is written in row groups, and a row group is closed at whichever

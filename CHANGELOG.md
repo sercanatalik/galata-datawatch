@@ -26,6 +26,19 @@ break.
 
 ### Added
 
+**The tape's closed receipt days of candles are merged nightly**
+(`galata-compact --tape-receipt-days`, `galata_datawatch::tape::compact_receipt_days`,
+`compact-tape-candles`). Capture's history walk re-files every old date's
+candles on each receipt day, so each of about 2,300 candle partitions gained a
+segment a day: 27,540 files on 2026-12-05. The 00:40 projection run now merges
+each venue's segments received more than seven days ago into one per
+partition, sorted as the writer sorts and labelled with its first and last
+receipt day (`galata.source_day_last`, new). On a copy of the live tape it
+merged 11,438 segments into 2,291 in 26 s, and every candle answer compared
+was identical. A replacing rebuild removes a merged segment only when it
+re-derives all of its days, and refuses a range splitting them
+(`RebuildError::SplitsMerged`).
+
 **A shared account: orders placed by a client on an account the owner also
 trades by hand** (`galata-wire`, `galata-exec`, `galata-markets`,
 `add-exec-shared-accounts`)

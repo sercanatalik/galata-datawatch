@@ -36,16 +36,19 @@
 //! up.
 
 pub mod bars;
+pub mod compact;
 pub mod layout;
 pub mod reader;
 pub mod rebuild;
 pub mod schema;
 pub mod writer;
 
+pub use compact::{ReceiptDaysCompacted, compact_receipt_days};
 pub use layout::{LayoutProblem, check_layout, partition_of};
 pub use reader::{Bound, LabelCache, ReadError, Reader, Window, unwritten, unwritten_cached};
 pub use rebuild::{Rebuilt, Replace, rebuild, rebuild_with};
 pub use schema::{
-    PRUNE_ON, SOURCE_DAY_LABEL, UNLABELLED_REMEDY, UNSOURCED_REMEDY, VENUE_LABEL, schema_for,
+    PRUNE_ON, SOURCE_DAY_LABEL, SOURCE_DAY_LAST_LABEL, UNLABELLED_REMEDY, UNSOURCED_REMEDY,
+    VENUE_LABEL, schema_for,
 };
 pub use writer::{Row, Tape, TapeError};

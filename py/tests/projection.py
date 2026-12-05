@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
 from flows import _runner, project
-from flows.project import project_the_recent_days, window
+from flows.project import nightly, project_the_recent_days, window
 
 
 def an_hours_window_is_today_so_far():
@@ -52,7 +52,48 @@ def the_window_is_taken_in_utc():
     )
 
 
-def the_projection_replaces_its_window(tools, config, monkeypatch):
+@pytest.fixture
+def by_day(monkeypatch):
+    """A daytime run, so the hour the suite runs at cannot change what a flow
+    run asks."""
+    monkeypatch.setattr(project, "nightly", lambda now: False)
+
+
+def the_night_is_the_nightly_hour_in_utc():
+    assert project.NIGHTLY_HOUR == 0
+    new_york = timezone(timedelta(hours=-4))
+    assert nightly(datetime(2026, 9, 25, 0, 40, tzinfo=timezone.utc))
+    assert nightly(datetime(2026, 9, 24, 20, 40, tzinfo=new_york))
+    assert not nightly(datetime(2026, 9, 25, 1, 40, tzinfo=timezone.utc))
+
+
+def the_nights_run_merges_the_tapes_closed_receipt_days(tools, config, monkeypatch):
+    monkeypatch.setattr(project, "nightly", lambda now: True)
+    tools.exits("galata-tape-rebuild", 0)
+    tools.exits("galata-compact", 0)
+    said = project_the_recent_days(str(config))
+    [call] = tools.calls("galata-compact")
+    assert call["argv"] == ["--tape-receipt-days"]
+    assert "tape-receipt-days" in said
+
+
+def an_hours_run_merges_nothing(tools, config, by_day):
+    tools.exits("galata-tape-rebuild", 0)
+    tools.exits("galata-compact", 0)
+    project_the_recent_days(str(config))
+    assert tools.calls("galata-compact") == []
+
+
+def a_merge_that_fails_fails_the_night_after_every_venue_is_projected(tools, config, monkeypatch):
+    monkeypatch.setattr(project, "nightly", lambda now: True)
+    tools.exits("galata-tape-rebuild", 0)
+    tools.exits("galata-compact", 1)
+    with pytest.raises(_runner.Broken, match="tape-receipt-days"):
+        project_the_recent_days(str(config))
+    assert len(tools.calls("galata-tape-rebuild")) == 1
+
+
+def the_projection_replaces_its_window(tools, config, monkeypatch, by_day):
     monkeypatch.setattr(project, "window", lambda now: (date(2026, 9, 21), date(2026, 9, 24)))
     tools.exits("galata-tape-rebuild", 0)
     project_the_recent_days(str(config))
@@ -60,7 +101,7 @@ def the_projection_replaces_its_window(tools, config, monkeypatch):
     assert call["argv"] == ["--replace", "hyperliquid", "2026-09-21", "2026-09-24"]
 
 
-def every_declared_venue_is_projected_even_after_one_fails(tools, tmp_path):
+def every_declared_venue_is_projected_even_after_one_fails(tools, tmp_path, by_day):
     config = tmp_path / "two.toml"
     config.write_text("[venue.hyperliquid]\n\n[venue.rh-chain]\n")
     tools.exits("galata-tape-rebuild", 1, 0)
@@ -70,7 +111,7 @@ def every_declared_venue_is_projected_even_after_one_fails(tools, tmp_path):
     assert venues == ["hyperliquid", "rh-chain"]
 
 
-def no_declared_venue_is_a_refusal(tools, tmp_path):
+def no_declared_venue_is_a_refusal(tools, tmp_path, by_day):
     config = tmp_path / "none.toml"
     config.write_text('[paths]\narchive = "var/archive"\n')
     tools.exits("galata-tape-rebuild", 0)
