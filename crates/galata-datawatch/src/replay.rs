@@ -32,6 +32,8 @@
 //! measured at all. A day of this venue is tens of thousands of segments, and
 //! opening all of them to rebuild an hour is the cost these two exist to avoid.
 
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use arrow::array::{Array, BinaryArray, Int64Array, StringArray, UInt64Array};
@@ -113,8 +115,15 @@ pub fn read_range(
 /// Reading a range used to decode every segment in it into one `Vec`, then
 /// sort it — so memory grew with the range asked for. Here the segments are
 /// merged by receipt time, and a segment is opened only when the merge
-/// reaches its first receipt (its name says when that is). What is held at
-/// once is the segments overlapping the moment being replayed, not the range.
+/// reaches its first receipt (its name says when that is).
+///
+/// **What is held at once is a piece of each segment overlapping the moment
+/// being replayed** — not the range, and not those segments. An open segment
+/// is read a piece of at most [`galata_segments::BATCH_BYTES`] at a time, and
+/// a row is yielded as soon as nothing unread in its segment can precede it;
+/// see [`Replay`] for how that is known. Opening a segment used to decode all
+/// of it, so a start's memory followed the record's largest file: a closed
+/// day of one account's order-history answers, 829 MB, on 2026-12-04.
 ///
 /// The listing is made up front, so a segment written while this runs is not
 /// read. An error ends the iteration after it is yielded.
@@ -173,10 +182,11 @@ pub fn stream_range(
     Replay {
         pending,
         open: Vec::new(),
-        heap: std::collections::BinaryHeap::new(),
+        heap: BinaryHeap::new(),
         from_micros,
         to_micros,
         failed: false,
+        tally: Tally::default(),
     }
 }
 
@@ -192,63 +202,358 @@ struct Pending {
 
 /// The payloads of a receipt range, in receipt order, read as they are
 /// reached. See [`stream_range`].
+///
+/// # What an open segment holds, and why its rows still come out in order
+///
+/// A segment's rows are yielded by receipt time, then sequence, rows equal in
+/// both in file order: what sorting the whole segment gave, which is how it
+/// was read before. Almost every segment is already in that order. A few are
+/// not — a compacted hour where a fetched answer was flushed a second after a
+/// streamed frame it precedes — so order is restored, exactly, without
+/// reading ahead:
+///
+/// - Rows are read a piece at a time and **held** until they can be yielded.
+/// - A held row is yielded once no unread row of the segment can precede it.
+///   Within the row group being read that is known from the group's receipt
+///   and sequence columns, read on their own before its payloads (16 bytes a
+///   row); a row group that is one piece needs no such read, its rows are all
+///   in hand. For the row groups after it, it is known from the least receipt
+///   each one's footer states: a row is yielded only when its receipt is
+///   **strictly** earlier than all of them, so a row sharing a receipt with a
+///   later group waits for that group.
+/// - A row group whose footer states no least receipt rules nothing out
+///   ([`galata_segments`]' standing rule: a statistic may only answer "no").
+///   Every row before it is held until it is read, and the segment's path is
+///   logged. For a segment with no statistics at all that is the segment read
+///   whole, as it was before.
+///
+/// So what is held of a segment in order is one piece; of a segment out of
+/// order, one piece and the rows that are out of place. The most payload
+/// bytes held at once is counted ([`Replay::most_held_bytes`]) and logged
+/// where it passes [`HELD_LOG_BYTES`].
 #[derive(Debug)]
 pub struct Replay {
     /// Listed and unopened, latest first-receipt first.
     pending: Vec<Pending>,
-    /// Each opened segment's rows not yet yielded, in receipt order.
-    open: Vec<std::collections::VecDeque<Replayed>>,
+    /// Each opened segment: what is read of it and not yet yielded.
+    open: Vec<Open>,
     /// The next row of each open segment: `(receipt, sequence, segment)`.
-    heap: std::collections::BinaryHeap<std::cmp::Reverse<(i64, u64, usize)>>,
+    heap: BinaryHeap<Reverse<(i64, u64, usize)>>,
     from_micros: i64,
     to_micros: i64,
     failed: bool,
+    tally: Tally,
+}
+
+/// Above this many payload bytes held at once, a replay says so in the log,
+/// once: a segment is being held that the bounds were meant to keep in
+/// pieces — rows far out of receipt order, or row groups stating no bounds.
+pub const HELD_LOG_BYTES: usize = 128 * 1024 * 1024;
+
+/// The payload bytes a replay holds: read from a segment and not yet yielded.
+#[derive(Debug, Default)]
+struct Tally {
+    held: usize,
+    most: usize,
+    logged: bool,
+}
+
+impl Tally {
+    fn read(&mut self, bytes: usize, path: &Path) {
+        self.held += bytes;
+        if self.held > self.most {
+            self.most = self.held;
+            if self.most > HELD_LOG_BYTES && !self.logged {
+                self.logged = true;
+                tracing::warn!(
+                    held_mib = self.most / (1024 * 1024),
+                    reading = %path.display(),
+                    "a replay holds more of the record than its bounds intend"
+                );
+            }
+        }
+    }
+
+    fn yielded(&mut self, bytes: usize) {
+        self.held = self.held.saturating_sub(bytes);
+    }
+}
+
+/// A key no row has: nothing is unread.
+const NOTHING_UNREAD: (i64, u64) = (i64::MAX, u64::MAX);
+
+/// One row read from a segment and not yet yielded, ordered by receipt, then
+/// sequence, then the order it was read in.
+struct Held {
+    recv: i64,
+    seq: u64,
+    order: u64,
+    row: Replayed,
+}
+
+impl Held {
+    fn key(&self) -> (i64, u64, u64) {
+        (self.recv, self.seq, self.order)
+    }
+}
+
+impl PartialEq for Held {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for Held {}
+
+impl PartialOrd for Held {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Held {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key().cmp(&other.key())
+    }
+}
+
+/// What is left of an open segment to read.
+struct Source {
+    pieces: galata_segments::Pieces,
+    path: PathBuf,
+    level: &'static str,
+    kind: Option<String>,
+    address: Option<PayloadAddress>,
+    /// For each row group still to enter, the least receipt any row group
+    /// after it can hold.
+    later: VecDeque<i64>,
+    /// The row group being read.
+    group: Option<usize>,
+    /// The least receipt a row group after the one being read can hold.
+    beyond: i64,
+    /// The least key from each row of the group being read to its end, where
+    /// the group is read in more than one piece. Empty otherwise.
+    after: Vec<(i64, u64)>,
+    /// How many of the group's rows are read.
+    at: usize,
+}
+
+impl Source {
+    /// Start a row group: what follows it, and what its own rows hold.
+    fn enter(&mut self, group: usize, from_micros: i64, to_micros: i64) -> Result<(), ReplayError> {
+        self.group = Some(group);
+        self.at = 0;
+        self.beyond = self.later.pop_front().unwrap_or(i64::MAX);
+        self.after = if self.pieces.next_group_pieces() > 1 {
+            self.keys_after(group, from_micros, to_micros)?
+        } else {
+            // One piece: once it is read nothing of the group is unread.
+            Vec::new()
+        };
+        Ok(())
+    }
+
+    /// For each row of a group, the least `(receipt, sequence)` from it to
+    /// the group's end, and [`NOTHING_UNREAD`] after the last. A row outside
+    /// the range is never yielded, so it precedes nothing.
+    fn keys_after(
+        &self,
+        group: usize,
+        from_micros: i64,
+        to_micros: i64,
+    ) -> Result<Vec<(i64, u64)>, ReplayError> {
+        let shape = |column: &'static str| ReplayError::Shape {
+            path: self.path.clone(),
+            column,
+        };
+        let mut keys = Vec::new();
+        for batch in self
+            .pieces
+            .segment()
+            .read_group(group, &[galata_segments::PRUNE_COLUMN, "seq"])?
+        {
+            let recv = batch
+                .column_by_name(galata_segments::PRUNE_COLUMN)
+                .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+                .ok_or_else(|| shape("recv_micros"))?;
+            let seq = batch
+                .column_by_name("seq")
+                .and_then(|c| c.as_any().downcast_ref::<UInt64Array>())
+                .ok_or_else(|| shape("seq"))?;
+            for i in 0..batch.num_rows() {
+                let at = recv.value(i);
+                keys.push(if at < from_micros || at >= to_micros {
+                    NOTHING_UNREAD
+                } else {
+                    (at, seq.value(i))
+                });
+            }
+        }
+        keys.push(NOTHING_UNREAD);
+        for i in (0..keys.len() - 1).rev() {
+            keys[i] = keys[i].min(keys[i + 1]);
+        }
+        Ok(keys)
+    }
+}
+
+/// One opened segment of a replay.
+#[derive(Default)]
+struct Open {
+    /// What is left to read; `None` once read to its end.
+    source: Option<Source>,
+    /// Read, and not yet known to precede everything unread.
+    held: BinaryHeap<Reverse<Held>>,
+    /// Known to, in the order they are yielded.
+    ready: VecDeque<Replayed>,
+    /// Rows read so far.
+    read: u64,
+}
+
+impl std::fmt::Debug for Open {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Open")
+            .field("path", &self.source.as_ref().map(|s| &s.path))
+            .field("held", &self.held.len())
+            .field("ready", &self.ready.len())
+            .finish()
+    }
+}
+
+impl Open {
+    /// Read until a row can be yielded, or the segment is read to its end.
+    fn advance(
+        &mut self,
+        from_micros: i64,
+        to_micros: i64,
+        tally: &mut Tally,
+    ) -> Result<(), ReplayError> {
+        while self.ready.is_empty() {
+            let Some(source) = self.source.as_mut() else {
+                break;
+            };
+            let Some(group) = source.pieces.next_group() else {
+                // Read to its end: nothing unread precedes anything held.
+                self.source = None;
+                while let Some(Reverse(held)) = self.held.pop() {
+                    self.ready.push_back(held.row);
+                }
+                break;
+            };
+            if source.group != Some(group) {
+                source.enter(group, from_micros, to_micros)?;
+            }
+            let Some(batch) = source.pieces.next() else {
+                continue;
+            };
+            let batch = batch?;
+            let rows = payloads_of(
+                &batch,
+                &source.path,
+                source.level,
+                source.kind.as_deref(),
+                from_micros,
+                to_micros,
+            )?;
+            source.at += batch.num_rows();
+            drop(batch);
+            for mut row in rows {
+                if let Some(address) = &source.address {
+                    row.0.address = address.clone();
+                }
+                tally.read(row.0.payload.len(), &source.path);
+                self.held.push(Reverse(Held {
+                    recv: row.0.recv_micros,
+                    seq: row.0.seq,
+                    order: self.read,
+                    row,
+                }));
+                self.read += 1;
+            }
+            // Yield what nothing unread can precede. Within the group a held
+            // row equal to an unread one goes first: it is earlier in the
+            // file. Against a later group only the receipt is known, so an
+            // equal receipt waits.
+            let unread = source
+                .after
+                .get(source.at)
+                .copied()
+                .unwrap_or(NOTHING_UNREAD);
+            let beyond = source.beyond;
+            while let Some(Reverse(next)) = self.held.peek() {
+                if (next.recv, next.seq) > unread || next.recv >= beyond {
+                    break;
+                }
+                if let Some(Reverse(next)) = self.held.pop() {
+                    self.ready.push_back(next.row);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Replay {
+    /// The most payload bytes this replay has held at once: rows read from
+    /// their segments and not yet yielded. What a caller has been handed is
+    /// the caller's.
+    pub fn most_held_bytes(&self) -> usize {
+        self.tally.most
+    }
+
     fn open_segment(&mut self, segment: Pending) -> Result<(), ReplayError> {
+        let file = galata_segments::Segment::open_paged(&segment.path)?;
         // An account's payloads come back addressed to the account, with the
         // fingerprint its segment's footer carries — not flattened to the
         // venue, which would lose whose they were.
-        let address = match &segment.account {
-            Some((venue, alias)) => Some(PayloadAddress::Account(AccountAddress {
+        let address = segment.account.as_ref().map(|(venue, alias)| {
+            PayloadAddress::Account(AccountAddress {
                 venue: venue.clone(),
                 account: alias.clone(),
-                fingerprint: galata_segments::label(&segment.path, ACCOUNT_FP_LABEL)?
-                    .unwrap_or_default(),
-            })),
-            None => None,
+                fingerprint: file.label(ACCOUNT_FP_LABEL).unwrap_or_default(),
+            })
+        });
+        // The row groups the range needs, and for each the least receipt any
+        // after it can hold. One that states none can hold anything.
+        let groups = file.groups_for_range(self.from_micros, self.to_micros);
+        let mut later = VecDeque::with_capacity(groups.len());
+        let mut least = i64::MAX;
+        let mut unstated = false;
+        for group in groups.iter().rev() {
+            later.push_front(least);
+            let stated = file.int64_min(*group, galata_segments::PRUNE_COLUMN);
+            unstated |= stated.is_none();
+            // No row before the range is yielded, so none precedes anything.
+            least = least.min(stated.map_or(i64::MIN, |at| at.max(self.from_micros)));
+        }
+        if unstated && groups.len() > 1 {
+            tracing::warn!(
+                path = %segment.path.display(),
+                "a segment's row groups state no receipt bounds: its rows are held until read"
+            );
+        }
+        let mut open = Open {
+            source: Some(Source {
+                pieces: file.pieces(groups)?,
+                path: segment.path,
+                level: segment.level,
+                kind: segment.kind,
+                address,
+                later,
+                group: None,
+                beyond: i64::MAX,
+                after: Vec::new(),
+                at: 0,
+            }),
+            ..Open::default()
         };
-        let mut rows = Vec::new();
-        for batch in
-            galata_segments::read_segment_range(&segment.path, self.from_micros, self.to_micros)?
-        {
-            let mut payloads = payloads_of(
-                &batch,
-                &segment.path,
-                segment.level,
-                segment.kind.as_deref(),
-                self.from_micros,
-                self.to_micros,
-            )?;
-            if let Some(address) = &address {
-                for replayed in &mut payloads {
-                    replayed.0.address = address.clone();
-                }
-            }
-            rows.extend(payloads);
-        }
-        // Receipt order, then sequence — the order capture produced them in,
-        // so a rebuild's rows land in the same order capture's did. Within a
-        // segment this is almost always already true, and a stable sort of a
-        // sorted run is one pass.
-        rows.sort_by_key(|p| (p.0.recv_micros, p.0.seq));
+        open.advance(self.from_micros, self.to_micros, &mut self.tally)?;
         let index = self.open.len();
-        if let Some(first) = rows.first() {
+        if let Some(first) = open.ready.front() {
             self.heap
-                .push(std::cmp::Reverse((first.0.recv_micros, first.0.seq, index)));
+                .push(Reverse((first.0.recv_micros, first.0.seq, index)));
         }
-        self.open.push(rows.into());
+        self.open.push(open);
         Ok(())
     }
 }
@@ -265,10 +570,7 @@ impl Iterator for Replay {
         // so once the earliest held row is earlier than every unopened
         // segment's start, nothing unopened can come before it.
         while let Some(next) = self.pending.last() {
-            let earliest = self
-                .heap
-                .peek()
-                .map(|std::cmp::Reverse((recv, _, _))| *recv);
+            let earliest = self.heap.peek().map(|Reverse((recv, _, _))| *recv);
             if earliest.is_some_and(|recv| recv < next.first) {
                 break;
             }
@@ -280,16 +582,20 @@ impl Iterator for Replay {
                 return Some(Err(error));
             }
         }
-        let std::cmp::Reverse((_, _, index)) = self.heap.pop()?;
-        let rows = &mut self.open[index];
-        let row = rows.pop_front()?;
-        match rows.front() {
-            Some(next) => {
-                self.heap
-                    .push(std::cmp::Reverse((next.0.recv_micros, next.0.seq, index)))
-            }
-            // Done with this segment: give its memory back now.
-            None => *rows = std::collections::VecDeque::new(),
+        let Reverse((_, _, index)) = self.heap.pop()?;
+        let open = &mut self.open[index];
+        let row = open.ready.pop_front()?;
+        self.tally.yielded(row.0.payload.len());
+        if let Err(error) = open.advance(self.from_micros, self.to_micros, &mut self.tally) {
+            self.failed = true;
+            return Some(Err(error));
+        }
+        match open.ready.front() {
+            Some(next) => self
+                .heap
+                .push(Reverse((next.0.recv_micros, next.0.seq, index))),
+            // Done with this segment: give its memory and its file back now.
+            None => *open = Open::default(),
         }
         Some(Ok(row))
     }
@@ -585,6 +891,281 @@ mod tests {
             .map(|r| r.unwrap().seq())
             .collect();
         assert_eq!(order, vec![1, 2, 3, 4, 6, 7]);
+    }
+
+    const MIB: usize = 1 << 20;
+
+    /// A payload of `width` bytes, its own, of one kind.
+    fn wide(seq: u64, recv: i64, kind: &str, width: usize) -> Payload {
+        let mut row = payload(seq, recv, kind, "BTC");
+        row.payload = format!(r#"{{"seq":{seq}}},"#)
+            .bytes()
+            .cycle()
+            .take(width)
+            .collect();
+        row
+    }
+
+    /// One segment holding exactly these rows, **in this order**, under the
+    /// day every fixture here is in. `prune_on` as the record writes it, or
+    /// empty for a segment that states no bounds.
+    fn segment(root: &Path, number: u64, rows: &[Payload], prune_on: &[&str]) -> PathBuf {
+        let dir = root.join(format!(
+            "venue=hyperliquid/kind={}/date=1970-01-02",
+            rows[0].kind
+        ));
+        let batch = crate::record::payload_batch(rows).unwrap();
+        let cursor = galata_segments::Cursor::Time {
+            first_micros: rows.iter().map(|r| r.recv_micros).min().unwrap(),
+            last_micros: rows.iter().map(|r| r.recv_micros).max().unwrap(),
+            pid: 1,
+            seq: number,
+        };
+        galata_segments::write_segment_pruned(
+            &dir,
+            cursor,
+            &batch,
+            galata_segments::Codec::Zstd,
+            prune_on,
+        )
+        .unwrap()
+    }
+
+    const BOUNDS: &[&str] = &[galata_segments::PRUNE_COLUMN];
+
+    /// What reading each segment whole and sorting it gave, which is how a
+    /// replay read before it read in pieces: every segment's rows in the
+    /// range, by receipt then sequence, equal rows in the order the segments
+    /// open (by first receipt, then as given) and then in file order.
+    fn sorted_whole(segments: &[&[Payload]], from: i64, to: i64) -> Vec<Payload> {
+        let mut opened: Vec<&[Payload]> = segments.to_vec();
+        opened.sort_by_key(|rows| rows.iter().map(|r| r.recv_micros).min());
+        let mut rows: Vec<Payload> = opened
+            .into_iter()
+            .flatten()
+            .filter(|r| r.recv_micros >= from && r.recv_micros < to)
+            .cloned()
+            .collect();
+        rows.sort_by_key(|r| (r.recv_micros, r.seq));
+        rows
+    }
+
+    fn replayed(replay: &mut Replay) -> Vec<Payload> {
+        replay.map(|r| r.unwrap().into_payload()).collect()
+    }
+
+    /// Sequences only, for a failure a person can read.
+    fn seqs(rows: &[Payload]) -> Vec<u64> {
+        rows.iter().map(|r| r.seq).collect()
+    }
+
+    #[test]
+    fn two_day_long_segments_of_two_kinds_merge_as_they_did_read_whole() {
+        // A day of answers of a megabyte each, 60 MB in two row groups and
+        // many pieces, and a day of short frames over the same hours.
+        let dir = tempfile::tempdir().unwrap();
+        let answers: Vec<Payload> = (0..60)
+            .map(|i| wide(1_000 + i, DAY + i as i64 * 1_000, "answers", MIB))
+            .collect();
+        let frames: Vec<Payload> = (0..3_000)
+            .map(|i| wide(i, DAY + i as i64 * 20 + 7, "frames", 150))
+            .collect();
+        let path = segment(dir.path(), 1, &answers, BOUNDS);
+        segment(dir.path(), 2, &frames, BOUNDS);
+        assert!(galata_segments::Segment::open(&path).unwrap().row_groups() > 1);
+
+        let mut replay = stream_range(dir.path(), None, i64::MIN, i64::MAX);
+        let got = replayed(&mut replay);
+        let want = sorted_whole(&[&answers, &frames], i64::MIN, i64::MAX);
+        assert_eq!(seqs(&got), seqs(&want));
+        assert!(got == want, "the same payloads, whole");
+        // And read_range, which collects, is the same read.
+        let collected: Vec<Payload> = read_range(dir.path(), None, i64::MIN, i64::MAX)
+            .unwrap()
+            .into_iter()
+            .map(Replayed::into_payload)
+            .collect();
+        assert!(collected == want);
+    }
+
+    #[test]
+    fn rows_out_of_receipt_order_in_a_segment_come_out_in_order() {
+        // A compacted segment in which a fetched answer was written after a
+        // streamed frame it precedes, here and there: within a piece, across
+        // two pieces, and across the two row groups.
+        let dir = tempfile::tempdir().unwrap();
+        let mut answers: Vec<Payload> = (0..60)
+            .map(|i| wide(i, DAY + i as i64 * 1_000, "answers", MIB))
+            .collect();
+        let path = segment(dir.path(), 1, &answers, BOUNDS);
+        let file = galata_segments::Segment::open(&path).unwrap();
+        let first_group = file.rows_in(0);
+        assert!(file.row_groups() == 2 && first_group > 12);
+        std::fs::remove_file(&path).unwrap();
+        for at in [2, 6, 7, 20, first_group - 1] {
+            answers.swap(at, at + 1);
+        }
+        // And one row a long way late: the earliest of all, written last.
+        answers.push(wide(999, DAY - 5, "answers", MIB));
+        let path = segment(dir.path(), 1, &answers, BOUNDS);
+        assert_eq!(
+            galata_segments::Segment::open(&path).unwrap().rows_in(0),
+            first_group
+        );
+
+        let mut replay = stream_range(dir.path(), None, i64::MIN, i64::MAX);
+        let got = replayed(&mut replay);
+        let want = sorted_whole(&[&answers], i64::MIN, i64::MAX);
+        assert_eq!(seqs(&got), seqs(&want));
+        assert_eq!(got[0].seq, 999);
+        assert!(got == want);
+    }
+
+    #[test]
+    fn a_few_rows_out_of_place_hold_a_few_rows() {
+        // The same disorder without the row that is a whole segment late:
+        // what is held is a piece and the rows out of place, not the segment.
+        let dir = tempfile::tempdir().unwrap();
+        let mut answers: Vec<Payload> = (0..60)
+            .map(|i| wide(i, DAY + i as i64 * 1_000, "answers", MIB))
+            .collect();
+        for at in [2, 6, 7, 20, 30, 31, 45] {
+            answers.swap(at, at + 1);
+        }
+        segment(dir.path(), 1, &answers, BOUNDS);
+        let mut replay = stream_range(dir.path(), None, i64::MIN, i64::MAX);
+        let got = replayed(&mut replay);
+        assert!(got == sorted_whole(&[&answers], i64::MIN, i64::MAX));
+        let held = replay.most_held_bytes();
+        assert!(
+            held <= galata_segments::BATCH_BYTES + 3 * MIB,
+            "{} MiB held of 60",
+            held / MIB
+        );
+    }
+
+    #[test]
+    fn rows_sharing_a_receipt_across_row_groups_come_out_by_sequence() {
+        // The last rows of one row group and the first of the next were
+        // received in the same microsecond, the later group's with the lower
+        // sequences: the footer says only that the next group starts at that
+        // receipt, so the rows wait for it.
+        let dir = tempfile::tempdir().unwrap();
+        let probe: Vec<Payload> = (0..60)
+            .map(|i| wide(i, DAY + i as i64, "answers", MIB))
+            .collect();
+        let path = segment(dir.path(), 1, &probe, BOUNDS);
+        let first_group = galata_segments::Segment::open(&path).unwrap().rows_in(0);
+        std::fs::remove_file(&path).unwrap();
+
+        let shared = DAY + 5_000;
+        let answers: Vec<Payload> = (0..60)
+            .map(|i| {
+                let near = (first_group - 3..first_group + 3).contains(&i);
+                let (seq, recv) = if near {
+                    // Six rows at one receipt, sequences descending.
+                    (500 - i as u64, shared)
+                } else if i < first_group {
+                    (i as u64, DAY + i as i64)
+                } else {
+                    (i as u64, DAY + 10_000 + i as i64)
+                };
+                wide(seq, recv, "answers", MIB)
+            })
+            .collect();
+        segment(dir.path(), 1, &answers, BOUNDS);
+
+        let mut replay = stream_range(dir.path(), None, i64::MIN, i64::MAX);
+        let got = replayed(&mut replay);
+        let want = sorted_whole(&[&answers], i64::MIN, i64::MAX);
+        assert_eq!(seqs(&got), seqs(&want));
+        assert!(got == want);
+    }
+
+    #[test]
+    fn a_range_that_starts_and_ends_inside_segments_is_the_range_read_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut answers: Vec<Payload> = (0..60)
+            .map(|i| wide(1_000 + i, DAY + i as i64 * 1_000, "answers", MIB))
+            .collect();
+        answers.swap(10, 11);
+        answers.swap(40, 41);
+        let frames: Vec<Payload> = (0..3_000)
+            .map(|i| wide(i, DAY + i as i64 * 20 + 7, "frames", 150))
+            .collect();
+        segment(dir.path(), 1, &answers, BOUNDS);
+        segment(dir.path(), 2, &frames, BOUNDS);
+
+        for (from, to) in [
+            (DAY + 9_500, DAY + 41_500),
+            (DAY + 10_000, DAY + 11_000),
+            (DAY + 11_000, DAY + 11_001),
+            (DAY + 58_000, DAY + 900_000),
+            (DAY - 50, DAY + 1),
+            (DAY + 70_000, DAY + 80_000),
+        ] {
+            let mut replay = stream_range(dir.path(), None, from, to);
+            let got = replayed(&mut replay);
+            let want = sorted_whole(&[&answers, &frames], from, to);
+            assert_eq!(seqs(&got), seqs(&want), "{from}..{to}");
+            assert!(got == want, "{from}..{to}");
+        }
+    }
+
+    #[test]
+    fn a_segment_that_states_no_bounds_still_comes_out_in_receipt_order() {
+        // No statistics at all, and its row groups out of order with each
+        // other: nothing can be ruled out, so nothing is yielded early.
+        let dir = tempfile::tempdir().unwrap();
+        let answers: Vec<Payload> = (0..60)
+            .map(|i| wide(i, DAY + (59 - i as i64) * 1_000, "answers", MIB))
+            .collect();
+        let path = segment(dir.path(), 1, &answers, &[]);
+        let file = galata_segments::Segment::open(&path).unwrap();
+        assert!(file.row_groups() > 1);
+        assert_eq!(file.int64_min(0, galata_segments::PRUNE_COLUMN), None);
+
+        let mut replay = stream_range(dir.path(), None, i64::MIN, i64::MAX);
+        let got = replayed(&mut replay);
+        let want = sorted_whole(&[&answers], i64::MIN, i64::MAX);
+        assert_eq!(seqs(&got), seqs(&want));
+        assert!(got == want);
+        // Held whole, as it was before: there was no other way to be right.
+        assert!(replay.most_held_bytes() >= 59 * MIB);
+    }
+
+    #[test]
+    fn two_overlapping_segments_of_large_payloads_hold_a_piece_of_each() {
+        // Two kinds folded into a segment each over the same day, 60 MB
+        // apiece: what the replay holds is a piece of each, not either.
+        let dir = tempfile::tempdir().unwrap();
+        let one: Vec<Payload> = (0..60)
+            .map(|i| wide(i, DAY + i as i64 * 1_000, "answers", MIB))
+            .collect();
+        let other: Vec<Payload> = (0..60)
+            .map(|i| wide(100 + i, DAY + i as i64 * 1_000 + 500, "history", MIB))
+            .collect();
+        segment(dir.path(), 1, &one, BOUNDS);
+        segment(dir.path(), 2, &other, BOUNDS);
+
+        let mut replay = stream_range(dir.path(), None, i64::MIN, i64::MAX);
+        let mut rows = 0;
+        let mut last = (i64::MIN, 0);
+        for row in replay.by_ref() {
+            let row = row.unwrap();
+            let key = (row.payload().recv_micros, row.seq());
+            assert!(key > last);
+            last = key;
+            rows += 1;
+        }
+        assert_eq!(rows, 120);
+        let held = replay.most_held_bytes();
+        assert!(held > 0);
+        assert!(
+            held <= 2 * galata_segments::BATCH_BYTES + 2 * MIB,
+            "{} MiB held of 120",
+            held / MIB
+        );
     }
 
     #[test]

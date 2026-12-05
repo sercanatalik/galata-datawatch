@@ -399,6 +399,77 @@ fn many_segments_become_one_with_every_row() {
     assert_eq!(rows, expected, "compaction is content-preserving repacking");
 }
 
+/// Every row of some batches, as `(recv_micros, ticker)`, in the order held.
+fn rows_of(batches: &[RecordBatch]) -> Vec<(i64, String)> {
+    let mut out = Vec::new();
+    for batch in batches {
+        let at: &Int64Array = batch.column(0).as_any().downcast_ref().unwrap();
+        let ticker: &StringArray = batch.column(1).as_any().downcast_ref().unwrap();
+        for i in 0..batch.num_rows() {
+            out.push((at.value(i), ticker.value(i).to_string()));
+        }
+    }
+    out
+}
+
+#[test]
+fn a_merge_of_wide_segments_holds_every_row_once_in_the_order_it_did() {
+    // Three inputs of 24 MB each, far more together than a piece of a read or
+    // a row group of a write, and the second not in receipt order within
+    // itself: the replacement is the inputs in listing order, each in file
+    // order, as when each was read whole.
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("venue=x/kind=answers/date=2026-09-20");
+    let wide = |receipts: Vec<i64>| {
+        let texts: Vec<String> = receipts
+            .iter()
+            .map(|at| format!("{{\"oid\":{at}}},").repeat(60_000))
+            .collect();
+        RecordBatch::try_new(
+            schema(),
+            vec![
+                Arc::new(Int64Array::from(receipts)),
+                Arc::new(StringArray::from(texts)),
+            ],
+        )
+        .unwrap()
+    };
+    write_segment(&dir, time(0, 39, 1), &wide((0..40).collect()), Codec::Zstd).unwrap();
+    write_segment(
+        &dir,
+        time(40, 79, 2),
+        &wide((40..80).rev().collect()),
+        Codec::Zstd,
+    )
+    .unwrap();
+    write_segment(
+        &dir,
+        time(80, 119, 3),
+        &wide((80..120).collect()),
+        Codec::Zstd,
+    )
+    .unwrap();
+
+    let before: Vec<(i64, String)> = list_segments(&dir)
+        .iter()
+        .flat_map(|(_, path)| rows_of(&read_segment(path).unwrap()))
+        .collect();
+    assert_eq!(before.len(), 120);
+
+    let result = compact_partition(&dir, Codec::Zstd).unwrap();
+    assert_eq!((result.segments_after, result.rows), (1, 120));
+    let (_, path) = list_segments(&dir).pop().unwrap();
+    assert!(
+        row_groups_for_range(&path, 0, 1).unwrap().1 > 1,
+        "a wide replacement is several row groups"
+    );
+    let after = rows_of(&read_segment(&path).unwrap());
+    assert!(after == before, "same rows, once each, in the same order");
+    let receipts: Vec<i64> = after.iter().map(|row| row.0).collect();
+    let expected: Vec<i64> = (0..40).chain((40..80).rev()).chain(80..120).collect();
+    assert_eq!(receipts, expected);
+}
+
 #[test]
 fn an_interruption_leaves_rows_twice_never_missing() {
     // The replacement is committed BEFORE anything is removed. This constructs

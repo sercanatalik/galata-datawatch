@@ -51,6 +51,66 @@ fn a_restored_record_reads_and_a_corrupted_segment_fails_its_step() {
     assert!(refused.contains("does not read"), "{refused}");
 }
 
+/// A segment of forty answers of a megabyte each: several row groups, and
+/// more than a read holds at once.
+fn wide_segment(dir: &std::path::Path, seq: u64) -> std::path::PathBuf {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("recv_micros", DataType::Int64, false),
+        Field::new("kind", DataType::Utf8, false),
+    ]));
+    let answers: Vec<String> = (0..40)
+        .map(|i| format!("{{\"oid\":{i}}},").repeat(100_000))
+        .collect();
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from((0..40).collect::<Vec<i64>>())),
+            Arc::new(StringArray::from(answers)),
+        ],
+    )
+    .unwrap();
+    let cursor = Cursor::Time {
+        first_micros: 0,
+        last_micros: 39,
+        pid: 1,
+        seq,
+    };
+    write_segment(dir, cursor, &batch, Codec::Zstd).unwrap()
+}
+
+#[test]
+fn a_record_holding_a_wide_segment_reads_and_one_that_fails_part_way_fails_its_step() {
+    let d = tempfile::tempdir().unwrap();
+    let ledger = d.path().join("ledger");
+    let fills = ledger.join("venue=derive-xyz/account=a/kind=fills/date=2026-12-01");
+    let orders = ledger.join("venue=derive-xyz/account=a/kind=order_updates/date=2026-12-01");
+    segment(&fills, 1);
+    let wide = wide_segment(&orders, 1);
+    assert!(
+        galata_segments::row_groups_for_range(&wide, 0, 1)
+            .unwrap()
+            .1
+            > 1,
+        "the wide segment is several row groups"
+    );
+    assert_eq!(read_record(&ledger).unwrap(), "2 segments, 43 rows");
+
+    // Its footer is whole and it opens; a page half-way through is not what
+    // was written. The step fails on it, and says which segment.
+    let mut bytes = std::fs::read(&wide).unwrap();
+    let third = bytes.len() / 3;
+    for byte in &mut bytes[third..third + 200] {
+        *byte = !*byte;
+    }
+    std::fs::write(&wide, bytes).unwrap();
+    assert!(galata_segments::stream_segment(&wide).is_ok(), "it opens");
+    let refused = read_record(&ledger).unwrap_err();
+    assert!(
+        refused.contains("segment 2 of the record does not read"),
+        "{refused}"
+    );
+}
+
 #[tokio::test]
 async fn a_restored_state_folder_rebuilds_empty_buckets_to_its_key_counts() {
     let d = tempfile::tempdir().unwrap();

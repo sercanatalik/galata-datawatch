@@ -6816,3 +6816,112 @@ was not separated.
 The limit still follows the largest day, since the nightly run reads one,
 so this saves the hourly CPU and the record's hold, not the peak.
 
+## A wide segment, read a few rows at a time — 2026-12-05
+
+`bound-ledger-record-read`, task 1.1. `cargo run --release --example wide`
+(`crates/galata-segments/examples/wide.rs`), built and run in the
+`rust:1.98.1-bookworm` image on the deployment's machine, arm64 Linux.
+
+The segment: 800 rows of 750 KB, written by this crate's writer in four
+calls of 200 rows, zstd. One row group, 600 MB uncompressed, 8.5 MB on
+disk: the shape a fold of a day of order-history answers writes while row
+groups are bounded by rows alone.
+
+| Rows decoded at a time | Peak resident |
+|---|---|
+| 1 | 11 MiB |
+| 2 | 11 MiB |
+| 4 | 13 MiB |
+| 8 | 21 MiB |
+| 16 | 34 MiB |
+| 64 | 55 MiB |
+| the whole segment collected (`read_segment`) | 583 MiB |
+
+**What follows.**
+- A read is bounded by the batch asked for, not by the row group or the
+  file: the pages of a segment written from 150 MB batches are still a row
+  or two each, because the writer closes a byte-array page at its size limit
+  within a batch. A segment already written as one row group is read within
+  the same few megabytes.
+- **Measure memory on Linux.** The same reads on macOS, by `/usr/bin/time
+  -l`: 16 MiB at one row, 227 MiB at eight, 589 MiB at sixteen. Its peak
+  resident figure counts large blocks the allocator has freed and not yet
+  given back, so it rises with the size of each allocation, not with what
+  is held. The figures of the ledger's start in this change's proposal
+  (1.4 GiB and 2.76 GiB) were taken on macOS and are upper bounds for that
+  reason; task 6.1 takes them again on Linux.
+
+## The row-group byte bound against capture's widest dataset — 2026-12-05
+
+`bound-ledger-record-read`, task 2.5. A copy of one closed day of Hyperliquid
+quotes from the capture archive: one compacted segment, 9,013,899 rows,
+207.9 MiB on disk, 1,449 MiB uncompressed.
+
+| | As written before the bound | Rewritten through the streamed read and the bounded writer |
+|---|---|---|
+| Row groups | 551 | 551 |
+| Rows a group | 16,384 (the last 2,699) | 16,384 (the last 2,699) |
+| Uncompressed a group | 2.6 MiB | 2.6 MiB |
+| On disk | 218,037,292 bytes | 217,963,617 bytes |
+| Full read | 1,060 ms | 973 ms |
+| One minute inside the day | 2.28 ms, one group | 2.29 ms, one group |
+
+The rewrite took 3.3 s, a row group a piece.
+
+`cargo run --release --example codec` over the same copy, for the record:
+zstd 15.1% of raw (lz4 26.5%), full read 2,580 ms. That example writes each
+1,024-row batch as a segment of its own, so it says nothing about row
+groups; the table above is the answer to this task.
+
+**What follows**: `ROW_GROUP_BYTES` (32 MiB decoded) does not change how
+this dataset is grouped. Its groups are a twelfth of the bound at the row
+bound. The byte bound only closes groups of rows wider than about 2 KB,
+which in this tree is the ledger's fetched answers.
+
+
+## A ledger's start and a day's fold, before and after the bounded read — 2026-12-05
+
+`bound-ledger-record-read`, task 6.1. A copy of the live Hyperliquid ledger
+record taken at 01:10 UTC: 6,067 segments, 93 MB on disk, its closed days
+folded by the running ledger. Its largest segment is one account's order
+updates of 2026-12-04: 1,753 answers, 33.0 MB on disk, 829 MB decoded, one
+row group.
+
+Each read below is one process, on Linux (the Rust build image, arm64), its
+peak resident memory read from `VmHWM`. "Before" is `c620da1`; "after" is
+this change. Both replayed the same count of payloads and the same bytes.
+
+| A start's read | Payloads | Of payload | Before | After |
+|---|---|---|---|---|
+| The accounts (`ledger::accounts`) | 2,394 | 1 MB | 6 MiB | 7 MiB |
+| One account's events, every event kind (`ledger::events`) | 9,675 | 1,001 MB | 1,230 MiB | 40 MiB |
+| The venue's whole record (`ledger::publish`) | 920,792 | 2,227 MB | 1,734 MiB | 141 MiB |
+
+| Folding the day of 829 MB | Before | After |
+|---|---|---|
+| Peak resident | 394 MiB | 46 MiB |
+| Segments | 24 into 1 | 24 into 1 |
+| Row groups written | 1 | 25 |
+| On disk | 32,981,478 bytes | 31,803,476 bytes |
+
+The fold's input was the day cut back into a segment an hour, as it stood
+before the ledger folded it. The segment the ledger folded, the one folded
+here before the change and the one folded after it hold the same 1,753 rows
+in the same order (every column but the schema version hashed, row by row).
+
+**What follows**:
+
+- A start's largest read went from 1,734 MiB to 141 MiB: 8% of what it
+  was, and 5% of the 2,757 MiB macOS reported for it in this change's
+  proposal. The fold is 12% of what it was, and 5% of the 848 MiB macOS
+  reported.
+- The whole-venue read holds more than one piece because it has a segment
+  open for every account and kind that overlaps the moment being replayed,
+  a piece of each. It no longer follows the largest file: the events read
+  holds 40 MiB over the 829 MB segment.
+- The record already written stays as it is. These figures are of reading
+  it, not of the order histories archived once, which makes a busy day's
+  segment megabytes where this one is 829 MB.
+- The macOS figures in the proposal were two to three times Linux's for the
+  same reads. The container limit of task 6.4 is to be set from the
+  container's own peak, not from either.

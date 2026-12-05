@@ -42,6 +42,30 @@ session key ([below](#derive-a-wallet-read-with-a-session-key)).
     `week`, `month`, `allTime` and their `perp` forms), once, by window and
     time.
   - Order type, trigger and status are the venue's own words, never mapped.
+- **An order history is archived once** (`bound-ledger-record-read`).
+  Hyperliquid's `historicalOrders` answers with the account's newest 2,000
+  orders, whole, on every read. The record keeps of each answer only the
+  orders the last archived answer did not state:
+  - The comparison is of each order's text, byte for byte, as the venue wrote
+    it. An order stated again with anything changed is archived again, so
+    nothing the venue said is lost.
+  - It is against the last answer archived for that account since the ledger
+    started. A refused read changes nothing: the next answer is compared
+    with the last one archived.
+  - **The first answer after a start is archived whole**, because the ledger
+    holds nothing to compare it with. Every order dropped later is therefore
+    a copy of one archived earlier in the same run.
+  - An answer that adds nothing is archived as `[]`. The read still counts:
+    its time is on the status surface and its cadence is met. A refused read
+    archives nothing and is a gap.
+  - What is read back, published and projected is unchanged: each change of
+    an order's status is one row, the first archived.
+  - Reading the record by eye, an answer after the first of a run is the
+    orders new to it, not the venue's whole window. Archived whole, one busy
+    account's answers were 830 MB of text in a day (2026-12-04), of which
+    0.09% was new.
+  - Every other answer, and all of Derive's (its order history is asked by
+    time window), is archived as it is.
 - **A market is named as the venue names it**: an order's and a fill's market
   is text, so a spot pair (`@107`, `PURR/USDC`) is kept. The fold counts spot
   fills apart (`spot_fills`), since a spot trade moves no perp position.
@@ -78,7 +102,9 @@ it records to the bus's `ACCOUNTS` stream:
 - **REST is the backstop.** Every connection and reconnection reads each
   account's state and its events at once, and the cadenced reads go on.
   - A Hyperliquid order update or fill, which does not carry the whole
-    order, asks for the order history at once.
+    order, asks for the order history at once, no sooner than 2 s after the
+    last such read. It asks for the order history alone: the PnL history is
+    read at the events cadence and not on a change.
   - A Derive frame asks for the wallet's snapshot at once.
 - **The ledger compacts its own record** hourly: nothing else can read its
   root.

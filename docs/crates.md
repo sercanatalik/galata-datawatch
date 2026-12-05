@@ -13,6 +13,16 @@ crates, and every binary the workspace builds.
 | [`galata-segments`](../crates/galata-segments) | durable Parquet segments: write, sync, rename, compact | `arrow`, `parquet` |
 | [`galata-datawatch`](../crates/galata-datawatch) | the record, the venue seam, the capture loop, the tape, the operator binaries | all three |
 
+`galata-segments` reads a segment two ways. The whole reads (`read_segment`,
+`read_segment_range`, `Segment::read_where`) return every batch at once and
+are right for files that are small by construction. The streamed reads
+(`stream_segment`, `stream_segment_range`, `Segment::pieces`) return the same
+rows in the same order a piece of at most `BATCH_BYTES` (8 MiB decoded) at a
+time, and are what the record's replay, compaction and the restore test use.
+Its writer closes a row group at `MAX_ROW_GROUP_ROWS` (16,384) rows or
+`ROW_GROUP_BYTES` (32 MiB decoded), whichever comes first. See
+[Storage and the tape](storage-and-tape.md#what-a-write-and-a-read-hold).
+
 A downstream process that only needs to *hear* market data takes the first
 two, and links no columnar format:
 
