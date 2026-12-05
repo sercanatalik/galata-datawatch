@@ -4,11 +4,15 @@
 the tape; ``galata-tape-rebuild`` is the tape's one writer. Without a cadence
 the product stops at whatever date somebody last rebuilt by hand.
 
-**A fixed trailing window, replaced, remembered nowhere.** Each hour rebuilds
-the three closed days before today **and today so far**, half-open, with
-``--replace`` — so a run is idempotent, a missed run is re-projected by the
-next, and nothing about *which days are done* lives in cereyan's store
-(invariant 1). Today is safe to replace hourly only since ``replace-by-source``:
+**A fixed window, replaced, remembered nowhere.** Each hour rebuilds **today
+so far**, half-open, with ``--replace``; the night's first run, at 00:40,
+rebuilds the three closed days before today as well — so a run is idempotent,
+a missed hour is re-projected by the next, and nothing about *which days are
+done* lives in cereyan's store (invariant 1). The closed days are rebuilt once
+a night, not every hour (``project-closed-days-nightly``): a closed day does
+not change between runs, and at a day's 32.7 million payloads (2026-12-05,
+design/measured.md) rebuilding three of them every hour took three minutes of
+the lane's four CPUs and the record's one hold each time. Today is safe to replace hourly only since ``replace-by-source``:
 before it, a replacing run removed rows from receipt days it did not read, and
 an hourly one would have done so every hour. This departs
 from legacy, where the rebuild was the one flow that retried: it had no
@@ -33,11 +37,13 @@ from . import _runner
 # Hourly at :40. At 00:40 that is thirty minutes after compaction starts, and
 # every hour it is clear of the watch at :05. The shared resource is what
 # actually orders a run behind an overrunning compaction; the gap only makes
-# waiting the unusual case. An hourly run costs seconds: 7.72 s for the whole
-# window at 12:02 UTC, today uncompacted (design/measured.md).
+# waiting the unusual case. The whole four-day window took 186 s for
+# hyperliquid on 2026-12-05 (design/measured.md), which is why only the 00:40
+# run carries the closed days.
 # Skipped if not started 30 minutes after its slot (the record held, or no
-# engine), rather than left to queue: the next hour's run replaces the same
-# window, so it is the retry.
+# engine), rather than left to queue: the next hour's run replaces today, so
+# it is the retry; for the closed days the 00:40 run carries, the next night's
+# is.
 SCHEDULE = Cron("40 * * * *", timezone="UTC", start_deadline=1800)
 
 # Two consecutive missed nights still self-heal, and a late arrival for
@@ -46,17 +52,31 @@ SCHEDULE = Cron("40 * * * *", timezone="UTC", start_deadline=1800)
 # when that measurement says so.
 TRAILING_DAYS = 3
 
+# The UTC hour whose run carries the closed days: the night's first, at 00:40,
+# behind the 00:20 compaction that folds yesterday. It must be the first:
+# yesterday's last twenty minutes reach the tape only by it, and the :45
+# signals take the hour that closed at :00 as whole once the tape is past it
+# (galata_signals.frontier), so a later hour would leave 23:00 computed from
+# 40 of its 60 minutes.
+NIGHTLY_HOUR = 0
+
 
 def window(now: datetime) -> tuple[date, date]:
-    """The days to project, half-open: ``[today - 3, today + 1)``.
+    """The days to project, half-open: ``[today, today + 1)``, and at the
+    night's run ``[today - 3, today + 1)``.
 
-    The three closed days and today so far. The moment is a parameter so the
-    boundary is visible and testable. Today is open, and each hour's run
-    replaces the whole of it; the last run of a day still includes that day,
-    and the next day's first run carries it as a closed one.
+    Today so far, every hour; the three closed days too in the run of
+    ``NIGHTLY_HOUR``. The moment is a parameter so the boundary is visible and
+    testable. Today is open, and each hour's run replaces the whole of it; the
+    last run of a day still includes that day, and the next day's first run
+    carries it as a closed one. A night's run that is missed or fails leaves
+    yesterday's last minutes off the tape until the next night's, which
+    carries it among its three.
     """
-    today = now.astimezone(timezone.utc).date()
-    return today - timedelta(days=TRAILING_DAYS), today + timedelta(days=1)
+    utc = now.astimezone(timezone.utc)
+    today = utc.date()
+    back = TRAILING_DAYS if utc.hour == NIGHTLY_HOUR else 0
+    return today - timedelta(days=back), today + timedelta(days=1)
 
 
 def declared_venues(config: str) -> list[str]:

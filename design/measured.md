@@ -6788,3 +6788,31 @@ not fill, and it was cancelled about a second after it was placed.
 
 **What follows**: a shared master needs no key of its own. galata-exec signs
 for it by leaving `vaultAddress` out, as `[exec.<venue>] shared` is built to.
+
+## Projecting the trailing window, ten weeks on — 2026-12-05
+
+*Behind `project-closed-days-nightly`, and behind the flows container's memory
+limit.* The flow's own run, `project-the-recent-days` over
+`[2026-12-02, 2026-12-06)`, in the lane's container, read from cereyan's run
+store and the container's cgroup:
+
+```
+  hyperliquid   32,660,938 payloads → 38,582,655 rows in 6,940 segments
+                (4,615 replaced, 34 unparsed)                      186 s
+  derive-xyz                                                        25 s
+  container memory.peak, the run the only writer since start   19.24 GiB
+```
+
+Against 2026-09-24's 961,725 payloads in 7.72 s, the rebuild is faster per
+payload (about 175,000 a second against 125,000) and 34 times the volume:
+from 2026-12-03 a hyperliquid day holds about 210 MB of compacted quotes,
+against 144 MB the day before. **At a 12G limit every hourly run was killed
+(`exited -9`) from 2026-12-03**, and the tape stopped at 13:49 UTC that day
+until the limit was raised to 20G on 2026-12-05. The peak includes page cache,
+which the kernel can reclaim, so the working set is below it; how far below
+was not separated.
+
+**What follows**: the three closed days are rebuilt only by the 00:40 run.
+The limit still follows the largest day, since the nightly run reads one,
+so this saves the hourly CPU and the record's hold, not the peak.
+

@@ -1,4 +1,4 @@
-"""The trailing window, and the venues it is projected for."""
+"""The window — today each hour, the closed days nightly — and the venues it is projected for."""
 
 from __future__ import annotations
 
@@ -10,26 +10,46 @@ from flows import _runner, project
 from flows.project import project_the_recent_days, window
 
 
-def the_window_is_three_closed_days_and_today():
+def an_hours_window_is_today_so_far():
     start, end = window(datetime(2026, 9, 24, 13, 40, tzinfo=timezone.utc))
-    assert (start, end) == (date(2026, 9, 21), date(2026, 9, 25))
+    assert (start, end) == (date(2026, 9, 24), date(2026, 9, 25))
 
 
-def the_last_run_of_the_day_still_includes_that_day():
-    assert window(datetime(2026, 9, 24, 23, 40, tzinfo=timezone.utc))[1] == date(2026, 9, 25)
-    # and the next day's first run carries it as a closed day
+def the_nights_run_carries_the_three_closed_days():
     assert window(datetime(2026, 9, 25, 0, 40, tzinfo=timezone.utc)) == (
         date(2026, 9, 22),
         date(2026, 9, 26),
     )
+    # and only that hour's: the next is today alone again
+    assert window(datetime(2026, 9, 25, 1, 40, tzinfo=timezone.utc)) == (
+        date(2026, 9, 25),
+        date(2026, 9, 26),
+    )
+
+
+def the_last_run_of_the_day_still_includes_that_day():
+    assert window(datetime(2026, 9, 24, 23, 40, tzinfo=timezone.utc)) == (
+        date(2026, 9, 24),
+        date(2026, 9, 25),
+    )
+    # and the next day's first run carries it as a closed day
+    assert window(datetime(2026, 9, 25, 0, 40, tzinfo=timezone.utc))[0] <= date(2026, 9, 24)
 
 
 def the_window_is_taken_in_utc():
-    # 23:30 on the 23rd in New York is already the 24th in UTC.
+    # 23:30 on the 23rd in New York is already the 24th in UTC, at 03:30:
+    # today alone, the 24th.
     from datetime import timedelta
     new_york = timezone(timedelta(hours=-4))
-    start, end = window(datetime(2026, 9, 23, 23, 30, tzinfo=new_york))
-    assert end == date(2026, 9, 25)
+    assert window(datetime(2026, 9, 23, 23, 30, tzinfo=new_york)) == (
+        date(2026, 9, 24),
+        date(2026, 9, 25),
+    )
+    # 20:40 in New York is 00:40 UTC: the night's run.
+    assert window(datetime(2026, 9, 24, 20, 40, tzinfo=new_york)) == (
+        date(2026, 9, 22),
+        date(2026, 9, 26),
+    )
 
 
 def the_projection_replaces_its_window(tools, config, monkeypatch):
