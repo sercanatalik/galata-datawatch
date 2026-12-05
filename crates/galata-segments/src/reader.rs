@@ -145,6 +145,31 @@ pub fn label(path: &Path, key: &str) -> Result<Option<String>, SegmentError> {
         .and_then(|pair| pair.value.clone()))
 }
 
+/// Every label the writer stated in the footer, as `(key, value)` in key
+/// order: none where it stated none. Reads the footer only.
+///
+/// What a tool that rewrites a segment must state again ([`crate::relabel()`],
+/// and a merge): asking by key carries the labels the asker knows of, and
+/// drops the rest.
+pub fn labels(path: &Path) -> Result<Vec<(String, String)>, SegmentError> {
+    let builder = builder(path)?;
+    Ok(stated(
+        builder.metadata().file_metadata().key_value_metadata(),
+    ))
+}
+
+/// A footer's key-value metadata as labels, in key order. This crate's writer
+/// embeds no schema there, so what it holds is what a caller stated.
+fn stated(pairs: Option<&Vec<parquet::file::metadata::KeyValue>>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = pairs
+        .into_iter()
+        .flatten()
+        .map(|pair| (pair.key.clone(), pair.value.clone().unwrap_or_default()))
+        .collect();
+    out.sort();
+    out
+}
+
 /// What a row group must be able to hold to be decoded: the tests
 /// [`Segment::read_where`] applies to each group's footer statistics.
 ///
@@ -264,6 +289,33 @@ impl Segment {
             .key_value_metadata()
             .and_then(|pairs| pairs.iter().find(|pair| pair.key == key))
             .and_then(|pair| pair.value.clone())
+    }
+
+    /// Every label the writer stated, as [`labels`] reads them.
+    pub fn labels(&self) -> Vec<(String, String)> {
+        stated(
+            self.metadata
+                .metadata()
+                .file_metadata()
+                .key_value_metadata(),
+        )
+    }
+
+    /// The columns the footer states bounds for: what a writer was told to
+    /// prune on, as far as the file shows it. Read from the first row group;
+    /// a writer here states the same columns in every group.
+    pub fn pruned_columns(&self) -> Vec<String> {
+        let metadata = self.metadata.metadata();
+        if metadata.num_row_groups() == 0 {
+            return Vec::new();
+        }
+        metadata
+            .row_group(0)
+            .columns()
+            .iter()
+            .filter(|column| column.statistics().is_some())
+            .map(|column| column.column_path().string())
+            .collect()
     }
 
     /// The schema its batches are read with.
@@ -941,6 +993,41 @@ mod tests {
             assert!(weight(piece).0 <= BATCH_BYTES, "{} rows", piece.num_rows());
         }
         assert_eq!(seqs(&pieces), (0..60).collect::<Vec<u64>>());
+    }
+
+    #[test]
+    fn a_segment_states_the_labels_it_was_written_with_and_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let cursor = |seq| Cursor::Time {
+            first_micros: 0,
+            last_micros: 1,
+            pid: 1,
+            seq,
+        };
+        let rows = batch(0, &[payload(0, 10), payload(1, 10)]);
+        // Stated out of key order: read back in it.
+        let labelled = crate::writer::write_segment_labelled(
+            dir.path(),
+            cursor(0),
+            &rows,
+            Codec::Zstd,
+            &[PRUNE_COLUMN],
+            &[("who.fp", "9f"), ("who", "acct")],
+        )
+        .unwrap();
+        let both = vec![
+            ("who".to_string(), "acct".to_string()),
+            ("who.fp".to_string(), "9f".to_string()),
+        ];
+        assert_eq!(labels(&labelled).unwrap(), both);
+        assert_eq!(Segment::open(&labelled).unwrap().labels(), both);
+        assert_eq!(stream_segment(&labelled).unwrap().segment().labels(), both);
+        assert_eq!(label(&labelled, "who").unwrap().as_deref(), Some("acct"));
+
+        let plain =
+            crate::writer::write_segment(dir.path(), cursor(1), &rows, Codec::Zstd).unwrap();
+        assert!(labels(&plain).unwrap().is_empty());
+        assert!(Segment::open(&plain).unwrap().labels().is_empty());
     }
 
     #[test]

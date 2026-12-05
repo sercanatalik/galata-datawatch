@@ -23,6 +23,25 @@ Its writer closes a row group at `MAX_ROW_GROUP_ROWS` (16,384) rows or
 `ROW_GROUP_BYTES` (32 MiB decoded), whichever comes first. See
 [Storage and the tape](storage-and-tape.md#what-a-write-and-a-read-hold).
 
+A segment's footer can state labels (`SegmentWriter::create_labelled`), read
+back one by key (`label`, `Segment::label`) or all at once (`labels`,
+`Segment::labels`).
+
+- **Compaction carries them.** `compact_partition`, `compact_closed` and
+  `compact_closed_hours` state the inputs' labels in the segment they write.
+  A set whose inputs state different labels is left unmerged and named in
+  `Compacted::left`, and the run goes on.
+- **`relabel(path, labels, codec)`** rewrites one segment under its own name
+  so that it states exactly the labels given, a bounded piece at a time, and
+  returns its rows.
+  - Right for a segment a tool rewrote without its labels, when the caller
+    has them from somewhere that still states them, such as the partition's
+    other segments.
+  - Wrong for changing whose rows a segment holds. The rows were recorded
+    for one owner, and a reader takes the label as fact.
+
+See [Storage and the tape](storage-and-tape.md#what-a-segment-states-about-itself).
+
 A downstream process that only needs to *hear* market data takes the first
 two, and links no columnar format:
 

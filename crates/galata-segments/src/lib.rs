@@ -20,6 +20,7 @@ pub mod error;
 pub mod hold;
 pub mod listing;
 pub mod reader;
+pub mod relabel;
 pub mod writer;
 
 pub use compact::{
@@ -35,9 +36,10 @@ pub use listing::{
     overlapping_ranges_by_label, partitions, partitions_listed, partitions_listed_where, scannable,
 };
 pub use reader::{
-    BATCH_BYTES, Pieces, Prune, Segment, label, read_segment, read_segment_range,
+    BATCH_BYTES, Pieces, Prune, Segment, label, labels, read_segment, read_segment_range,
     row_groups_for_range, stream_segment, stream_segment_range,
 };
+pub use relabel::relabel;
 pub use writer::{
     Codec, MAX_ROW_GROUP_ROWS, PRUNE_COLUMN, ROW_GROUP_BYTES, SegmentWriter, write_file,
     write_segment, write_segment_labelled, write_segment_pruned,

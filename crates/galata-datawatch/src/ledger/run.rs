@@ -574,6 +574,12 @@ pub struct LedgerStatus {
     /// a rate refusal.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub held_until_micros: Option<i64>,
+    /// The account segments of this venue left stating no account by the
+    /// start's restore: rows read back from one are addressed to nobody, so a
+    /// transfer in it has no side and no effect on cash. **Zero is written.**
+    /// Absent, the status is of a build that did not look.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unlabelled_segments: Option<u64>,
     /// Why the ledger stopped, where it stopped because it refused to run: a
     /// refused session key, an unknown dex, a sub-account declared as a
     /// master. Written before it exits; absent while it runs.
@@ -1063,6 +1069,13 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
     /// Write the status surface here on every pass.
     pub fn with_status_file(mut self, file: StatusFile) -> LedgerRun<V, C> {
         self.status_file = Some(file);
+        self
+    }
+
+    /// State how many account segments the start left stating no account
+    /// ([`crate::ledger::check_and_restore`]). Zero is stated.
+    pub fn with_unlabelled_segments(mut self, left: u64) -> LedgerRun<V, C> {
+        self.status.unlabelled_segments = Some(left);
         self
     }
 
@@ -2318,7 +2331,7 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
             due.publish = now + PUBLISH_EVERY_MICROS;
         }
         if now >= due.compact {
-            self.compact_record(now);
+            let _ = self.compact_record(now);
             due.compact = now + COMPACT_EVERY_MICROS;
         }
         self.due = Some(due);
@@ -2542,7 +2555,13 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
     /// folds the archive's: **nothing else can**, its root being the owner's
     /// alone (task 4.3). Best effort: a fold that fails leaves the segments as
     /// they were, every one still read.
-    fn compact_record(&mut self, now: i64) {
+    ///
+    /// Returns the partitions left unmerged because their segments state
+    /// different accounts, each of which it has warned of: a merge states the
+    /// account its inputs state and merges no set that disagrees
+    /// (`keep-segment-labels-through-compaction`). A start restores what a
+    /// merge dropped before this build, so one named here is new.
+    fn compact_record(&mut self, now: i64) -> Vec<std::path::PathBuf> {
         // **Its own venue's partitions, and no other's.** Every ledger records
         // under one root, `venue=<v>` beside `venue=<v>`, and ledgers started
         // together compact on the same minute. Two compacting one partition at
@@ -2561,13 +2580,30 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
         let days = galata_segments::compact_closed(&root, &today, codec);
         let hours = galata_segments::compact_closed_hours(&root, &today, cutoff, codec);
         match (days, hours) {
-            (Ok(days), Ok(hours)) => tracing::debug!(
-                before = days.segments_before + hours.segments_before,
-                after = days.segments_after + hours.segments_after,
-                "the record's closed hours compacted"
-            ),
+            (Ok(days), Ok(hours)) => {
+                tracing::debug!(
+                    before = days.segments_before + hours.segments_before,
+                    after = days.segments_after + hours.segments_after,
+                    "the record's closed hours compacted"
+                );
+                let mut left = days.left;
+                for dir in hours.left {
+                    if !left.contains(&dir) {
+                        left.push(dir);
+                    }
+                }
+                for dir in &left {
+                    tracing::warn!(
+                        partition = %dir.display(),
+                        "left unmerged: its segments state different accounts, or some state \
+                         none. Every row is still read; it is asked again in an hour"
+                    );
+                }
+                left
+            }
             (Err(error), _) | (_, Err(error)) => {
-                tracing::warn!(%error, "the record was not compacted; it is asked again in an hour")
+                tracing::warn!(%error, "the record was not compacted; it is asked again in an hour");
+                Vec::new()
             }
         }
     }
@@ -4935,6 +4971,295 @@ mod tests {
         );
     }
 
+    /// A transfer of 5 from the main account to its sub-account, as the
+    /// venue states it to either of them, at a venue time in milliseconds.
+    fn transfer_at(ms: i64) -> String {
+        format!(
+            r#"[{{"time":{ms},"hash":"0xh","delta":{{"type":"subAccountTransfer","usdc":"5.0","user":"{MAIN}","destination":"{SUB_A}"}}}}]"#
+        )
+    }
+
+    /// One account's ledger updates, read from the record as the ledger
+    /// reads them at a start.
+    fn ledger_updates(
+        run: &LedgerRun<Scripted, TestClock>,
+        root: &std::path::Path,
+        alias: &str,
+    ) -> Vec<Envelope> {
+        crate::ledger::events::read(
+            root,
+            "hyperliquid",
+            alias,
+            &[Kind::LedgerUpdates],
+            run.venue.normaliser(),
+            &run.ours(),
+        )
+        .unwrap()
+    }
+
+    /// Every segment under one account's directory.
+    fn segments_of(root: &std::path::Path, alias: &str) -> Vec<std::path::PathBuf> {
+        walk(&root.join(format!("venue=hyperliquid/account={alias}")))
+            .into_iter()
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| galata_segments::Cursor::parse(n).is_some())
+            })
+            .collect()
+    }
+
+    /// The first moment the ledger's compaction folds the hour `now` is in.
+    fn once_its_hour_has_closed(now: i64) -> i64 {
+        (now.div_euclid(COMPACT_EVERY_MICROS) + 1) * COMPACT_EVERY_MICROS
+            + COMPACT_GRACE_MICROS
+            + SECOND
+    }
+
+    /// **A payload read back from the record is addressed as it was
+    /// recorded, whatever compaction has done since**
+    /// (`keep-segment-labels-through-compaction`). A merge wrote its segment
+    /// without the account its inputs stated, so a transfer read back from it
+    /// had no side and no effect on cash: the first fold report after the
+    /// restart of 2026-12-05 was short by a day's transfers.
+    #[tokio::test]
+    async fn a_transfer_read_back_after_compaction_is_the_row_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut run, root) = ledger(dir.path());
+        *run.venue.listing.lock().unwrap() = Ok(Scripted::listing_of(&[(SUB_A, "arb")]));
+        run.boot().await.unwrap();
+        // Two reads in one hour, the venue stating the transfer to both
+        // accounts in each: two segments an account, for a merge to fold.
+        let transfer = transfer_at(run.clock.now_micros() / 1_000 - 1_000);
+        for _ in 0..2 {
+            run.venue.pages(MAIN, Kind::LedgerUpdates, &[&transfer]);
+            run.venue.pages(SUB_A, Kind::LedgerUpdates, &[&transfer]);
+            run.events_all().await.unwrap();
+            run.clock.advance_secs(300);
+        }
+        let before = (
+            ledger_updates(&run, &root, "acct"),
+            ledger_updates(&run, &root, "acct_s1"),
+        );
+        // One row each: the account's side of it, and its effect on cash.
+        let effect = |rows: &[Envelope]| -> Vec<Effect> {
+            rows.iter()
+                .filter_map(|row| match &row.event {
+                    Event::LedgerUpdate(u) => Some(u.effect.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let known = |usdc: &str| {
+            Effect::Known(vec![galata_wire::DexEffect {
+                dex: None,
+                usdc: usdc.parse().unwrap(),
+            }])
+        };
+        assert_eq!(effect(&before.0), vec![known("-5.0")]);
+        assert_eq!(effect(&before.1), vec![known("5.0")]);
+
+        let segments = (
+            segments_of(&root, "acct").len(),
+            segments_of(&root, "acct_s1").len(),
+        );
+        run.compact_record(once_its_hour_has_closed(run.clock.now_micros()));
+        assert!(
+            segments_of(&root, "acct").len() < segments.0
+                && segments_of(&root, "acct_s1").len() < segments.1,
+            "the hour was merged"
+        );
+
+        let after = (
+            ledger_updates(&run, &root, "acct"),
+            ledger_updates(&run, &root, "acct_s1"),
+        );
+        assert_eq!(
+            after.0, before.0,
+            "the main account's rows are the rows made on arrival"
+        );
+        assert_eq!(after.1, before.1, "and the sub-account's");
+    }
+
+    /// The ledger's own compaction says which partitions it left for their
+    /// mixed statements, and merges them once a start has restored them.
+    #[tokio::test]
+    async fn a_partition_whose_segments_state_different_accounts_is_named_and_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut run, root) = ledger(dir.path());
+        run.boot().await.unwrap();
+        for _ in 0..2 {
+            run.snapshot_all().await.unwrap();
+            run.clock.advance_secs(10);
+        }
+        let partition = root
+            .join("venue=hyperliquid/account=acct/kind=margin")
+            .join(format!("date={}", crate::calendar::date_of(T0)));
+        let listed = galata_segments::list_segments(&partition);
+        assert!(listed.len() >= 2, "a segment a pass: {}", listed.len());
+        // One of them states no account, as a merge by an earlier build left it.
+        galata_segments::relabel(&listed[0].1, &[], galata_segments::Codec::Zstd).unwrap();
+        let read = |root: &std::path::Path| payloads(root, "margin").len();
+        let held = read(&root);
+
+        let closed = once_its_hour_has_closed(run.clock.now_micros());
+        assert_eq!(run.compact_record(closed), vec![partition.clone()]);
+        assert_eq!(
+            galata_segments::list_segments(&partition).len(),
+            listed.len(),
+            "every segment is still there"
+        );
+        assert_eq!(read(&root), held, "and every payload");
+
+        // A start restores it, and the next run merges the partition.
+        let restored =
+            crate::ledger::check_and_restore(&root, "hyperliquid", &run.masters).unwrap();
+        assert_eq!((restored.restored, restored.left), (1, 0));
+        assert!(run.compact_record(closed).is_empty());
+        let merged = galata_segments::list_segments(&partition);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(
+            galata_segments::label(&merged[0].1, crate::record::ACCOUNT_LABEL)
+                .unwrap()
+                .as_deref(),
+            Some("acct")
+        );
+        assert_eq!(read(&root), held);
+    }
+
+    /// **A start over a record compacted before labels were kept**
+    /// (`keep-segment-labels-through-compaction`): the segments stating no
+    /// account are restored before the record is read, so the first fold
+    /// report equals the last one written before the restart, the transfer is
+    /// one row in the projection once the venue states it again, and it is
+    /// not published a second time.
+    #[tokio::test]
+    async fn a_start_over_a_record_compacted_without_labels_reports_what_it_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let tolerances = crate::ledger::fold::Tolerances {
+            position: "0".parse().unwrap(),
+            relative: "0.00002".parse().unwrap(),
+        };
+        let listing = Scripted::listing_of(&[(SUB_A, "arb")]);
+        let bus = Recorded::default();
+        let (run, root, tape) = projecting(dir.path());
+        let mut run = run.with_publication(Box::new(bus.clone()));
+        *run.venue.listing.lock().unwrap() = Ok(listing.clone());
+        run.boot().await.unwrap();
+        run.publish().await.unwrap();
+
+        // Six passes in one hour, the venue stating the transfer in each, as
+        // it states its whole window on every read.
+        let transfer = transfer_at(run.clock.now_micros() / 1_000 - 1_000);
+        let state = |run: &LedgerRun<Scripted, TestClock>| {
+            run.venue.pages(MAIN, Kind::LedgerUpdates, &[&transfer]);
+            run.venue.pages(SUB_A, Kind::LedgerUpdates, &[&transfer]);
+        };
+        for _ in 0..6 {
+            run.snapshot_all().await.unwrap();
+            state(&run);
+            run.events_all().await.unwrap();
+            run.fold_all().unwrap();
+            run.publish().await.unwrap();
+            run.clock.advance_secs(290);
+        }
+        let published = |bus: &Recorded| -> Vec<String> {
+            bus.ids()
+                .into_iter()
+                .filter(|id| id.contains(":ledger_updates:"))
+                .collect()
+        };
+        assert_eq!(published(&bus).len(), 2, "once an account: {:?}", bus.ids());
+
+        // The hour closes and is merged, and a pass in the next hour finds
+        // nothing new: its segments are the newest, as on the live record.
+        run.clock
+            .set(once_its_hour_has_closed(run.clock.now_micros()));
+        assert!(run.compact_record(run.clock.now_micros()).is_empty());
+        let merged: Vec<std::path::PathBuf> = ["acct", "acct_s1"]
+            .iter()
+            .flat_map(|alias| segments_of(&root, alias))
+            .collect();
+        run.snapshot_all().await.unwrap();
+        run.events_all().await.unwrap();
+        let live = run.fold_all().unwrap().unwrap();
+        run.publish().await.unwrap();
+        run.clock.advance_secs(300);
+        let cash = |report: &crate::ledger::fold::FoldReport, alias: &str| {
+            report.accounts[alias].cash.clone()
+        };
+        assert_eq!(cash(&live, "acct")[""].usdc, "-5.0".parse().unwrap());
+        assert_eq!(cash(&live, "acct_s1")[""].usdc, "5.0".parse().unwrap());
+        assert_eq!(projected_rows(&tape, Kind::LedgerUpdates), 1);
+        assert_eq!(published(&bus).len(), 2);
+        let now = run.clock.now_micros();
+        let masters = run.masters.clone();
+        drop(run);
+
+        // The ledger stopped, each merged segment is made to state no
+        // account: what a merge left before it kept its inputs' labels.
+        for segment in &merged {
+            galata_segments::relabel(segment, &[], galata_segments::Codec::Zstd).unwrap();
+        }
+
+        let restart = |first: u64, name: &str| {
+            let (again, _) = ledger_from(dir.path(), first);
+            let file = StatusFile::named(&dir.path().join("status"), name);
+            let again = again.with_fold(file, tolerances);
+            *again.venue.listing.lock().unwrap() = Ok(listing.clone());
+            again.clock.set(now);
+            again
+        };
+
+        // Started on the record as it stands, the transfer is read back as
+        // nobody's: the sender's 5 out is read as 5 in. What every restart
+        // did while merged segments stated no account.
+        let mut unrestored = restart(1 << 40, "ledger-fold-unrestored");
+        unrestored.boot().await.unwrap();
+        let wrong = unrestored.fold_all().unwrap().unwrap();
+        assert_eq!(cash(&wrong, "acct")[""].usdc, "5.0".parse().unwrap());
+        drop(unrestored);
+
+        // The start restores them, before anything is read.
+        let restored = crate::ledger::check_and_restore(&root, "hyperliquid", &masters).unwrap();
+        assert!(restored.restored > 0, "{restored:?}");
+        assert_eq!(restored.left, 0, "{restored:?}");
+        let again_bus = Recorded::default();
+        let mut again = restart(1 << 41, "ledger-fold-restarted")
+            .with_projection(Some(tape.clone()))
+            .with_publication(Box::new(again_bus.clone()))
+            .with_unlabelled_segments(restored.left as u64);
+        again.boot().await.unwrap();
+        again.publish().await.unwrap();
+        let first = again.fold_all().unwrap().unwrap();
+        for alias in ["acct", "acct_s1"] {
+            assert_eq!(
+                cash(&first, alias),
+                cash(&live, alias),
+                "{alias}'s cash in the first report after the restart"
+            );
+        }
+        assert_eq!(first.accounts, live.accounts);
+        assert_eq!(first.unread, live.unread);
+
+        // The venue states the transfer again: one row still, and nothing
+        // published a second time.
+        again.clock.advance_secs(300);
+        again.snapshot_all().await.unwrap();
+        state(&again);
+        again.events_all().await.unwrap();
+        let later = again.fold_all().unwrap().unwrap();
+        again.publish().await.unwrap();
+        assert_eq!(cash(&later, "acct"), cash(&live, "acct"));
+        assert_eq!(projected_rows(&tape, Kind::LedgerUpdates), 1);
+        assert_eq!(
+            published(&again_bus),
+            Vec::<String>::new(),
+            "the transfer was published before the restart"
+        );
+        assert_eq!(again.status().unlabelled_segments, Some(0));
+    }
+
     #[tokio::test]
     async fn a_streamed_frame_of_one_dex_does_not_stand_for_every_dex_in_the_projection() {
         let dir = tempfile::tempdir().unwrap();
@@ -4981,6 +5306,59 @@ mod tests {
     /// The ledger's status as written, read back.
     fn written_status(file: &StatusFile) -> serde_json::Value {
         serde_json::from_str(&std::fs::read_to_string(file.path()).unwrap()).unwrap()
+    }
+
+    /// The status states how many account segments the start left stating
+    /// no account, zero included (`keep-segment-labels-through-compaction`).
+    #[tokio::test]
+    async fn the_status_states_the_segments_a_start_left_stating_no_account() {
+        let started = |root: std::path::PathBuf| async move {
+            let (run, _) = ledger(&root);
+            let restored =
+                crate::ledger::check_and_restore(&root, "hyperliquid", &run.masters).unwrap();
+            let file = StatusFile::named(&root.join("status"), "ledger-hyperliquid");
+            let mut run = run
+                .with_status_file(file.clone())
+                .with_unlabelled_segments(restored.left as u64);
+            run.boot().await.unwrap();
+            run.snapshot_all().await.unwrap();
+            written_status(&file)
+        };
+
+        // A retired account's directory, none of whose segments states an
+        // account: nothing to restore it from.
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let (mut run, root) = ledger(dir.path());
+            run.boot().await.unwrap();
+            for _ in 0..3 {
+                run.snapshot_all().await.unwrap();
+                run.clock.advance_secs(10);
+            }
+            let retired = root.join("venue=hyperliquid/account=old");
+            std::fs::rename(root.join("venue=hyperliquid/account=acct"), &retired).unwrap();
+        }
+        let retired = segments_of(dir.path(), "old");
+        assert!(!retired.is_empty());
+        for segment in &retired {
+            galata_segments::relabel(segment, &[], galata_segments::Codec::Zstd).unwrap();
+        }
+        let status = started(dir.path().to_path_buf()).await;
+        assert_eq!(status["unlabelled_segments"], retired.len());
+
+        // Nothing left: zero is stated, not left out.
+        let clean = tempfile::tempdir().unwrap();
+        let status = started(clean.path().to_path_buf()).await;
+        assert_eq!(status["unlabelled_segments"], 0);
+
+        // A run that was not told states nothing, as a build that did not
+        // look states nothing.
+        let untold = tempfile::tempdir().unwrap();
+        let (run, _) = ledger(untold.path());
+        let file = StatusFile::named(&untold.path().join("status"), "ledger-hyperliquid");
+        let mut run = run.with_status_file(file.clone());
+        run.snapshot_all().await.unwrap();
+        assert!(written_status(&file).get("unlabelled_segments").is_none());
     }
 
     #[tokio::test]

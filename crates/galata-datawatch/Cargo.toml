@@ -189,3 +189,7 @@ required-features = ["capture"]
 [[example]]
 name = "tape-demo"
 required-features = []
+
+[[example]]
+name = "restore-labels"
+required-features = ["ledger"]

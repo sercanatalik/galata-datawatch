@@ -9,8 +9,14 @@
 //!
 //! **Three refusals live here**, each preferring a stopped ledger to a history
 //! that silently means something else: an alias whose address changed, an
-//! alias whose history cannot be verified, and a segment that carries no
-//! fingerprint to verify against.
+//! alias whose history cannot be verified, and an account none of whose
+//! segments carries a fingerprint to verify against.
+//!
+//! **And one repair** ([`check_and_restore`]): a segment that states no
+//! account, beside segments of the same account that do, is made to state it
+//! again before the record is read. A merge dropped the labels of every
+//! segment it wrote until 2026-12-05, and a payload read back from such a
+//! segment is addressed to nobody.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -20,7 +26,7 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
 use crate::config::{ConfigError, Ledger, Secret, SecretSource};
-use crate::record::{ACCOUNT_FP_LABEL, AccountAddress};
+use crate::record::{ACCOUNT_FP_LABEL, ACCOUNT_LABEL, AccountAddress};
 
 /// How many hex digits of the HMAC a fingerprint keeps.
 ///
@@ -235,23 +241,24 @@ pub enum LedgerError {
     Repointed {
         /// The alias.
         alias: String,
-        /// The fingerprint its newest segment carries.
+        /// A fingerprint one of its segments carries.
         recorded: String,
         /// The fingerprint of the address the vault resolves now.
         current: String,
         /// The segment it was read from.
         segment: PathBuf,
     },
-    /// An account's newest segment carries no fingerprint to verify against.
+    /// An account has history, and none of its segments carries a
+    /// fingerprint to verify against.
     #[error(
-        "`{alias}`'s newest segment carries no {ACCOUNT_FP_LABEL} label ({segment}), so whose \
-         address its history came from cannot be checked. A tool that rewrote it dropped the \
-         label"
+        "no segment of `{alias}` carries a {ACCOUNT_FP_LABEL} label ({segment} is its newest), \
+         so whose address its history came from cannot be checked. A tool that rewrote them \
+         dropped the label"
     )]
     Unlabelled {
         /// The alias.
         alias: String,
-        /// The segment.
+        /// Its newest segment.
         segment: PathBuf,
     },
     /// A declared dex the venue says does not exist.
@@ -427,34 +434,283 @@ fn newest_segment(dir: &Path) -> Option<PathBuf> {
     best.map(|(_, path)| path)
 }
 
-/// **The boot check**: each account's newest segment against the address the
-/// vault resolves now. An account with no history passes, and its first
-/// segment sets the fingerprint every later boot is checked against.
-pub fn check_fingerprints(root: &Path, accounts: &[ResolvedAccount]) -> Result<(), LedgerError> {
-    for account in accounts {
-        let dir = account_dir(root, account.venue.as_str(), account.alias.as_str());
-        let Some(segment) = newest_segment(&dir) else {
-            continue;
-        };
-        match galata_segments::label(&segment, ACCOUNT_FP_LABEL)? {
-            None => {
-                return Err(LedgerError::Unlabelled {
-                    alias: account.alias.to_string(),
-                    segment,
-                });
+/// What one account directory's segments state about whose they are: one
+/// footer read a segment, nothing decoded.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Stated {
+    /// The alias the directory is named for.
+    pub alias: String,
+    /// Each `(alias, fingerprint)` its segments state, with the newest
+    /// segment stating it. One entry, whose alias is the directory's, is an
+    /// account whose history agrees with itself.
+    pub stated: BTreeMap<(String, String), PathBuf>,
+    /// Its segments that state no fingerprint, in no order.
+    pub unlabelled: Vec<PathBuf>,
+    /// Its segments whose footer could not be read. Named and left: a replay
+    /// meets the same segment and says so in its own way.
+    pub unread: Vec<PathBuf>,
+    /// Its newest segment, by the position its name carries.
+    pub newest: Option<PathBuf>,
+    /// How many segments it holds: the footers read.
+    pub segments: usize,
+}
+
+impl Stated {
+    /// The one account every labelled segment states, where they state one
+    /// and it is the directory's alias: what a segment stating none is
+    /// restored to.
+    fn agreed(&self) -> Option<(&str, &str)> {
+        let mut stated = self.stated.keys();
+        match (stated.next(), stated.next()) {
+            (Some((alias, fingerprint)), None) if *alias == self.alias => {
+                Some((alias.as_str(), fingerprint.as_str()))
             }
-            Some(recorded) if recorded != account.fingerprint => {
-                return Err(LedgerError::Repointed {
-                    alias: account.alias.to_string(),
-                    recorded,
-                    current: account.fingerprint.clone(),
-                    segment,
-                });
-            }
-            Some(_) => {}
+            _ => None,
         }
     }
-    Ok(())
+}
+
+/// Every segment under a directory, with the position its name carries.
+fn segments_under(dir: &Path) -> Vec<(i128, PathBuf)> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(here) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&here) else {
+            continue;
+        };
+        for entry in entries.filter_map(|e| e.ok()) {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                stack.push(entry.path());
+            }
+        }
+        for (cursor, path) in galata_segments::list_segments(&here) {
+            out.push((cursor.last_position(), path));
+        }
+    }
+    out
+}
+
+/// **Walk one venue's account directories**: what every segment under each
+/// states about whose rows it holds.
+///
+/// Every `account=` directory there, whether or not the ledger resolves it
+/// now: a sub-account is resolved after the venue is asked, and its history
+/// is read before that.
+pub fn walk(root: &Path, venue: &str) -> Vec<Stated> {
+    let venue_dir = root.join(format!("venue={venue}"));
+    let mut aliases: Vec<String> = std::fs::read_dir(&venue_dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .filter_map(|name| name.strip_prefix("account=").map(str::to_string))
+        .collect();
+    aliases.sort();
+    aliases
+        .into_iter()
+        .map(|alias| {
+            let mut segments = segments_under(&account_dir(root, venue, &alias));
+            // Oldest first, so the entry kept for each statement, and the
+            // newest of all, is the last met.
+            segments.sort();
+            let mut stated = Stated {
+                alias,
+                ..Stated::default()
+            };
+            for (_, path) in segments {
+                match galata_segments::Segment::open(&path) {
+                    Ok(segment) => {
+                        match segment.label(ACCOUNT_FP_LABEL).filter(|f| !f.is_empty()) {
+                            Some(fingerprint) => {
+                                let alias = segment.label(ACCOUNT_LABEL).unwrap_or_default();
+                                stated.stated.insert((alias, fingerprint), path.clone());
+                            }
+                            None => stated.unlabelled.push(path.clone()),
+                        }
+                    }
+                    Err(_) => stated.unread.push(path.clone()),
+                }
+                stated.newest = Some(path);
+                stated.segments += 1;
+            }
+            stated
+        })
+        .collect()
+}
+
+/// **The boot check**: every segment of each resolved account that states a
+/// fingerprint, against the address the vault resolves now.
+///
+/// An account with no history passes, and its first segment sets the
+/// fingerprint every later boot is checked against. One whose segments state
+/// another fingerprint, or two, is refused ([`LedgerError::Repointed`]). One
+/// with history and no segment stating any is refused
+/// ([`LedgerError::Unlabelled`]): there is nothing to check it against, and
+/// nothing to restore it from. A segment stating none beside others that do
+/// refuses nothing: it is what [`restore`] repairs.
+///
+/// **Every segment, not the newest alone.** The newest was enough while only
+/// the record's own writer wrote segments. A merge writes them too, and the
+/// newest segment of a quiet account is a merged one.
+///
+/// Returns the walk it checked, for [`restore`].
+pub fn check_fingerprints(
+    root: &Path,
+    venue: &str,
+    accounts: &[ResolvedAccount],
+) -> Result<Vec<Stated>, LedgerError> {
+    let walked = walk(root, venue);
+    for account in accounts.iter().filter(|a| a.venue.as_str() == venue) {
+        let Some(stated) = walked.iter().find(|s| s.alias == account.alias.as_str()) else {
+            continue;
+        };
+        if let Some(((_, recorded), segment)) = stated
+            .stated
+            .iter()
+            .find(|((_, fingerprint), _)| *fingerprint != account.fingerprint)
+        {
+            return Err(LedgerError::Repointed {
+                alias: account.alias.to_string(),
+                recorded: recorded.clone(),
+                current: account.fingerprint.clone(),
+                segment: segment.clone(),
+            });
+        }
+        if stated.stated.is_empty()
+            && !stated.unlabelled.is_empty()
+            && let Some(segment) = &stated.newest
+        {
+            return Err(LedgerError::Unlabelled {
+                alias: account.alias.to_string(),
+                segment: segment.clone(),
+            });
+        }
+    }
+    Ok(walked)
+}
+
+/// What a start's restore did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Restored {
+    /// Segments read: one footer each.
+    pub segments: usize,
+    /// Segments made to state their account again.
+    pub restored: usize,
+    /// The rows in them, none changed.
+    pub rows: usize,
+    /// Segments left stating no account: in a directory with nothing to
+    /// restore from, or that could not be read or rewritten. What the status
+    /// states.
+    pub left: usize,
+    /// The directories holding them, by alias.
+    pub left_in: Vec<String>,
+}
+
+/// **Make each segment that states no account state the one its directory's
+/// other segments state**, rewriting it under its own name with its rows as
+/// they were ([`galata_segments::relabel()`]).
+///
+/// Restored only where the directory's labelled segments agree: one alias,
+/// the directory's own, and one fingerprint. For a resolved account
+/// [`check_fingerprints`] has just shown that fingerprint to be the resolved
+/// one. A directory the ledger no longer resolves is restored from its own
+/// segments on the same terms, since its history is still read.
+///
+/// **Nothing is stated on the ledger's own authority.** A directory whose
+/// segments state no account at all, or more than one, is left as it is,
+/// named in a warning and counted: a guess written into a footer is read
+/// back as fact.
+///
+/// A segment that cannot be rewritten is left as it was, warned of and
+/// counted, and the start goes on: the record is still read, and the count
+/// says that some of it is read as nobody's.
+pub fn restore(walked: &[Stated]) -> Restored {
+    let mut out = Restored::default();
+    for stated in walked {
+        out.segments += stated.segments;
+        let mut left = stated.unread.len();
+        for path in &stated.unread {
+            tracing::warn!(
+                account = %stated.alias,
+                segment = %path.display(),
+                "a segment's footer could not be read, so whose rows it holds is not known"
+            );
+        }
+        match stated.agreed() {
+            Some((alias, fingerprint)) => {
+                let labels = [(ACCOUNT_LABEL, alias), (ACCOUNT_FP_LABEL, fingerprint)];
+                for path in &stated.unlabelled {
+                    match galata_segments::relabel(path, &labels, galata_segments::Codec::Zstd) {
+                        Ok(rows) => {
+                            out.restored += 1;
+                            out.rows += rows;
+                        }
+                        Err(error) => {
+                            left += 1;
+                            tracing::warn!(
+                                account = %stated.alias,
+                                segment = %path.display(),
+                                %error,
+                                "a segment stating no account could not be rewritten to state \
+                                 it; it is left as it was, and its rows are read as nobody's"
+                            );
+                        }
+                    }
+                }
+            }
+            None if !stated.unlabelled.is_empty() => {
+                left += stated.unlabelled.len();
+                tracing::warn!(
+                    account = %stated.alias,
+                    segments = stated.unlabelled.len(),
+                    stated = stated.stated.len(),
+                    "segments of this account state no account, and its other segments do not \
+                     agree on one to restore them to; they are left as they are, and their rows \
+                     are read as nobody's"
+                );
+            }
+            None => {}
+        }
+        if left > 0 {
+            out.left += left;
+            out.left_in.push(stated.alias.clone());
+        }
+    }
+    out
+}
+
+/// **What a start does before it reads its record**: the boot check over
+/// every segment of the venue's accounts ([`check_fingerprints`]), then the
+/// restore of those that state none ([`restore`]). A refusal rewrites
+/// nothing.
+pub fn check_and_restore(
+    root: &Path,
+    venue: &str,
+    accounts: &[ResolvedAccount],
+) -> Result<Restored, LedgerError> {
+    let walked = check_fingerprints(root, venue, accounts)?;
+    let unlabelled: usize = walked.iter().map(|s| s.unlabelled.len()).sum();
+    if unlabelled > 0 {
+        // Said before the rewrite, so the log's own times bound how long it
+        // took: no clock is read here.
+        tracing::info!(
+            venue,
+            segments = unlabelled,
+            "segments state no account; restoring them before the record is read"
+        );
+    }
+    let restored = restore(&walked);
+    if restored.restored > 0 || restored.left > 0 {
+        tracing::info!(
+            venue,
+            restored = restored.restored,
+            rows = restored.rows,
+            left = restored.left,
+            "segments stating no account were made to state it before the record is read"
+        );
+    }
+    Ok(restored)
 }
 
 /// A discovered sub-account's alias: `<master>_s<ordinal>`.
@@ -829,10 +1085,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_, before) = resolve(&ledger(dir.path()), "hyperliquid", &secrets(ADDRESS)).unwrap();
         write_under(dir.path(), &before[0]);
-        check_fingerprints(dir.path(), &before).expect("the same address passes");
+        check_fingerprints(dir.path(), "hyperliquid", &before).expect("the same address passes");
 
         let (_, after) = resolve(&ledger(dir.path()), "hyperliquid", &secrets(OTHER)).unwrap();
-        let err = check_fingerprints(dir.path(), &after).unwrap_err();
+        let err = check_fingerprints(dir.path(), "hyperliquid", &after).unwrap_err();
         assert!(matches!(err, LedgerError::Repointed { .. }), "{err}");
         let message = err.to_string();
         assert!(message.contains(&before[0].fingerprint), "{message}");
@@ -841,6 +1097,298 @@ mod tests {
             !message.contains(&OTHER[2..12]),
             "no address in the refusal: {message}"
         );
+    }
+
+    const AT: i64 = 1_758_326_400_000_000;
+    const SECOND: i64 = 1_000_000;
+
+    /// One fetched payload, which the archive commits as one segment.
+    fn record_at(root: &Path, address: &AccountAddress, recv_micros: i64, kind: &str) {
+        Archive::open(root)
+            .append(Payload {
+                seq: recv_micros as u64,
+                recv_micros,
+                address: PayloadAddress::Account(address.clone()),
+                channel: "clearinghouseState".into(),
+                kind: kind.into(),
+                symbol: None,
+                origin: Origin::Fetched,
+                payload: format!(r#"{{"at":{recv_micros}}}"#).into_bytes(),
+            })
+            .unwrap();
+    }
+
+    /// A failure row beside an account's payloads, in a segment of its own.
+    fn fail_at(root: &Path, address: &AccountAddress, recv_micros: i64) {
+        let mut archive = Archive::open(root);
+        archive.append_failure(crate::record::Failure {
+            seq: recv_micros as u64,
+            recv_micros,
+            venue: address.venue.clone(),
+            account: Some(address.clone()),
+            channel: "clearinghouseState".into(),
+            kind: "margin".into(),
+            error: "would not normalise".into(),
+        });
+        archive.flush().unwrap();
+    }
+
+    fn address_of(venue: &str, alias: &str, fingerprint: &str) -> AccountAddress {
+        AccountAddress {
+            venue: venue.into(),
+            account: alias.into(),
+            fingerprint: fingerprint.into(),
+        }
+    }
+
+    /// Every segment under a directory, oldest first by name.
+    fn segments(dir: &Path) -> Vec<PathBuf> {
+        let mut found = segments_under(dir);
+        found.sort();
+        found.into_iter().map(|(_, path)| path).collect()
+    }
+
+    /// Make a segment state no account, as a merge left it before it carried
+    /// its inputs' labels.
+    fn unlabel(path: &Path) {
+        galata_segments::relabel(path, &[], galata_segments::Codec::Zstd).unwrap();
+    }
+
+    fn labels_of(path: &Path) -> (Option<String>, Option<String>) {
+        (
+            galata_segments::label(path, ACCOUNT_LABEL).unwrap(),
+            galata_segments::label(path, ACCOUNT_FP_LABEL).unwrap(),
+        )
+    }
+
+    /// Every file under a root: its path, its bytes and when it was written.
+    fn files(root: &Path) -> Vec<(PathBuf, Vec<u8>, std::time::SystemTime)> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(here) = stack.pop() {
+            for entry in std::fs::read_dir(&here).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    let modified = entry.metadata().unwrap().modified().unwrap();
+                    out.push((path.clone(), std::fs::read(&path).unwrap(), modified));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Every payload the record holds, by sequence.
+    fn payloads(root: &Path) -> Vec<(u64, Vec<u8>)> {
+        let mut out: Vec<(u64, Vec<u8>)> = crate::replay::read_all(root)
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.seq(), r.payload().payload.clone()))
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn segments_stating_no_account_are_restored_from_the_accounts_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (_, accounts) = resolve(&ledger(root), "hyperliquid", &secrets(ADDRESS)).unwrap();
+        let acct = accounts[0].record_address();
+        for i in 0..3 {
+            record_at(root, &acct, AT + i * SECOND, "margin");
+        }
+        record_at(root, &acct, AT, "fills");
+        fail_at(root, &acct, AT + SECOND);
+        let home = account_dir(root, "hyperliquid", "acct");
+        let all = segments(&home);
+        assert_eq!(all.len(), 5);
+        // The newest, a whole kind and the failures lose their account.
+        let newest = all.last().unwrap().clone();
+        let fills = segments(&home.join("kind=fills")).remove(0);
+        let failure = all
+            .iter()
+            .find(|p| p.components().any(|c| c.as_os_str() == "failures"))
+            .unwrap()
+            .clone();
+        for path in [&newest, &fills, &failure] {
+            unlabel(path);
+            assert_eq!(labels_of(path), (None, None));
+        }
+        let held = payloads(root);
+
+        // An unlabelled newest segment refuses nothing while others state it.
+        let walked = check_fingerprints(root, "hyperliquid", &accounts).unwrap();
+        assert_eq!(walked.len(), 1);
+        assert_eq!(walked[0].unlabelled.len(), 3);
+        assert_eq!(walked[0].segments, 5);
+
+        let restored = check_and_restore(root, "hyperliquid", &accounts).unwrap();
+        assert_eq!(
+            (restored.segments, restored.restored, restored.left),
+            (5, 3, 0)
+        );
+        assert_eq!(restored.rows, 3);
+        let stated = (Some("acct".to_string()), Some(acct.fingerprint.clone()));
+        for path in segments(&home) {
+            assert_eq!(labels_of(&path), stated, "{}", path.display());
+        }
+        assert_eq!(segments(&home), all, "every segment under its own name");
+        assert_eq!(payloads(root), held, "and every payload as it was");
+
+        // A second start finds nothing to restore, and writes nothing.
+        let before = files(root);
+        let again = check_and_restore(root, "hyperliquid", &accounts).unwrap();
+        assert_eq!((again.segments, again.restored, again.left), (5, 0, 0));
+        assert_eq!(files(root), before, "no file was written again");
+    }
+
+    #[test]
+    fn an_older_segment_of_another_address_refuses_the_start_and_rewrites_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (key, accounts) = resolve(&ledger(root), "hyperliquid", &secrets(ADDRESS)).unwrap();
+        let acct = accounts[0].record_address();
+        // The alias once pointed elsewhere. Its newest segment is of the
+        // address resolved now, which was all the check used to read.
+        let was = address_of("hyperliquid", "acct", &fingerprint(&key, OTHER));
+        record_at(root, &was, AT, "margin");
+        record_at(root, &acct, AT + SECOND, "margin");
+        record_at(root, &acct, AT + 2 * SECOND, "fills");
+        unlabel(&segments(&account_dir(root, "hyperliquid", "acct").join("kind=fills"))[0]);
+        let before = files(root);
+
+        let err = check_and_restore(root, "hyperliquid", &accounts).unwrap_err();
+        let LedgerError::Repointed {
+            alias,
+            recorded,
+            current,
+            ..
+        } = &err
+        else {
+            panic!("{err}")
+        };
+        assert_eq!(alias, "acct");
+        assert_eq!(recorded, &was.fingerprint);
+        assert_eq!(current, &acct.fingerprint);
+        assert_eq!(files(root), before, "nothing under it is rewritten");
+    }
+
+    #[test]
+    fn an_account_none_of_whose_segments_states_an_address_refuses_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (_, accounts) = resolve(&ledger(root), "hyperliquid", &secrets(ADDRESS)).unwrap();
+        let acct = accounts[0].record_address();
+        record_at(root, &acct, AT, "margin");
+        record_at(root, &acct, AT + SECOND, "margin");
+        for path in segments(root) {
+            unlabel(&path);
+        }
+        let before = files(root);
+
+        let err = check_and_restore(root, "hyperliquid", &accounts).unwrap_err();
+        assert!(
+            matches!(&err, LedgerError::Unlabelled { alias, .. } if alias == "acct"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("no segment of `acct`"), "{err}");
+        assert_eq!(files(root), before, "no address is stated for them");
+    }
+
+    #[test]
+    fn a_directory_the_ledger_does_not_resolve_is_restored_from_its_own_segments_or_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (_, accounts) = resolve(&ledger(root), "hyperliquid", &secrets(ADDRESS)).unwrap();
+        let acct = accounts[0].record_address();
+        record_at(root, &acct, AT, "margin");
+
+        // A sub-account: resolved only once the venue has been asked, and its
+        // history is read before that. One fingerprint: restored from it.
+        let sub = address_of("hyperliquid", "acct_s1", "aaaaaaaaaaaaaaaa");
+        record_at(root, &sub, AT, "margin");
+        record_at(root, &sub, AT + SECOND, "margin");
+        let sub_home = account_dir(root, "hyperliquid", "acct_s1");
+        unlabel(&segments(&sub_home)[0]);
+
+        // Two fingerprints under one alias: which is an unlabelled segment's?
+        for (i, fp) in ["bbbbbbbbbbbbbbbb", "cccccccccccccccc"].iter().enumerate() {
+            let two = address_of("hyperliquid", "acct_s2", fp);
+            record_at(root, &two, AT + i as i64 * SECOND, "margin");
+        }
+        record_at(
+            root,
+            &address_of("hyperliquid", "acct_s2", "bbbbbbbbbbbbbbbb"),
+            AT + 2 * SECOND,
+            "fills",
+        );
+        let two_home = account_dir(root, "hyperliquid", "acct_s2");
+        unlabel(&segments(&two_home.join("kind=fills"))[0]);
+
+        // A retired account with nothing to restore from.
+        let old = address_of("hyperliquid", "old", "dddddddddddddddd");
+        record_at(root, &old, AT, "margin");
+        record_at(root, &old, AT + SECOND, "margin");
+        let old_home = account_dir(root, "hyperliquid", "old");
+        for path in segments(&old_home) {
+            unlabel(&path);
+        }
+
+        // Segments under a name they do not state: a directory renamed.
+        let moved = address_of("hyperliquid", "before", "eeeeeeeeeeeeeeee");
+        record_at(root, &moved, AT, "margin");
+        record_at(root, &moved, AT + SECOND, "margin");
+        let moved_home = account_dir(root, "hyperliquid", "after");
+        std::fs::rename(account_dir(root, "hyperliquid", "before"), &moved_home).unwrap();
+        unlabel(&segments(&moved_home)[0]);
+
+        // Another venue's account, which is its own ledger's to restore.
+        let purse = address_of("derive-xyz", "purse", "ffffffffffffffff");
+        record_at(root, &purse, AT, "margin");
+        record_at(root, &purse, AT + SECOND, "margin");
+        let purse_home = account_dir(root, "derive-xyz", "purse");
+        unlabel(&segments(&purse_home)[0]);
+
+        let untouched = |home: &Path| files(home);
+        let before = (
+            untouched(&two_home),
+            untouched(&old_home),
+            untouched(&moved_home),
+            untouched(&purse_home),
+        );
+        let held = payloads(root);
+
+        let restored = check_and_restore(root, "hyperliquid", &accounts).unwrap();
+        assert_eq!(restored.restored, 1, "{restored:?}");
+        for path in segments(&sub_home) {
+            assert_eq!(
+                labels_of(&path),
+                (
+                    Some("acct_s1".to_string()),
+                    Some("aaaaaaaaaaaaaaaa".to_string())
+                )
+            );
+        }
+        // One of two fingerprints', two of the retired account's, one moved.
+        assert_eq!(restored.left, 4, "{restored:?}");
+        assert_eq!(
+            restored.left_in,
+            ["acct_s2", "after", "old"].map(String::from)
+        );
+        assert_eq!(
+            (
+                untouched(&two_home),
+                untouched(&old_home),
+                untouched(&moved_home),
+                untouched(&purse_home),
+            ),
+            before,
+            "what could not be restored, and another venue's, are as they were"
+        );
+        assert_eq!(payloads(root), held);
     }
 
     #[test]

@@ -96,6 +96,12 @@ pub enum SegmentError {
         #[source]
         source: std::io::Error,
     },
+    /// A path that was to be rewritten as a segment is not named as one.
+    #[error("{path} is not named as a segment, so it cannot be rewritten under its own name")]
+    NotASegment {
+        /// The path.
+        path: PathBuf,
+    },
     /// A partition holds segments whose positions are not comparable.
     ///
     /// One writer owns one partition, so a mixed partition is always a bug. It

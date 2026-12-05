@@ -85,6 +85,12 @@ averaged a few kilobytes.
 Today's partition is never touched, because a partition still being written
 is not closed.
 
+A merged segment states the labels its inputs stated (a segment's footer can
+say whose rows it holds). Inputs that state different labels are not merged:
+the set is left as it was and named in `Compacted::left`, and the run goes on.
+`relabel` rewrites one segment under its own name so that it states given
+labels, its rows and their order unchanged.
+
 ## Part of Galata
 
 galata-segments is one of four crates in [galata-datawatch], the data layer

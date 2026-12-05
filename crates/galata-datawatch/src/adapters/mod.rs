@@ -283,6 +283,9 @@ pub struct LedgerParts {
     /// How far behind an events read the fold takes rows (`settle_secs`), in
     /// microseconds; `None` for the default.
     pub settle_allowance_micros: Option<i64>,
+    /// The account segments the start left stating no account, having
+    /// restored those it could (`keep-segment-labels-through-compaction`).
+    pub unlabelled_segments: u64,
     /// The account stream, where a broker is configured
     /// (`add-realtime-account-ledger`).
     #[cfg(feature = "capture")]
@@ -320,6 +323,7 @@ pub async fn run_ledger(
                 parts.bindings,
             )
             .with_status_file(parts.status)
+            .with_unlabelled_segments(parts.unlabelled_segments)
             .with_fold(parts.fold.0, parts.fold.1)
             .with_projection(parts.projection)
             .with_settle_allowance(parts.settle_allowance_micros);
@@ -346,6 +350,7 @@ pub async fn run_ledger(
                 parts.bindings,
             )
             .with_status_file(parts.status)
+            .with_unlabelled_segments(parts.unlabelled_segments)
             .with_fold(parts.fold.0, parts.fold.1)
             .with_projection(parts.projection)
             .with_settle_allowance(parts.settle_allowance_micros);

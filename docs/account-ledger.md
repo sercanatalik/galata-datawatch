@@ -107,7 +107,32 @@ it records to the bus's `ACCOUNTS` stream:
     read at the events cadence and not on a change.
   - A Derive frame asks for the wallet's snapshot at once.
 - **The ledger compacts its own record** hourly: nothing else can read its
-  root.
+  root. A merged segment states the account its inputs stated. A partition
+  whose segments state different accounts, or some none, is left unmerged
+  and named in a warning each hour.
+- **A start checks every segment of its venue's accounts, and restores those
+  that state no account**, before it reads its record. It reads one footer a
+  segment.
+  - **Checked**: every segment of a declared account that states a
+    fingerprint, against the address resolved now. One that states another,
+    anywhere in the account's history, refuses the start: the alias was
+    repointed. An account with history and no segment stating a fingerprint
+    refuses it too.
+  - **Restored**: a segment stating no account is rewritten under its own
+    name, its rows unchanged, to state the account its directory's other
+    segments state. That needs them to agree: one alias, the directory's
+    own, and one fingerprint. A discovered sub-account's directory is
+    restored from its own segments on the same terms.
+  - **Left**: a directory whose segments state no account at all, or more
+    than one, is left as it is and named in a warning. The ledger states no
+    address on its own authority.
+  - **Stated**: `unlabelled_segments` on the status surface is the number of
+    segments left stating no account, zero included. A payload read back
+    from one is addressed to nobody: a transfer in it is read with the wrong
+    side or none, so while the figure is above zero the fold's cash after a
+    start may be wrong until the venue states those transfers again.
+  - A start with nothing to restore rewrites nothing. The first start on a
+    record compacted before 2026-12-05 rewrites every merged segment once.
 - **Its stream is on the status surface**, per account: `stream_connected`,
   `stream_connected_micros`, `stream_frame_micros`, `stream_down_micros`. The
   health judge warns `stream-down` once it has been down a minute.
