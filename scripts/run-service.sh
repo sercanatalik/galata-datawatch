@@ -452,9 +452,9 @@ case "$service" in
         # folder, where the record's judge writes its report
         # (add-service-health-monitoring, design D7); its own state; the
         # configuration. No secret, by design and by check-python-flows.sh; no
-        # ledger, and no port: its interface can start any registered flow, so
-        # it answers inside the container only
-        # (`container exec galata-flows cereyan runs ls`).
+        # ledger. Its interface can start any registered flow, so its port is
+        # published on this Mac's loopback alone and behind cereyan's token
+        # (below); `container exec galata-flows cereyan runs ls` still works.
         #
         # Eight flows (containerise-the-signals-lane): the signals lane, too,
         # with two more folders, read-write. galata-research's reference
@@ -484,9 +484,16 @@ case "$service" in
         fi
         (( CHECK )) && [[ ! -d "$state_host" ]] || lane_mounts+=(-v "$state_host:$state_inside")
         config_mount "$(container_name flows)" --reference-contact
-        in_container flows "$FLOWS_IMAGE" "${lane_mounts[@]}" "${CONFIG_MOUNT[@]}" -v "$FLOWS_STATE:/data"
+        # The interface on this Mac's loopback only, never the tailnet. The
+        # image's command binds the container's own loopback, which the
+        # published port does not reach, so the command is restated bound to
+        # all of the container's addresses: beyond loopback cereyan requires
+        # the token it writes to <home>/token on the state volume, so it can
+        # still start any flow only for whoever holds that.
+        in_container flows "$FLOWS_IMAGE" "${lane_mounts[@]}" "${CONFIG_MOUNT[@]}" -v "$FLOWS_STATE:/data" \
+            --publish 127.0.0.1:4200:4200
         if (( ! CHECK )); then own_volume "$FLOWS_STATE" "$FLOWS_IMAGE"; fi
-        start "${CONTAINER_RUN[@]}"
+        start "${CONTAINER_RUN[@]}" cereyan serve . --no-open --host 0.0.0.0 --port 4200
         ;;
     markets)
         # galata-markets (add-galata-markets): the archive and the tape
