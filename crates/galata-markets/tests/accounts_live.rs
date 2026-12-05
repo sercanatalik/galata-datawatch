@@ -405,6 +405,139 @@ async fn history_then_live_gives_each_fill_once() {
     );
 }
 
+/// A taking of two positions and the cash with them, as the ledger records
+/// one (`capture-liquidations-and-transfers`).
+fn taking(id: &str, at: i64) -> Envelope {
+    let entry = |market: &str, amount: &str| galata_wire::LiquidationEntry {
+        dex: None,
+        market: market.into(),
+        amount: n(amount),
+        price: None,
+        realised_pnl: None,
+    };
+    on(
+        "hyperliquid",
+        "acct",
+        at,
+        Event::Liquidation(galata_wire::Liquidation {
+            phase: galata_wire::LiquidationPhase::Taken,
+            id: id.into(),
+            auction: Some("1796500200".into()),
+            method: Some("solvent".into()),
+            share: Some(n("0.1")),
+            cash: Some(n("3")),
+            fee: None,
+            discount: None,
+            realised_pnl: None,
+            notional: None,
+            account_value: None,
+            positions: vec![entry("ETH-20261225-4000-C", "-1"), entry("ETH-PERP", "0.1")],
+            collateral: vec![entry("USDC", "-10")],
+            trade_ids: Vec::new(),
+        }),
+    )
+}
+
+/// The next event of a stream, within five seconds: its id and envelope.
+async fn next_event(body: &mut Body, carried: &mut String) -> (u64, Value) {
+    let mut frames = std::mem::take(body).into_data_stream();
+    let found = loop {
+        if let Some(end) = carried.find("\n\n") {
+            let block: String = carried.drain(..end + 2).collect();
+            let fields: BTreeMap<&str, &str> = block
+                .lines()
+                .filter_map(|l| l.split_once(':'))
+                .map(|(k, v)| (k, v.trim_start()))
+                .collect();
+            if let Some(data) = fields.get("data") {
+                break (
+                    fields["id"].parse().unwrap(),
+                    serde_json::from_str(data).unwrap(),
+                );
+            }
+            continue;
+        }
+        let frame = tokio::time::timeout(Duration::from_secs(5), frames.next())
+            .await
+            .expect("an event within 5 s")
+            .expect("the stream is open")
+            .unwrap();
+        carried.push_str(std::str::from_utf8(&frame).unwrap());
+    };
+    *body = Body::from_stream(frames);
+    found
+}
+
+/// `account-liquidations`: an account's liquidations are served over a
+/// period, each once whether the projection or the stream holds it, and a
+/// subscriber receives one recorded while it is connected, once.
+#[tokio::test]
+async fn a_liquidation_is_served_over_a_period_and_streamed_once() {
+    let h = Harness::start().await;
+    // The projection holds the first taking; the stream holds it too, and a
+    // second the projection has not caught up with.
+    project::write(&h.root, "hyperliquid", "acct", &[taking("op-1", 1_000)]).unwrap();
+    h.publish(&taking("op-1", 1_000)).await;
+    h.publish(&taking("op-2", 2_000)).await;
+
+    let history = h
+        .json("/v1/accounts/hyperliquid/acct/liquidations?from=0&to=100000")
+        .await;
+    let rows = history["rows"].as_array().unwrap();
+    let of = |column: &str| -> Vec<String> {
+        rows.iter()
+            .map(|r| r[column].as_str().unwrap_or_default().to_string())
+            .collect()
+    };
+    // A row per balance changed, each taking once.
+    assert_eq!(
+        of("id"),
+        ["op-1", "op-1", "op-1", "op-2", "op-2", "op-2"],
+        "{history}"
+    );
+    assert_eq!(
+        of("ticker")[..3],
+        ["ETH-20261225-4000-C", "ETH-PERP", "USDC"],
+        "{history}"
+    );
+    assert_eq!(of("entry")[..3], ["position", "position", "collateral"]);
+    assert_eq!(of("phase")[0], "taken");
+    assert_eq!(rows[0]["share"], rows[3]["share"]);
+    // A period that holds neither returns none.
+    let none = h
+        .json("/v1/accounts/hyperliquid/acct/liquidations?from=5000&to=100000")
+        .await;
+    assert!(none["rows"].as_array().unwrap().is_empty(), "{none}");
+
+    // Live, after what the history read: a third, once.
+    let position = history["position"].as_u64().unwrap();
+    let (status, mut body) = h
+        .get(
+            &format!(
+                "/v1/accounts/live?accounts=hyperliquid/acct&kinds=liquidations&after={position}"
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    h.publish(&taking("op-3", 3_000)).await;
+    h.publish(&taking("op-4", 4_000)).await;
+    let mut carried = String::new();
+    let (first, envelope) = next_event(&mut body, &mut carried).await;
+    assert_eq!(envelope["event"]["Liquidation"]["id"], "op-3", "{envelope}");
+    assert_eq!(
+        envelope["event"]["Liquidation"]["positions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "whole, as recorded"
+    );
+    let (second, envelope) = next_event(&mut body, &mut carried).await;
+    assert_eq!(envelope["event"]["Liquidation"]["id"], "op-4");
+    assert_eq!(second, first + 1, "each once, in order");
+}
+
 #[tokio::test]
 async fn a_reconnection_resumes_with_nothing_missed_or_repeated() {
     let h = Harness::start().await;

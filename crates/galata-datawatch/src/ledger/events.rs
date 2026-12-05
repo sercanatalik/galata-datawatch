@@ -16,6 +16,7 @@
 //! | funding payment, ledger update | venue time and the whole row |
 //! | order update | the account, order id, status and the status's time |
 //! | PnL point | the account, window and the point's time |
+//! | liquidation | the account, the part (opened or taken) and its identifier |
 //! | an account's state, open orders among it | its receipt and the whole row |
 //!
 //! A ledger update's identity is its time and content rather than its hash,
@@ -97,6 +98,16 @@ pub fn identity(envelope: &Envelope) -> String {
             p.window,
             envelope.at_micros.unwrap_or_default(),
         ),
+        // **A liquidation, or a part of one, once**: by the account and the
+        // row's own identifier, which each venue's normaliser makes stable
+        // across reads. The first statement of it is the one kept.
+        Event::Liquidation(l) => format!(
+            "{}:{}:{}:{}",
+            envelope.kind(),
+            envelope.account().map(|a| a.as_str()).unwrap_or_default(),
+            l.phase.as_str(),
+            l.id,
+        ),
         other => format!(
             "{}:{}:{}",
             envelope.kind(),
@@ -131,7 +142,12 @@ pub fn read(
 
 /// The kinds the fold reads that are events, not snapshots: an events read
 /// of any of them is what settles the rows before it (D2).
-const SETTLING_KINDS: [Kind; 3] = [Kind::Fills, Kind::FundingPayments, Kind::LedgerUpdates];
+const SETTLING_KINDS: [Kind; 4] = [
+    Kind::Fills,
+    Kind::FundingPayments,
+    Kind::LedgerUpdates,
+    Kind::Liquidations,
+];
 
 /// How much venue time a state row's identity is kept for: an hour. A
 /// snapshot is reached again within minutes, if at all.
@@ -192,7 +208,7 @@ impl Settling {
         }
         if let Some(newest) = ready
             .iter()
-            .filter(|e| matches!(e.event, Event::Margin(_)))
+            .filter(|e| matches!(e.event, Event::Margin(_) | Event::MarginState(_)))
             .map(|e| e.at_micros.unwrap_or(e.recv_micros))
             .max()
         {
@@ -614,6 +630,18 @@ pub fn fills_reach(earliest_fill: Option<i64>, earliest_funding_held: Option<i64
     }
 }
 
+/// The reach of an account's movements (deposits, withdrawals, transfers),
+/// **by evidence**: an account trades only what was moved into it, so any
+/// other event before the earliest movement held proves a movement missing.
+pub fn movements_reach(earliest_movement: Option<i64>, earliest_other: Option<i64>) -> Reach {
+    match (earliest_movement, earliest_other) {
+        (Some(movement), Some(other)) if other < movement => Reach::Lost,
+        (None, Some(_)) => Reach::Lost,
+        (Some(_), _) => Reach::Consistent,
+        (None, None) => Reach::Unknown,
+    }
+}
+
 /// Whether a page asked from the newest recorded event starts **beyond** it:
 /// a full page whose earliest event is later than our newest is the venue no
 /// longer holding what lay between. Never judged from a short page, which is
@@ -962,6 +990,12 @@ mod tests {
         assert_eq!(fills_reach(Some(100), Some(200)), Reach::Consistent);
         assert_eq!(fills_reach(Some(100), None), Reach::Consistent);
         assert_eq!(fills_reach(None, None), Reach::Unknown);
+        // A movement before every other event; one after an event; none.
+        assert_eq!(movements_reach(Some(100), Some(200)), Reach::Consistent);
+        assert_eq!(movements_reach(Some(100), None), Reach::Consistent);
+        assert_eq!(movements_reach(Some(200), Some(100)), Reach::Lost);
+        assert_eq!(movements_reach(None, Some(100)), Reach::Lost);
+        assert_eq!(movements_reach(None, None), Reach::Unknown);
     }
 
     #[test]

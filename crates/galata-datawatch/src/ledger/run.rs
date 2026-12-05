@@ -202,6 +202,12 @@ pub enum Ask {
     FundingHistory,
     /// A wallet's subaccounts' value history over a window, read by wallet.
     ValueHistory,
+    /// A wallet's deposits, withdrawals and transfers, read by wallet and
+    /// recorded as one answer (`capture-liquidations-and-transfers`).
+    TransferHistory,
+    /// The liquidations of each of a wallet's subaccounts, recorded as one
+    /// answer.
+    LiquidationHistory,
 }
 
 /// A read that did not answer: why, and how long the venue said to wait
@@ -380,13 +386,30 @@ pub trait AccountVenue: Send + Sync {
     fn wallet_history_asks(&self) -> &'static [(Ask, Series, bool)] {
         &[]
     }
+    /// Whether a wallet's snapshot, as archived, **says a subaccount is being
+    /// liquidated or is about to be**: the venue's own flag, or a maintenance
+    /// margin below zero. Such a snapshot is followed at once by the
+    /// liquidation history, not at the next events pass
+    /// (`capture-liquidations-and-transfers`, design D8).
+    fn wallet_states_liquidation(&self, _composed: &[u8]) -> bool {
+        false
+    }
+    /// Whether a history read from its cursor starts **at the beginning**
+    /// where the record holds none of it, and not the first reach back: a
+    /// wallet's deposits, which its value is read net of, however old.
+    fn wallet_history_from_start(&self, _ask: Ask) -> bool {
+        false
+    }
     /// One whole window of a wallet's history for `ask`, from `from_micros`
-    /// to `now_micros`, every page composed, raw. **Refused if any page did
-    /// not answer**: a window is recorded whole or not at all, so the cursor
-    /// the record gives never passes an unread page.
+    /// to `now_micros`, every page composed, raw. `subs` are the wallet's
+    /// bound subaccounts, for a history the venue states one at a time.
+    /// **Refused if any page did not answer**: a window is recorded whole or
+    /// not at all, so the cursor the record gives never passes an unread
+    /// page.
     fn wallet_history(
         &self,
         _master: &ResolvedAccount,
+        _subs: &[ResolvedAccount],
         _ask: Ask,
         _from_micros: i64,
         _now_micros: i64,
@@ -706,6 +729,8 @@ pub struct Pass {
     pub gaps: u32,
     /// Whether any refusal was a throttle, which backs the loop off.
     pub throttled: bool,
+    /// Liquidation histories read at once, because a snapshot said so.
+    pub liquidation_reads: u32,
 }
 
 impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
@@ -1015,7 +1040,61 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
             // **Each fold as of what has settled** (`bound-ledger-memory`,
             // D3): a wallet's rows are its subaccounts', each folded on its
             // own, so no book holds two subaccounts' fills.
-            let folds = history.folds();
+            let mut folds = history.folds();
+            // **The value less net transfers** (design D7 of
+            // `capture-liquidations-and-transfers`): the venue's newest
+            // stated value, where the fold's own rows carried none (a
+            // snapshot's, on a venue read by wallet), is the newest point of
+            // its value history; and the transfers are incomplete unless
+            // their reach is consistent.
+            for (key, fold) in folds.iter_mut() {
+                let alias = if by_wallet {
+                    key.as_str()
+                } else {
+                    account.alias.as_str()
+                };
+                let value = history
+                    .rows()
+                    .iter()
+                    .filter(|e| e.account().is_some_and(|a| a.as_str() == alias))
+                    .filter_map(|e| match &e.event {
+                        // A window of the perp account alone is not the
+                        // account's value.
+                        Event::PnlPoint(p) if !p.window.starts_with("perp") => {
+                            Some(crate::ledger::fold::StatedValue {
+                                at_micros: e.at_micros?,
+                                value: p.account_value?,
+                            })
+                        }
+                        _ => None,
+                    })
+                    .max_by_key(|v| v.at_micros);
+                // Judged from the rows, not from the status surface, so a
+                // report after a restart is the report before it.
+                let earliest = |of: &[Kind]| {
+                    history
+                        .rows()
+                        .iter()
+                        .filter(|e| {
+                            of.contains(&e.kind())
+                                && e.account().is_some_and(|a| a.as_str() == alias)
+                        })
+                        .filter_map(|e| e.at_micros)
+                        .min()
+                };
+                let reason = crate::ledger::fold::movements_incomplete(
+                    crate::ledger::events::movements_reach(
+                        earliest(&[Kind::LedgerUpdates]),
+                        earliest(&[
+                            Kind::Fills,
+                            Kind::FundingPayments,
+                            Kind::OrderUpdates,
+                            Kind::Liquidations,
+                        ]),
+                    ),
+                );
+                fold.conclude(value, reason);
+            }
             if by_wallet {
                 report.accounts.extend(folds);
             } else {
@@ -1108,6 +1187,8 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
             Ask::Portfolio | Ask::ValueHistory => Series::PnlHistory.kind(),
             Ask::TradeHistory => Series::Fills.kind(),
             Ask::FundingHistory => Series::FundingPayments.kind(),
+            Ask::TransferHistory => Series::LedgerUpdates.kind(),
+            Ask::LiquidationHistory => Series::Liquidations.kind(),
         };
         let payload = Payload {
             seq: 0,
@@ -1497,8 +1578,31 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
                     .map(|sub| (sub.fingerprint.clone(), sub.alias.clone()))
                     .collect();
                 let bytes = self.venue.compose_wallet(&aliases, &answer);
+                let liquidating = self.venue.wallet_states_liquidation(&bytes);
                 self.record(master, Ask::Snapshot, bytes)
                     .map_err(record_error)?;
+                // **A snapshot that says so is followed by the liquidation
+                // history at once**, once a snapshot: the flag showed in one
+                // read in three liquidations (2026-12-04/05), and the margin
+                // read below zero a snapshot before the first.
+                let asks_liquidations = self
+                    .venue
+                    .wallet_history_asks()
+                    .iter()
+                    .any(|(ask, _, _)| *ask == Ask::LiquidationHistory);
+                if liquidating && asks_liquidations {
+                    let mut read = EventsPass::default();
+                    self.wallet_history_read(
+                        master,
+                        &subs,
+                        &aliases,
+                        (Ask::LiquidationHistory, Series::Liquidations),
+                        asked - FIRST_REACH_MICROS,
+                        &mut read,
+                    )
+                    .await?;
+                    pass.liquidation_reads += 1;
+                }
                 // Each bound subaccount's name as the snapshot states it
                 // (`show-venue-account-labels`, design D1): a changed one is
                 // recorded as a rename, as discovery records one. A
@@ -1767,6 +1871,7 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
             Kind::Fills,
             Kind::FundingPayments,
             Kind::PnlHistory,
+            Kind::LedgerUpdates,
         ]
         .into_iter()
         .filter_map(|k| crate::ledger::events::newest(history.rows(), k).map(|at| (k, at)))
@@ -1788,52 +1893,145 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
             let reach = asked - FIRST_REACH_MICROS;
             let from = match newest.get(&series.kind()) {
                 Some(&at) if from_cursor => at,
+                None if from_cursor && self.venue.wallet_history_from_start(ask) => 0,
                 _ => reach,
             };
-            let key = (master.alias.clone(), series);
-            let interval = self.cadences.events_micros;
-            let answer = if self.held(asked) {
-                Err(Refused::from(Refusal::Throttled))
-            } else {
-                self.venue.wallet_history(master, ask, from, asked).await
-            };
-            match answer {
-                Ok(answer) => {
-                    let bytes = self.venue.compose_wallet(&aliases, &answer);
-                    self.record(master, ask, bytes).map_err(record_error)?;
-                    self.wide_polls
-                        .entry(key)
-                        .or_insert_with(|| Cadence::new(interval))
-                        .answered(asked);
-                    self.status
-                        .accounts
-                        .entry(master.alias.to_string())
-                        .or_default()
-                        .account_wide_micros
-                        .insert(series.to_string(), asked);
-                    pass.reads += 1;
-                }
-                Err(refused) => {
-                    self.hold(refused, asked);
-                    pass.missed += 1;
-                    pass.throttled |= refused.refusal == Refusal::Throttled;
-                    let missed = self
-                        .wide_polls
-                        .entry(key)
-                        .or_insert_with(|| Cadence::new(interval))
-                        .missed(asked, refused.refusal.cause());
-                    if let Polled::Missed {
-                        from_micros,
-                        to_micros,
-                        cause,
-                    } = missed
-                    {
-                        for sub in &subs {
-                            self.record_gap_for(sub, series, None, from_micros, to_micros, cause)?;
-                            pass.gaps += 1;
-                        }
+            self.wallet_history_read(master, &subs, &aliases, (ask, series), from, pass)
+                .await?;
+        }
+        if self
+            .venue
+            .wallet_history_asks()
+            .iter()
+            .any(|(_, series, _)| *series == Series::LedgerUpdates)
+        {
+            self.movements_reach(master, &subs)?;
+        }
+        Ok(())
+    }
+
+    /// One of a wallet's history reads, recorded under the wallet beside its
+    /// subaccounts' aliases, or a gap in its series for each subaccount.
+    async fn wallet_history_read(
+        &mut self,
+        master: &ResolvedAccount,
+        subs: &[ResolvedAccount],
+        aliases: &BTreeMap<String, Account>,
+        (ask, series): (Ask, Series),
+        from: i64,
+        pass: &mut EventsPass,
+    ) -> Result<(), LedgerError> {
+        let asked = self.clock.now_micros();
+        let key = (master.alias.clone(), series);
+        let interval = self.cadences.events_micros;
+        let answer = if self.held(asked) {
+            Err(Refused::from(Refusal::Throttled))
+        } else {
+            self.venue
+                .wallet_history(master, subs, ask, from, asked)
+                .await
+        };
+        match answer {
+            Ok(answer) => {
+                let bytes = self.venue.compose_wallet(aliases, &answer);
+                self.record(master, ask, bytes).map_err(record_error)?;
+                self.wide_polls
+                    .entry(key)
+                    .or_insert_with(|| Cadence::new(interval))
+                    .answered(asked);
+                self.status
+                    .accounts
+                    .entry(master.alias.to_string())
+                    .or_default()
+                    .account_wide_micros
+                    .insert(series.to_string(), asked);
+                pass.reads += 1;
+            }
+            Err(refused) => {
+                self.hold(refused, asked);
+                pass.missed += 1;
+                pass.throttled |= refused.refusal == Refusal::Throttled;
+                let missed = self
+                    .wide_polls
+                    .entry(key)
+                    .or_insert_with(|| Cadence::new(interval))
+                    .missed(asked, refused.refusal.cause());
+                if let Polled::Missed {
+                    from_micros,
+                    to_micros,
+                    cause,
+                } = missed
+                {
+                    for sub in subs {
+                        self.record_gap_for(sub, series, None, from_micros, to_micros, cause)?;
+                        pass.gaps += 1;
                     }
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// **How far each subaccount's movements reach, by evidence**
+    /// (`capture-liquidations-and-transfers`): an account trades only what
+    /// was moved into it, so a movement held before every other event is
+    /// consistent, and an event before the earliest movement held (or with
+    /// none held) proves one is missing. Recorded once it is known, as a
+    /// fill history's is.
+    fn movements_reach(
+        &mut self,
+        master: &ResolvedAccount,
+        subs: &[ResolvedAccount],
+    ) -> Result<(), LedgerError> {
+        let ours = self.ours();
+        let kinds = self.venue.projected_kinds();
+        let Some(history) = self.histories.get_mut(&master.alias) else {
+            return Ok(());
+        };
+        // What this pass recorded, too.
+        self.archive.flush().map_err(record_error)?;
+        history.extend(
+            self.archive.root(),
+            master.venue.as_str(),
+            master.alias.as_str(),
+            kinds,
+            self.venue.normaliser(),
+            &ours,
+        )?;
+        let mut found: Vec<(ResolvedAccount, Option<i64>, Option<i64>)> = Vec::new();
+        for sub in subs {
+            let earliest = |of: &[Kind]| {
+                history
+                    .rows()
+                    .iter()
+                    .filter(|e| e.account() == Some(&sub.alias) && of.contains(&e.kind()))
+                    .filter_map(|e| e.at_micros)
+                    .min()
+            };
+            found.push((
+                sub.clone(),
+                earliest(&[Kind::LedgerUpdates]),
+                earliest(&[
+                    Kind::Fills,
+                    Kind::FundingPayments,
+                    Kind::OrderUpdates,
+                    Kind::Liquidations,
+                ]),
+            ));
+        }
+        for (sub, movement, other) in found {
+            let reach = crate::ledger::events::movements_reach(movement, other);
+            if reach == Reach::Unknown {
+                self.events_status(&sub.alias, Kind::LedgerUpdates).reach = Some(reach);
+                continue;
+            }
+            if let Some(at) = movement {
+                self.earliest
+                    .insert((sub.alias.clone(), Kind::LedgerUpdates), at);
+            }
+            let stated = self.events_status(&sub.alias, Kind::LedgerUpdates).reach;
+            if stated != Some(reach) {
+                self.record_reach(&sub, Kind::LedgerUpdates, reach)?;
             }
         }
         Ok(())
@@ -2755,7 +2953,11 @@ mod tests {
                 Ask::OpenOrders => hl::OPEN_ORDERS_CHANNEL,
                 Ask::OrderHistory => hl::ORDER_HISTORY_CHANNEL,
                 Ask::Portfolio => hl::PORTFOLIO_CHANNEL,
-                Ask::TradeHistory | Ask::FundingHistory | Ask::ValueHistory => "not-asked",
+                Ask::TradeHistory
+                | Ask::FundingHistory
+                | Ask::ValueHistory
+                | Ask::TransferHistory
+                | Ask::LiquidationHistory => "not-asked",
             }
         }
         fn account_wide_asks(&self) -> &'static [(Ask, Series)] {
@@ -3088,10 +3290,11 @@ mod tests {
             &run.ours(),
         )
         .unwrap();
-        assert_eq!(
-            folded.accounts["acct"],
-            crate::ledger::fold::fold(&everything, &tolerances)
-        );
+        // Fills, and no movement that funded them: the report says the
+        // movements held do not reach the account's start.
+        let mut whole = crate::ledger::fold::fold(&everything, &tolerances);
+        whole.conclude(None, crate::ledger::fold::movements_incomplete(Reach::Lost));
+        assert_eq!(folded.accounts["acct"], whole);
         assert_eq!(
             run.histories[&Account::new("acct").unwrap()].rows().len(),
             everything.len()
@@ -5079,6 +5282,170 @@ mod tests {
             "the main account's rows are the rows made on arrival"
         );
         assert_eq!(after.1, before.1, "and the sub-account's");
+    }
+
+    /// A fill whose answer names the main account as the user liquidated,
+    /// shaped as the venue's (`capture-liquidations-and-transfers`, measured
+    /// 2026-12-05: the projection held nine such fills as not liquidating).
+    fn liquidating_fill_at(ms: i64) -> String {
+        format!(
+            r#"[{{"coin":"ETH","px":"100.0","sz":"1.0","side":"A","time":{ms},"startPosition":"1.0","dir":"Close Long","closedPnl":"-1.0","hash":"0xh","oid":7,"crossed":true,"fee":"0.01","tid":70,"liquidation":{{"liquidatedUser":"{MAIN}","markPx":"100.1","method":"market"}},"feeToken":"USDC","twapId":null}}]"#
+        )
+    }
+
+    /// One account's fills' liquidation marks, read from the record as the
+    /// ledger reads them at a start.
+    fn liquidated_marks(
+        run: &LedgerRun<Scripted, TestClock>,
+        root: &std::path::Path,
+        alias: &str,
+    ) -> Vec<Option<bool>> {
+        crate::ledger::events::read(
+            root,
+            "hyperliquid",
+            alias,
+            &[Kind::Fills],
+            run.venue.normaliser(),
+            &run.ours(),
+        )
+        .unwrap()
+        .iter()
+        .filter_map(|row| match &row.event {
+            Event::Fill(f) => Some(f.liquidated),
+            _ => None,
+        })
+        .collect()
+    }
+
+    /// The `account-trades` requirement that a fill's liquidation marker
+    /// agrees with the archived answer, across a merge of its segments: the
+    /// mark is told by the account's fingerprint, which a merged segment
+    /// must still state.
+    #[tokio::test]
+    async fn a_liquidating_fill_read_back_after_compaction_still_liquidated_the_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut run, root) = ledger(dir.path());
+        *run.venue.listing.lock().unwrap() = Ok(Scripted::listing_of(&[(SUB_A, "arb")]));
+        run.boot().await.unwrap();
+        // The fill on the stream, then two reads in one hour each stating it
+        // again: segments for a merge to fold, and one fill by identity.
+        let fill = liquidating_fill_at(run.clock.now_micros() / 1_000 - 1_000);
+        let frame =
+            format!(r#"{{"channel":"userFills","data":{{"user":"{MAIN}","fills":{fill}}}}}"#);
+        let mut due = Due {
+            snapshot: i64::MAX,
+            events: i64::MAX,
+            discovery: i64::MAX,
+            connect: i64::MAX,
+            keepalive: i64::MAX,
+            publish: i64::MAX,
+            compact: i64::MAX,
+            history: None,
+            history_ran: i64::MIN / 2,
+            snapshot_ran: i64::MIN / 2,
+        };
+        // Buffered, and flushed with the reads that follow.
+        run.on_frame(frame.as_bytes(), &mut due).unwrap();
+        for _ in 0..2 {
+            run.venue.pages(MAIN, Kind::Fills, &[&fill]);
+            run.events_all().await.unwrap();
+            run.clock.advance_secs(300);
+        }
+        let before = liquidated_marks(&run, &root, "acct");
+        assert_eq!(
+            before,
+            vec![Some(true)],
+            "from the stream and from history it is one fill, liquidating the account"
+        );
+
+        let segments = segments_of(&root, "acct").len();
+        run.compact_record(once_its_hour_has_closed(run.clock.now_micros()));
+        assert!(
+            segments_of(&root, "acct").len() < segments,
+            "the hour was merged"
+        );
+
+        assert_eq!(
+            liquidated_marks(&run, &root, "acct"),
+            before,
+            "read back from the merged segment, it still liquidated the account"
+        );
+    }
+
+    /// `account-liquidations`: the fills that liquidated an account make one
+    /// recorded liquidation, however often the venue states them, and it is
+    /// projected.
+    #[tokio::test]
+    async fn the_fills_that_liquidated_an_account_project_one_liquidation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut run, root, tape) = projecting(dir.path());
+        run.boot().await.unwrap();
+        let fill = liquidating_fill_at(run.clock.now_micros() / 1_000 - 1_000);
+        for _ in 0..2 {
+            run.venue.pages(MAIN, Kind::Fills, &[&fill]);
+            run.events_all().await.unwrap();
+            run.clock.advance_secs(300);
+        }
+        let rows = crate::ledger::events::read(
+            &root,
+            "hyperliquid",
+            "acct",
+            &[Kind::Fills, Kind::Liquidations],
+            run.venue.normaliser(),
+            &run.ours(),
+        )
+        .unwrap();
+        let stated: Vec<&galata_wire::Liquidation> = rows
+            .iter()
+            .filter_map(|row| match &row.event {
+                Event::Liquidation(l) => Some(l),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stated.len(), 1, "stated twice, one liquidation");
+        assert!(!stated[0].trade_ids.is_empty(), "it names its fills");
+        run.fold_all().unwrap();
+        assert_eq!(projected_rows(&tape, Kind::Liquidations), 1);
+    }
+
+    /// `account-liquidations`: a newly recorded liquidation is published
+    /// once, however often the venue states its fills, and a ledger started
+    /// again over the record publishes it no second time.
+    #[tokio::test]
+    async fn a_recorded_liquidation_is_published_once_and_not_again_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let liquidations = |bus: &Recorded| {
+            bus.sent
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, e)| matches!(e.event, Event::Liquidation(_)))
+                .count()
+        };
+        let (mut run, bus) = publishing(dir.path(), 0).await;
+        run.boot().await.unwrap();
+        let now = run.clock.now_micros();
+        let fill = liquidating_fill_at(now / 1_000 - 1_000);
+        for _ in 0..2 {
+            run.venue.pages(MAIN, Kind::Fills, &[&fill]);
+            run.events_all().await.unwrap();
+            run.publish().await.unwrap();
+            run.clock.advance_secs(300);
+        }
+        assert_eq!(liquidations(&bus), 1, "stated twice, published once");
+        let later = run.clock.now_micros();
+        drop(run);
+
+        let again_bus = Recorded::default();
+        let (again, _) = ledger_from(dir.path(), 1 << 40);
+        let mut again = again.with_publication(Box::new(again_bus.clone()));
+        again.clock.set(later);
+        again.boot().await.unwrap();
+        again.publish().await.unwrap();
+        again.venue.pages(MAIN, Kind::Fills, &[&fill]);
+        again.events_all().await.unwrap();
+        again.publish().await.unwrap();
+        assert_eq!(liquidations(&again_bus), 0, "published before the restart");
     }
 
     /// The ledger's own compaction says which partitions it left for their

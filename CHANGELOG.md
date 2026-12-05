@@ -26,6 +26,33 @@ break.
 
 ### Added
 
+**Liquidations and transfers are recorded, on both venues**
+(`galata-wire`, `galata-datawatch`, `galata-markets`,
+`capture-liquidations-and-transfers`)
+
+- `galata_wire::Event::Liquidation` and the `liquidations` kind and series
+  (`Liquidation`, `LiquidationEntry`, `LiquidationPhase`): a liquidation with
+  the venue's own figures and the signed change in each balance. Hyperliquid's
+  is made from the fills that carried it out and names their trade ids;
+  Derive's is an auction's opening and each taking, read from
+  `public/get_liquidation_history`, at the events cadence and at once after a
+  snapshot that states a liquidation or a maintenance margin below zero.
+- `galata_wire::LedgerUpdate::direction` (`Direction`): `in` or `out` of the
+  account wherever the venue's answer says, and a nullable `direction` column
+  at the end of the projected `ledger_updates`. A struct literal written
+  against the type without it no longer compiles. Hyperliquid's deposits,
+  withdrawals, transfers and vault moves now state their `amount`.
+- Derive's deposits, withdrawals and transfers are recorded as ledger updates
+  under each subaccount, a counterparty by alias or keyed fingerprint, with
+  their reach on the status surface.
+- The fold applies a liquidation's takings to its books, checks Derive's
+  position snapshots against them, closes an option that expired, and reports
+  `net_transfers` per token and the derived `value_less_net_transfers`.
+- galata-markets serves `/v1/accounts/{venue}/{alias}/liquidations` and
+  streams each liquidation once.
+- `AccountVenue::wallet_history` takes the wallet's bound subaccounts, and
+  `Ask` gains `TransferHistory` and `LiquidationHistory`.
+
 **The tape's closed receipt days of candles are merged nightly**
 (`galata-compact --tape-receipt-days`, `galata_datawatch::tape::compact_receipt_days`,
 `compact-tape-candles`). Capture's history walk re-files every old date's

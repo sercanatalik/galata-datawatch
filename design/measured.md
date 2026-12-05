@@ -7045,3 +7045,103 @@ after, every column hashed row by row:
   several thousand until its hours are merged.
 - On macOS the same start read 532 MB peak resident for 54 MiB on Linux, as
   the measurement of 2026-12-05 above found for reads.
+
+
+## Derive's liquidation, deposit, withdrawal and transfer histories — 2026-12-05
+
+`capture-liquidations-and-transfers` tasks 1.1 to 1.3. A throwaway probe, not
+committed, over mainnet REST: each request once, 400 ms apart, the private
+ones signed by the ledger's session key from the vault with its present
+scopes. Only the shape of each answer was printed; the answers were kept
+owner-only outside the repository and are restated as fixtures in
+`tests/fixtures/derive_xyz/ledger/` with every identifier, address, hash and
+figure replaced.
+
+```text
+request                                  answered  the answer
+private/get_deposit_history              200       deposits[]: timestamp, subaccount_id, asset, amount, fee,
+  {wallet} or {subaccount_id}                      batch_status, new_subaccount, is_fallback, bridge_origin{rail,
+                                                   source_address, source_chain_id, source_tx_hash}, l1_sender,
+                                                   l1_tx_hash, tx_hash, wallet, action_id, operation_id, batch_uuid
+private/get_withdrawal_history           200       withdrawals[] (none on this wallet, so no row was seen)
+private/get_erc20_transfer_history       200       transfers[]: timestamp, asset, amount, fee, is_outgoing,
+                                                   from_subaccount_id, to_subaccount_id, from_wallet, to_wallet,
+                                                   batch_status, operation_id, batch_uuid, tx_hash
+private/get_interest_history             200       events[]: timestamp, subaccount_id, asset, interest
+public/get_liquidation_history           200       auctions[] and pagination{count, num_pages}
+  {subaccount_id}
+private/get_liquidation_history          404       no such method
+```
+
+- **The three private histories are wallet-wide.** Asked with the wallet and
+  with each of the three subaccounts, each returned the same bytes: the
+  subaccount named did not narrow the answer. They take `start_timestamp` and
+  `end_timestamp` in milliseconds and state no pagination.
+- **The key's present scopes allow all of them.** Nothing was refused.
+- **A transfer between two subaccounts of the wallet is stated twice**, once
+  with `is_outgoing` true and once false, otherwise identical. The row's side
+  is told by that flag, not by which subaccount was asked.
+- **A deposit names the subaccount it landed in.** The wallet's first deposit
+  made a new subaccount (`new_subaccount`), and a transfer thirteen minutes
+  later moved it to the one that trades.
+- **The liquidation history is public and unsigned, and per subaccount.**
+  Omitting `subaccount_id` spans every account on the venue, so the ledger
+  asks once per subaccount. It is paged (`page`, `page_size`, default 100).
+- **An auction** states `auction_id` (the subaccount and the start second),
+  `auction_type` (`solvent` here), `start_timestamp`, `end_timestamp`, `fee`,
+  `risk_universe_id`, `subaccount_id`, `tx_hash` and `bids[]`.
+- **A bid** states `timestamp`, `percent_liquidated`, `cash_received`,
+  `unit_price`, `operation_id`, `bidder_id`, `tx_hash`, and
+  `amounts_liquidated`: the change in each of the account's balances, keyed
+  by instrument, with the cash slice under `USDC`.
+- **Its PnL fields say nothing**: `realized_pnl`, `realized_pnl_excl_fees`
+  and `discount_pnl` read "0" and the per-position maps are empty on every
+  bid, as Derive's page says they always do. They are not a stated zero.
+
+**1.3: the three auctions account for what the snapshots showed.** Each had
+one bid, taking 10%, 37% and 18% of the subaccount.
+
+```text
+                                    auction 1     auction 2     auction 3
+amounts per instrument against      equal         equal         equal, the perp
+  the position changes snapshotted                              and a later call
+                                                                among them
+cash: cash_received + the USDC      within 0.2%   equal to      not separable: a
+  slice, against the snapshots'     once the fee  the cent      perp settled in
+  cash change                       is added                    the same interval
+the fee                             charged at    seen alone    —
+                                    the start     in the read
+                                                  before the bid
+```
+
+- **What a bid does to cash** is `cash_received` plus the (negative) `USDC`
+  entry of `amounts_liquidated`. The fee is not in it.
+- **The fee is the auction's, charged when it opens**, minutes before the
+  bid, and it is charged whether or not a bid follows.
+- **Each auction ran under two minutes to six minutes** from its start to its
+  bid. The snapshot five minutes apart stated `is_under_liquidation` during
+  one of the three.
+
+**What follows**: a liquidation is recorded in two parts, the auction's
+opening with its fee and each bid with its share, cash and amounts, since the
+venue charges and dates them apart. The realised PnL of a taking is not held.
+The liquidation history costs one unsigned read per subaccount, and the
+transfer histories one signed read per wallet each.
+
+**1.4: why the projection held liquidating fills as not liquidating.** A
+fill's mark is told by comparing the fingerprint of the user its answer names
+with the account's own, and a payload read back from the record takes the
+account's fingerprint from its segment's footer. The live record's merged
+segments state no label at all (read 2026-12-05: the closed day and every
+closed hour of the fills holding the marked answers), so on a read back the
+account's fingerprint is empty, nothing equals it, and the mark is `false`.
+The published row, made on arrival with the resolved fingerprint, was right,
+which is why the watcher alerted both liquidations. This is the defect
+`keep-segment-labels-through-compaction` fixes for transfers; a liquidating
+fill is one more row it restores. The test
+`a_liquidating_fill_read_back_after_compaction_still_liquidated_the_account`
+passes on that change's tree. It could not be run against the old compaction,
+whose `Compacted` the ledger no longer builds against; the failure is the one
+the live segments' missing labels show.
+
+**3.3: Hyperliquid stated no `liquidation` ledger update for either liquidation.** Read from the record on 2026-12-05: across both accounts the ledger-update answers hold sends and one withdrawal, and no update of type `liquidation`, though one account was liquidated on two days (cross margin, by market fills). The fills are the only statement of those liquidations. A liquidation row is therefore made from its fills alone and carries no notional or account value; the `liquidation` update type, seen only in an isolated-margin example, stays a ledger update with an unknown effect.

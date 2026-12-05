@@ -303,6 +303,16 @@ pub fn identity(kind: Kind, row: &Row) -> String {
             field("window"),
             field("at_micros")
         ),
+        // One part of a liquidation is a row per balance it changed, all
+        // sharing its `id`: the balance is part of the row's identity.
+        Kind::Liquidations => format!(
+            "{}|{}|{}|{}|{}",
+            field("account"),
+            field("phase"),
+            field("id"),
+            field("entry"),
+            field("ticker")
+        ),
         _ => {
             // A state is a statement told apart by when it was read; any
             // other event by its time and its whole content.

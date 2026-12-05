@@ -396,6 +396,7 @@ mod tests {
             Kind::Orders,
             Kind::OrderUpdates,
             Kind::PnlHistory,
+            Kind::Liquidations,
         ];
         for kind in accounts {
             assert!(!projected(kind), "{kind}");

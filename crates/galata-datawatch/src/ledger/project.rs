@@ -69,7 +69,7 @@ use crate::ledger::accounts::LedgerError;
 /// account's state read beside them — its balances, its borrowing and the
 /// margin figures the venue states with them, and its open orders. The fold
 /// pass reads all of these and folds only its own.
-pub const PROJECTED: [Kind; 13] = [
+pub const PROJECTED: [Kind; 14] = [
     Kind::Fills,
     Kind::FundingPayments,
     Kind::Margin,
@@ -83,12 +83,14 @@ pub const PROJECTED: [Kind; 13] = [
     Kind::Orders,
     Kind::OrderUpdates,
     Kind::PnlHistory,
+    Kind::Liquidations,
 ];
 
 /// The kinds projected for a venue read by wallet (Derive): each subaccount's
 /// margin, positions, collateral and open orders, as the venue states them,
-/// and its order updates, fills, funding and value history.
-pub const WALLET_PROJECTED: [Kind; 8] = [
+/// and its order updates, fills, funding and value history, its deposits,
+/// withdrawals and transfers, and its liquidations.
+pub const WALLET_PROJECTED: [Kind; 10] = [
     Kind::MarginState,
     Kind::PositionState,
     Kind::Collateral,
@@ -97,6 +99,8 @@ pub const WALLET_PROJECTED: [Kind; 8] = [
     Kind::Fills,
     Kind::FundingPayments,
     Kind::PnlHistory,
+    Kind::LedgerUpdates,
+    Kind::Liquidations,
 ];
 
 /// An account's newest rows of one kind, and the time they were stated: the
@@ -548,6 +552,9 @@ pub fn batch(
     let of_kind: Vec<&Envelope> = if kind == Kind::LedgerUpdates {
         expanded = per_effect(rows);
         expanded.iter().map(|e| e.as_ref()).collect()
+    } else if kind == Kind::Liquidations {
+        expanded = per_entry(rows);
+        expanded.iter().map(|e| e.as_ref()).collect()
     } else {
         rows.iter().filter(|e| e.kind() == kind).collect()
     };
@@ -628,6 +635,9 @@ pub fn write_kinds(
         let expanded: Vec<std::borrow::Cow<'_, Envelope>>;
         let of_kind: Vec<&Envelope> = if kind == Kind::LedgerUpdates {
             expanded = per_effect(rows);
+            expanded.iter().map(|e| e.as_ref()).collect()
+        } else if kind == Kind::Liquidations {
+            expanded = per_entry(rows);
             expanded.iter().map(|e| e.as_ref()).collect()
         } else if kind == Kind::Orders {
             // The newest read's set only, and nothing where none was read.
@@ -846,6 +856,36 @@ pub fn schema_for(kind: Kind) -> Option<SchemaRef> {
             Field::new("token", DataType::Utf8, true),
             Field::new("amount", MONEY, true),
             Field::new("fee", MONEY, true),
+            // `in` or `out` of the account, where the venue's answer says
+            // which; null where it does not, and in files written before the
+            // column (`capture-liquidations-and-transfers`, design D4).
+            Field::new("direction", DataType::Utf8, true),
+        ]),
+        // **One part of a liquidation per balance it changed**: a taking of
+        // four positions and the cash with them is five rows that share its
+        // `id`, and a part that changed none (an opening) is one. `ticker`
+        // above is the instrument or asset, `amount` the signed change in
+        // the account's balance. Every figure is as the venue stated it.
+        Kind::Liquidations => fields.extend([
+            // `opened` or `taken`.
+            Field::new("phase", DataType::Utf8, false),
+            Field::new("id", DataType::Utf8, false),
+            Field::new("auction", DataType::Utf8, true),
+            Field::new("method", DataType::Utf8, true),
+            Field::new("share", MONEY, true),
+            Field::new("cash", MONEY, true),
+            Field::new("fee", MONEY, true),
+            Field::new("discount", MONEY, true),
+            Field::new("realised_pnl", MONEY, true),
+            Field::new("notional", MONEY, true),
+            Field::new("account_value", MONEY, true),
+            // `position` or `collateral`; null on a row with no balance.
+            Field::new("entry", DataType::Utf8, true),
+            Field::new("amount", MONEY, true),
+            Field::new("price", MONEY, true),
+            Field::new("entry_realised_pnl", MONEY, true),
+            // The fills that carried it out, joined by commas.
+            Field::new("trade_ids", DataType::Utf8, true),
         ]),
         // One coin held in spot per row, as stated: a negative hold included.
         Kind::Balances => fields.extend([
@@ -1090,6 +1130,26 @@ fn dex_of(e: &Envelope) -> Option<&str> {
             Effect::Known(effects) => effects.first().and_then(|d| d.dex.as_deref()),
             _ => None,
         },
+        // Expanded to one balance per row by `per_entry`.
+        Event::Liquidation(l) => entry_of(l).and_then(|(_, e)| e.dex.as_deref()),
+        _ => None,
+    }
+}
+
+/// The one balance a liquidation row states once `per_entry` has split it,
+/// and which list it came from.
+fn entry_of(
+    l: &galata_wire::Liquidation,
+) -> Option<(&'static str, &galata_wire::LiquidationEntry)> {
+    l.positions
+        .first()
+        .map(|e| ("position", e))
+        .or_else(|| l.collateral.first().map(|e| ("collateral", e)))
+}
+
+fn liquidation_of(e: &Envelope) -> Option<&galata_wire::Liquidation> {
+    match &e.event {
+        Event::Liquidation(l) => Some(l),
         _ => None,
     }
 }
@@ -1103,6 +1163,7 @@ fn ticker_of(e: &Envelope) -> Option<&str> {
         Event::Position(p) => Some(p.ticker.as_str()),
         Event::PositionState(p) => Some(p.instrument.as_str()),
         Event::Order(o) | Event::OrderUpdate(o) => Some(o.market.as_str()),
+        Event::Liquidation(l) => entry_of(l).map(|(_, e)| e.market.as_str()),
         _ => None,
     }
 }
@@ -1292,6 +1353,9 @@ fn batch_for(
             }));
             columns.push(dec(rows, |e| update_of(e).and_then(|x| x.amount))?);
             columns.push(dec(rows, |e| update_of(e).and_then(|x| x.fee))?);
+            columns.push(text(rows, |e| {
+                update_of(e).and_then(|x| x.direction).map(|d| d.as_str())
+            }));
         }
         Kind::Balances => {
             let each = |g: fn(&galata_wire::Balance) -> Option<Num>| {
@@ -1459,6 +1523,46 @@ fn batch_for(
             columns.push(dec(rows, each(|x| x.initial_margin))?);
             columns.push(dec(rows, each(|x| x.maintenance_margin))?);
         }
+        Kind::Liquidations => {
+            let each = |g: fn(&galata_wire::Liquidation) -> Option<Num>| {
+                move |e: &Envelope| liquidation_of(e).and_then(g)
+            };
+            let entry = |g: fn(&galata_wire::LiquidationEntry) -> Option<Num>| {
+                move |e: &Envelope| liquidation_of(e).and_then(entry_of).and_then(|(_, x)| g(x))
+            };
+            columns.push(text(rows, |e| liquidation_of(e).map(|x| x.phase.as_str())));
+            columns.push(text(rows, |e| liquidation_of(e).map(|x| x.id.as_str())));
+            columns.push(text(rows, |e| {
+                liquidation_of(e).and_then(|x| x.auction.as_deref())
+            }));
+            columns.push(text(rows, |e| {
+                liquidation_of(e).and_then(|x| x.method.as_deref())
+            }));
+            columns.push(dec(rows, each(|x| x.share))?);
+            columns.push(dec(rows, each(|x| x.cash))?);
+            columns.push(dec(rows, each(|x| x.fee))?);
+            columns.push(dec(rows, each(|x| x.discount))?);
+            columns.push(dec(rows, each(|x| x.realised_pnl))?);
+            columns.push(dec(rows, each(|x| x.notional))?);
+            columns.push(dec(rows, each(|x| x.account_value))?);
+            columns.push(text(rows, |e| {
+                liquidation_of(e).and_then(entry_of).map(|(list, _)| list)
+            }));
+            columns.push(dec(rows, entry(|x| Some(x.amount)))?);
+            columns.push(dec(rows, entry(|x| x.price))?);
+            columns.push(dec(rows, entry(|x| x.realised_pnl))?);
+            columns.push({
+                let mut b = StringBuilder::with_capacity(rows.len(), rows.len() * 16);
+                for e in rows {
+                    b.append_option(
+                        liquidation_of(e)
+                            .filter(|x| !x.trade_ids.is_empty())
+                            .map(|x| x.trade_ids.join(",")),
+                    );
+                }
+                Arc::new(b.finish())
+            });
+        }
         _ => unreachable!("only projected kinds are built"),
     }
     RecordBatch::try_new(schema, columns).map_err(|e| ProjectError::Arrow {
@@ -1490,6 +1594,39 @@ fn per_effect(rows: &[Envelope]) -> Vec<std::borrow::Cow<'_, Envelope>> {
                 }
             }
             _ => out.push(Cow::Borrowed(row)),
+        }
+    }
+    out
+}
+
+/// Liquidations, one row per balance changed: a part that took four positions
+/// and the cash with them becomes five rows sharing its figures and `id`,
+/// positions first; a part that changed none stays one row.
+fn per_entry(rows: &[Envelope]) -> Vec<std::borrow::Cow<'_, Envelope>> {
+    use std::borrow::Cow;
+    let mut out = Vec::new();
+    for row in rows {
+        let Event::Liquidation(l) = &row.event else {
+            continue;
+        };
+        if l.positions.len() + l.collateral.len() <= 1 {
+            out.push(Cow::Borrowed(row));
+            continue;
+        }
+        let one = |positions: Vec<galata_wire::LiquidationEntry>,
+                   collateral: Vec<galata_wire::LiquidationEntry>| {
+            let mut one = row.clone();
+            if let Event::Liquidation(x) = &mut one.event {
+                x.positions = positions;
+                x.collateral = collateral;
+            }
+            Cow::Owned(one)
+        };
+        for entry in &l.positions {
+            out.push(one(vec![entry.clone()], Vec::new()));
+        }
+        for entry in &l.collateral {
+            out.push(one(Vec::new(), vec![entry.clone()]));
         }
     }
     out
@@ -1697,6 +1834,191 @@ mod tests {
         )
     }
 
+    fn a_taking(at: i64) -> Envelope {
+        let entry = |market: &str, amount: &str| galata_wire::LiquidationEntry {
+            dex: None,
+            market: market.into(),
+            amount: Num::from_str(amount).unwrap(),
+            price: None,
+            realised_pnl: None,
+        };
+        Envelope::for_account(
+            Venue::new("hyperliquid").unwrap(),
+            galata_wire::Account::new("acct").unwrap(),
+            Some(at),
+            at + 1,
+            Event::Liquidation(galata_wire::Liquidation {
+                phase: galata_wire::LiquidationPhase::Taken,
+                id: "op-1".into(),
+                auction: Some("1796500200".into()),
+                method: Some("solvent".into()),
+                share: Some(Num::from_str("0.2").unwrap()),
+                cash: Some(Num::from_str("5").unwrap()),
+                fee: None,
+                discount: None,
+                realised_pnl: None,
+                notional: None,
+                account_value: None,
+                positions: vec![
+                    entry("ETH-20261225-4000-C", "-1.6"),
+                    entry("ETH-PERP", "0.1"),
+                ],
+                collateral: vec![entry("USDC", "-20")],
+                trade_ids: Vec::new(),
+            }),
+        )
+    }
+
+    /// `account-liquidations`: a recorded liquidation is projected, one row
+    /// per balance it changed, and an opening as one row with none.
+    #[test]
+    fn a_liquidation_is_projected_a_row_per_balance_it_changed() {
+        let root = owner_only();
+        let mut opening = a_taking(5);
+        if let Event::Liquidation(l) = &mut opening.event {
+            l.phase = galata_wire::LiquidationPhase::Opened;
+            l.id = "1796500200".into();
+            l.share = None;
+            l.cash = None;
+            l.fee = Some(Num::from_str("1.5").unwrap());
+            l.positions.clear();
+            l.collateral.clear();
+        }
+        let mut by_fills = a_taking(30);
+        if let Event::Liquidation(l) = &mut by_fills.event {
+            l.id = "BTC:30".into();
+            l.auction = None;
+            l.share = None;
+            l.cash = None;
+            l.positions.truncate(1);
+            l.positions[0].dex = Some("xyz".into());
+            l.collateral.clear();
+            l.trade_ids = vec!["7".into(), "8".into()];
+        }
+        write_kinds(
+            root.path(),
+            "hyperliquid",
+            "acct",
+            &[opening, a_taking(20), by_fills],
+            &[Kind::Liquidations],
+            None,
+        )
+        .unwrap();
+        let rows = read_kind(root.path(), Kind::Liquidations);
+        let s = |v: &str| Some(v.to_string());
+        assert_eq!(
+            strings(&rows, "phase"),
+            [s("opened"), s("taken"), s("taken"), s("taken"), s("taken")]
+        );
+        assert_eq!(
+            strings(&rows, "id"),
+            [
+                s("1796500200"),
+                s("op-1"),
+                s("op-1"),
+                s("op-1"),
+                s("BTC:30")
+            ]
+        );
+        assert_eq!(
+            strings(&rows, "entry"),
+            [
+                None,
+                s("position"),
+                s("position"),
+                s("collateral"),
+                s("position")
+            ]
+        );
+        assert_eq!(
+            strings(&rows, "ticker"),
+            [
+                None,
+                s("ETH-20261225-4000-C"),
+                s("ETH-PERP"),
+                s("USDC"),
+                s("ETH-20261225-4000-C")
+            ]
+        );
+        assert_eq!(strings(&rows, "dex"), [None, None, None, None, s("xyz")]);
+        let e18 = |v: i128| Some(v * 100_000_000_000_000_000);
+        // The signed change in each balance, exact.
+        assert_eq!(
+            decimals(&rows, "amount"),
+            [None, e18(-16), e18(1), e18(-200), e18(-16)]
+        );
+        // The part's own figures ride every row of it.
+        assert_eq!(
+            decimals(&rows, "share"),
+            [None, e18(2), e18(2), e18(2), None]
+        );
+        assert_eq!(decimals(&rows, "fee"), [e18(15), None, None, None, None]);
+        assert_eq!(
+            strings(&rows, "trade_ids"),
+            [None, None, None, None, s("7,8")]
+        );
+    }
+
+    /// `account-transfers`: the direction is a nullable column at the end of
+    /// ledger updates, and a file written before it still reads.
+    #[test]
+    fn a_ledger_updates_direction_is_projected_and_an_older_file_reads_without_it() {
+        let update = |direction: Option<galata_wire::Direction>, at: i64| {
+            Envelope::for_account(
+                Venue::new("hyperliquid").unwrap(),
+                galata_wire::Account::new("acct").unwrap(),
+                Some(at),
+                at + 1,
+                Event::LedgerUpdate(galata_wire::LedgerUpdate {
+                    kind: "send".into(),
+                    effect: Effect::Known(Vec::new()),
+                    counterparty: None,
+                    token: None,
+                    amount: Some(Num::from_str("5").unwrap()),
+                    fee: None,
+                    direction,
+                }),
+            )
+        };
+        let root = owner_only();
+        write_kinds(
+            root.path(),
+            "hyperliquid",
+            "acct",
+            &[
+                update(Some(galata_wire::Direction::Out), 1),
+                update(Some(galata_wire::Direction::In), 2),
+                update(None, 3),
+            ],
+            &[Kind::LedgerUpdates],
+            None,
+        )
+        .unwrap();
+        let rows = read_kind(root.path(), Kind::LedgerUpdates);
+        assert_eq!(
+            strings(&rows, "direction"),
+            [Some("out".to_string()), Some("in".to_string()), None]
+        );
+        let schema = schema_for(Kind::LedgerUpdates).unwrap();
+        assert_eq!(
+            schema.fields().last().unwrap().name(),
+            "direction",
+            "added at the end, so an older file is a prefix of it"
+        );
+
+        // A file as a build before the column wrote it: the same batch less
+        // its last column.
+        let older = rows
+            .project(&(0..rows.num_columns() - 1).collect::<Vec<_>>())
+            .unwrap();
+        let read = to_schema(&schema, Kind::LedgerUpdates, vec![older]).unwrap();
+        assert_eq!(strings(&read[0], "direction"), [None, None, None]);
+        assert_eq!(
+            strings(&read[0], "update_kind"),
+            strings(&rows, "update_kind")
+        );
+    }
+
     fn rows_of(root: &Path, kind: Kind) -> usize {
         galata_segments::read_segment(&path_of(root, "hyperliquid", "acct", kind))
             .unwrap()
@@ -1882,6 +2204,7 @@ mod tests {
                 token: None,
                 amount: Some(Num::from_str("10").unwrap()),
                 fee: None,
+                direction: None,
             }),
             7,
         )

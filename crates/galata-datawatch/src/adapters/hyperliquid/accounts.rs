@@ -124,7 +124,11 @@ impl AccountVenue for HyperliquidAccounts {
             Ask::OrderHistory => ledger::ORDER_HISTORY_CHANNEL,
             Ask::Portfolio => ledger::PORTFOLIO_CHANNEL,
             // A wallet's history, which only a venue read by wallet asks.
-            Ask::TradeHistory | Ask::FundingHistory | Ask::ValueHistory => "not-asked",
+            Ask::TradeHistory
+            | Ask::FundingHistory
+            | Ask::ValueHistory
+            | Ask::TransferHistory
+            | Ask::LiquidationHistory => "not-asked",
         }
     }
 

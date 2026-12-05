@@ -13,6 +13,22 @@ crates, and every binary the workspace builds.
 | [`galata-segments`](../crates/galata-segments) | durable Parquet segments: write, sync, rename, compact | `arrow`, `parquet` |
 | [`galata-datawatch`](../crates/galata-datawatch) | the record, the venue seam, the capture loop, the tape, the operator binaries | all three |
 
+`galata-wire` states two things about an account's money and its
+liquidations, both as the venue states them:
+
+- **`LedgerUpdate::direction`** says whether a movement went into or out of
+  the account (`Direction::In`, `Direction::Out`), wherever the venue's answer
+  says which. Absent means not known, never assumed, and `amount` stays
+  unsigned. A row serialised before the field reads back with none.
+- **`Event::Liquidation`**, in the `liquidations` kind, is one part of a
+  liquidation: `LiquidationPhase::Opened` when the venue opens one and charges
+  its fee, and `LiquidationPhase::Taken` for each share or position taken,
+  with the positions and collateral taken as `LiquidationEntry` rows whose
+  `amount` is the signed change in the account's balance. It names no party.
+  It is an event kind, published once, not state.
+
+See [The account ledger](account-ledger.md).
+
 `galata-segments` reads a segment two ways. The whole reads (`read_segment`,
 `read_segment_range`, `Segment::read_where`) return every batch at once and
 are right for files that are small by construction. The streamed reads

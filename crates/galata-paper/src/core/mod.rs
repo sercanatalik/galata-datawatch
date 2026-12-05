@@ -746,6 +746,9 @@ impl Engine {
                 token: None,
                 amount: Some(cash),
                 fee: None,
+                // An epoch's starting cash is the engine's own entry, not a
+                // movement a venue stated: no direction.
+                direction: None,
             }),
         ));
         out.touched.insert(alias.clone());

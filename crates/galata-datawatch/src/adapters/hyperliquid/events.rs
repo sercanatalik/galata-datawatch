@@ -12,8 +12,9 @@
 //! address, and the reader turns our own accounts' fingerprints into aliases.
 
 use galata_wire::{
-    Account, Counterparty, DexEffect, Effect, Envelope, Event, Fill, FundingPayment, LedgerUpdate,
-    Num, Side, Ticker, Token, Venue, millis_to_micros,
+    Account, Counterparty, DexEffect, Direction, Effect, Envelope, Event, Fill, FundingPayment,
+    LedgerUpdate, Liquidation, LiquidationEntry, LiquidationPhase, Num, Side, Ticker, Token, Venue,
+    millis_to_micros,
 };
 use serde::Deserialize;
 
@@ -106,6 +107,12 @@ struct WireFill {
 #[serde(rename_all = "camelCase")]
 struct WireLiquidation {
     liquidated_user: Option<String>,
+    /// The mark the venue liquidated at, as it states it.
+    #[serde(default)]
+    mark_px: Option<Num>,
+    /// How, verbatim (`market`, `backstop`).
+    #[serde(default)]
+    method: Option<String>,
 }
 
 /// A fills page to its rows, spot fills among them: a spot pair (`@107`)
@@ -180,6 +187,101 @@ pub fn fill_rows(
             ))
         })
         .collect()
+}
+
+/// The liquidations a fills page carried out **on this account**: one for
+/// each market and venue time whose fills name it as the user liquidated
+/// (`capture-liquidations-and-transfers`, design D3).
+///
+/// - **Its identity is the market and the time**, a function of the fills
+///   alone, so the stream, the history and a read back state the same one.
+///   The first statement of it is the one a reader keeps.
+/// - **It names the fills**, which are recorded as fills too: a fold applies
+///   them once, as fills, and this row changes no position again.
+/// - **Nothing is summed but the size taken**: the price is the mark the
+///   venue states on the fills, and the PnL and fees stay on the fills.
+/// - Without the key nothing can be told, and nothing is stated.
+pub fn liquidation_rows(
+    venue: &Venue,
+    account: &Account,
+    key: Option<&FingerprintKey>,
+    own: &str,
+    recv_micros: i64,
+    bytes: &[u8],
+) -> Result<Vec<Envelope>, NormaliseError> {
+    let Some(key) = key else {
+        return Ok(Vec::new());
+    };
+    let fills: Vec<WireFill> = json(bytes)?;
+    // In the page's order, so the rows are the same however often it is read.
+    let mut groups: Vec<((String, i64), Liquidation)> = Vec::new();
+    for f in fills {
+        let Some(liquidation) = &f.liquidation else {
+            continue;
+        };
+        let ours = liquidation
+            .liquidated_user
+            .as_deref()
+            .is_some_and(|u| fingerprint(key, u) == own);
+        if !ours {
+            continue;
+        }
+        // A sell took a long: the account's position fell.
+        let change = match f.side.as_str() {
+            "A" => -f.sz,
+            "B" => f.sz,
+            _ => continue,
+        };
+        let (dex, market) = match f.coin.split_once(':') {
+            Some((dex, bare)) => (Some(dex.to_string()), bare.to_string()),
+            None => (None, f.coin.clone()),
+        };
+        let at = (f.coin.clone(), f.time);
+        let found = groups.iter().position(|(k, _)| *k == at);
+        let index = found.unwrap_or_else(|| {
+            groups.push((
+                at,
+                Liquidation {
+                    phase: LiquidationPhase::Taken,
+                    id: format!("{}:{}", f.coin, f.time),
+                    auction: None,
+                    method: liquidation.method.clone(),
+                    share: None,
+                    cash: None,
+                    fee: None,
+                    discount: None,
+                    realised_pnl: None,
+                    notional: None,
+                    account_value: None,
+                    positions: vec![LiquidationEntry {
+                        dex,
+                        market,
+                        amount: Num::ZERO,
+                        price: liquidation.mark_px,
+                        realised_pnl: None,
+                    }],
+                    collateral: Vec::new(),
+                    trade_ids: Vec::new(),
+                },
+            ));
+            groups.len() - 1
+        });
+        let row = &mut groups[index].1;
+        row.positions[0].amount += change;
+        row.trade_ids.push(f.tid.to_string());
+    }
+    Ok(groups
+        .into_iter()
+        .map(|((_, time), row)| {
+            Envelope::for_account(
+                venue.clone(),
+                account.clone(),
+                Some(millis_to_micros(time)),
+                recv_micros,
+                Event::Liquidation(row),
+            )
+        })
+        .collect())
 }
 
 #[derive(Deserialize)]
@@ -302,10 +404,31 @@ fn update_row(
         token: None,
         amount: None,
         fee,
+        direction: None,
     };
+    // Which way a movement between two named parties went, seen from this
+    // account. **Both sides ours, or neither, is no direction**: a move
+    // between the account's own dexes left nothing, and a row naming neither
+    // side as this account is not assumed to be a receipt.
+    let between =
+        |from: Option<&str>, to: Option<&str>| match (parties.ours(from), parties.ours(to)) {
+            (true, false) => Some(Direction::Out),
+            (false, true) => Some(Direction::In),
+            _ => None,
+        };
     match kind.as_str() {
-        "deposit" => row.effect = usdc()?.map_or(Effect::Unknown, main_dex),
-        "withdraw" => row.effect = usdc()?.map_or(Effect::Unknown, |u| main_dex(-u)),
+        // The amount of a USDC movement is its `usdc`, unsigned as stated:
+        // what an account's net transfers are summed from.
+        "deposit" => {
+            row.amount = usdc()?;
+            row.effect = row.amount.map_or(Effect::Unknown, main_dex);
+            row.direction = Some(Direction::In);
+        }
+        "withdraw" => {
+            row.amount = usdc()?;
+            row.effect = row.amount.map_or(Effect::Unknown, |u| main_dex(-u));
+            row.direction = Some(Direction::Out);
+        }
         "accountClassTransfer" => {
             let to_perp = delta.get("toPerp").and_then(|v| v.as_bool());
             row.effect = match (usdc()?, to_perp) {
@@ -316,7 +439,9 @@ fn update_row(
         }
         "internalTransfer" | "subAccountTransfer" => {
             let (from, to) = (text(delta, "user"), text(delta, "destination"));
-            if let Some(u) = usdc()? {
+            row.direction = between(from, to);
+            row.amount = usdc()?;
+            if let Some(u) = row.amount {
                 if parties.ours(from) {
                     row.effect = main_dex(-u);
                     row.counterparty = parties.other(to);
@@ -333,6 +458,7 @@ fn update_row(
             row.token = (token != "USDC").then(|| token.to_string());
             row.amount = amount;
             let (sent, received) = (parties.ours(from), parties.ours(to));
+            row.direction = between(from, to);
             row.counterparty = match (sent, received) {
                 (true, true) => None,
                 (true, false) => parties.other(to),
@@ -355,6 +481,7 @@ fn update_row(
             let (from, to) = (text(delta, "user"), text(delta, "destination"));
             row.token = text(delta, "token").map(str::to_string);
             row.amount = number(delta, "amount")?;
+            row.direction = between(from, to);
             row.counterparty = if parties.ours(from) {
                 parties.other(to)
             } else {
@@ -370,11 +497,15 @@ fn update_row(
         }
         "vaultDeposit" | "vaultCreate" => {
             row.counterparty = parties.other(text(delta, "vault"));
-            row.effect = usdc()?.map_or(Effect::Unknown, |u| main_dex(-u));
+            row.amount = usdc()?;
+            row.effect = row.amount.map_or(Effect::Unknown, |u| main_dex(-u));
+            row.direction = Some(Direction::Out);
         }
         "vaultWithdraw" => {
             row.counterparty = parties.other(text(delta, "vault"));
-            row.effect = number(delta, "netWithdrawnUsd")?.map_or(Effect::Unknown, main_dex);
+            row.amount = number(delta, "netWithdrawnUsd")?;
+            row.effect = row.amount.map_or(Effect::Unknown, main_dex);
+            row.direction = Some(Direction::In);
         }
         // Measured, and their answers do not say what they did to perp
         // margin: a liquidation states the notional taken, not the margin
@@ -513,6 +644,69 @@ mod tests {
         assert!(liquidated(&rows).iter().all(|(_, m)| m.is_none()));
     }
 
+    /// `account-liquidations`: a Hyperliquid liquidation is made of the
+    /// fills that carried it out, one for each market and venue time.
+    #[test]
+    fn the_fills_that_liquidated_the_account_make_one_liquidation_a_market_and_time() {
+        let own = fingerprint(&key(), LIQUIDATED);
+        let read =
+            || liquidation_rows(&venue(), &main(), Some(&key()), &own, 1, LIQUIDATIONS).unwrap();
+        let rows = read();
+        let stated: Vec<&Liquidation> = rows
+            .iter()
+            .map(|r| match &r.event {
+                Event::Liquidation(l) => l,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        // Six fills at three times, two each; the liquidator's own fill
+        // (tid 1) names somebody else and makes none.
+        assert_eq!(stated.len(), 3);
+        for l in &stated {
+            assert_eq!(l.phase, LiquidationPhase::Taken);
+            assert_eq!(l.method.as_deref(), Some("market"));
+            assert_eq!(l.trade_ids.len(), 2);
+            assert!(!l.trade_ids.contains(&"1".to_string()));
+            assert_eq!(l.positions.len(), 1);
+            assert_eq!(l.positions[0].market, "BTC");
+            assert!(l.cash.is_none() && l.fee.is_none() && l.realised_pnl.is_none());
+        }
+        assert_eq!(stated[0].id, "BTC:1794808378480");
+        assert_eq!(rows[0].at_micros, Some(1_794_808_378_480_000));
+        // A long taken: the position fell by the two fills' sizes.
+        assert_eq!(stated[0].positions[0].amount, n("-1.47174"));
+        assert_eq!(
+            stated[0].positions[0].price,
+            Some(n("64456.0")),
+            "the mark, as stated"
+        );
+        assert_eq!(stated[0].trade_ids, ["972259449280415", "870061174422351"]);
+        // Read again, it is the same rows: one liquidation by identity.
+        assert_eq!(read(), rows);
+        // No address reaches a row.
+        let json = serde_json::to_string(&rows).unwrap();
+        assert!(!json.contains(&LIQUIDATED[2..]), "{json}");
+
+        // Another account's fingerprint was not liquidated by any of them.
+        let other = fingerprint(&key(), "0x00000000000000000000000000000000000000bb");
+        let theirs =
+            liquidation_rows(&venue(), &main(), Some(&key()), &other, 1, LIQUIDATIONS).unwrap();
+        assert_eq!(theirs.len(), 1, "the one fill naming that user");
+        // Without the key nothing can be told, and nothing is stated.
+        assert!(
+            liquidation_rows(&venue(), &main(), None, "", 1, LIQUIDATIONS)
+                .unwrap()
+                .is_empty()
+        );
+        // An ordinary page states none.
+        let page = br#"[{"coin":"BTC","px":"1.0","sz":"1.0","side":"B","time":1,"startPosition":"0.0","dir":"Open Long","closedPnl":"0.0","hash":"0x0","oid":1,"crossed":true,"fee":"0.0","tid":2,"feeToken":"USDC"}]"#;
+        assert!(
+            liquidation_rows(&venue(), &main(), Some(&key()), &own, 1, page)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     #[test]
     fn an_ordinary_fill_liquidated_nobody() {
         let page = br#"[{"coin":"BTC","px":"81213.5","sz":"0.01","side":"B","time":1790332215000,"startPosition":"0.0","dir":"Open Long","closedPnl":"0.0","hash":"0xdeadbeef","oid":9,"crossed":true,"fee":"0.3","builderFee":"0.0","tid":10,"feeToken":"USDC","twapId":null}]"#;
@@ -631,6 +825,73 @@ mod tests {
             u.counterparty,
             Some(Counterparty::Fingerprint(fingerprint(&key(), THEIRS)))
         );
+    }
+
+    /// `account-transfers`: a movement states its direction wherever the
+    /// answer says which side the account was on, and never otherwise.
+    #[test]
+    fn a_movement_says_in_or_out_only_where_the_answer_does() {
+        let direction = |delta: String| update(&delta).direction;
+        // A send from this account to another: out here, and in over there.
+        let send = |from: &str, to: &str| {
+            format!(
+                r#"{{"type":"send","user":"{from}","destination":"{to}","sourceDex":"spot","destinationDex":"spot","token":"USDC","amount":"5.0","usdcValue":"5.0","fee":"0.0"}}"#
+            )
+        };
+        assert_eq!(direction(send(OURS, THEIRS)), Some(Direction::Out));
+        assert_eq!(direction(send(THEIRS, OURS)), Some(Direction::In));
+        let sent = update(&send(OURS, THEIRS));
+        assert_eq!(
+            sent.amount,
+            Some(n("5.0")),
+            "the amount stays unsigned, as stated"
+        );
+        assert_eq!(
+            sent.counterparty,
+            Some(Counterparty::Fingerprint(fingerprint(&key(), THEIRS))),
+            "and the other side is a fingerprint"
+        );
+        // Between this account's own dexes nothing left it.
+        assert_eq!(direction(send(OURS, OURS)), None);
+        // Naming neither side as this account is not assumed to be a receipt.
+        assert_eq!(
+            direction(send(THEIRS, "0x00000000000000000000000000000000000000cc")),
+            None
+        );
+        for (delta, expected) in [
+            (r#"{"type":"deposit","usdc":"3000.0"}"#.to_string(), Some(Direction::In)),
+            (r#"{"type":"withdraw","usdc":"10.0","fee":"1.0"}"#.to_string(), Some(Direction::Out)),
+            (
+                format!(r#"{{"type":"subAccountTransfer","usdc":"1.0","user":"{OURS}","destination":"{THEIRS}"}}"#),
+                Some(Direction::Out),
+            ),
+            (
+                format!(r#"{{"type":"internalTransfer","usdc":"1.0","user":"{THEIRS}","destination":"{OURS}","fee":"0.0"}}"#),
+                Some(Direction::In),
+            ),
+            (
+                format!(r#"{{"type":"spotTransfer","token":"FATCAT","amount":"10.0","usdcValue":"4.7","user":"{OURS}","destination":"{THEIRS}","fee":"0.0"}}"#),
+                Some(Direction::Out),
+            ),
+            (
+                format!(r#"{{"type":"vaultDeposit","vault":"{THEIRS}","usdc":"5.0"}}"#),
+                Some(Direction::Out),
+            ),
+            (
+                format!(r#"{{"type":"vaultWithdraw","vault":"{THEIRS}","netWithdrawnUsd":"5.0"}}"#),
+                Some(Direction::In),
+            ),
+            // Within the account, or with no direction the answer states.
+            (r#"{"type":"accountClassTransfer","usdc":"5.0","toPerp":true}"#.to_string(), None),
+            (r#"{"type":"rewardsClaim","token":"HYPE","amount":"1.0"}"#.to_string(), None),
+            (
+                r#"{"type":"liquidation","liquidatedNtlPos":"100.0","accountValue":"1.0","leverageType":"Cross","liquidatedPositions":[{"coin":"ETH","szi":"1.0"}]}"#.to_string(),
+                None,
+            ),
+            (r#"{"type":"somethingNew","usdc":"5.0"}"#.to_string(), None),
+        ] {
+            assert_eq!(direction(delta.clone()), expected, "{delta}");
+        }
     }
 
     #[test]

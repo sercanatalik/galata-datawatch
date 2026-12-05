@@ -289,6 +289,23 @@ curl -NsH "$T" "$M/v1/accounts/live?accounts=derive-xyz/example_derive_s3&kinds=
     read as the whole.
   - A state kind's history is its sets as read: every read the projection
     kept, then each set the stream carried, its rows timed by the set.
+- **An account's liquidations** are the kind `liquidations`
+  (`capture-liquidations-and-transfers`), on both venues.
+  - Its history is one row per balance a liquidation changed: `phase`
+    (`opened` or `taken`), `id`, `auction`, `method`, `share`, `cash`, `fee`,
+    then `entry` (`position` or `collateral`), `ticker`, `amount` (the signed
+    change) and `price`, and `trade_ids` where fills carried it out. The rows
+    of one liquidation share its `id`; an opening is one row with no balance.
+    Every figure is the venue's own, absent where it states none.
+  - On the live stream it is one event, `Liquidation`, published once when
+    the ledger records it, with its balances as two lists.
+  - A Hyperliquid liquidation is made from the fills that carried it out and
+    arrives with them. A Derive one is read from the venue's history, so it
+    arrives up to an events pass (five minutes) after the venue's time for
+    it: its `at_micros` is the venue's.
+- **A ledger update says `direction`**: `in` or `out` of the account, null
+  where the venue's answer does not say. Derive's deposits, withdrawals and
+  transfers are ledger updates too, under each subaccount.
 - **The live stream** follows up to 256 account and kind subjects (an
   account with no `kinds` is one). Each event is the bus's envelope, and
   its id is its position in the account stream.

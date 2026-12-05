@@ -290,14 +290,27 @@ pub fn stream_rows(
                 &raw("spotState")?,
             ),
         ),
-        WS_FILLS => super::events::fill_rows(
-            venue,
-            account,
-            key,
-            own_fingerprint,
-            recv_micros,
-            &raw("fills")?,
-        ),
+        WS_FILLS => {
+            let fills = raw("fills")?;
+            let mut rows = super::events::fill_rows(
+                venue,
+                account,
+                key,
+                own_fingerprint,
+                recv_micros,
+                &fills,
+            )?;
+            // The liquidations those fills carried out on this account.
+            rows.extend(super::events::liquidation_rows(
+                venue,
+                account,
+                key,
+                own_fingerprint,
+                recv_micros,
+                &fills,
+            )?);
+            Ok(rows)
+        }
         // Streamed flat, `{time, coin, usdc, szi, fundingRate, nSamples}`;
         // walked under `delta`. Lifted into the walked shape, so both are one
         // row by identity.
@@ -1285,14 +1298,26 @@ impl Normalise for LedgerNormaliser {
                 let account = Account::new(address.account.as_str())?;
                 let (venue, recv, bytes) = (&self.venue, payload.recv_micros, &payload.payload);
                 match payload.channel.as_str() {
-                    super::events::FILLS_CHANNEL => super::events::fill_rows(
-                        venue,
-                        &account,
-                        self.key.as_ref(),
-                        &address.fingerprint,
-                        recv,
-                        bytes,
-                    ),
+                    super::events::FILLS_CHANNEL => {
+                        let mut rows = super::events::fill_rows(
+                            venue,
+                            &account,
+                            self.key.as_ref(),
+                            &address.fingerprint,
+                            recv,
+                            bytes,
+                        )?;
+                        // The liquidations those fills carried out on it.
+                        rows.extend(super::events::liquidation_rows(
+                            venue,
+                            &account,
+                            self.key.as_ref(),
+                            &address.fingerprint,
+                            recv,
+                            bytes,
+                        )?);
+                        Ok(rows)
+                    }
                     super::events::FUNDING_CHANNEL => {
                         super::events::funding_rows(venue, &account, recv, bytes)
                     }

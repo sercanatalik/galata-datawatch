@@ -38,6 +38,16 @@ pub const GET_FUNDING_HISTORY: &str = super::ledger::FUNDING_HISTORY_CHANNEL;
 /// A wallet's subaccounts' value and margins at each period, by page.
 pub const GET_VALUE_HISTORY: &str = super::ledger::VALUE_HISTORY_CHANNEL;
 
+/// A wallet's deposits over a window. Wallet-wide, one answer (measured
+/// 2026-12-05).
+pub const GET_DEPOSIT_HISTORY: &str = "private/get_deposit_history";
+/// A wallet's withdrawals over a window.
+pub const GET_WITHDRAWAL_HISTORY: &str = "private/get_withdrawal_history";
+/// A wallet's transfers between subaccounts over a window.
+pub const GET_TRANSFER_HISTORY: &str = "private/get_erc20_transfer_history";
+/// One subaccount's liquidation auctions, by page. Unsigned.
+pub const GET_LIQUIDATION_HISTORY: &str = super::ledger::LIQUIDATION_HISTORY_CHANNEL;
+
 /// The venue's code for a request refused for its rate: `data` states the
 /// wait ("Retry after {ms} ms", read from Derive's documentation 2026-11-26).
 pub const RATE_REFUSED: i64 = -32000;
@@ -221,6 +231,28 @@ impl PrivateClient {
     ) -> Result<Vec<u8>, PrivateError> {
         self.signed_with(method, key, wallet, now_micros, window)
             .await
+    }
+
+    /// One page of one subaccount's liquidation auctions, as the venue sent
+    /// it. **Unsigned**: the history is public, and without a subaccount it
+    /// spans every account on the venue, so one is always named (measured
+    /// 2026-12-05). The identifier goes to the venue and nowhere else.
+    pub async fn liquidations(
+        &self,
+        subaccount: u64,
+        page: u32,
+        page_size: u32,
+    ) -> Result<Vec<u8>, PrivateError> {
+        let id = subaccount;
+        let request = self
+            .http
+            .post(format!("{}/{GET_LIQUIDATION_HISTORY}", self.rest_url))
+            .json(&serde_json::json!({
+                "subaccount_id": id,
+                "page": page,
+                "page_size": page_size,
+            }));
+        send(GET_LIQUIDATION_HISTORY, request).await
     }
 
     /// The wallets the key is registered to, as the venue sent them. Unsigned:

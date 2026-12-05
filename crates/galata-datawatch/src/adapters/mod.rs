@@ -233,8 +233,11 @@ pub fn ledger_cost(venue: &str) -> Option<crate::config::LedgerCost> {
         derive_xyz::VENUE => Some(crate::config::LedgerCost {
             budget_per_minute: 300.0,
             // One `private/get_all_portfolios` per wallet per snapshot,
-            // whatever its subaccounts number (design D1).
-            snapshot: 1.0,
+            // whatever its subaccounts number (design D1); and, at worst, the
+            // liquidation history a snapshot that states a liquidation is
+            // followed by, once a snapshot
+            // (`capture-liquidations-and-transfers`, design D9).
+            snapshot: 2.0,
             // `private/get_subaccounts` and `private/session_keys`. The key's
             // lookup, `public/get_wallets_from_session_key`, is unsigned and
             // names no wallet, so it is not the wallet's to pay for.
@@ -248,9 +251,13 @@ pub fn ledger_cost(venue: &str) -> Option<crate::config::LedgerCost> {
             // The open orders ride the snapshot's answer (design D4 of
             // `add-account-vocabulary-orders`); the order, trade, funding and
             // value history are four wallet-wide windows each events pass,
-            // one page each as measured on 2026-11-27.
+            // one page each as measured on 2026-11-27. With them, the
+            // deposit, withdrawal and transfer histories, three wallet-wide
+            // answers without pages, and the liquidation history, one page a
+            // subaccount as measured on 2026-12-05. That last is public and
+            // unsigned, and is counted against the wallet all the same.
             open_orders: 0.0,
-            history: 4.0,
+            history: 8.0,
             // A wallet read whole, every request signed by a session key.
             has_dexes: false,
             reads_with_key: true,
