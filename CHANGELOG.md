@@ -646,6 +646,9 @@ archived once** (`galata-segments`, `galata-datawatch`, `galata-backup`,
   events cadence only.
 - A build without this change reads the new segments and the shorter answers
   as it reads today's.
+- `config/containers.conf.example` states 1G for the Hyperliquid ledger,
+  from its container's measured peak (456 MiB over a start and an hourly
+  compaction, 2026-12-05); it stated 512M.
 
 **A warm bound no longer looks at every segment again**
 (`galata_datawatch::tape::LabelCache`, `speed-up-market-reads`). A
