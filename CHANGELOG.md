@@ -634,6 +634,15 @@ archived once** (`galata-segments`, `galata-datawatch`, `galata-backup`,
 - A build without this change reads the new segments and the shorter answers
   as it reads today's.
 
+**A warm bound no longer looks at every segment again**
+(`galata_datawatch::tape::LabelCache`, `speed-up-market-reads`). A
+partition's per-venue frontiers are kept against the listing they were read
+from and reused while the listing cache hands back the same listing, instead of
+`stat`ing every segment to guard its label. Over 27,519 candle segments the
+warm bound galata-markets computes on each candle request fell from 75 ms to
+7.5 ms, and a day of one ticker's candles from 95 ms to 26 ms, on the host's
+disk. `LabelCache::label_lookups` counts the labels asked for.
+
 **The closed days are projected once a night, not every hour**
 (`py/flows/project.py`, `project-closed-days-nightly`). `project-the-recent-days`
 still runs hourly at :40, but now rebuilds today so far; only the 00:40 run,
