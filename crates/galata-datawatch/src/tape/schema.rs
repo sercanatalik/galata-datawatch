@@ -57,6 +57,17 @@ pub const UNLABELLED_REMEDY: &str = "written before tape segments were labelled 
 /// statistics, for the reason [`VENUE_LABEL`] is.
 pub const SOURCE_DAY_LABEL: &str = "galata.source_day";
 
+/// The footer label naming the **last** receipt day, `YYYY-MM-DD`, of a
+/// segment that holds several: one the tape's compaction merged from closed
+/// receipt days (`compact-tape-candles`). Its first is
+/// [`SOURCE_DAY_LABEL`]; a segment without this label holds that one day.
+///
+/// **A merged segment is replaced whole or not at all.** A rebuild removes it
+/// only when every receipt day it holds is among those it re-derives, and
+/// refuses a range that would split it, since removing it would lose the other
+/// days' rows and keeping it would duplicate this run's.
+pub const SOURCE_DAY_LAST_LABEL: &str = "galata.source_day_last";
+
 /// What a refusal over a segment without [`SOURCE_DAY_LABEL`] tells the
 /// operator.
 pub const UNSOURCED_REMEDY: &str = "written before tape segments were labelled with the day their \

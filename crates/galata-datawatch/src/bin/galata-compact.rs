@@ -4,7 +4,15 @@
 //!   galata-compact                  compact every closed partition
 //!   galata-compact --closed-hours   and today's closed hours
 //!   galata-compact --report         say which are overdue, and compact nothing
+//!   galata-compact --tape-receipt-days
+//!                                   merge the tape's closed receipt days of candles
 //! ```
+//!
+//! **`--tape-receipt-days` compacts the tape, not the archive.** In each
+//! candle partition it merges each venue's segments received more than
+//! [`KEEP_RECEIPT_DAYS`] days ago into one, labelled with the receipt days it
+//! holds (`compact-tape-candles`), under the tape's exclusive hold, and then
+//! checks the tape's layout as a rebuild does.
 //!
 //! **Never the open hour.** Without `--closed-hours`, never today: a partition
 //! still being written to is not closed. With it, today's hours that ended at
@@ -35,6 +43,15 @@ const NOTHING: u8 = 3;
 /// than it saves: three hours of one venue is 21,439 segments across a handful
 /// of partitions, so anything left in the tens is already compacted.
 const OVERDUE_ABOVE: usize = 64;
+
+/// Receipt days younger than this many days are left as they are written:
+/// well behind the three closed days the nightly projection replaces, so a
+/// scheduled rebuild never splits a merged segment.
+const KEEP_RECEIPT_DAYS: i64 = 7;
+
+/// The tape dataset whose receipt days are merged: the one capture's history
+/// walk re-files into every old date each day.
+const TAPE_KIND: &str = "candles";
 
 /// How long after an hour ends before it counts as closed: 150 two-second
 /// flushes, so the writer's last flush of the hour is on disk long before.
@@ -89,13 +106,16 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut report_only = false;
     let mut closed_hours = false;
+    let mut tape_receipt_days = false;
     for arg in &args {
         match arg.as_str() {
             "--report" => report_only = true,
             "--closed-hours" => closed_hours = true,
+            "--tape-receipt-days" => tape_receipt_days = true,
             other => {
                 eprintln!(
-                    "unknown argument {other:?}\nusage: galata-compact [--closed-hours] [--report]"
+                    "unknown argument {other:?}\nusage: galata-compact [--closed-hours] [--report] | \
+                     --tape-receipt-days"
                 );
                 return Ok(BAD_ARGUMENT);
             }
@@ -112,6 +132,14 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
     // both.
     let now = galata_datawatch::capture::SystemClock.now_micros();
     let today = galata_datawatch::calendar::date_of(now);
+
+    if tape_receipt_days {
+        if report_only || closed_hours {
+            eprintln!("--tape-receipt-days takes no other argument");
+            return Ok(BAD_ARGUMENT);
+        }
+        return compact_tape(&config.paths.tape, now);
+    }
 
     // **A root that cannot be read is a refusal, and this must come before
     // `hold`.**
@@ -168,6 +196,40 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
     );
     Ok(DONE)
 }
+
+/// Merge the tape's closed receipt days of candles, then check its layout.
+fn compact_tape(tape: &std::path::Path, now: i64) -> Result<u8, Box<dyn std::error::Error>> {
+    galata_segments::scannable(tape)?;
+    // Exclusive, as a rebuild takes it: a merge removes what a rebuild may be
+    // writing beside, and a rebuild removes what a merge may be reading.
+    let _held = hold(tape)?;
+    let today = now.div_euclid(MICROS_PER_DAY) * MICROS_PER_DAY;
+    let before = today - KEEP_RECEIPT_DAYS * MICROS_PER_DAY;
+    let merged =
+        galata_datawatch::tape::compact_receipt_days(tape, TAPE_KIND, before, Codec::Zstd)?;
+    if merged.is_empty() {
+        tracing::info!(kind = TAPE_KIND, "no closed receipt days to merge");
+        return Ok(NOTHING);
+    }
+    tracing::info!(
+        kind = TAPE_KIND,
+        partitions = merged.partitions,
+        segments_before = merged.segments_before,
+        segments_after = merged.segments_after,
+        rows = merged.rows,
+        "merged closed receipt days"
+    );
+    let problems = galata_datawatch::tape::check_layout(tape);
+    if !problems.is_empty() {
+        for problem in &problems {
+            tracing::error!("{problem}");
+        }
+        return Ok(BROKEN);
+    }
+    Ok(DONE)
+}
+
+const MICROS_PER_DAY: i64 = 86_400_000_000;
 
 use galata_datawatch::capture::Clock;
 

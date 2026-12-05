@@ -18,6 +18,13 @@ an hourly one would have done so every hour. This departs
 from legacy, where the rebuild was the one flow that retried: it had no
 ``--replace``, so a range could not be redone and a missed date was a hole.
 
+**The night's run then merges the tape's closed receipt days of candles**
+(``compact-tape-candles``): capture's history walk re-files every old date's
+bars each day, one segment per receipt day, and ``galata-compact
+--tape-receipt-days`` folds those received more than a week ago into one per
+venue and partition. It runs after the projection, inside the same hold of
+the record, and well behind the three days the projection replaces.
+
 **Venues come from the configuration**, by table name only, so declaring a
 venue projects its tape without a second edit here. Every venue is attempted
 before any failure is raised: one venue's broken day must not cost another
@@ -61,6 +68,12 @@ TRAILING_DAYS = 3
 NIGHTLY_HOUR = 0
 
 
+def nightly(now: datetime) -> bool:
+    """Whether the run at ``now`` is the night's: the one that carries the
+    closed days and merges the tape's closed receipt days."""
+    return now.astimezone(timezone.utc).hour == NIGHTLY_HOUR
+
+
 def window(now: datetime) -> tuple[date, date]:
     """The days to project, half-open: ``[today, today + 1)``, and at the
     night's run ``[today - 3, today + 1)``.
@@ -73,9 +86,8 @@ def window(now: datetime) -> tuple[date, date]:
     yesterday's last minutes off the tape until the next night's, which
     carries it among its three.
     """
-    utc = now.astimezone(timezone.utc)
-    today = utc.date()
-    back = TRAILING_DAYS if utc.hour == NIGHTLY_HOUR else 0
+    today = now.astimezone(timezone.utc).date()
+    back = TRAILING_DAYS if nightly(now) else 0
     return today - timedelta(days=back), today + timedelta(days=1)
 
 
@@ -94,6 +106,11 @@ def project_venue(config: str, venue: str, start: str, end: str) -> str:
     return _runner.run("galata-tape-rebuild", ["--replace", venue, start, end], config)
 
 
+@task(retries=0)
+def merge_receipt_days(config: str) -> str:
+    return _runner.run("galata-compact", ["--tape-receipt-days"], config)
+
+
 @flow(
     name="project-the-recent-days",
     schedule=SCHEDULE,
@@ -102,7 +119,8 @@ def project_venue(config: str, venue: str, start: str, end: str) -> str:
     resources={"galata-record": 1},
 )
 def project_the_recent_days(config: str = str(_runner.CONFIG)) -> dict[str, str]:
-    start, end = window(datetime.now(timezone.utc))
+    now = datetime.now(timezone.utc)
+    start, end = window(now)
     said: dict[str, str] = {}
     refused: list[str] = []
     for venue in declared_venues(config):
@@ -110,6 +128,11 @@ def project_the_recent_days(config: str = str(_runner.CONFIG)) -> dict[str, str]
             said[venue] = project_venue(config, venue, start.isoformat(), end.isoformat())
         except _runner.Refused as refusal:
             refused.append(f"{venue}: {refusal}")
+    if nightly(now):
+        try:
+            said["tape-receipt-days"] = merge_receipt_days(config)
+        except _runner.Refused as refusal:
+            refused.append(f"tape-receipt-days: {refusal}")
     if refused:
         raise _runner.Broken("\n".join(refused))
     return said

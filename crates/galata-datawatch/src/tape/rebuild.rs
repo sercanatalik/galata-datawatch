@@ -65,6 +65,28 @@ pub enum RebuildError {
         /// The segment.
         path: std::path::PathBuf,
     },
+    /// Replacement was asked for over a range that holds some, not all, of
+    /// the receipt days a merged segment holds.
+    ///
+    /// Removed, it would lose the other days' rows; kept, it would duplicate
+    /// this run's. Refused before anything is written or removed. The remedy
+    /// is a range that holds all of its days, or none.
+    #[error(
+        "{path} holds the receipt days {first} to {last}, and replacement over [{from}, {to}) \
+         splits them: rebuild a range holding all of those days, or none of them"
+    )]
+    SplitsMerged {
+        /// The merged segment.
+        path: std::path::PathBuf,
+        /// Its first receipt day.
+        first: String,
+        /// Its last receipt day.
+        last: String,
+        /// Range start, in receipt micros.
+        from: i64,
+        /// Range end, exclusive.
+        to: i64,
+    },
     /// Replacement was asked for over a range that does not start and end on
     /// UTC midnights.
     ///
@@ -236,6 +258,7 @@ pub fn rebuild_with(
     } else {
         Vec::new()
     };
+    refuse_split(&labelled, from_micros, to_micros)?;
 
     // **One receipt day at a time.** Reading the whole range and buffering
     // every derived row before one commit held the range's payloads and rows
@@ -336,9 +359,15 @@ pub fn rebuild_with(
 
 const DAY: i64 = 86_400_000_000;
 
-/// Every segment of the projected datasets, with the venue and source day its
-/// labels state — or a refusal naming the first that does not state them.
-fn plan(tape_root: &Path) -> Result<Vec<(std::path::PathBuf, String, i64)>, RebuildError> {
+/// A tape segment as a replacement sees it: where it is, whose rows it holds,
+/// and the receipt days they came from, half-open in micros.
+type Labelled = (std::path::PathBuf, String, i64, i64);
+
+/// Every segment of the projected datasets, with the venue and the receipt
+/// days its labels state — or a refusal naming the first that does not state
+/// them. A segment holds one receipt day unless the tape's compaction merged
+/// several, which it states with [`crate::tape::SOURCE_DAY_LAST_LABEL`].
+fn plan(tape_root: &Path) -> Result<Vec<Labelled>, RebuildError> {
     let mut out = Vec::new();
     for kind in crate::tape::schema::projected_kinds() {
         for (_, segments) in
@@ -355,26 +384,59 @@ fn plan(tape_root: &Path) -> Result<Vec<(std::path::PathBuf, String, i64)>, Rebu
                 let Some(source) = source else {
                     return Err(RebuildError::UnknownSource { path: segment });
                 };
-                out.push((segment, venue, source));
+                let last = match opened.label(crate::tape::SOURCE_DAY_LAST_LABEL) {
+                    None => source,
+                    Some(day) => match crate::calendar::midnight_of(&day) {
+                        Some(last) if last >= source => last,
+                        _ => return Err(RebuildError::UnknownSource { path: segment }),
+                    },
+                };
+                out.push((segment, venue, source, last + DAY));
             }
         }
     }
     Ok(out)
 }
 
-/// Remove the planned segments of `venues` whose source day falls in
+/// Refuse a replacement over `[from, to)` that holds some but not all of a
+/// merged segment's receipt days, whatever its venue.
+fn refuse_split(
+    labelled: &[Labelled],
+    from_micros: i64,
+    to_micros: i64,
+) -> Result<(), RebuildError> {
+    for (segment, _, first, end) in labelled {
+        let overlaps = *first < to_micros && *end > from_micros;
+        let inside = *first >= from_micros && *end <= to_micros;
+        if overlaps && !inside {
+            return Err(RebuildError::SplitsMerged {
+                path: segment.clone(),
+                first: crate::calendar::date_of(*first),
+                last: crate::calendar::date_of(*end - DAY),
+                from: from_micros,
+                to: to_micros,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Remove the planned segments of `venues` whose receipt days all fall in
 /// `[from, to)`, other than any this run wrote. Returns how many were
-/// replaced, counting those rewritten in place.
+/// replaced, counting those rewritten in place. A segment holding days on
+/// both sides of the range was refused before the run began
+/// ([`refuse_split`]), and a range shrunk since — the days a failed run
+/// committed — leaves it alone.
 fn remove_doomed(
-    labelled: &[(std::path::PathBuf, String, i64)],
+    labelled: &[Labelled],
     venues: &std::collections::BTreeSet<String>,
     from_micros: i64,
     to_micros: i64,
     written: &std::collections::HashSet<std::path::PathBuf>,
 ) -> Result<usize, RebuildError> {
     let mut replaced = 0;
-    for (segment, venue, source) in labelled {
-        if !venues.contains(venue) || *source < from_micros || *source >= to_micros {
+    for (segment, venue, first, end) in labelled {
+        if !venues.contains(venue) || *first < from_micros || *end > to_micros {
             continue;
         }
         // Replaced all the same, in place.
@@ -1509,5 +1571,104 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+/// Replacement over segments the tape's compaction merged from several
+/// receipt days (`compact-tape-candles`). No adapter: these act on the
+/// tape's labels alone.
+#[cfg(test)]
+mod merged {
+    use super::*;
+    use crate::tape::{Row, Tape};
+    use galata_segments::Codec;
+    use galata_wire::{Candle, Envelope, Event, Num, Ticker, Venue};
+    use std::str::FromStr;
+
+    const R0: i64 = 20_400 * DAY;
+
+    fn candle(seq: u64, recv: i64) -> Row {
+        Row {
+            stream_seq: seq,
+            source_recv_micros: recv,
+            envelope: Envelope::new(
+                Venue::new("hyperliquid").unwrap(),
+                Ticker::new("BTC").unwrap(),
+                Some(20_240 * DAY),
+                recv,
+                Event::Candle(Candle {
+                    interval: "1d".into(),
+                    open: Num::from_str("1").unwrap(),
+                    high: Num::from_str("1").unwrap(),
+                    low: Num::from_str("1").unwrap(),
+                    close: Num::from_str("1").unwrap(),
+                    volume: Num::from_str("1").unwrap(),
+                    trade_count: None,
+                    is_final: true,
+                }),
+            ),
+        }
+    }
+
+    /// Receipt days R0, R0+1 and R0+2 merged into one segment; R0+3 alone.
+    fn tape() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for d in 0..4 {
+            let mut tape = Tape::open(dir.path());
+            tape.take(candle(100 * (d as u64 + 1), R0 + d * DAY + 1));
+            tape.commit().unwrap();
+        }
+        crate::tape::compact_receipt_days(dir.path(), "candles", R0 + 3 * DAY, Codec::Zstd)
+            .unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_merged_segment_is_planned_as_the_days_it_holds() {
+        let dir = tape();
+        let mut planned: Vec<(i64, i64)> = plan(dir.path())
+            .unwrap()
+            .into_iter()
+            .map(|(_, _, f, e)| (f, e))
+            .collect();
+        planned.sort();
+        assert_eq!(planned, [(R0, R0 + 3 * DAY), (R0 + 3 * DAY, R0 + 4 * DAY)]);
+    }
+
+    #[test]
+    fn a_range_splitting_a_merged_segment_is_refused() {
+        let dir = tape();
+        let labelled = plan(dir.path()).unwrap();
+        assert!(matches!(
+            refuse_split(&labelled, R0 + DAY, R0 + 2 * DAY),
+            Err(RebuildError::SplitsMerged { .. })
+        ));
+        assert!(matches!(
+            refuse_split(&labelled, R0 + 2 * DAY, R0 + 4 * DAY),
+            Err(RebuildError::SplitsMerged { .. })
+        ));
+        // All of its days, or none of them.
+        assert!(refuse_split(&labelled, R0, R0 + 3 * DAY).is_ok());
+        assert!(refuse_split(&labelled, R0 + 3 * DAY, R0 + 4 * DAY).is_ok());
+        assert!(refuse_split(&labelled, R0 - DAY, i64::MAX).is_ok());
+    }
+
+    #[test]
+    fn a_range_holding_all_its_days_removes_a_merged_segment_whole() {
+        let dir = tape();
+        let labelled = plan(dir.path()).unwrap();
+        let venues = std::collections::BTreeSet::from(["hyperliquid".to_string()]);
+        let none = std::collections::HashSet::new();
+        // The open day alone: the merged segment stays.
+        assert_eq!(
+            remove_doomed(&labelled, &venues, R0 + 3 * DAY, R0 + 4 * DAY, &none).unwrap(),
+            1
+        );
+        assert_eq!(plan(dir.path()).unwrap().len(), 1);
+        assert_eq!(
+            remove_doomed(&labelled, &venues, R0, R0 + 3 * DAY, &none).unwrap(),
+            1
+        );
+        assert!(plan(dir.path()).unwrap().is_empty());
     }
 }
