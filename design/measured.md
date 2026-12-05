@@ -7181,3 +7181,46 @@ messages   account          kinds
 is the guest's page cache over a 3.5 GB store, read whole at each start
 ("Stream state outdated, will rebuild"). A smaller store is less to rebuild
 and less to cache.
+
+## Liquidations and transfers, against the live record — 2026-12-05
+
+`capture-liquidations-and-transfers` task 8.3. Tree `d942469`, both ledgers,
+galata-markets, galata-exec, its guard, galata-risk and galata-paper
+restarted together at 19:37 UTC. Counts only; no figure of the book.
+
+- **Derive's liquidations are served.** Within seconds of the start the
+  ledger recorded the three auctions of 2026-12-04/05 on one subaccount:
+  three openings and three takings, 20 rows by balance.
+  `/v1/accounts/{venue}/{alias}/liquidations` returns the six.
+- **Derive's movements are recorded**: two deposits (`in`) and one transfer
+  between two subaccounts, `out` under one and `in` under the other.
+- **Hyperliquid**: the nine fills read `liquidated = true` and project two
+  liquidations. All twelve ledger updates state a direction (seven sends in,
+  four out, one withdrawal out).
+- **The fold reports, before and after.**
+
+  | | before | after |
+  |---|---|---|
+  | Derive, the liquidated subaccount: snapshot comparisons | 0 | 8,214 |
+  | of which agree | 0 | 7,029 |
+  | liquidations applied | not reported | 3 |
+  | books equal to the venue's present positions | no (six stood at their size before the liquidations) | yes, all six |
+  | Hyperliquid, both accounts: snapshot differences | 0 | 0 |
+  | net transfers stated | no | yes, every account that moved anything |
+
+- **The 1,185 Derive differences are the backfill's, and stay.** Every one
+  is a snapshot between the first liquidation and this start: the liquidation
+  history was received today, after those snapshots had been checked, and the
+  fold folds a late row when it arrives, on a replay as on the day
+  (`bound-ledger-memory`). A second start gave the same report. Snapshots
+  since the start agree. A liquidation from now on is read within an events
+  pass, or at once after a snapshot that states it.
+- One Hyperliquid account's net transfers read incomplete: its movements'
+  reach is `lost`, as its fills' is.
+- **Derive requests over an hour** (task 8.5, 19:40 to 20:40 UTC): the record
+  holds 82 answers received in it, eleven of each history and snapshot read
+  and five subaccount listings. The transfers answer is three requests, so at
+  least 104 requests, 1.7 a minute; if every answer were one request per
+  subaccount it would be under 6 a minute. The venue allows 75 and the
+  declared cost at these cadences is 2.2. The ledger's log names no rate
+  refusal in the hour.
