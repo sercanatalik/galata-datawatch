@@ -213,21 +213,59 @@ impl Bound {
 /// of its segments reaches.
 ///
 /// Whose a segment is comes from its label, never from a column statistic.
+///
+/// **A partition whose listing is unchanged is not looked at again.** The
+/// listing cache hands back the very same shared listing while it trusts a
+/// directory's modification time, and a segment cannot be added, removed or
+/// replaced at its path without renaming into that directory, which moves the
+/// time. So a partition's frontiers are kept against its listing, and while
+/// the listing is the same allocation they are reused without a `stat` or a
+/// label per segment: over 27,500 candle segments that was 75 ms of every
+/// bound on 2026-12-05, and several times that over virtiofs.
 fn venue_frontiers(
     partitions: &[(PathBuf, galata_segments::SharedSegments)],
     labels: &LabelCache,
 ) -> Result<BTreeMap<String, i64>, ReadError> {
     let mut out: BTreeMap<String, i64> = BTreeMap::new();
-    for (_, segments) in partitions {
-        for (cursor, path) in segments.iter() {
-            let galata_segments::Cursor::Seq { last, .. } = *cursor else {
-                return Err(ReadError::Incomparable);
-            };
-            let last = i64::try_from(last).map_err(|_| ReadError::Incomparable)?;
-            let venue = labels.venue(path)?;
+    for (dir, segments) in partitions {
+        let kept = labels.frontiers.lock().ok().and_then(|kept| {
+            kept.get(dir)
+                .filter(|(listed, _)| std::sync::Arc::ptr_eq(listed, segments))
+                .map(|(_, frontier)| frontier.clone())
+        });
+        let frontier = match kept {
+            Some(frontier) => frontier,
+            None => {
+                let frontier = partition_frontiers(segments, labels)?;
+                if let Ok(mut kept) = labels.frontiers.lock() {
+                    kept.insert(dir.clone(), (segments.clone(), frontier.clone()));
+                }
+                frontier
+            }
+        };
+        for (venue, last) in frontier {
             let entry = out.entry(venue).or_insert(last);
             *entry = (*entry).max(last);
         }
+    }
+    Ok(out)
+}
+
+/// One partition's frontier for each venue it holds, from its segments'
+/// labels.
+fn partition_frontiers(
+    segments: &[(galata_segments::Cursor, PathBuf)],
+    labels: &LabelCache,
+) -> Result<BTreeMap<String, i64>, ReadError> {
+    let mut out: BTreeMap<String, i64> = BTreeMap::new();
+    for (cursor, path) in segments.iter() {
+        let galata_segments::Cursor::Seq { last, .. } = *cursor else {
+            return Err(ReadError::Incomparable);
+        };
+        let last = i64::try_from(last).map_err(|_| ReadError::Incomparable)?;
+        let venue = labels.venue(path)?;
+        let entry = out.entry(venue).or_insert(last);
+        *entry = (*entry).max(last);
     }
     Ok(out)
 }
@@ -253,12 +291,22 @@ fn venue_frontiers(
 pub struct LabelCache {
     entries: std::sync::Mutex<BTreeMap<PathBuf, (u64, std::time::SystemTime, String)>>,
     reads: std::sync::atomic::AtomicU64,
+    /// Every label asked for, cached or not: each one costs a `stat`.
+    lookups: std::sync::atomic::AtomicU64,
     listing: galata_segments::ListingCache,
+    /// Each partition's frontiers, kept against the listing they were read
+    /// from (see [`venue_frontiers`]).
+    frontiers: std::sync::Mutex<FrontierCache>,
 }
+
+/// A partition's directory → the listing its frontiers came from, and them.
+type FrontierCache = BTreeMap<PathBuf, (galata_segments::SharedSegments, BTreeMap<String, i64>)>;
 
 impl LabelCache {
     /// A segment's venue, from the cache if the file is unchanged.
     fn venue(&self, path: &Path) -> Result<String, ReadError> {
+        self.lookups
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let meta = std::fs::metadata(path).map_err(|source| {
             ReadError::Segment(galata_segments::SegmentError::Open {
                 path: path.to_path_buf(),
@@ -288,6 +336,12 @@ impl LabelCache {
         self.reads.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// How many segment labels this cache has been asked for, each guarded by
+    /// a `stat`, for asserting that a quiet partition is not looked at again.
+    pub fn label_lookups(&self) -> u64 {
+        self.lookups.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// How many directories this cache has had to read, for asserting that a
     /// warm bound reads only what moved.
     pub fn directory_reads(&self) -> u64 {
@@ -300,6 +354,9 @@ impl LabelCache {
     pub fn prune(&self) {
         if let Ok(mut entries) = self.entries.lock() {
             entries.retain(|path, _| path.exists());
+        }
+        if let Ok(mut frontiers) = self.frontiers.lock() {
+            frontiers.retain(|dir, _| dir.exists());
         }
         self.listing.prune();
     }
@@ -1235,6 +1292,66 @@ mod tests {
         tape.commit().unwrap();
         let after = Bound::of_cached(dir.path(), &["kind=quotes"], &labels).unwrap();
         assert_eq!(after.of_venue("venue-a"), Some(99));
+    }
+
+    #[test]
+    fn a_quiet_partition_is_not_labelled_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tape = Tape::open(dir.path());
+        for day in 0..40_i64 {
+            tape.take(row(day as u64 + 1, "venue-a", Some((100 + day) * DAY)));
+            tape.commit().unwrap();
+        }
+        quiet(&dir.path().join("kind=quotes"));
+        let labels = LabelCache::default();
+        let cold = Bound::of_cached(dir.path(), &["kind=quotes"], &labels).unwrap();
+        assert_eq!(labels.label_lookups(), 40, "each segment once");
+        let warm = Bound::of_cached(dir.path(), &["kind=quotes"], &labels).unwrap();
+        assert_eq!(
+            labels.label_lookups(),
+            40,
+            "a quiet partition was looked at again"
+        );
+        assert_eq!(cold, warm);
+    }
+
+    #[test]
+    fn a_segment_replaced_at_its_path_is_labelled_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tape = Tape::open(dir.path());
+        for day in 0..3_i64 {
+            tape.take(row(day as u64 + 1, "venue-a", Some((100 + day) * DAY)));
+            tape.commit().unwrap();
+        }
+        quiet(&dir.path().join("kind=quotes"));
+        let labels = LabelCache::default();
+        Bound::of_cached(dir.path(), &["kind=quotes"], &labels).unwrap();
+        let before = Bound::of_cached(dir.path(), &["kind=quotes"], &labels).unwrap();
+        assert_eq!(before.of_venue("venue-b"), None);
+
+        // The same sequences, now another venue's, renamed over the oldest
+        // day's segment at the same path, as a replacing rebuild would.
+        let other = tempfile::tempdir().unwrap();
+        let mut elsewhere = Tape::open(other.path());
+        elsewhere.take(row(1, "venue-b", Some(100 * DAY)));
+        elsewhere.commit().unwrap();
+        let written = galata_segments::partitions(&other.path().join("kind=quotes"))
+            .into_iter()
+            .flat_map(|p| galata_segments::list_segments(&p))
+            .map(|(_, path)| path)
+            .next()
+            .unwrap();
+        let oldest = galata_segments::partitions(&dir.path().join("kind=quotes"))
+            .into_iter()
+            .min()
+            .unwrap();
+        let (_, target) = galata_segments::list_segments(&oldest).remove(0);
+        assert_eq!(target.file_name(), written.file_name(), "the same path");
+        std::fs::rename(&written, &target).unwrap();
+
+        let after = Bound::of_cached(dir.path(), &["kind=quotes"], &labels).unwrap();
+        assert_eq!(after.of_venue("venue-b"), Some(1));
+        assert_eq!(after, Bound::of(dir.path(), &["kind=quotes"]).unwrap());
     }
 
     #[test]

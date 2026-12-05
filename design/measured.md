@@ -6925,3 +6925,28 @@ in the same order (every column but the schema version hashed, row by row).
 - The macOS figures in the proposal were two to three times Linux's for the
   same reads. The container limit of task 6.4 is to be set from the
   container's own peak, not from either.
+
+
+## A bound over every candle segment, per request — 2026-12-05
+
+*Behind `speed-up-market-reads`.* galata-markets computes the tape's bound
+on every candle request. Warm, through the label cache, it still `stat`ed each
+segment of the scope to guard its cached label: 27,519 candle segments in
+2,300 partitions. A release build on the host's own disk, against the live
+tape, one BTC read of the last 25 hours:
+
+```
+                                   before        frontiers kept per partition
+  bound over kind=candles, warm    75 ms         7.5 ms
+  sources(24h), its bound included 95 ms         26 ms
+  first bound after start          807 ms        815 ms
+```
+
+Through galata-markets' virtiofs mount the same `stat`s cost several times
+more. Over it, the same 24-hour read answered in 0.08 to 0.48 s.
+
+**What follows**: a partition's frontiers are reused while the listing cache
+hands back the same listing, which it does only while the directory's
+modification time is trusted. A segment replaced at its path renames into the
+directory and moves that time. What is left of the warm bound is the
+directory walk, one `stat` per partition.
