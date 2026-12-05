@@ -598,6 +598,15 @@ trades by hand** (`galata-wire`, `galata-exec`, `galata-markets`,
 
 ### Changed
 
+**The closed days are projected once a night, not every hour**
+(`py/flows/project.py`, `project-closed-days-nightly`). `project-the-recent-days`
+still runs hourly at :40, but now rebuilds today so far; only the 00:40 run,
+behind the 00:20 compaction, rebuilds the three closed days as well. At a
+day's 32.7 million payloads the four-day window took 186 s of the lane's four
+CPUs and the record's one hold every hour, for days that do not change. A
+missed or failed 00:40 run now leaves yesterday's last minutes off the tape
+until the next night's run, rather than the next hour's.
+
 **A paper account is not reset under an enabled algo** (`galata-markets`, `add-controlroom-algos`)
 
 - `POST /v1/paper/accounts/{alias}/reset` answers 409, naming the algo, while
