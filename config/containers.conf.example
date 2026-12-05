@@ -35,6 +35,13 @@
 #           and 0.06 s of cpu in ten minutes, reading one wallet whole and
 #           walking no history; 512M as Hyperliquid's, for the rows the fold
 #           keeps as they grow.
+#           Hyperliquid's re-measured 2026-12-05 (bound-ledger-record-read),
+#           two accounts, the record read in bounded pieces: 313 MiB
+#           resident at its peak over a start and its first hourly
+#           compaction, 290 MiB steady, and 456 MiB for the container with
+#           the guest's cache of the record. Before that a start followed
+#           the record's largest segment and reached 1.7 GiB (measured,
+#           design/measured.md). 1G is twice the container's peak.
 #   markets galata-markets. An answer is held whole before it is sent: the
 #           largest the limits allow (1.9 million rows, 167 MB) took the
 #           container to 536 MiB, idle is 30 MiB, and ten live clients on
@@ -46,7 +53,7 @@
 #           512M proposed until measured.
 #
 # With galata-vault's container (1G) and galata-watcher's two (1G each), the
-# deployment's containers may hold 20.75G together, and 32.5G while
+# deployment's containers may hold 21.25G together, and 33G while
 # scripts/build-images.sh's builder (12G) is up.
 #   algo:<name>
 #           one algo, run by galata-algo's runner (add-algo-runner), from an
@@ -77,7 +84,7 @@ capture:hyperliquid    2     2G
 markets                2     2G
 risk                   1     256M
 paper                  1     512M
-ledger:hyperliquid     1     512M
+ledger:hyperliquid     1     1G
 ledger:derive-xyz      1     512M
 backup:records         1     512M
 backup:market          1     1G
