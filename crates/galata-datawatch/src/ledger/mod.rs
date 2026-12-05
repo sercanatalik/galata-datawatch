@@ -41,6 +41,7 @@ pub struct Listed {
 }
 
 pub use accounts::{
-    Bindings, FingerprintKey, LedgerError, ResolvedAccount, Seen, check_fingerprints, check_root,
-    fingerprint, resolve, sub_alias,
+    Bindings, FingerprintKey, LedgerError, ResolvedAccount, Restored, Seen, Stated,
+    check_and_restore, check_fingerprints, check_root, fingerprint, resolve, restore, sub_alias,
+    walk,
 };

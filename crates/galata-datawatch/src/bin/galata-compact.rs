@@ -183,6 +183,20 @@ fn run() -> Result<u8, Box<dyn std::error::Error>> {
         compacted.segments_before += hours.segments_before;
         compacted.segments_after += hours.segments_after;
         compacted.rows += hours.rows;
+        for left in hours.left {
+            if !compacted.left.contains(&left) {
+                compacted.left.push(left);
+            }
+        }
+    }
+    // A partition whose segments state different labels is left whole, and
+    // the run goes on (`keep-segment-labels-through-compaction`). The archive
+    // states none, so one named here is a segment something else wrote.
+    for left in &compacted.left {
+        tracing::warn!(
+            partition = %left.display(),
+            "left unmerged: its segments state different labels. It is asked again on the next run"
+        );
     }
     if compacted.segments_before == 0 {
         tracing::info!(today, closed_hours, "nothing needed compacting");

@@ -689,7 +689,13 @@ fn run_ledger_for(
     if masters.is_empty() {
         return Err(format!("no [ledger.account.*] names venue {venue_name}").into());
     }
-    crate::ledger::check_fingerprints(&ledger.root, &masters)?;
+    // Before the first read of the record: every segment of this venue's
+    // accounts is checked against the address resolved now, and one stating
+    // no account is made to state the one its directory's others state
+    // (`keep-segment-labels-through-compaction`). The bindings below are the
+    // first thing read back, and a payload read from a segment stating no
+    // account is addressed to nobody.
+    let restored = crate::ledger::check_and_restore(&ledger.root, &venue_name, &masters)?;
     let bindings = crate::ledger::Bindings::read(&ledger.root, &venue_name)?;
     tracing::info!(
         venue = %venue_name,
@@ -753,6 +759,7 @@ fn run_ledger_for(
         ),
         projection: ledger.tape.clone(),
         settle_allowance_micros: ledger.settle_secs.map(|s| s as i64 * 1_000_000),
+        unlabelled_segments: restored.left as u64,
         bus: None,
     };
     let mut parts = parts;

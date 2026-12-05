@@ -611,6 +611,46 @@ trades by hand** (`galata-wire`, `galata-exec`, `galata-markets`,
 
 ### Changed
 
+**A merged segment states what its inputs stated, and a ledger's start
+restores the account a merge dropped** (`galata-segments`, `galata-datawatch`,
+`keep-segment-labels-through-compaction`)
+
+- Compaction wrote its merged segment without the footer labels its inputs
+  stated. The ledger's record states whose rows a segment holds there
+  (`galata.account`, `galata.account_fp`) and had been compacted hourly since
+  2026-11-28, so every closed hour and day of it read back as nobody's: a
+  transfer between the owner's accounts was read at a start with the wrong
+  side or none, the first fold report after a restart had the wrong cash
+  until the venue stated the transfers again, and the ledger-update
+  projection held them twice.
+- `compact_partition`, `compact_closed` and `compact_closed_hours` state the
+  inputs' labels in the segment they write, compared whole. Segments stating
+  nothing merge into the segment they always did, byte for byte.
+- A set whose inputs state different labels is left unmerged, every segment
+  and row in place, and named in `Compacted::left` (new; **breaking** for a
+  `Compacted` struct literal). The run goes on. `galata-compact` and the
+  ledger log each partition left.
+- `galata_segments::relabel` rewrites one segment under its own name so that
+  it states the labels given, a bounded piece at a time, its rows, their
+  order and the columns its footer states bounds for unchanged. `labels`,
+  `Segment::labels` and `Segment::pruned_columns` read what a footer states.
+  `SegmentError::NotASegment`.
+- A ledger's start walks every segment of its venue's accounts before it
+  reads its record (`ledger::check_and_restore`, with `walk`,
+  `check_fingerprints`, `restore`, `Stated` and `Restored`).
+  - The alias check covers every segment that states a fingerprint, where it
+    read the newest alone. `check_fingerprints` takes the venue and returns
+    the walk.
+  - A segment stating no account is restored from its directory's other
+    segments where they agree on one.
+  - A directory with nothing to restore from is left, and named in a warning.
+- `LedgerStatus::unlabelled_segments` states the segments a start left
+  stating no account, zero included.
+  `LedgerRun::with_unlabelled_segments`; `LedgerParts::unlabelled_segments`
+  (**breaking** for a `LedgerParts` struct literal).
+- `LedgerError::Unlabelled` now means that no segment of an account states a
+  fingerprint, where it meant the newest did not.
+
 **A record is read a bounded piece at a time, and an order history is
 archived once** (`galata-segments`, `galata-datawatch`, `galata-backup`,
 `bound-ledger-record-read`)

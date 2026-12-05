@@ -18,6 +18,14 @@
 //!
 //! Compaction is content-preserving repacking, which is what makes it safe on a
 //! record. A *rebuild* would not be, and is not this.
+//!
+//! **What a segment states about itself is content too.** A writer can state
+//! labels in a segment's footer: whose rows these are. A merge states its
+//! inputs' labels in its replacement, compared whole, and merges no set whose
+//! inputs state different ones: such a set is left as it was and named in
+//! [`Compacted::left`]. Until 2026-12-05 a replacement stated none, and a
+//! reader that addresses rows by a label read a week of the ledger's record
+//! back as nobody's.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -28,7 +36,7 @@ use crate::listing::{
     list_segments, mixed_in, partitions, partitions_listed, partitions_listed_where,
 };
 use crate::reader::{read_segment, read_segment_range, stream_segment};
-use crate::writer::{Codec, SegmentWriter};
+use crate::writer::{Codec, PRUNE_COLUMN, SegmentWriter};
 
 /// What one partition's compaction did.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -39,6 +47,44 @@ pub struct Compacted {
     pub segments_after: usize,
     /// Rows written into the replacement.
     pub rows: usize,
+    /// Partitions left unmerged because their segments state different labels,
+    /// one stating none beside one stating some included. Every segment of
+    /// such a partition is still there with its rows. It is asked again on
+    /// every run, and merged by the first that finds its segments agreeing.
+    pub left: Vec<PathBuf>,
+}
+
+impl Compacted {
+    /// Add what one more set did. A partition is named once, however many of
+    /// its hours were left.
+    fn add(&mut self, dir: &Path, before: usize, set: Set) {
+        self.segments_before += before;
+        self.segments_after += set.after;
+        self.rows += set.rows;
+        if set.left && self.left.last().is_none_or(|last| last != dir) {
+            self.left.push(dir.to_path_buf());
+        }
+    }
+}
+
+/// What compacting one set did.
+struct Set {
+    /// The segments the set now holds.
+    after: usize,
+    /// The rows written into its replacement.
+    rows: usize,
+    /// Whether it was left for its mixed labels.
+    left: bool,
+}
+
+/// What a merge made of its inputs.
+enum Merged {
+    /// Nothing to write: no input, or no row.
+    Nothing,
+    /// The replacement, and the rows in it.
+    Written(PathBuf, usize),
+    /// The inputs state different labels: nothing was written.
+    Mixed,
 }
 
 /// Rewrite one partition into a single segment.
@@ -58,7 +104,7 @@ pub fn compact_partition(dir: &Path, codec: Codec) -> Result<Compacted, SegmentE
         });
     }
     let started_with = listed.len();
-    let rows = compact_set(dir, listed, codec)?.1;
+    let set = compact_set(dir, listed, codec)?;
 
     // Counted rather than computed. Subtracting removals from the previous
     // count forgets the segment just written, which is exactly the kind of
@@ -66,18 +112,22 @@ pub fn compact_partition(dir: &Path, codec: Codec) -> Result<Compacted, SegmentE
     Ok(Compacted {
         segments_before: started_with,
         segments_after: list_segments(dir).len(),
-        rows,
+        rows: set.rows,
+        left: if set.left {
+            vec![dir.to_path_buf()]
+        } else {
+            Vec::new()
+        },
     })
 }
 
 /// Compact one set of a partition's segments into one: a whole closed day,
-/// or one closed hour of today. Returns the segments the set now holds and
-/// the rows written.
+/// or one closed hour of today.
 fn compact_set(
     dir: &Path,
     listed: Vec<(Cursor, PathBuf)>,
     codec: Codec,
-) -> Result<(usize, usize), SegmentError> {
+) -> Result<Set, SegmentError> {
     // An interrupted compaction left the range on disk twice. Finishing it is
     // removing what the replacement already holds — NOT merging the duplicate
     // in again, which would make every resumed compaction double the partition
@@ -91,14 +141,22 @@ fn compact_set(
         .filter(|(_, path)| !doomed.contains(path))
         .collect();
 
+    let unmerged = |left| Set {
+        after: existing.len(),
+        rows: 0,
+        left,
+    };
     if existing.len() <= 1 {
-        return Ok((existing.len(), 0));
+        return Ok(unmerged(false));
     }
 
     // Written and synced **before** anything is removed. An interruption here
     // leaves both, which the names make visible.
-    let Some((new_path, rows)) = merge(dir, &existing, codec)? else {
-        return Ok((existing.len(), 0));
+    let (new_path, rows) = match merge(dir, &existing, codec)? {
+        Merged::Written(path, rows) => (path, rows),
+        Merged::Nothing => return Ok(unmerged(false)),
+        // Nothing has been removed: removal follows a finished merge.
+        Merged::Mixed => return Ok(unmerged(true)),
     };
 
     // One at a time, so an interruption is a partition holding the replacement
@@ -108,7 +166,11 @@ fn compact_set(
             remove(path)?;
         }
     }
-    Ok((1, rows))
+    Ok(Set {
+        after: 1,
+        rows,
+        left: false,
+    })
 }
 
 /// One hour, in micros.
@@ -170,10 +232,9 @@ pub fn compact_closed_hours(
             if set.len() <= 1 {
                 continue;
             }
-            total.segments_before += set.len();
-            let (after, rows) = compact_set(&dir, set, codec)?;
-            total.segments_after += after;
-            total.rows += rows;
+            let before = set.len();
+            let set = compact_set(&dir, set, codec)?;
+            total.add(&dir, before, set);
         }
     }
     Ok(total)
@@ -193,6 +254,7 @@ pub fn compact_closed(root: &Path, today: &str, codec: Codec) -> Result<Compacte
         total.segments_before += one.segments_before;
         total.segments_after += one.segments_after;
         total.rows += one.rows;
+        total.left.extend(one.left);
     }
     Ok(total)
 }
@@ -483,39 +545,61 @@ fn contained_by_range(listed: &[(Cursor, PathBuf)]) -> Vec<(Cursor, PathBuf, Pat
 /// a closed day of the ledger's order-history answers, 829 MB, to write it
 /// (2026-12-04). The rows written, and their order — inputs in listing order,
 /// each in file order — are what they were.
-fn merge(
-    dir: &Path,
-    existing: &[(Cursor, PathBuf)],
-    codec: Codec,
-) -> Result<Option<(PathBuf, usize)>, SegmentError> {
+///
+/// **The replacement states the labels its inputs state.** The first input's,
+/// read from its footer with its schema; each later input's are compared with
+/// them, whole, as it is opened to be streamed. One that differs ends the
+/// merge: the writer is dropped, which removes what it had written, and the
+/// set is [`Merged::Mixed`]. Compared whole and not by known keys, so this
+/// crate need not know what a label means, and a store that states a new one
+/// has it carried.
+///
+/// Checked while streaming rather than in a pass of its own: a closed day of
+/// the archive is tens of thousands of segments, and a second open of each
+/// would be paid on every run for a check that almost never fails. A mixed
+/// set costs a discarded partial write.
+fn merge(dir: &Path, existing: &[(Cursor, PathBuf)], codec: Codec) -> Result<Merged, SegmentError> {
     let Some(merged) = merged_cursor(existing) else {
-        return Ok(None);
+        return Ok(Merged::Nothing);
     };
 
     // The schema comes from the first input's footer, before the writer is
     // opened. Every segment in a partition shares one schema; one that did
     // not would be a defect the writer refuses on the first batch.
-    let mut writer: Option<SegmentWriter> = None;
+    let mut writer: Option<(SegmentWriter, Vec<(String, String)>)> = None;
     for (_, path) in existing {
         let pieces = stream_segment(path)?;
+        let labels = pieces.segment().labels();
         let writer = match &mut writer {
-            Some(writer) => writer,
-            None => writer.insert(SegmentWriter::create(
-                dir,
-                merged,
-                pieces.segment().schema(),
-                codec,
-            )?),
+            Some((_, stated)) if *stated != labels => return Ok(Merged::Mixed),
+            Some((writer, _)) => writer,
+            None => {
+                let opened = {
+                    let stated: Vec<(&str, &str)> = labels
+                        .iter()
+                        .map(|(key, value)| (key.as_str(), value.as_str()))
+                        .collect();
+                    SegmentWriter::create_labelled(
+                        dir,
+                        merged,
+                        pieces.segment().schema(),
+                        codec,
+                        &[PRUNE_COLUMN],
+                        &stated,
+                    )?
+                };
+                &mut writer.insert((opened, labels)).0
+            }
         };
         for piece in pieces {
             writer.write(&piece?)?;
         }
     }
-    let Some(writer) = writer.filter(|writer| writer.rows() > 0) else {
-        return Ok(None);
+    let Some((writer, _)) = writer.filter(|(writer, _)| writer.rows() > 0) else {
+        return Ok(Merged::Nothing);
     };
     let rows = writer.rows();
-    Ok(Some((writer.finish()?, rows)))
+    Ok(Merged::Written(writer.finish()?, rows))
 }
 
 /// The name the replacement takes: the span of everything it holds.

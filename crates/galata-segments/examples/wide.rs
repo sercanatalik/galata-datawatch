@@ -5,6 +5,8 @@
 //! cargo run --release --example wide -- read <segment> 1
 //! cargo run --release --example wide -- read <segment> 8
 //! cargo run --release --example wide -- read <segment> whole
+//! cargo run --release --example wide -- write-one-group <dir>  # as a day was written before the byte bound
+//! cargo run --release --example wide -- relabel <segment>
 //! ```
 //!
 //! A read cannot hold less than one parquet page, and a page is closed only
@@ -22,6 +24,13 @@
 //! so the same calls write about twenty. `read` decodes every row at the
 //! batch given, or collects the whole segment as `read_segment` does.
 //!
+//! `relabel` rewrites the segment under its own name, stating two labels, as
+//! a ledger's start restores a segment a merge left stating no account
+//! (`keep-segment-labels-through-compaction`). `write-one-group` makes the
+//! same rows as **one** row group, written by the library's writer and not
+//! this crate's: the shape of the 829 MB closed day that start has to
+//! rewrite.
+//!
 //! One read per process, so the process's peak is that read's. On Linux the
 //! peak is printed (`VmHWM`), and **Linux is where to measure**: it is where
 //! the containers' limits apply, and macOS's peak resident figure counts
@@ -35,7 +44,7 @@ use std::sync::Arc;
 use arrow::array::{BinaryArray, Int64Array, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
-use galata_segments::{Codec, Cursor, SegmentWriter, read_segment};
+use galata_segments::{Codec, Cursor, Segment, SegmentWriter, read_segment, relabel};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 /// Rows in the segment.
@@ -52,6 +61,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let path = write(Path::new(dir))?;
             println!("{}", path.display());
         }
+        [mode, dir] if mode == "write-one-group" => {
+            let path = write_one_group(Path::new(dir))?;
+            println!("{}", path.display());
+        }
+        [mode, path] if mode == "relabel" => {
+            let path = Path::new(path);
+            let before = Segment::open(path)?.row_groups();
+            let started = std::time::Instant::now();
+            let rows = relabel(
+                path,
+                &[
+                    ("example.account", "example"),
+                    ("example.fp", "0123456789abcdef"),
+                ],
+                Codec::Zstd,
+            )?;
+            let after = Segment::open(path)?;
+            println!(
+                "relabelled {rows} rows in {:.1} s: {before} row group(s) before, {} after, {} labels stated",
+                started.elapsed().as_secs_f64(),
+                after.row_groups(),
+                after.labels().len()
+            );
+            match peak_kib() {
+                Some(kib) => println!("peak resident {:.0} MiB", kib as f64 / 1024.0),
+                None => println!("peak resident: not stated on this system; measure on Linux"),
+            }
+        }
         [mode, path, batch] if mode == "read" => {
             let (rows, bytes) = if batch == "whole" {
                 whole(Path::new(path))?
@@ -67,7 +104,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 None => println!("peak resident: not stated on this system; measure on Linux"),
             }
         }
-        _ => return Err("usage: wide write <dir> | wide read <segment> <rows|whole>".into()),
+        _ => {
+            return Err(
+                "usage: wide write <dir> | wide write-one-group <dir> | wide read <segment> \
+                 <rows|whole> | wide relabel <segment>"
+                    .into(),
+            );
+        }
     }
     Ok(())
 }
@@ -105,21 +148,7 @@ fn write(dir: &Path) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
     };
     let mut writer = SegmentWriter::create(dir, cursor, schema(), Codec::Zstd)?;
     for first in (0..ROWS).step_by(ROWS_PER_WRITE) {
-        let rows = first..(first + ROWS_PER_WRITE).min(ROWS);
-        let payloads: Vec<Vec<u8>> = rows.clone().map(payload).collect();
-        let batch = RecordBatch::try_new(
-            schema(),
-            vec![
-                Arc::new(UInt64Array::from_iter_values(
-                    rows.clone().map(|r| r as u64),
-                )),
-                Arc::new(Int64Array::from_iter_values(rows.map(|r| r as i64))),
-                Arc::new(BinaryArray::from_iter_values(
-                    payloads.iter().map(Vec::as_slice),
-                )),
-            ],
-        )?;
-        writer.write(&batch)?;
+        writer.write(&rows_from(first)?)?;
     }
     let path = writer.finish()?;
     let footer = ParquetRecordBatchReaderBuilder::try_new(File::open(&path)?)?;
@@ -133,6 +162,59 @@ fn write(dir: &Path) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
         std::fs::metadata(&path)?.len() as f64 / 1e6
     );
     Ok(path)
+}
+
+/// The same rows as **one row group**, through the library's own writer: what
+/// this crate's writer wrote before it closed a group at `ROW_GROUP_BYTES`.
+/// Written a call of `ROWS_PER_WRITE` rows at a time, so making it holds no
+/// more than a call.
+fn write_one_group(dir: &Path) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    std::fs::create_dir_all(dir)?;
+    let cursor = Cursor::Time {
+        first_micros: 0,
+        last_micros: ROWS as i64 - 1,
+        pid: std::process::id(),
+        seq: 0,
+    };
+    let path = dir.join(cursor.file_name());
+    let properties = parquet::file::properties::WriterProperties::builder()
+        .set_compression(parquet::basic::Compression::ZSTD(Default::default()))
+        .set_statistics_enabled(parquet::file::properties::EnabledStatistics::None)
+        .set_column_statistics_enabled(
+            parquet::schema::types::ColumnPath::from("recv_micros"),
+            parquet::file::properties::EnabledStatistics::Chunk,
+        )
+        .build();
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(File::create(&path)?, schema(), Some(properties))?;
+    for first in (0..ROWS).step_by(ROWS_PER_WRITE) {
+        writer.write(&rows_from(first)?)?;
+    }
+    writer.close()?;
+    let groups = Segment::open(&path)?.row_groups();
+    eprintln!(
+        "wrote {ROWS} rows in {groups} row group(s), {:.1} MB on disk",
+        std::fs::metadata(&path)?.len() as f64 / 1e6
+    );
+    Ok(path)
+}
+
+/// One write call's rows, starting at row `first`.
+fn rows_from(first: usize) -> Result<RecordBatch, Box<dyn std::error::Error>> {
+    let rows = first..(first + ROWS_PER_WRITE).min(ROWS);
+    let payloads: Vec<Vec<u8>> = rows.clone().map(payload).collect();
+    Ok(RecordBatch::try_new(
+        schema(),
+        vec![
+            Arc::new(UInt64Array::from_iter_values(
+                rows.clone().map(|r| r as u64),
+            )),
+            Arc::new(Int64Array::from_iter_values(rows.map(|r| r as i64))),
+            Arc::new(BinaryArray::from_iter_values(
+                payloads.iter().map(Vec::as_slice),
+            )),
+        ],
+    )?)
 }
 
 /// Every row, `batch` rows decoded at a time.

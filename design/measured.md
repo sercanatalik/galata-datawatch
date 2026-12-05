@@ -6979,3 +6979,69 @@ the old bound.
 and one per receipt day of the last week, instead of one more every day. The
 nightly run rewrites each partition's merged segment with the day that has
 just closed, about the same 26 s, under the record's hold.
+
+## Restoring the account a merge dropped, on a copy of the record — 2026-12-05
+
+`keep-segment-labels-through-compaction`, tasks 2.3 and 4.1. Until this change
+a merge wrote its segment without the footer labels its inputs stated, and
+the ledger's record has been compacted hourly since 2026-11-28. A copy of the
+live ledger root taken at 16:56 UTC:
+
+| | Segments | Stating no account | Their rows | Decoded | On disk |
+|---|---|---|---|---|---|
+| Hyperliquid | 9,404 | 428 | 1,021,310 | 1,940 MB | 77.6 MB |
+| Derive | 270 | 137 | 12,231 | 37 MB | 1.8 MB |
+
+Every account directory has segments that still state an account,
+each directory states one fingerprint, and each alias stated is its
+directory's name. The largest segment stating none is the closed day of order
+updates of 829 MB decoded in one row group.
+
+**One segment** (`cargo run --release --example wide`, in the
+`rust:1.98.1-bookworm` image, arm64 Linux, peak from `VmHWM`): 800 rows of
+750 KB as one row group, written by the library's own writer
+(`write-one-group`), 600 MB decoded.
+
+| `relabel` of it | |
+|---|---|
+| Peak resident | 45 MiB |
+| Time | 0.4 s |
+| Row groups | 1 before, 19 after |
+
+**A start** (`cargo run --release --example restore-labels`, same image, one
+process a venue, the copy on a bind mount):
+
+| | Hyperliquid | Derive |
+|---|---|---|
+| The walk: footers read | 9,404 | 270 |
+| The walk: time | 3.0 s | 0.2 s |
+| Segments restored | 428 | 137 |
+| The restore: time | 2.7 s | 0.4 s |
+| Peak resident | 54 MiB | 19 MiB |
+| Left stating no account | 0 | 0 |
+| A second start: restored, time, peak | 0, 2.3 s, 5 MiB | 0, 0.1 s, 4 MiB |
+
+Checked against the copy as it was, every segment read whole before and
+after, every column hashed row by row:
+
+- the same 9,674 segment names, and the same row count in each;
+- the same rows in the same order in each;
+- no segment left stating no account; each states its directory's alias and
+  the fingerprint that directory's other segments stated before;
+- the 9,109 segments that stated an account were not written again;
+- the day of 829 MB went from 1 row group to 25, and from 32,981,729 bytes to
+  31,625,851. The 565 restored segments together went from 79.4 MB on disk to
+  75.9 MB;
+- no temporary file was left.
+
+**What follows.**
+
+- The first start after the deploy adds about six seconds to the Hyperliquid
+  ledger and under one to Derive's, at a peak well inside a 1G limit: what is
+  held is a piece of the segment being rewritten and the row group being
+  written, not the segment.
+- Every later start pays the walk alone: 9,404 footers in two to three
+  seconds over a bind mount, growing with the count of segments. A day adds
+  several thousand until its hours are merged.
+- On macOS the same start read 532 MB peak resident for 54 MiB on Linux, as
+  the measurement of 2026-12-05 above found for reads.

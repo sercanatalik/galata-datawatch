@@ -508,7 +508,17 @@ impl StateWriter {
         }
         for (account, kind) in self.marks.keys() {
             if let Some(dir) = path_of(&self.root, &self.venue, account, *kind).parent() {
-                galata_segments::compact_closed(dir, today, galata_segments::Codec::Zstd)?;
+                let done =
+                    galata_segments::compact_closed(dir, today, galata_segments::Codec::Zstd)?;
+                // The projection states no labels, so none is expected: one
+                // named here holds a segment something else wrote.
+                for left in &done.left {
+                    tracing::warn!(
+                        partition = %left.display(),
+                        "a closed day of the projection was left unmerged: its segments state \
+                         different labels"
+                    );
+                }
             }
         }
         self.compacted_before = Some(today.to_string());

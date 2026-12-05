@@ -71,6 +71,40 @@ Compaction reads its inputs as streams and writes each piece as it reads it,
 so folding a day holds a piece and the row group being written. The rows of
 the segment it writes, and their order, are unchanged.
 
+### What a segment states about itself
+
+A writer can state labels in a segment's footer: facts about the segment
+that a reader may act on, such as whose rows it holds. The ledger's record
+states two on every account segment, `galata.account` (the alias) and
+`galata.account_fp` (the keyed fingerprint of its address), and a replay
+addresses each payload by them. The capture archive states none.
+
+- **A merge states what its inputs state.** The merged segment carries the
+  labels of the segments it replaces, each with its value, whatever they
+  are: `galata-segments` compares them whole and does not know what one
+  means. Segments that state nothing merge into exactly the segment they
+  always did.
+- **A set that disagrees is not merged.** Where a partition's segments state
+  different labels, one stating none beside one stating some included, the
+  set is left as it was: every segment and every row, and no partial file.
+  The run names the partition (`Compacted::left`, logged as a warning by
+  `galata-compact` and by the ledger) and goes on to the others. It is asked
+  again on every run, and merged by the first that finds its segments
+  agreeing.
+- **A segment can be given its labels again** (`relabel`): rewritten under
+  its own name, with its rows, their order and the columns its footer
+  states bounds for as they were. It is written to the segment's temporary
+  name, synced and renamed over the original, so an interrupted rewrite
+  leaves the segment as it was. It is right for a segment a tool rewrote
+  without its labels, where another segment of the same partition still
+  states them. It is not a way to change whose rows a segment holds.
+
+Until 2026-12-05 a merge wrote its segment with no labels. The ledger's
+record had been compacted hourly since 2026-11-28, so by then 515 of its
+segments, holding nearly every row, stated no account, and a transfer read
+back from one at a start was read as nobody's. A ledger's start now restores
+them: see [The account ledger](account-ledger.md#the-account-ledger).
+
 ### What a replay holds
 
 `replay::stream_range` merges the segments of a receipt range into receipt
