@@ -23,9 +23,11 @@
 #      service's token in one container; `-e NAME=value` for a password would
 #      put the value in an argument list, where `ps` shows it.
 #
-#   3. **A port is published on the tailnet address and nowhere else.**
-#      `container run -p 4222:4222`, with no address, binds every interface of
-#      the Mac. The broker would then answer on the LAN.
+#   3. **A port is published on the tailnet address and nowhere else**, or on
+#      this Mac's loopback, which is narrower still (the flows lane's
+#      interface, behind its token). `container run -p 4222:4222`, with no
+#      address, binds every interface of the Mac. The broker would then answer
+#      on the LAN.
 #
 #   4. **var/ stays out of the build context.** .dockerignore is the one line
 #      between an image and this machine's tokens.
@@ -225,8 +227,8 @@ done < <(printf '%s\n' "$code" | grep -oE '(-v[[:space:]]+"?|source=)[^[:space:]
 while IFS= read -r hit; do
     [[ -n "$hit" ]] || continue
     word="$(printf '%s' "$hit" | sed -E 's/^--publish[[:space:]]+//; s/^"//')"
-    [[ "$word" == '$tailnet:'* || "$word" == '${tailnet}:'* ]] \
-        || say "the launcher publishes '$hit': a port is published on the tailnet address (\"\$tailnet:port:port\") and on no other, or the service answers on the LAN"
+    [[ "$word" == '$tailnet:'* || "$word" == '${tailnet}:'* || "$word" == 127.0.0.1:* ]] \
+        || say "the launcher publishes '$hit': a port is published on the tailnet address (\"\$tailnet:port:port\") or this Mac's loopback (127.0.0.1:port:port) and on no other, or the service answers on the LAN"
 done < <(printf '%s\n' "$code" | grep -oE '(^|[[:space:](])--publish[[:space:]]+"?[^[:space:]")]+' | sed -E 's/^[[:space:](]+//' || true)
 # Each call of in_container, with its continuation lines joined.
 while IFS= read -r line; do
@@ -542,8 +544,15 @@ else
     has " -v $scratch/var/tape:/app/var/tape " "it is given the tape, which its tools project"
     has " -v galata-flows-state:/data " "its run store is a volume of its own"
     has "source=$scratch/var/run/galata-flows,target=/app/config,readonly" "its configuration is a copy in a folder of its own, read-only"
-    [[ "$line" == *"galata-flows:latest" ]] || say "the lane's container line does not end at its image: the image's own command is what serves the flows"
-    [[ "$line" == *"--publish"* ]] && say "the lane publishes a port: its interface can start any registered flow"
+    # The interface on this Mac's loopback alone, behind cereyan's token: the
+    # image's command restated bound beyond the container's own loopback,
+    # which a published port does not otherwise reach. Its interface can start
+    # any registered flow, so no other address and no other port.
+    [[ "$line" == *"galata-flows:latest cereyan serve . --no-open --host 0.0.0.0 --port 4200" ]] \
+        || say "the lane's container line does not end at its image and the image's command, served on 0.0.0.0:4200 inside the container"
+    publishes="$(grep -oE -- '--publish [^ ]+' <<< "$line" || true)"
+    [[ "$publishes" == "--publish 127.0.0.1:4200:4200" ]] \
+        || say "the lane publishes other than its interface on this Mac's loopback (its interface can start any registered flow): ${publishes:-nothing}"
     [[ "$line" == *"hand-secrets"* || "$line" == *"with-secrets"* || "$line" == *" -i "* ]] \
         && say "the lane is handed something over standard input: it holds no secret"
     has " -v $scratch/var/status:/app/var/status " "it is given the status folder, where the record's judge writes its report"
