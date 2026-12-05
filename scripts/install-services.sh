@@ -61,14 +61,15 @@ refuse() { echo "install-services: REFUSED — $1" >&2; exit 1; }
 # the job's pid is the service itself.
 #
 #   twins_of <spec>    one "pid<TAB>command" line per twin
+# **One rule, for every service**: `kind:instance` is `com.galata.kind.instance`
+# and a service with no instance is `com.galata.<name>`. It was a list of
+# kinds, and `exec` and `exec-guard` were never added to it: their label came
+# out as `com.galata.exec:<venue>`, which launchd has no job under, so
+# `--status` found nothing of launchd's and called both running containers
+# twins (found 2026-12-05). The install below takes its label from here too,
+# so the two cannot disagree again.
 label_of() {
-    case "$1" in
-        capture:*) echo "com.galata.capture.${1#capture:}" ;;
-        ledger:*) echo "com.galata.ledger.${1#ledger:}" ;;
-        algo:*) echo "com.galata.algo.${1#algo:}" ;;
-        backup:*) echo "com.galata.backup.${1#backup:}" ;;
-        *) echo "com.galata.$1" ;;
-    esac
+    echo "com.galata.${1/:/.}"
 }
 
 owned_by_launchd() {  # the job's pid and every descendant, one per line
@@ -398,24 +399,26 @@ services=("$@")
 
 for spec in "${services[@]}"; do
     case "$spec" in
-        nats|flows|markets|risk|paper) service="$spec"; arg=""; label="com.galata.$spec" ;;
+        nats|flows|markets|risk|paper) service="$spec"; arg="" ;;
         vault) (( UNINSTALL )) || refuse "the vault is no longer a service of this deployment: it is the hosted vault, which galata-vault runs (deploy/apple-container/gv-container up). --uninstall vault removes the old agent"
-               service=vault; arg=""; label="com.galata.vault" ;;
-        capture:*) service=capture; arg="${spec#capture:}"; label="com.galata.capture.$arg"
+               service=vault; arg="" ;;
+        capture:*) service=capture; arg="${spec#capture:}"
                    [[ "$arg" =~ ^[a-z0-9-]+$ ]] || refuse "venue must be a token, got '$arg'" ;;
-        ledger:*) service=ledger; arg="${spec#ledger:}"; label="com.galata.ledger.$arg"
+        ledger:*) service=ledger; arg="${spec#ledger:}"
                   [[ "$arg" =~ ^[a-z0-9-]+$ ]] || refuse "venue must be a token, got '$arg'" ;;
-        algo:*) service=algo; arg="${spec#algo:}"; label="com.galata.algo.$arg"
+        algo:*) service=algo; arg="${spec#algo:}"
                 [[ "$arg" =~ ^[A-Za-z0-9_-]{1,40}$ ]] || refuse "an algo's name is a token of at most 40, got '$arg'" ;;
-        exec:*) service=exec; arg="${spec#exec:}"; label="com.galata.exec.$arg"
+        exec:*) service=exec; arg="${spec#exec:}"
                 [[ "$arg" =~ ^[a-z0-9-]+$ ]] || refuse "venue must be a token, got '$arg'" ;;
-        exec-guard:*) service=exec-guard; arg="${spec#exec-guard:}"; label="com.galata.exec-guard.$arg"
+        exec-guard:*) service=exec-guard; arg="${spec#exec-guard:}"
                 [[ "$arg" =~ ^[a-z0-9-]+$ ]] || refuse "venue must be a token, got '$arg'" ;;
-        backup:*) service=backup; arg="${spec#backup:}"; label="com.galata.backup.$arg"
+        backup:*) service=backup; arg="${spec#backup:}"
                   [[ "$arg" == records || "$arg" == market || "$arg" == reference || "$arg" == restore-test ]] \
                       || refuse "a backup is records, market, reference or restore-test, got '$arg'" ;;
         *) refuse "unknown service '$spec' (nats, capture:<venue>, ledger:<venue>, flows, markets, risk, paper, algo:<name>, exec:<venue>, exec-guard:<venue>, backup:<records|market|reference|restore-test>)" ;;
     esac
+    # The label --status looks the job up by: one rule, in one place.
+    label="$(label_of "$spec")"
     plist="$AGENTS/$label.plist"
 
     if (( UNINSTALL )); then
