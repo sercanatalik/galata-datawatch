@@ -27,7 +27,7 @@ use crate::error::SegmentError;
 use crate::listing::{
     list_segments, mixed_in, partitions, partitions_listed, partitions_listed_where,
 };
-use crate::reader::{read_segment, read_segment_range};
+use crate::reader::{read_segment, read_segment_range, stream_segment};
 use crate::writer::{Codec, SegmentWriter};
 
 /// What one partition's compaction did.
@@ -476,6 +476,13 @@ fn contained_by_range(listed: &[(Cursor, PathBuf)]) -> Vec<(Cursor, PathBuf, Pat
 }
 
 /// Stream every input into one replacement, named by a fold over the inputs.
+///
+/// **A bounded piece of an input at a time** ([`stream_segment`]): each piece
+/// is written as it is read, so what a merge holds is a piece and the row
+/// group being written, whatever the inputs weigh. Reading an input whole held
+/// a closed day of the ledger's order-history answers, 829 MB, to write it
+/// (2026-12-04). The rows written, and their order — inputs in listing order,
+/// each in file order — are what they were.
 fn merge(
     dir: &Path,
     existing: &[(Cursor, PathBuf)],
@@ -485,26 +492,28 @@ fn merge(
         return Ok(None);
     };
 
-    // The schema comes from the first input, read before the writer is opened.
-    // Every segment in a partition shares one schema; one that did not would be
-    // a defect the writer refuses on the first batch.
-    let first = read_segment(&existing[0].1)?;
-    let Some(schema) = first.first().map(|b| b.schema()) else {
-        return Ok(None);
-    };
-
-    let mut writer = SegmentWriter::create(dir, merged, schema, codec)?;
-    for batch in &first {
-        writer.write(batch)?;
-    }
-    for (_, path) in &existing[1..] {
-        for batch in read_segment(path)? {
-            writer.write(&batch)?;
+    // The schema comes from the first input's footer, before the writer is
+    // opened. Every segment in a partition shares one schema; one that did
+    // not would be a defect the writer refuses on the first batch.
+    let mut writer: Option<SegmentWriter> = None;
+    for (_, path) in existing {
+        let pieces = stream_segment(path)?;
+        let writer = match &mut writer {
+            Some(writer) => writer,
+            None => writer.insert(SegmentWriter::create(
+                dir,
+                merged,
+                pieces.segment().schema(),
+                codec,
+            )?),
+        };
+        for piece in pieces {
+            writer.write(&piece?)?;
         }
     }
-    if writer.rows() == 0 {
+    let Some(writer) = writer.filter(|writer| writer.rows() > 0) else {
         return Ok(None);
-    }
+    };
     let rows = writer.rows();
     Ok(Some((writer.finish()?, rows)))
 }

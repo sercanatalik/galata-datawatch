@@ -9,13 +9,28 @@
 //! That rule is what makes the property testable as an *equality* rather than
 //! as a performance assertion: for any range, a pruned read holds exactly what
 //! a full read holds once filtered to the same range.
+//!
+//! **Two ways to read, by what the caller can hold.** [`read_segment`] and
+//! [`read_segment_range`] return every batch at once, which is right where a
+//! segment is small by construction (the tape, a projection, a flush of
+//! seconds). [`stream_segment`] and [`stream_segment_range`] yield the same
+//! rows in the same order a piece of at most [`BATCH_BYTES`] at a time, which
+//! is what a record must be read with: one of its segments can be a day of
+//! answers of most of a megabyte each. The equality is tested, as pruning's
+//! is.
 
+use std::collections::VecDeque;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use parquet::file::metadata::RowGroupMetaData;
+use parquet::arrow::ProjectionMask;
+use parquet::arrow::arrow_reader::{
+    ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
+};
+use parquet::basic::Type as PhysicalType;
+use parquet::file::metadata::{PageIndexPolicy, RowGroupMetaData};
 use parquet::file::statistics::Statistics;
 
 use crate::error::SegmentError;
@@ -160,28 +175,90 @@ pub enum Prune<'a> {
     },
 }
 
+/// The most **decoded** bytes a streamed piece holds, as the segment's footer
+/// states them: see [`Pieces`] for what "as the footer states" leaves open.
+///
+/// 8 MiB. Measured 2026-12-05 on Linux (`examples/wide.rs`, `design/measured.md`):
+/// a 600 MB one-row-group segment of 750 KB rows reads in 21 MiB resident
+/// eight rows at a time, against 583 MiB collected whole. Short rows are not
+/// cut finer for it: a row group of them is under the bound and is one piece.
+pub const BATCH_BYTES: usize = 8 * 1024 * 1024;
+
+/// Every row of a segment, a piece of at most [`BATCH_BYTES`] at a time.
+///
+/// The rows [`read_segment`] returns, in the same order. What is held at once
+/// does not follow the segment's size or its row groups'.
+pub fn stream_segment(path: &Path) -> Result<Pieces, SegmentError> {
+    let segment = Segment::open_paged(path)?;
+    let groups = (0..segment.row_groups()).collect();
+    segment.pieces(groups)
+}
+
+/// The rows [`read_segment_range`] returns for `[from, to)`, in the same order,
+/// a piece of at most [`BATCH_BYTES`] at a time.
+///
+/// The same row groups are chosen by the same rule, and as there a group
+/// comes back whole: the caller filters rows.
+pub fn stream_segment_range(path: &Path, from: i64, to: i64) -> Result<Pieces, SegmentError> {
+    let segment = Segment::open_paged(path)?;
+    let groups = segment.groups_for_range(from, to);
+    segment.pieces(groups)
+}
+
 /// One segment, opened once: its footer read, nothing decoded yet.
 ///
-/// For a reader that asks the footer something — whose segment this is —
-/// before deciding what to decode. Asking [`label`] and then reading opened
-/// and parsed the file twice.
+/// For a reader that asks the footer something — whose segment this is, which
+/// row groups a range needs, what the earliest receipt in a group is — before
+/// deciding what to decode. Asking [`label`] and then reading opened and
+/// parsed the file twice.
+///
+/// **The file stays open while this does**, so a segment compacted away
+/// part-way through a long read is still read to its end.
 pub struct Segment {
-    path: std::path::PathBuf,
-    builder: ParquetRecordBatchReaderBuilder<File>,
+    path: PathBuf,
+    file: File,
+    metadata: ArrowReaderMetadata,
 }
 
 impl Segment {
     /// Open a segment and read its footer.
     pub fn open(path: &Path) -> Result<Segment, SegmentError> {
+        Segment::open_with(path, ArrowReaderOptions::new())
+    }
+
+    /// Open a segment and read, with its footer, where each page starts and
+    /// what it decodes to: what [`Segment::pieces`] plans from. `pieces` reads
+    /// it itself where the segment was opened without, at the cost of the
+    /// footer a second time.
+    pub fn open_paged(path: &Path) -> Result<Segment, SegmentError> {
+        Segment::open_with(path, paged())
+    }
+
+    fn open_with(path: &Path, options: ArrowReaderOptions) -> Result<Segment, SegmentError> {
+        let file = File::open(path).map_err(|source| SegmentError::Open {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let metadata =
+            ArrowReaderMetadata::load(&file, options).map_err(|source| SegmentError::Parquet {
+                path: path.to_path_buf(),
+                source,
+            })?;
         Ok(Segment {
             path: path.to_path_buf(),
-            builder: builder(path)?,
+            file,
+            metadata,
         })
+    }
+
+    /// The segment's path.
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     /// A label the writer stated, as [`label`] reads it.
     pub fn label(&self, key: &str) -> Option<String> {
-        self.builder
+        self.metadata
             .metadata()
             .file_metadata()
             .key_value_metadata()
@@ -189,11 +266,106 @@ impl Segment {
             .and_then(|pair| pair.value.clone())
     }
 
+    /// The schema its batches are read with.
+    pub fn schema(&self) -> SchemaRef {
+        self.metadata.schema().clone()
+    }
+
+    /// How many row groups it holds.
+    pub fn row_groups(&self) -> usize {
+        self.metadata.metadata().num_row_groups()
+    }
+
+    /// How many rows a row group holds.
+    pub fn rows_in(&self, group: usize) -> usize {
+        self.metadata.metadata().row_group(group).num_rows().max(0) as usize
+    }
+
+    /// The row groups that can hold a row whose [`PRUNE_COLUMN`] is in
+    /// `[from, to)`: what [`read_segment_range`] decodes, by its rule.
+    pub fn groups_for_range(&self, from: i64, to: i64) -> Vec<usize> {
+        let column = self.column(PRUNE_COLUMN);
+        (0..self.row_groups())
+            .filter(|i| match column {
+                Some(index) => intersects(self.metadata.metadata().row_group(*i), index, from, to),
+                None => true,
+            })
+            .collect()
+    }
+
+    /// The least value of an `Int64` column in a row group, **where the footer
+    /// states one**. `None` is *not stated*, never *no rows*: a caller that
+    /// rules something out on it must treat `None` as ruling nothing out.
+    pub fn int64_min(&self, group: usize, column: &str) -> Option<i64> {
+        let index = self.column(column)?;
+        match self
+            .metadata
+            .metadata()
+            .row_group(group)
+            .column(index)
+            .statistics()
+        {
+            Some(Statistics::Int64(s)) => s.min_opt().copied(),
+            _ => None,
+        }
+    }
+
+    /// The named columns of one row group, whole. For columns a few bytes
+    /// wide, read ahead of the rest of the group: a row group's receipt times
+    /// are 8 bytes a row, whatever its payloads weigh.
+    ///
+    /// A name the segment does not hold is left out, as a projection does.
+    pub fn read_group(
+        &self,
+        group: usize,
+        columns: &[&str],
+    ) -> Result<Vec<RecordBatch>, SegmentError> {
+        let mask = ProjectionMask::columns(self.metadata.parquet_schema(), columns.iter().copied());
+        let reader = self
+            .builder()?
+            .with_row_groups(vec![group])
+            .with_projection(mask)
+            .build()
+            .map_err(|source| SegmentError::Parquet {
+                path: self.path.clone(),
+                source,
+            })?;
+        collect(&self.path, reader)
+    }
+
+    /// The given row groups, in the order given, a piece at a time.
+    pub fn pieces(mut self, groups: Vec<usize>) -> Result<Pieces, SegmentError> {
+        if !self.paged() {
+            self.metadata = ArrowReaderMetadata::load(&self.file, paged()).map_err(|source| {
+                SegmentError::Parquet {
+                    path: self.path.clone(),
+                    source,
+                }
+            })?;
+        }
+        let mut plan = VecDeque::new();
+        for group in groups {
+            let mut offset = 0;
+            for rows in self.plan(group) {
+                plan.push_back(Piece {
+                    group,
+                    offset,
+                    rows,
+                });
+                offset += rows;
+            }
+        }
+        Ok(Pieces {
+            segment: self,
+            plan,
+        })
+    }
+
     /// The row groups every test can hold, decoded. Rows are not filtered:
     /// a group passing comes back whole, and the caller filters rows as it
     /// must anyway.
     pub fn read_where(self, prunes: &[Prune<'_>]) -> Result<Vec<RecordBatch>, SegmentError> {
-        let columns = self.builder.parquet_schema().columns();
+        let columns = self.metadata.parquet_schema().columns();
         let resolved: Vec<(Option<usize>, &Prune<'_>)> = prunes
             .iter()
             .map(|p| {
@@ -203,10 +375,10 @@ impl Segment {
                 (columns.iter().position(|c| c.path().string() == name), p)
             })
             .collect();
-        let total = self.builder.metadata().num_row_groups();
+        let total = self.row_groups();
         let selected: Vec<usize> = (0..total)
             .filter(|i| {
-                let group = self.builder.metadata().row_group(*i);
+                let group = self.metadata.metadata().row_group(*i);
                 resolved.iter().all(|(index, prune)| match index {
                     Some(index) => may_hold(group, *index, prune),
                     None => true,
@@ -217,10 +389,11 @@ impl Segment {
             return Ok(Vec::new());
         }
         let path = self.path;
+        let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(self.file, self.metadata);
         let builder = if selected.len() == total {
-            self.builder
+            builder
         } else {
-            self.builder.with_row_groups(selected)
+            builder.with_row_groups(selected)
         };
         let reader = builder.build().map_err(|source| SegmentError::Parquet {
             path: path.clone(),
@@ -228,6 +401,278 @@ impl Segment {
         })?;
         collect(&path, reader)
     }
+
+    /// Whether where each page starts was read with the footer.
+    fn paged(&self) -> bool {
+        self.metadata
+            .metadata()
+            .page_index()
+            .is_some_and(|index| index.has_offset_indexes())
+    }
+
+    /// What a row group decodes to, as the footer states it.
+    ///
+    /// A variable-length column states its decoded bytes: for the whole
+    /// column where its statistics are written, and page by page beside where
+    /// each page starts, which this crate's writer always writes. The encoded
+    /// size is not used while either is there: a value stored once and
+    /// repeated is a few bytes encoded and its whole length, each time,
+    /// decoded. A fixed-width column is its width a row.
+    fn decoded(&self, group: usize) -> Decoded {
+        let meta = self.metadata.metadata().row_group(group);
+        let rows = meta.num_rows().max(0) as u64;
+        let mut out = Decoded {
+            total: 0,
+            widest: None,
+        };
+        for (index, column) in meta.columns().iter().enumerate() {
+            out.total += match column.column_type() {
+                PhysicalType::BYTE_ARRAY => {
+                    let paged = || {
+                        let pages = self.metadata.metadata().page_index()?;
+                        let bytes = pages
+                            .offset_index(group, index)?
+                            .unencoded_byte_array_data_bytes()?;
+                        Some(bytes.iter().sum::<i64>())
+                    };
+                    let values = column
+                        .unencoded_byte_array_data_bytes()
+                        .or_else(paged)
+                        .unwrap_or_else(|| column.uncompressed_size())
+                        .max(0) as u64;
+                    if out.widest.is_none_or(|(_, most)| values > most) {
+                        out.widest = Some((index, values));
+                    }
+                    // And an offset a row.
+                    values + 4 * rows
+                }
+                PhysicalType::BOOLEAN => rows.div_ceil(8),
+                PhysicalType::INT32 | PhysicalType::FLOAT => 4 * rows,
+                PhysicalType::INT64 | PhysicalType::DOUBLE => 8 * rows,
+                PhysicalType::INT96 => 12 * rows,
+                PhysicalType::FIXED_LEN_BYTE_ARRAY => {
+                    column.column_descr().type_length().max(0) as u64 * rows
+                }
+            };
+        }
+        out
+    }
+
+    fn column(&self, name: &str) -> Option<usize> {
+        self.metadata
+            .parquet_schema()
+            .columns()
+            .iter()
+            .position(|c| c.path().string() == name)
+    }
+
+    /// A reader over the open file, its footer not read again.
+    fn builder(&self) -> Result<ParquetRecordBatchReaderBuilder<File>, SegmentError> {
+        let file = self.file.try_clone().map_err(|source| SegmentError::Open {
+            path: self.path.clone(),
+            source,
+        })?;
+        Ok(ParquetRecordBatchReaderBuilder::new_with_metadata(
+            file,
+            self.metadata.clone(),
+        ))
+    }
+
+    /// How many rows each piece of a row group holds.
+    fn plan(&self, group: usize) -> Vec<usize> {
+        let rows = self.rows_in(group);
+        let size = self.decoded(group);
+        if size.total <= BATCH_BYTES as u64 || rows <= 1 {
+            return vec![rows];
+        }
+        // The rest of a row, beside its widest column: a few bytes, taken as
+        // even over the group.
+        let (wide, wide_bytes) = size.widest.unwrap_or((usize::MAX, 0));
+        let narrow = (size.total - wide_bytes).div_ceil(rows as u64);
+        let pages: Option<Vec<(usize, u64)>> = self
+            .metadata
+            .metadata()
+            .page_index()
+            .and_then(|index| index.offset_index(group, wide))
+            .and_then(|index| {
+                let bytes = index.unencoded_byte_array_data_bytes()?;
+                let starts = index.page_locations();
+                (bytes.len() == starts.len()).then(|| {
+                    (0..starts.len())
+                        .map(|i| {
+                            let first = starts[i].first_row_index.max(0) as usize;
+                            let next = starts
+                                .get(i + 1)
+                                .map_or(rows, |l| l.first_row_index.max(0) as usize);
+                            (next.saturating_sub(first), bytes[i].max(0) as u64)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .filter(|pages| pages.iter().map(|p| p.0).sum::<usize>() == rows);
+        match pages {
+            Some(pages) => cut(&pages, narrow, BATCH_BYTES as u64),
+            // No page states its size: the group's mean row is what is known.
+            None => cut(&[(rows, wide_bytes)], narrow, BATCH_BYTES as u64),
+        }
+    }
+}
+
+/// What a row group decodes to, as its footer states it.
+struct Decoded {
+    /// Every column.
+    total: u64,
+    /// The widest variable-length column, and its bytes.
+    widest: Option<(usize, u64)>,
+}
+
+/// Cut a row group into pieces of at most `bound` bytes, from what each of its
+/// widest column's pages holds: `(rows, bytes)` a page, in file order, and
+/// `narrow` bytes a row for every other column.
+///
+/// Whole pages are taken while they fit. A page over the bound on its own is
+/// cut by its mean row, at least one row a piece: that is a page of one row
+/// larger than the bound, or a page that stores a repeated value once and
+/// decodes it many times.
+fn cut(pages: &[(usize, u64)], narrow: u64, bound: u64) -> Vec<usize> {
+    let mut pieces = Vec::new();
+    let (mut held_rows, mut held_bytes) = (0usize, 0u64);
+    for (rows, bytes) in pages.iter().copied().filter(|p| p.0 > 0) {
+        let cost = bytes + narrow * rows as u64;
+        if held_bytes + cost <= bound {
+            held_rows += rows;
+            held_bytes += cost;
+            continue;
+        }
+        if held_rows > 0 {
+            pieces.push(held_rows);
+        }
+        if cost <= bound {
+            (held_rows, held_bytes) = (rows, cost);
+            continue;
+        }
+        let each = ((bound as u128 * rows as u128 / cost as u128) as usize).max(1);
+        let mut left = rows;
+        while left > each {
+            pieces.push(each);
+            left -= each;
+        }
+        // What is left of the page opens the next piece, at the page's mean.
+        (held_rows, held_bytes) = (left, cost * left as u64 / rows as u64);
+    }
+    if held_rows > 0 {
+        pieces.push(held_rows);
+    }
+    pieces
+}
+
+/// One piece of a streamed read: rows `offset .. offset + rows` of a row group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Piece {
+    group: usize,
+    offset: usize,
+    rows: usize,
+}
+
+/// A segment's rows, a piece at a time: what [`stream_segment`] returns.
+///
+/// Each item is one batch of whole rows, in file order. **A piece decodes at
+/// most [`BATCH_BYTES`], as the footer states the bytes**:
+///
+/// - A row group under the bound is one piece.
+/// - A larger one is cut along the pages of its widest column, each of which
+///   states the bytes it decodes to. Pieces are whole pages while they fit.
+/// - A page that is over the bound on its own is cut by its mean row, at
+///   least one row a piece. So a row larger than the bound is read, in a
+///   piece with at most the rest of its page; nothing is refused.
+/// - A segment whose pages state no size (another writer's) is cut by the
+///   group's mean row.
+///
+/// Segments written before row groups were bounded by size are read the same
+/// way: a piece is a few pages, whatever the group holds.
+///
+/// After an error the read is over: the next item is `None`.
+pub struct Pieces {
+    segment: Segment,
+    plan: VecDeque<Piece>,
+}
+
+impl Pieces {
+    /// The segment being read: its footer, and its columns by name.
+    pub fn segment(&self) -> &Segment {
+        &self.segment
+    }
+
+    /// The row group the next piece is of, or `None` at the end. For a reader
+    /// that prepares something a row group at a time.
+    pub fn next_group(&self) -> Option<usize> {
+        self.plan.front().map(|piece| piece.group)
+    }
+
+    /// How many pieces the row group of the next piece still has to give: one
+    /// where the next piece is the rest of its group, zero at the end.
+    pub fn next_group_pieces(&self) -> usize {
+        let Some(group) = self.next_group() else {
+            return 0;
+        };
+        self.plan
+            .iter()
+            .take_while(|piece| piece.group == group)
+            .count()
+    }
+
+    /// How many pieces are left.
+    pub fn remaining(&self) -> usize {
+        self.plan.len()
+    }
+
+    fn read(&self, piece: Piece) -> Result<RecordBatch, SegmentError> {
+        let reader = self
+            .segment
+            .builder()?
+            .with_row_groups(vec![piece.group])
+            .with_offset(piece.offset)
+            .with_limit(piece.rows)
+            .with_batch_size(piece.rows.max(1))
+            .build()
+            .map_err(|source| SegmentError::Parquet {
+                path: self.segment.path.clone(),
+                source,
+            })?;
+        let mut batches = collect(&self.segment.path, reader)?;
+        if batches.len() == 1 {
+            return Ok(batches.remove(0));
+        }
+        arrow::compute::concat_batches(&self.segment.schema(), &batches).map_err(|source| {
+            SegmentError::Parquet {
+                path: self.segment.path.clone(),
+                source: source.into(),
+            }
+        })
+    }
+}
+
+impl Iterator for Pieces {
+    type Item = Result<RecordBatch, SegmentError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let piece = self.plan.pop_front()?;
+            if piece.rows == 0 {
+                continue;
+            }
+            let read = self.read(piece);
+            if read.is_err() {
+                self.plan.clear();
+            }
+            return Some(read);
+        }
+    }
+}
+
+/// The footer, and with it where each page starts where the file says.
+fn paged() -> ArrowReaderOptions {
+    ArrowReaderOptions::new().with_offset_index_policy(PageIndexPolicy::Optional)
 }
 
 fn may_hold(group: &RowGroupMetaData, index: usize, prune: &Prune<'_>) -> bool {
@@ -303,5 +748,231 @@ fn intersects(group: &RowGroupMetaData, index: usize, from: i64, to: i64) -> boo
             _ => true,
         },
         _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::array::{Array, BinaryArray, Int64Array, UInt64Array};
+    use arrow::datatypes::{DataType, Field, Schema};
+
+    use super::*;
+    use crate::cursor::Cursor;
+    use crate::writer::{Codec, SegmentWriter};
+
+    fn schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![
+            Field::new("seq", DataType::UInt64, false),
+            Field::new("recv_micros", DataType::Int64, false),
+            Field::new("payload", DataType::Binary, false),
+        ]))
+    }
+
+    /// A payload of `len` bytes that no other row's equals.
+    fn payload(row: usize, len: usize) -> Vec<u8> {
+        let stamp = format!("{{\"row\":{row},\"oid\":{}}},", row * 31);
+        stamp.bytes().cycle().take(len).collect()
+    }
+
+    fn batch(first: usize, payloads: &[Vec<u8>]) -> RecordBatch {
+        let rows = first..first + payloads.len();
+        RecordBatch::try_new(
+            schema(),
+            vec![
+                Arc::new(UInt64Array::from_iter_values(
+                    rows.clone().map(|r| r as u64),
+                )),
+                Arc::new(Int64Array::from_iter_values(rows.map(|r| r as i64))),
+                Arc::new(BinaryArray::from_iter_values(
+                    payloads.iter().map(Vec::as_slice),
+                )),
+            ],
+        )
+        .unwrap()
+    }
+
+    /// One segment of the given write calls, each a list of payloads.
+    fn segment(dir: &Path, calls: &[Vec<Vec<u8>>]) -> PathBuf {
+        let rows: usize = calls.iter().map(Vec::len).sum();
+        let cursor = Cursor::Time {
+            first_micros: 0,
+            last_micros: rows as i64 - 1,
+            pid: 1,
+            seq: 0,
+        };
+        let mut writer = SegmentWriter::create(dir, cursor, schema(), Codec::Zstd).unwrap();
+        let mut first = 0;
+        for call in calls {
+            writer.write(&batch(first, call)).unwrap();
+            first += call.len();
+        }
+        writer.finish().unwrap()
+    }
+
+    fn payloads(batch: &RecordBatch) -> &BinaryArray {
+        batch
+            .column_by_name("payload")
+            .unwrap()
+            .as_any()
+            .downcast_ref()
+            .unwrap()
+    }
+
+    /// The bytes of a piece's payloads, and of its largest.
+    fn weight(batch: &RecordBatch) -> (usize, usize) {
+        let column = payloads(batch);
+        let each = (0..column.len()).map(|i| column.value(i).len());
+        (each.clone().sum(), each.max().unwrap_or(0))
+    }
+
+    fn seqs(batches: &[RecordBatch]) -> Vec<u64> {
+        batches
+            .iter()
+            .flat_map(|b| {
+                let column: &UInt64Array = b
+                    .column_by_name("seq")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref()
+                    .unwrap();
+                column.values().to_vec()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn whole_pages_are_taken_while_they_fit() {
+        // Four pages of 3 bytes and a bound of 7: two a piece.
+        assert_eq!(cut(&[(1, 3), (1, 3), (1, 3), (1, 3)], 0, 7), vec![2, 2]);
+        // The rest of each row counts: 2 bytes a row more, one page a piece.
+        assert_eq!(cut(&[(1, 3), (1, 3), (1, 3)], 2, 7), vec![1, 1, 1]);
+        // Everything fits: one piece.
+        assert_eq!(cut(&[(5, 3), (5, 3)], 0, 7), vec![10]);
+    }
+
+    #[test]
+    fn a_page_over_the_bound_is_cut_by_its_mean_row() {
+        // One page of ten rows and 40 bytes, bound 8: two rows a piece.
+        assert_eq!(cut(&[(10, 40)], 0, 8), vec![2; 5]);
+        // A row larger than the bound is a piece of its own.
+        assert_eq!(cut(&[(1, 2), (1, 50), (1, 2)], 0, 8), vec![1, 1, 1]);
+        // Rows that all exceed it: one each, never none.
+        assert_eq!(cut(&[(3, 90)], 0, 8), vec![1, 1, 1]);
+        // What is left of a cut page is joined by the pages after it.
+        assert_eq!(cut(&[(5, 20), (1, 2), (1, 2)], 0, 8), vec![2, 2, 3]);
+    }
+
+    #[test]
+    fn a_wide_segment_is_read_in_pieces_within_the_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        // 48 rows of 1 MiB, written twelve a call: 48 MiB.
+        let calls: Vec<Vec<Vec<u8>>> = (0..4)
+            .map(|c| (0..12).map(|i| payload(c * 12 + i, 1 << 20)).collect())
+            .collect();
+        let path = segment(dir.path(), &calls);
+
+        let pieces: Vec<RecordBatch> = stream_segment(&path).unwrap().map(Result::unwrap).collect();
+        assert!(pieces.len() >= 6, "{} pieces", pieces.len());
+        for piece in &pieces {
+            let (bytes, _) = weight(piece);
+            assert!(
+                bytes <= BATCH_BYTES || piece.num_rows() == 1,
+                "{} rows, {bytes} bytes",
+                piece.num_rows()
+            );
+        }
+        assert_eq!(seqs(&pieces), (0..48).collect::<Vec<u64>>());
+        assert_eq!(seqs(&pieces), seqs(&read_segment(&path).unwrap()));
+    }
+
+    #[test]
+    fn a_row_larger_than_the_bound_is_read_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = BATCH_BYTES + (1 << 20);
+        let calls = vec![(0..3).map(|i| payload(i, big)).collect::<Vec<_>>()];
+        let path = segment(dir.path(), &calls);
+
+        let pieces: Vec<RecordBatch> = stream_segment(&path).unwrap().map(Result::unwrap).collect();
+        assert_eq!(pieces.len(), 3);
+        for piece in &pieces {
+            assert_eq!(piece.num_rows(), 1);
+            assert_eq!(weight(piece).0, big);
+        }
+    }
+
+    #[test]
+    fn a_large_row_among_short_ones_is_read_with_no_more_than_the_bound_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = BATCH_BYTES + (1 << 20);
+        let short = |first: usize| (first..first + 400).map(|i| payload(i, 2_000)).collect();
+        let calls: Vec<Vec<Vec<u8>>> = vec![short(0), vec![payload(400, big)], short(401)];
+        let path = segment(dir.path(), &calls);
+
+        let pieces: Vec<RecordBatch> = stream_segment(&path).unwrap().map(Result::unwrap).collect();
+        assert_eq!(seqs(&pieces), (0..801).collect::<Vec<u64>>());
+        let mut large = 0;
+        for piece in &pieces {
+            let (bytes, largest) = weight(piece);
+            if largest == big {
+                large += 1;
+                assert!(bytes - big <= BATCH_BYTES, "{} beside it", bytes - big);
+            } else {
+                assert!(bytes <= BATCH_BYTES);
+            }
+        }
+        assert_eq!(large, 1);
+    }
+
+    #[test]
+    fn a_value_stored_once_and_repeated_is_weighed_as_it_decodes() {
+        let dir = tempfile::tempdir().unwrap();
+        // The same 600 KB answer sixty times: a page of sixty references to
+        // one stored value, 36 MB once decoded.
+        let same = payload(7, 600_000);
+        let calls = vec![vec![same; 60]];
+        let path = segment(dir.path(), &calls);
+        assert!(std::fs::metadata(&path).unwrap().len() < 1 << 20);
+
+        let pieces: Vec<RecordBatch> = stream_segment(&path).unwrap().map(Result::unwrap).collect();
+        assert!(pieces.len() >= 5, "{} pieces", pieces.len());
+        for piece in &pieces {
+            assert!(weight(piece).0 <= BATCH_BYTES, "{} rows", piece.num_rows());
+        }
+        assert_eq!(seqs(&pieces), (0..60).collect::<Vec<u64>>());
+    }
+
+    #[test]
+    fn a_short_segment_is_one_piece() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = vec![(0..500).map(|i| payload(i, 300)).collect::<Vec<_>>()];
+        let path = segment(dir.path(), &calls);
+        let mut pieces = stream_segment(&path).unwrap();
+        assert_eq!(pieces.remaining(), 1);
+        assert_eq!(pieces.next_group(), Some(0));
+        assert_eq!(pieces.next().unwrap().unwrap().num_rows(), 500);
+        assert!(pieces.next().is_none());
+    }
+
+    #[test]
+    fn a_groups_keys_are_read_without_its_payloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = vec![(0..40).map(|i| payload(i, 1 << 20)).collect::<Vec<_>>()];
+        let path = segment(dir.path(), &calls);
+        let segment = Segment::open(&path).unwrap();
+        assert!(segment.row_groups() > 1);
+        let mut seen = 0;
+        for group in 0..segment.row_groups() {
+            let keys = segment.read_group(group, &["recv_micros", "seq"]).unwrap();
+            assert!(keys.iter().all(|b| b.num_columns() == 2));
+            let rows: usize = keys.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(rows, segment.rows_in(group));
+            assert_eq!(segment.int64_min(group, "recv_micros"), Some(seen as i64));
+            seen += rows;
+        }
+        assert_eq!(seen, 40);
+        // Not a column whose bounds are written.
+        assert_eq!(segment.int64_min(0, "seq"), None);
     }
 }

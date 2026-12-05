@@ -95,6 +95,13 @@ pub fn yesterday(now_micros: i64) -> String {
 }
 
 /// **Step 2**: every segment under the restored record opens and reads.
+///
+/// Every row is decoded, a bounded piece at a time
+/// ([`galata_segments::stream_segment`]): what this holds is a piece, not the
+/// segment. Reading each segment whole needed the memory of the record's
+/// largest, which for a closed day of order-history answers is most of a
+/// gigabyte, and the job's container has two. A segment that fails part-way
+/// fails the step as one that does not open does.
 pub fn read_record(root: &Path) -> Result<String, String> {
     if !root.is_dir() {
         return Err("the snapshot holds no ledger record".into());
@@ -102,11 +109,11 @@ pub fn read_record(root: &Path) -> Result<String, String> {
     let (mut segments, mut rows) = (0usize, 0usize);
     for (_, listed) in galata_segments::partitions_listed(root) {
         for (_, path) in listed {
-            let batches = galata_segments::read_segment(&path).map_err(|e| {
-                format!("segment {} of the record does not read: {e}", segments + 1)
-            })?;
+            let unread = |e| format!("segment {} of the record does not read: {e}", segments + 1);
+            for piece in galata_segments::stream_segment(&path).map_err(unread)? {
+                rows += piece.map_err(unread)?.num_rows();
+            }
             segments += 1;
-            rows += batches.iter().map(|b| b.num_rows()).sum::<usize>();
         }
     }
     if segments == 0 {

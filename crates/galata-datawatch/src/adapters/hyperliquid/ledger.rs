@@ -487,6 +487,19 @@ pub fn order_update_rows(
         .collect()
 }
 
+/// The orders an order history answer states, **each as the venue's own
+/// bytes**, in the venue's order: slices of the answer, nothing parsed out of
+/// them and nothing written again. `None` where the answer is not a list, so
+/// that what is not understood is archived whole.
+///
+/// For archiving an answer without what the answer before it stated
+/// ([`crate::ledger::run::list_of`]). The elements are compared as bytes, so
+/// no reading of an order's fields decides what the record keeps.
+pub fn order_history_elements(answer: &[u8]) -> Option<Vec<&[u8]>> {
+    let elements: Vec<&serde_json::value::RawValue> = serde_json::from_slice(answer).ok()?;
+    Some(elements.into_iter().map(|e| e.get().as_bytes()).collect())
+}
+
 /// One window of `portfolio`: its value and PnL points, `[time ms, value]`.
 /// Its volume is a figure for the window, not a point, and is left in the
 /// record.
@@ -1739,6 +1752,43 @@ mod tests {
             Event::Order(o) => o,
             other => panic!("not a resting order: {other:?}"),
         }
+    }
+
+    #[test]
+    fn an_order_historys_elements_are_the_answers_own_bytes() {
+        // Each element is a slice of the answer, and holds what one order of
+        // it parses to.
+        let parsed: Vec<serde_json::Value> = serde_json::from_slice(HISTORICAL_ORDERS).unwrap();
+        let elements = order_history_elements(HISTORICAL_ORDERS).unwrap();
+        assert_eq!(elements.len(), parsed.len());
+        let answer = HISTORICAL_ORDERS.as_ptr_range();
+        for (element, order) in elements.iter().zip(&parsed) {
+            let within = element.as_ptr_range();
+            assert!(answer.start <= within.start && within.end <= answer.end);
+            assert_eq!(
+                &serde_json::from_slice::<serde_json::Value>(element).unwrap(),
+                order
+            );
+        }
+
+        // Joined back, the elements of an answer as compact as the venue
+        // writes it are the answer, byte for byte; and the fixture's, which
+        // is laid out for reading, give the same rows.
+        let compact = serde_json::to_vec(&parsed).unwrap();
+        let joined = crate::ledger::run::list_of(&order_history_elements(&compact).unwrap());
+        assert!(joined == compact, "byte for byte");
+        let rejoined = crate::ledger::run::list_of(&elements);
+        assert!(
+            order_update_rows(&venue(), &main(), 5, &rejoined).unwrap()
+                == order_update_rows(&venue(), &main(), 5, HISTORICAL_ORDERS).unwrap()
+        );
+
+        // An empty history is an empty list, and what is not a list has no
+        // elements to take: it is archived as it is.
+        assert_eq!(order_history_elements(b"[]").unwrap().len(), 0);
+        assert_eq!(crate::ledger::run::list_of(&[]), b"[]");
+        assert!(order_history_elements(br#"{"error":"busy"}"#).is_none());
+        assert!(order_history_elements(b"[{\"order\":").is_none());
     }
 
     #[test]

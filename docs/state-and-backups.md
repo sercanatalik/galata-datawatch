@@ -60,6 +60,11 @@ tailnet (`add-state-backup`; its setup is `deploy/nas/README.md`):
 - **Watched by health**: `backup:<repo>/stale` (no success within twice the
   cadence plus an hour), `backup:copy/behind/<stream>` (a change unacknowledged
   for ten minutes, once the NAS has read at all: until then it is not deployed) and `backup:restore-test/failed` or `/stale`.
+- **The restore test reads the restored ledger record in bounded pieces.**
+  It decodes every row of every segment, at most 8 MiB at a time
+  (`galata_segments::stream_segment`), so the memory it needs does not follow
+  the record's largest segment. A segment that fails part-way fails the step,
+  by its number, as one that does not open does.
 - **An archive run that a compaction overlapped fails**, naming it, and the
   next hour's run is the retry: a lock is not seen across containers, so the
   run compares the archive's files before and after instead.

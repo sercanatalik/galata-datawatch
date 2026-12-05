@@ -28,6 +28,75 @@ durable. A segment is only named after its bytes have been synced, so readers
 never see a half-written file. See
 [`galata-segments`](../crates/galata-segments/README.md).
 
+### What a write and a read hold
+
+A segment is written in row groups, and a row group is closed at whichever
+of two bounds it reaches first:
+
+| Bound | Value | What it is for |
+|---|---|---|
+| `MAX_ROW_GROUP_ROWS` | 16,384 rows | A range read decodes a few groups of a day, not the day. This is the bound that closes every group of short rows: quotes, trades, transfers. |
+| `ROW_GROUP_BYTES` | 32 MiB, decoded | A group of wide rows stays a size any process here can hold. It is counted as a reader will hold the rows, not as they are stored: a day of order-history answers is 829 MB decoded and 33 MB on disk. |
+
+A row larger than the byte bound is a row group of its own. Datasets whose
+groups are under 32 MiB at 16,384 rows are written exactly as they were
+before the byte bound existed. A day of Hyperliquid quotes is 551 groups of
+2.6 MiB either way (`design/measured.md`, 2026-12-05).
+
+There are two ways to read a segment back:
+
+| Read | Returns | Holds | Right for |
+|---|---|---|---|
+| `read_segment`, `read_segment_range`, `Segment::read_where` | every batch at once | the segment, or the row groups a range selects | the tape, a projection, a flush of seconds: files small by construction |
+| `stream_segment`, `stream_segment_range` | the same rows in the same order, a piece at a time | one piece of at most `BATCH_BYTES` (8 MiB, decoded) | the record, where one segment can be a closed day of large answers |
+
+A streamed read plans its pieces from the footer. A row group under the
+bound is one piece. A larger one is cut along the pages of its widest
+column, each of which states the bytes it decodes to. A page that is over
+the bound on its own (one row larger than the bound, or a value stored once
+and repeated many times) is cut by its mean row, at least one row a piece.
+Nothing is refused for its size. Segments written as one large row group,
+before the byte bound, are read the same way and within the same bound.
+
+Compaction reads its inputs as streams and writes each piece as it reads it,
+so folding a day holds a piece and the row group being written. The rows of
+the segment it writes, and their order, are unchanged.
+
+### What a replay holds
+
+`replay::stream_range` merges the segments of a receipt range into receipt
+order, then sequence. It opens a segment when the merge reaches the first
+receipt in the segment's name, and reads it a piece at a time. What it holds
+is one piece of each segment overlapping the moment being replayed. Before
+2026-12-05 it held each of those segments whole, so a start's memory
+followed the record's largest file.
+
+Almost every segment is already in receipt order. A few are not: a compacted
+hour in which a fetched answer was written a second after a streamed frame
+it precedes. The order is restored exactly, without reading ahead:
+
+- A row read from a segment is held until no unread row of that segment can
+  precede it.
+- Within the row group being read, that is known from the group's receipt
+  and sequence columns, which are read on their own before its payloads (16
+  bytes a row). A row group that is one piece needs no such read.
+- For the row groups after it, that is known from the least receipt each
+  one's footer states. A row is yielded only when its receipt is strictly
+  earlier than all of them; a row sharing a receipt with a later group waits
+  for that group.
+- A row group whose footer states no least receipt rules nothing out. Every
+  row before it is held until it is read, and the segment's path is logged.
+  A segment with no statistics at all is therefore held whole, as every
+  segment was before.
+
+So a segment in order holds one piece, and a segment out of order holds one
+piece and the rows that are out of place. The most payload bytes a replay
+has held is counted (`Replay::most_held_bytes`), and logged once where it
+passes 128 MiB (`HELD_LOG_BYTES`).
+
+`read_range` and `read_all` collect a replay into a `Vec`, so they hold the
+range by design. They are for ranges known to be small.
+
 
 ## Querying the tape
 

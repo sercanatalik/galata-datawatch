@@ -182,6 +182,23 @@ impl AccountVenue for HyperliquidAccounts {
         ]
     }
 
+    /// A fill or a streamed order change is answered by the order history:
+    /// the order arrives with its type and its status within seconds. The
+    /// PnL history is points in time and stays at the events cadence; asking
+    /// it on every change read it some 1,750 times a day for 288 answers'
+    /// worth of points (2026-12-04).
+    fn history_asks_on_change(&self) -> &'static [(Ask, Series)] {
+        &[(Ask::OrderHistory, Series::OrderUpdates)]
+    }
+
+    /// The order history is the newest 2,000 orders, whole, on every read.
+    fn repeated_elements<'a>(&self, ask: Ask, answer: &'a [u8]) -> Option<Vec<&'a [u8]>> {
+        match ask {
+            Ask::OrderHistory => ledger::order_history_elements(answer),
+            _ => None,
+        }
+    }
+
     async fn account_wide(
         &self,
         ask: Ask,

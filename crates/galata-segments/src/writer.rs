@@ -95,7 +95,35 @@ pub const PRUNE_COLUMN: &str = "recv_micros";
 ///
 /// When both bounds are set the smaller wins, so turning this on later narrows
 /// groups rather than widening them — the safe direction to discover.
+///
+/// # The wide dataset arrived: see [`ROW_GROUP_BYTES`]
+///
+/// 2026-12-04, the ledger's record: a day of one account's order-history
+/// answers, 1,753 rows of up to 750 KB, folded into **one** row group of 829 MB
+/// (`bound-ledger-record-read`). The bound that answers it is not the
+/// library's, which stays unset below: that one counts *encoded* bytes, and
+/// those answers compress seventy to one, so 829 MB of them is 33 MB encoded
+/// and still one group at any sane threshold. What a reader holds is decoded
+/// bytes, so the writer counts those itself.
 pub const MAX_ROW_GROUP_ROWS: usize = 16_384;
+
+/// The most **decoded** bytes a row group holds, to within one row: a row
+/// group is closed when the rows written into it reach this, as it is at
+/// [`MAX_ROW_GROUP_ROWS`], whichever comes first.
+///
+/// **Decoded, counted by the writer** ([`SegmentWriter::write`]), for the
+/// reason [`MAX_ROW_GROUP_ROWS`] gives. It is the same quantity a reader pays
+/// for a group, and it does not move with the codec or with how well a day's
+/// rows happen to compress.
+///
+/// **Narrow datasets are written as before.** At the row bound a group of
+/// transfers or mints is about 600 KiB, quotes a few megabytes; none reaches
+/// this, so the row bound closes their groups exactly as it did.
+///
+/// 32 MiB: a group a range read may have to decode whole stays a size any
+/// process here can hold, and a day of large answers becomes a few dozen
+/// groups a range can choose among, rather than one.
+pub const ROW_GROUP_BYTES: usize = 32 * 1024 * 1024;
 
 /// The codec a store writes with.
 ///
@@ -190,9 +218,9 @@ fn properties(codec: Codec, prune_on: &[&str], labels: &[(&str, &str)]) -> Write
     let mut builder = WriterProperties::builder()
         .set_compression(codec.to_parquet())
         .set_max_row_group_row_count(Some(MAX_ROW_GROUP_ROWS))
-        // Unset on purpose: see MAX_ROW_GROUP_ROWS. When both are set the
-        // smaller limit wins, so turning this on later narrows groups rather
-        // than widening them — which is the safe direction to discover.
+        // Unset on purpose: it counts encoded bytes, which say little about
+        // what a reader will hold. The byte bound is ROW_GROUP_BYTES, counted
+        // decoded by SegmentWriter::write, which closes the groups itself.
         .set_max_row_group_bytes(None)
         // **The footer carries what reads prune on, and nothing else.**
         //
@@ -238,6 +266,10 @@ pub struct SegmentWriter {
     final_path: PathBuf,
     writer: Option<ArrowWriter<File>>,
     rows: usize,
+    /// Rows in the row group being written.
+    group_rows: usize,
+    /// Their decoded bytes.
+    group_bytes: usize,
 }
 
 impl SegmentWriter {
@@ -314,20 +346,67 @@ impl SegmentWriter {
             final_path,
             writer: Some(writer),
             rows: 0,
+            group_rows: 0,
+            group_bytes: 0,
         })
     }
 
     /// Append a batch.
+    ///
+    /// **Row groups are closed here**, at [`MAX_ROW_GROUP_ROWS`] rows or
+    /// [`ROW_GROUP_BYTES`] decoded bytes, whichever the group reaches first:
+    /// the batch is handed on in slices that each fit the group being
+    /// written, so a batch larger than a group is spread over several. A
+    /// group holds no more than the byte bound, or it holds one row that is
+    /// larger than the bound on its own.
     pub fn write(&mut self, batch: &RecordBatch) -> Result<(), SegmentError> {
+        let mut rest = batch.clone();
+        while rest.num_rows() > 0 {
+            let rows = rest.num_rows();
+            let most = rows.min(MAX_ROW_GROUP_ROWS - self.group_rows);
+            let room = ROW_GROUP_BYTES.saturating_sub(self.group_bytes);
+            let take = match fitting(&rest, most, room) {
+                // Not one more row fits a group that holds some: it is done.
+                0 if self.group_rows > 0 => {
+                    self.close_group()?;
+                    continue;
+                }
+                // A row larger than the bound: a group of its own.
+                0 => 1,
+                take => take,
+            };
+            let head = rest.slice(0, take);
+            self.writer
+                .as_mut()
+                .expect("present until finish")
+                .write(&head)
+                .map_err(|source| SegmentError::Parquet {
+                    path: self.temp_path.clone(),
+                    source,
+                })?;
+            self.rows += take;
+            self.group_rows += take;
+            self.group_bytes += decoded_bytes(&head);
+            if self.group_rows >= MAX_ROW_GROUP_ROWS || self.group_bytes >= ROW_GROUP_BYTES {
+                self.close_group()?;
+            }
+            rest = rest.slice(take, rows - take);
+        }
+        Ok(())
+    }
+
+    /// Close the row group being written. With none open this writes nothing.
+    fn close_group(&mut self) -> Result<(), SegmentError> {
         self.writer
             .as_mut()
             .expect("present until finish")
-            .write(batch)
+            .flush()
             .map_err(|source| SegmentError::Parquet {
                 path: self.temp_path.clone(),
                 source,
             })?;
-        self.rows += batch.num_rows();
+        self.group_rows = 0;
+        self.group_bytes = 0;
         Ok(())
     }
 
@@ -386,6 +465,41 @@ impl SegmentWriter {
 
         Ok(self.final_path.clone())
     }
+}
+
+/// How many of a batch's leading rows, up to `most`, decode to no more than
+/// `room` bytes. Exact: a slice's bytes are read from its offsets, so rows of
+/// uneven size are counted as they are, not by their mean.
+fn fitting(batch: &RecordBatch, most: usize, room: usize) -> usize {
+    if decoded_bytes(&batch.slice(0, most)) <= room {
+        return most;
+    }
+    // `fits` rows fit, `over` do not.
+    let (mut fits, mut over) = (0, most);
+    while over - fits > 1 {
+        let middle = fits + (over - fits) / 2;
+        if decoded_bytes(&batch.slice(0, middle)) <= room {
+            fits = middle;
+        } else {
+            over = middle;
+        }
+    }
+    fits
+}
+
+/// The bytes of a batch's own rows, decoded: what a reader will hold of them.
+/// A slice counts its rows and not the buffer it was cut from.
+fn decoded_bytes(batch: &RecordBatch) -> usize {
+    batch
+        .columns()
+        .iter()
+        .map(|column| {
+            column
+                .to_data()
+                .get_slice_memory_size()
+                .unwrap_or_else(|_| column.get_array_memory_size())
+        })
+        .sum()
 }
 
 impl Drop for SegmentWriter {
@@ -654,5 +768,148 @@ mod tests {
                 "{name}: statistics present = {has_statistics}, wanted {expected}"
             );
         }
+    }
+
+    /// A record's columns that matter here, each payload its own.
+    fn wide_batch(first: usize, widths: &[usize]) -> RecordBatch {
+        use arrow::array::{BinaryArray, Int64Array};
+        use arrow::datatypes::{DataType, Field, Schema};
+        use std::sync::Arc;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(PRUNE_COLUMN, DataType::Int64, false),
+            Field::new("payload", DataType::Binary, false),
+        ]));
+        let payloads: Vec<Vec<u8>> = widths
+            .iter()
+            .enumerate()
+            .map(|(i, width)| {
+                format!("{{\"oid\":{}}},", first + i)
+                    .bytes()
+                    .cycle()
+                    .take(*width)
+                    .collect()
+            })
+            .collect();
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from_iter_values(
+                    (first..first + widths.len()).map(|r| r as i64),
+                )),
+                Arc::new(BinaryArray::from_iter_values(
+                    payloads.iter().map(Vec::as_slice),
+                )),
+            ],
+        )
+        .unwrap()
+    }
+
+    /// The payload bytes each row group of a segment holds, and its rows.
+    fn groups(path: &Path) -> Vec<(usize, usize)> {
+        use arrow::array::{Array, BinaryArray};
+        let segment = crate::Segment::open(path).unwrap();
+        (0..segment.row_groups())
+            .map(|group| {
+                let bytes = segment
+                    .read_group(group, &["payload"])
+                    .unwrap()
+                    .iter()
+                    .map(|batch| {
+                        let payload: &BinaryArray =
+                            batch.column(0).as_any().downcast_ref().unwrap();
+                        payload.value_data().len()
+                    })
+                    .sum();
+                (segment.rows_in(group), bytes)
+            })
+            .collect()
+    }
+
+    fn written(calls: &[RecordBatch]) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let rows: usize = calls.iter().map(RecordBatch::num_rows).sum();
+        let cursor = Cursor::Time {
+            first_micros: 0,
+            last_micros: rows as i64 - 1,
+            pid: 1,
+            seq: 0,
+        };
+        let mut writer =
+            SegmentWriter::create(dir.path(), cursor, calls[0].schema(), Codec::Zstd).unwrap();
+        for call in calls {
+            writer.write(call).unwrap();
+        }
+        assert_eq!(writer.rows(), rows);
+        let path = writer.finish().unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn wide_rows_are_written_as_several_row_groups_within_the_bound() {
+        const MIB: usize = 1 << 20;
+        // 100 MiB a call at a time, and all in one call: a batch larger than
+        // a group is spread over several.
+        let by_call: Vec<RecordBatch> = (0..4).map(|c| wide_batch(c * 25, &[MIB; 25])).collect();
+        let at_once = vec![wide_batch(0, &[MIB; 100])];
+        for calls in [by_call, at_once] {
+            let (_dir, path) = written(&calls);
+            let groups = groups(&path);
+            assert!(groups.len() >= 4, "{groups:?}");
+            assert_eq!(groups.iter().map(|g| g.0).sum::<usize>(), 100);
+            for (rows, bytes) in &groups {
+                assert!(*bytes <= ROW_GROUP_BYTES, "{rows} rows, {bytes} bytes");
+            }
+            // And none is cut short of the bound but the last.
+            for (_, bytes) in &groups[..groups.len() - 1] {
+                assert!(*bytes + MIB > ROW_GROUP_BYTES - MIB, "{bytes} bytes");
+            }
+        }
+    }
+
+    #[test]
+    fn rows_of_uneven_size_are_counted_as_they_are() {
+        const MIB: usize = 1 << 20;
+        // Fifty large rows and then five thousand short ones, in one call:
+        // by the batch's mean row the large ones would all be one group.
+        let mut widths = vec![MIB; 50];
+        widths.extend(std::iter::repeat_n(100, 5_000));
+        let (_dir, path) = written(&[wide_batch(0, &widths)]);
+        let groups = groups(&path);
+        assert_eq!(groups.iter().map(|g| g.0).sum::<usize>(), 5_050);
+        for (rows, bytes) in &groups {
+            assert!(*bytes <= ROW_GROUP_BYTES, "{rows} rows, {bytes} bytes");
+        }
+    }
+
+    #[test]
+    fn a_row_larger_than_the_bound_is_a_row_group_of_its_own() {
+        let large = ROW_GROUP_BYTES + (1 << 20);
+        let (_dir, path) = written(&[
+            wide_batch(0, &[2_000; 10]),
+            wide_batch(10, &[large]),
+            wide_batch(11, &[2_000; 10]),
+        ]);
+        assert_eq!(groups(&path), vec![(10, 20_000), (1, large), (10, 20_000)]);
+    }
+
+    #[test]
+    fn short_rows_have_the_row_groups_they_had() {
+        // Forty thousand rows of forty bytes, in uneven calls: the row bound
+        // closes each group, exactly as when it was the only bound.
+        let calls: Vec<RecordBatch> = [0usize, 7_000, 23_000, 23_001]
+            .windows(2)
+            .map(|w| wide_batch(w[0], &vec![40; w[1] - w[0]]))
+            .chain([wide_batch(23_001, &vec![40; 40_000 - 23_001])])
+            .collect();
+        let (_dir, path) = written(&calls);
+        let rows: Vec<usize> = groups(&path).iter().map(|g| g.0).collect();
+        assert_eq!(
+            rows,
+            vec![
+                MAX_ROW_GROUP_ROWS,
+                MAX_ROW_GROUP_ROWS,
+                40_000 - 2 * MAX_ROW_GROUP_ROWS
+            ]
+        );
     }
 }

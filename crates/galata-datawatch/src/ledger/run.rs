@@ -38,6 +38,58 @@ use crate::source::stream::StreamSource;
 use crate::source::{Backoff, Frame};
 use crate::venue::{Cadence, Endpoint, Keepalive, Polled};
 
+/// A list of the given elements, each as it was given: `[a,b]`, and `[]` for
+/// none. What is archived of a [repeating list](AccountVenue::repeated_elements).
+///
+/// # An order history is archived once
+///
+/// Hyperliquid's order history is the account's newest 2,000 orders, whole,
+/// on every read, and it is read after every fill and every streamed order
+/// change as well as at the events cadence. Archived verbatim that was 830 MB
+/// of text in a day for one busy account (2026-12-04), of which 0.09% had not
+/// been stated by the answer before. So of each such answer the record keeps
+/// **the elements the last archived answer did not hold**:
+///
+/// - Compared **byte for byte**, as the venue wrote them. An order stated
+///   again with anything changed is archived again; nothing the venue said is
+///   lost, and a change in how the venue writes an unchanged order only
+///   archives more.
+/// - Against **the last answer archived for that account in this run**, kept
+///   whole in memory. A read that was refused changes nothing: the next
+///   answer is compared with the last one archived.
+/// - **The first answer of a run is archived whole**: nothing is held to
+///   compare it with. So every element dropped later is a copy of one
+///   archived earlier in the same run.
+/// - **An answer that adds nothing is archived as `[]`**: the read happened,
+///   and the record, the read's cadence and the status all say so. It is not
+///   a missed read, which archives nothing and is a gap.
+///
+/// What is read back is unchanged. Reading back keeps the first row of each
+/// identity; the first is always archived, and a dropped element is a literal
+/// copy of a row already there.
+pub fn list_of(elements: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(elements.iter().map(|e| e.len() + 1).sum::<usize>() + 2);
+    out.push(b'[');
+    for (index, element) in elements.iter().enumerate() {
+        if index > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(element);
+    }
+    out.push(b']');
+    out
+}
+
+/// What is archived of an answer, by [`AccountVenue::repeated_elements`].
+enum Unrepeated {
+    /// Not a list that repeats: the answer, as it is.
+    NotAList,
+    /// The first such answer of a run: whole, and remembered.
+    Whole,
+    /// These bytes in its place: the elements the last one did not hold.
+    Fresh(Vec<u8>),
+}
+
 /// What one frame of a venue's account stream is, to the loop.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -302,6 +354,24 @@ pub trait AccountVenue: Send + Sync {
     fn history_asks(&self) -> &'static [(Ask, Series)] {
         &[]
     }
+    /// Of [`history_asks`](AccountVenue::history_asks), the ones a streamed
+    /// change is answered by: what is read at once when a frame states that
+    /// something changed and not the whole of it. All of them, unless the
+    /// venue says fewer.
+    fn history_asks_on_change(&self) -> &'static [(Ask, Series)] {
+        self.history_asks()
+    }
+    /// The elements of an answer to `ask`, each as the venue's own bytes,
+    /// **where that answer is a list that states again what it stated
+    /// before**: the newest orders, whole, on every read. `None` for every
+    /// other answer, and for one that is not the list it should be; those are
+    /// archived as they are.
+    ///
+    /// The loop archives of such an answer only the elements the last one
+    /// archived did not hold, byte for byte; see [`list_of`].
+    fn repeated_elements<'a>(&self, _ask: Ask, _answer: &'a [u8]) -> Option<Vec<&'a [u8]>> {
+        None
+    }
     /// The history a venue [read by wallet](AccountVenue::reads_by_wallet)
     /// keeps, at the events cadence, each with the series a miss is a gap in
     /// and whether it is read **from its cursor** (`true`: rows that never
@@ -549,6 +619,11 @@ pub struct LedgerRun<V: AccountVenue, C: Clock> {
     polls: BTreeMap<(Account, String), Cadence>,
     /// (account, series) → the cadence of an account-wide read.
     wide_polls: BTreeMap<(Account, Series), Cadence>,
+    /// The last answer archived, whole, of each account's
+    /// [repeating list](AccountVenue::repeated_elements): what the next
+    /// answer's elements are compared with. Empty at a start, so the first
+    /// answer of a run is archived whole.
+    last_lists: BTreeMap<(Account, Series), Vec<u8>>,
     /// wallet → the cadence of its one read, on a venue read by wallet.
     wallet_polls: BTreeMap<Account, Cadence>,
     /// Not asked before this, holding to a wait the venue stated.
@@ -660,6 +735,7 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
             modes: BTreeMap::new(),
             polls: BTreeMap::new(),
             wide_polls: BTreeMap::new(),
+            last_lists: BTreeMap::new(),
             wallet_polls: BTreeMap::new(),
             held_until: None,
             reference: None,
@@ -1544,16 +1620,44 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
         Ok(())
     }
 
-    /// One account's whole reads at the events cadence, each on its own
-    /// cadence: an answer is archived verbatim, and a miss is a gap in that
-    /// read's series, as an account-wide read's is. What the answer repeats of
-    /// an earlier one is kept once by identity when it is read back.
+    /// What is archived of an answer that may be a
+    /// [repeating list](AccountVenue::repeated_elements): see [`list_of`].
+    fn without_repeats(&self, key: &(Account, Series), ask: Ask, answer: &[u8]) -> Unrepeated {
+        let Some(stated) = self.venue.repeated_elements(ask, answer) else {
+            return Unrepeated::NotAList;
+        };
+        let Some(before) = self
+            .last_lists
+            .get(key)
+            .and_then(|last| self.venue.repeated_elements(ask, last))
+        else {
+            return Unrepeated::Whole;
+        };
+        let before: std::collections::HashSet<&[u8]> = before.into_iter().collect();
+        let fresh: Vec<&[u8]> = stated
+            .into_iter()
+            .filter(|element| !before.contains(element))
+            .collect();
+        Unrepeated::Fresh(list_of(&fresh))
+    }
+
+    /// One account's whole reads, each on its own cadence: `asks` is the
+    /// venue's [history asks](AccountVenue::history_asks) at the events
+    /// cadence, and [those a change is answered by](AccountVenue::history_asks_on_change)
+    /// where a streamed frame asked. A miss is a gap in that read's series,
+    /// as an account-wide read's is.
+    ///
+    /// An answer is archived verbatim, **except a list that states its past
+    /// again**, which is archived without the elements the last answer
+    /// archived held ([`list_of`]). What an answer repeats of an earlier one
+    /// is, either way, kept once by identity when it is read back.
     async fn history_reads(
         &mut self,
         account: &ResolvedAccount,
+        asks: &'static [(Ask, Series)],
         pass: &mut EventsPass,
     ) -> Result<(), LedgerError> {
-        for &(ask, series) in self.venue.history_asks() {
+        for &(ask, series) in asks {
             let asked = self.clock.now_micros();
             let key = (account.alias.clone(), series);
             let interval = self.cadences.events_micros;
@@ -1566,7 +1670,24 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
                     let bytes = self
                         .venue
                         .compose_wide(ask, self.reference.as_deref(), &answer);
-                    self.record(account, ask, bytes).map_err(record_error)?;
+                    // A list that states its past again is archived without
+                    // what the last one archived stated, and remembered whole
+                    // only once the record has taken it: a write that fails
+                    // leaves the next answer compared with what was archived.
+                    match self.without_repeats(&key, ask, &bytes) {
+                        Unrepeated::NotAList => {
+                            self.record(account, ask, bytes).map_err(record_error)?
+                        }
+                        Unrepeated::Whole => {
+                            self.record(account, ask, bytes.clone())
+                                .map_err(record_error)?;
+                            self.last_lists.insert(key.clone(), bytes);
+                        }
+                        Unrepeated::Fresh(fresh) => {
+                            self.record(account, ask, fresh).map_err(record_error)?;
+                            self.last_lists.insert(key.clone(), bytes);
+                        }
+                    }
                     self.wide_polls
                         .entry(key)
                         .or_insert_with(|| Cadence::new(interval))
@@ -2013,7 +2134,8 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
             for kind in crate::ledger::events::EVENT_KINDS {
                 self.walk(&account, kind, &mut pass).await?;
             }
-            self.history_reads(&account, &mut pass).await?;
+            self.history_reads(&account, self.venue.history_asks(), &mut pass)
+                .await?;
             for kind in crate::ledger::events::EVENT_KINDS {
                 if self.reached.contains(&(account.alias.clone(), kind)) {
                     continue;
@@ -2374,12 +2496,16 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
         due.history = Some(due.history.map_or(at, |held| held.min(at)));
     }
 
-    /// The whole reads at the events cadence, every account, now: what a
-    /// streamed change the frame did not state whole asks for.
+    /// The whole reads a streamed change is answered by, every account, now:
+    /// what a frame that did not state the change whole asks for. **Not every
+    /// read of the events cadence**: on Hyperliquid a change is answered by
+    /// the order history, and the PnL history stays at its cadence
+    /// ([`AccountVenue::history_asks_on_change`]).
     async fn history_now(&mut self) -> Result<(), LedgerError> {
         let mut pass = EventsPass::default();
+        let asks = self.venue.history_asks_on_change();
         for account in self.polled() {
-            self.history_reads(&account, &mut pass).await?;
+            self.history_reads(&account, asks, &mut pass).await?;
         }
         Ok(())
     }
@@ -2501,6 +2627,9 @@ mod tests {
         open_orders_on: Mutex<BTreeMap<String, Result<Vec<u8>, Refusal>>>,
         /// What the order history answers.
         order_history: Mutex<Result<Vec<u8>, Refusal>>,
+        /// Archive it whole every time, as the loop did before it archived
+        /// a repeating list without its repeats: for comparing the two.
+        lists_whole: Mutex<bool>,
         /// What the portfolio answers.
         portfolio: Mutex<Result<Vec<u8>, Refusal>>,
         /// Its account stream, where the test serves one.
@@ -2536,6 +2665,7 @@ mod tests {
                 open_orders: Mutex::new(Ok(b"[]".to_vec())),
                 open_orders_on: Mutex::new(BTreeMap::new()),
                 order_history: Mutex::new(Ok(b"[]".to_vec())),
+                lists_whole: Mutex::new(false),
                 portfolio: Mutex::new(Ok(b"[]".to_vec())),
                 stream: None,
                 wide_asked: Mutex::new(Vec::new()),
@@ -2604,6 +2734,17 @@ mod tests {
                 (Ask::OrderHistory, Series::OrderUpdates),
                 (Ask::Portfolio, Series::PnlHistory),
             ]
+        }
+        fn history_asks_on_change(&self) -> &'static [(Ask, Series)] {
+            &[(Ask::OrderHistory, Series::OrderUpdates)]
+        }
+        fn repeated_elements<'a>(&self, ask: Ask, answer: &'a [u8]) -> Option<Vec<&'a [u8]>> {
+            match ask {
+                Ask::OrderHistory if !*self.lists_whole.lock().unwrap() => {
+                    hl::order_history_elements(answer)
+                }
+                _ => None,
+            }
         }
         fn states(
             &self,
@@ -3875,14 +4016,375 @@ mod tests {
         run.events_all().await.unwrap();
         run.fold_all().unwrap();
 
-        // Both answers are in the record, verbatim; each update is one row.
-        let main_history = payloads(&root, "order_updates")
-            .into_iter()
-            .filter(|p| matches!(&p.address, PayloadAddress::Account(a) if a.account == "acct"))
-            .count();
-        assert_eq!(main_history, 2);
+        // Both reads are in the record: the first answer verbatim, the second
+        // as the empty list, since it stated nothing the first had not. Each
+        // update is one row.
+        let main_history = order_histories(&root);
+        assert_eq!(main_history.len(), 2);
+        assert_eq!(main_history[0].1, HISTORICAL_ORDERS);
+        assert_eq!(main_history[1].1, b"[]");
         let stated: Vec<serde_json::Value> = serde_json::from_slice(HISTORICAL_ORDERS).unwrap();
         assert_eq!(projected_rows(&tape, Kind::OrderUpdates), stated.len());
+    }
+
+    /// The main account's archived order-history answers, oldest first, each
+    /// with when it was received.
+    fn order_histories(root: &std::path::Path) -> Vec<(i64, Vec<u8>)> {
+        payloads(root, "order_updates")
+            .into_iter()
+            .filter(|p| p.channel == hl::ORDER_HISTORY_CHANNEL)
+            .filter(|p| matches!(&p.address, PayloadAddress::Account(a) if a.account == "acct"))
+            .map(|p| (p.recv_micros, p.payload))
+            .collect()
+    }
+
+    /// One order as the venue states it in its history, as compact as the
+    /// venue writes it: `size` is the part of it that changes while its
+    /// number, status and time do not.
+    fn stated(oid: u64, status: &str, size: &str) -> String {
+        let at = 1_790_370_000_000 + oid as i64;
+        format!(
+            r#"{{"order":{{"children":[],"cloid":null,"coin":"TKNA","isPositionTpsl":false,"isTrigger":false,"limitPx":"343.024","oid":{oid},"orderType":"Limit","origSz":"2.0","reduceOnly":false,"side":"A","sz":"{size}","tif":"Gtc","timestamp":{},"triggerCondition":"N/A","triggerPx":"0.0"}},"status":"{status}","statusTimestamp":{at}}}"#,
+            at - 5
+        )
+    }
+
+    fn history_of(orders: &[String]) -> Vec<u8> {
+        format!("[{}]", orders.join(",")).into_bytes()
+    }
+
+    /// The main account, as the loop polls it.
+    fn main_account(run: &LedgerRun<Scripted, TestClock>) -> ResolvedAccount {
+        run.polled()
+            .into_iter()
+            .find(|a| a.alias.as_str() == "acct")
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn of_two_thousand_orders_stated_again_only_the_three_new_are_archived() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut run, root) = ledger(dir.path());
+        // Newest first and capped at two thousand, as the venue answers.
+        let orders: Vec<String> = (0..2_003).rev().map(|o| stated(o, "open", "2.0")).collect();
+        let first = history_of(&orders[3..]);
+        let second = history_of(&orders[..2_000]);
+        *run.venue.order_history.lock().unwrap() = Ok(first.clone());
+        run.boot().await.unwrap();
+        run.events_all().await.unwrap();
+        run.clock.advance_secs(300);
+        *run.venue.order_history.lock().unwrap() = Ok(second.clone());
+        run.events_all().await.unwrap();
+
+        let archived = order_histories(&root);
+        assert_eq!(archived.len(), 2);
+        assert!(archived[0].1 == first, "the first answer of a run, whole");
+        assert_eq!(
+            String::from_utf8(archived[1].1.clone()).unwrap(),
+            String::from_utf8(history_of(&orders[..3])).unwrap(),
+            "the three it had not stated, as the venue wrote them"
+        );
+        assert!(archived[1].1.len() * 500 < second.len());
+    }
+
+    #[tokio::test]
+    async fn an_order_stated_again_with_a_change_is_archived_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut run, root) = ledger(dir.path());
+        let before = [stated(2, "open", "2.0"), stated(1, "open", "2.0")];
+        // The same order, status and time; what is left of it differs.
+        let after = [stated(2, "open", "0.5"), stated(1, "open", "2.0")];
+        *run.venue.order_history.lock().unwrap() = Ok(history_of(&before));
+        run.boot().await.unwrap();
+        run.events_all().await.unwrap();
+        run.clock.advance_secs(300);
+        *run.venue.order_history.lock().unwrap() = Ok(history_of(&after));
+        run.events_all().await.unwrap();
+
+        let archived = order_histories(&root);
+        assert_eq!(archived[1].1, history_of(&after[..1]));
+        // And what is read back of it is still the row first archived.
+        run.fold_all().unwrap();
+        let rows = crate::ledger::events::read(
+            &root,
+            "hyperliquid",
+            "acct",
+            &[Kind::OrderUpdates],
+            run.venue.normaliser(),
+            &run.ours(),
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 2, "one row an identity");
+    }
+
+    #[tokio::test]
+    async fn the_first_answer_after_a_start_is_archived_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let orders = [stated(2, "open", "2.0"), stated(1, "open", "2.0")];
+        {
+            let (mut run, _) = ledger(dir.path());
+            *run.venue.order_history.lock().unwrap() = Ok(history_of(&orders));
+            run.boot().await.unwrap();
+            run.events_all().await.unwrap();
+        }
+        // A restart over the same record holds nothing to compare with.
+        let (mut run, root) = ledger_from(dir.path(), 1_000);
+        run.clock.advance_secs(600);
+        *run.venue.order_history.lock().unwrap() = Ok(history_of(&orders));
+        run.boot().await.unwrap();
+        run.events_all().await.unwrap();
+        run.clock.advance_secs(300);
+        run.events_all().await.unwrap();
+
+        let archived: Vec<Vec<u8>> = order_histories(&root).into_iter().map(|a| a.1).collect();
+        assert_eq!(
+            archived,
+            [history_of(&orders), history_of(&orders), b"[]".to_vec()]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_the_record_did_not_take_is_not_what_the_next_is_compared_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut run, root) = ledger(dir.path());
+        let orders: Vec<String> = (0..5).rev().map(|o| stated(o, "open", "2.0")).collect();
+        *run.venue.order_history.lock().unwrap() = Ok(history_of(&orders[2..]));
+        run.boot().await.unwrap();
+        run.events_all().await.unwrap();
+        let asks = run.venue.history_asks_on_change();
+        let account = main_account(&run);
+
+        // The record cannot be written to: a file stands where the day's
+        // partition of order updates would be made.
+        let day = payload_paths(&root, "order_updates")[0]
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let aside = day.with_file_name("aside");
+        run.clock.advance_secs(86_400);
+        let tomorrow = day.with_file_name(format!(
+            "date={}",
+            crate::calendar::date_of(run.clock.now_micros())
+        ));
+        std::fs::write(&tomorrow, b"in the way").unwrap();
+        *run.venue.order_history.lock().unwrap() = Ok(history_of(&orders[1..]));
+        let refused = run
+            .history_reads(&account, asks, &mut EventsPass::default())
+            .await;
+        assert!(refused.is_err(), "the record refused the answer");
+        std::fs::remove_file(&tomorrow).unwrap();
+        let _ = aside;
+
+        // The next answer states one order more. It is compared with the
+        // last answer the record took, so both it had not taken are archived.
+        run.clock.advance_secs(300);
+        *run.venue.order_history.lock().unwrap() = Ok(history_of(&orders));
+        run.history_reads(&account, asks, &mut EventsPass::default())
+            .await
+            .unwrap();
+        let archived = order_histories(&root);
+        assert_eq!(
+            archived.last().unwrap().1,
+            history_of(&orders[..2]),
+            "compared with the answer archived, not the one refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_adds_nothing_still_counts_as_a_read_and_a_refused_one_is_a_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut run, root, _tape) = projecting(dir.path());
+        let orders = [stated(2, "open", "2.0"), stated(1, "open", "2.0")];
+        *run.venue.order_history.lock().unwrap() = Ok(history_of(&orders));
+        run.boot().await.unwrap();
+        run.events_all().await.unwrap();
+        let first = run.clock.now_micros();
+
+        // The same answer five minutes on: archived as the empty list.
+        run.clock.advance_secs(300);
+        let second = run.clock.now_micros();
+        let pass = run.events_all().await.unwrap();
+        assert_eq!(pass.reads, 2, "the history and the portfolio, both read");
+        assert_eq!(order_histories(&root)[1], (second, b"[]".to_vec()));
+        // The status says when it was read.
+        assert_eq!(
+            run.status.accounts["acct"].account_wide_micros["order_updates"],
+            second
+        );
+        // The channel's read time, as the record gives it back, has moved.
+        run.fold_all().unwrap();
+        let history = run.histories.get(&main_account(&run).alias).unwrap();
+        assert!(first < second);
+        assert_eq!(history.read_at(hl::ORDER_HISTORY_CHANNEL), Some(second));
+        // And the read's cadence has not missed: no gap is recorded.
+        assert!(gaps(&root).iter().all(|g| g.series != Series::OrderUpdates));
+
+        // A read the venue refuses archives nothing and, once it has been
+        // missing for its cadence, is a gap. The answer after it is still
+        // compared with the last one archived.
+        run.clock.advance_secs(300);
+        *run.venue.order_history.lock().unwrap() = Err(Refusal::Unreachable);
+        run.events_all().await.unwrap();
+        assert_eq!(order_histories(&root).len(), 2);
+        assert_eq!(
+            gaps(&root)
+                .iter()
+                .filter(|g| g.series == Series::OrderUpdates)
+                .count(),
+            1
+        );
+        run.clock.advance_secs(300);
+        *run.venue.order_history.lock().unwrap() = Ok(history_of(&orders));
+        run.events_all().await.unwrap();
+        assert_eq!(order_histories(&root)[2].1, b"[]");
+    }
+
+    #[tokio::test]
+    async fn a_streamed_change_asks_for_the_order_history_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut run, root) = ledger(dir.path());
+        run.boot().await.unwrap();
+        run.events_all().await.unwrap();
+        let histories = |run: &LedgerRun<Scripted, TestClock>| -> (usize, usize) {
+            let asked = run.venue.wide_asked.lock().unwrap();
+            (
+                asked.iter().filter(|a| a.1 == Ask::OrderHistory).count(),
+                asked.iter().filter(|a| a.1 == Ask::Portfolio).count(),
+            )
+        };
+        let accounts = run.polled().len();
+        assert_eq!(
+            histories(&run),
+            (accounts, accounts),
+            "an events pass asks both of every account"
+        );
+
+        let now = run.clock.now_micros();
+        let waiting = || Due {
+            snapshot: i64::MAX,
+            events: i64::MAX,
+            discovery: i64::MAX,
+            connect: i64::MAX,
+            keepalive: i64::MAX,
+            publish: i64::MAX,
+            compact: i64::MAX,
+            history: None,
+            history_ran: i64::MIN / 2,
+            snapshot_ran: i64::MIN / 2,
+        };
+        let fill = format!(
+            r#"{{"channel":"userFills","data":{{"user":"{MAIN}","fills":[{}]}}}}"#,
+            fill_row(1)
+        );
+        let change = br#"{"channel":"orderUpdates","data":[]}"#.to_vec();
+        for frame in [fill.into_bytes(), change] {
+            let mut due = waiting();
+            run.on_frame(&frame, &mut due).unwrap();
+            assert_eq!(due.history, Some(now), "the frame asks for a history read");
+            let before = histories(&run);
+            run.history_now().await.unwrap();
+            assert_eq!(
+                histories(&run),
+                (before.0 + accounts, before.1),
+                "the order history of every account, and no portfolio"
+            );
+        }
+
+        // The events pass still asks both.
+        run.clock.advance_secs(300);
+        let before = histories(&run);
+        run.events_all().await.unwrap();
+        assert_eq!(histories(&run), (before.0 + accounts, before.1 + accounts));
+        let _ = root;
+    }
+
+    #[tokio::test]
+    async fn a_record_without_repeats_reads_back_and_publishes_what_a_whole_one_does() {
+        // The fixture's orders arriving, changing and leaving a window capped
+        // at five, read every five minutes and three times in a burst: one
+        // ledger archives each answer whole, as before, the other without
+        // what the last answer stated.
+        let fixture = hl::order_history_elements(HISTORICAL_ORDERS).unwrap();
+        let orders: Vec<String> = fixture
+            .iter()
+            .rev()
+            .map(|e| String::from_utf8(e.to_vec()).unwrap())
+            .collect();
+        assert!(orders.len() >= 8, "{} orders in the fixture", orders.len());
+        let mut answers: Vec<Vec<u8>> = Vec::new();
+        for newest in 1..=orders.len() {
+            let oldest = newest.saturating_sub(5);
+            let window: Vec<String> = orders[oldest..newest].iter().rev().cloned().collect();
+            // Stated three times over, and once with an order's text changed
+            // under the same number, status and time.
+            answers.push(history_of(&window));
+            answers.push(history_of(&window));
+            let mut changed = window.clone();
+            changed[0] = changed[0].replacen("\"sz\":", "\"sz\" :", 1);
+            answers.push(history_of(&changed));
+        }
+
+        let mut rows = Vec::new();
+        let mut published = Vec::new();
+        let mut sizes = Vec::new();
+        for whole in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let bus = Recorded::default();
+            let (run, root, tape) = projecting(dir.path());
+            let mut run = run.with_publication(Box::new(bus.clone()));
+            *run.venue.lists_whole.lock().unwrap() = whole;
+            run.publish().await.unwrap();
+            run.boot().await.unwrap();
+            for answer in &answers {
+                *run.venue.order_history.lock().unwrap() = Ok(answer.clone());
+                run.events_all().await.unwrap();
+                run.fold_all().unwrap();
+                run.publish().await.unwrap();
+                run.clock.advance_secs(300);
+            }
+            let read = crate::ledger::events::read(
+                &root,
+                "hyperliquid",
+                "acct",
+                &[Kind::OrderUpdates],
+                run.venue.normaliser(),
+                &run.ours(),
+            )
+            .unwrap();
+            assert!(!read.is_empty());
+            rows.push((
+                read,
+                galata_segments::read_segment(&crate::ledger::project::path_of(
+                    &tape,
+                    "hyperliquid",
+                    "acct",
+                    Kind::OrderUpdates,
+                ))
+                .unwrap(),
+            ));
+            let ids: Vec<String> = bus
+                .ids()
+                .into_iter()
+                .filter(|i| i.contains(":order_updates:"))
+                .collect();
+            assert!(!ids.is_empty());
+            published.push(ids);
+            sizes.push(
+                order_histories(&root)
+                    .iter()
+                    .map(|a| a.1.len())
+                    .sum::<usize>(),
+            );
+        }
+        assert!(rows[0].0 == rows[1].0, "the same order updates read back");
+        assert!(rows[0].1 == rows[1].1, "the same rows projected");
+        assert_eq!(published[0], published[1], "the same events published");
+        assert!(
+            sizes[1] * 3 < sizes[0],
+            "{} bytes without repeats, {} whole",
+            sizes[1],
+            sizes[0]
+        );
     }
 
     #[tokio::test]

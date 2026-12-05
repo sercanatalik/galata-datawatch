@@ -598,6 +598,42 @@ trades by hand** (`galata-wire`, `galata-exec`, `galata-markets`,
 
 ### Changed
 
+**A record is read a bounded piece at a time, and an order history is
+archived once** (`galata-segments`, `galata-datawatch`, `galata-backup`,
+`bound-ledger-record-read`)
+
+- `galata_segments::stream_segment` and `stream_segment_range` (`Pieces`,
+  `Segment::pieces`, `BATCH_BYTES`) read a segment in pieces of at most 8 MiB
+  decoded, the same rows in the same order as `read_segment` and
+  `read_segment_range`, which stay for files small by construction. A piece
+  is planned from the footer, along the pages of the widest column, so a
+  segment written as one large row group is read within the same bound.
+  `Segment` gains `open_paged`, `groups_for_range`, `int64_min`, `read_group`,
+  `row_groups`, `rows_in`, `schema` and `path`.
+- `SegmentWriter::write` closes a row group at `ROW_GROUP_BYTES` (32 MiB
+  **decoded**, counted by the writer) as well as at `MAX_ROW_GROUP_ROWS`. A
+  dataset whose groups are under that at 16,384 rows is written as before.
+- `replay::stream_range` holds a piece of each segment overlapping the
+  moment being replayed, where it held each of those segments whole. Rows a
+  segment holds out of receipt order still come out in order, exactly:
+  `Replay` holds a row until the row group's own keys and the later groups'
+  stated least receipt rule out anything earlier. `Replay::most_held_bytes`
+  and `HELD_LOG_BYTES` say what it held. A ledger's start no longer needs the
+  memory of its record's largest file.
+- Compaction and the restore test's read of the ledger record read the same
+  way. What a compacted segment holds, and in what order, is unchanged.
+- **The ledger archives of a Hyperliquid order history only the orders the
+  last archived answer did not state**, byte for byte; the first answer of a
+  run whole, and `[]` where an answer adds nothing
+  (`AccountVenue::repeated_elements`, `ledger::run::list_of`). What is read
+  back, published and projected is unchanged. An answer in the record after
+  the first of a run is no longer the venue's whole window.
+- A streamed fill or order change asks for the order history alone
+  (`AccountVenue::history_asks_on_change`); the PnL history is read at the
+  events cadence only.
+- A build without this change reads the new segments and the shorter answers
+  as it reads today's.
+
 **The closed days are projected once a night, not every hour**
 (`py/flows/project.py`, `project-closed-days-nightly`). `project-the-recent-days`
 still runs hourly at :40, but now rebuilds today so far; only the 00:40 run,
