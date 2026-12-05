@@ -865,6 +865,14 @@ take tens of seconds.
 
 ### Fixed
 
+- **`install-services.sh --status` no longer lists galata-exec and its guard
+  as twins.** The label a service's launchd job is looked up by was a list of
+  kinds that `exec` and `exec-guard` were never added to, so the status found
+  nothing of launchd's for either and reported each running container as one
+  "not started by launchd". The label is now one rule (`kind:instance` is
+  `com.galata.kind.instance`), and the install takes its label from the same
+  place.
+
 - **A fill no longer leaves its coin mismatched for a moment** (`galata-exec`).
   The venue's positions and its fills arrive apart, and the books were
   compared with the venue only when positions arrived, so a position stated
