@@ -627,6 +627,58 @@ async fn a_position_older_than_the_stream_holds_is_refused_naming_the_oldest() {
     assert_eq!(read(&mut body, 1, &mut carried).await[0].id, 9);
 }
 
+/// **A moment before what the stream holds is refused** (`cap-bus-streams`):
+/// once the byte cap or the age has removed the oldest messages, a read from
+/// before them would miss what was removed and is refused instead.
+#[tokio::test]
+async fn a_moment_older_than_the_stream_holds_is_refused_naming_the_oldest() {
+    let h = Harness::start().await;
+    let js = async_nats::jetstream::new(h.admin.clone());
+    let mut config = js
+        .get_stream("ACCOUNTS")
+        .await
+        .unwrap()
+        .info()
+        .await
+        .unwrap()
+        .config
+        .clone();
+    config.max_messages = 5;
+    js.update_stream(&config).await.unwrap();
+    for tid in 1..=12 {
+        h.publish(&fill(tid, 100 * tid as i64)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let state = js
+        .get_stream("ACCOUNTS")
+        .await
+        .unwrap()
+        .info()
+        .await
+        .unwrap()
+        .state
+        .clone();
+    let oldest = i64::try_from(state.first_timestamp.unix_timestamp_nanos() / 1_000).unwrap();
+    let before = oldest - 3_600_000_000;
+
+    let path = format!("/v1/accounts/live?accounts=hyperliquid/acct&from={before}");
+    let (status, body) = h.get(&path, None).await;
+    let text =
+        String::from_utf8(axum::body::to_bytes(body, 1 << 16).await.unwrap().to_vec()).unwrap();
+    assert_eq!(status, StatusCode::GONE, "{text}");
+    assert!(
+        text.contains(&format!("nothing from before {oldest}")),
+        "{text}"
+    );
+
+    // From the oldest held: served, from the oldest on.
+    let path = format!("/v1/accounts/live?accounts=hyperliquid/acct&from={oldest}");
+    let (status, mut body) = h.get(&path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut carried = String::new();
+    assert_eq!(read(&mut body, 1, &mut carried).await[0].trade, "8");
+}
+
 #[tokio::test]
 async fn the_oldest_rows_of_a_kind_come_first_and_only_as_many_as_asked() {
     // An opening holding's entry is the oldest the history states

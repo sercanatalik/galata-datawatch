@@ -109,6 +109,11 @@ it records to the bus's `ACCOUNTS` stream:
                 read past a cursor (var/ledger/venue=<v>/publication.json)
 ```
 
+The stream keeps seven days or 1.5 GiB, whichever is less, the oldest removed
+first (`cap-bus-streams`). It is a window, not the history: the ledger's
+record and projection are complete, and the bus is never asked to hold more
+than the broker's file store can.
+
 - **Each event is published once**, by its identity, however often the
   venue repeats it or however it arrives, stream or REST.
 - **Each state kind is published as one set**: every dex's newest rows

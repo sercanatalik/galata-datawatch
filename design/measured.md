@@ -7145,3 +7145,39 @@ whose `Compacted` the ledger no longer builds against; the failure is the one
 the live segments' missing labels show.
 
 **3.3: Hyperliquid stated no `liquidation` ledger update for either liquidation.** Read from the record on 2026-12-05: across both accounts the ledger-update answers hold sends and one withdrawal, and no update of type `liquidation`, though one account was liquidated on two days (cross margin, by market fills). The fills are the only statement of those liquidations. A liquidation row is therefore made from its fills alone and carries no notional or account value; the `liquidation` update type, seen only in an isolated-margin example, stays a ledger update with an unknown effect.
+
+## What fills the account stream, and what the broker holds — 2026-12-05
+
+`cap-bus-streams` tasks 1.1 and 1.2. The live broker at 17:10 UTC, read with
+the bus-admin identity: the stream's info with its subjects (counts only; the
+identity may not read a message). Accounts are numbered, not named.
+
+```text
+ACCOUNTS     1,753,198 messages   3,030,193,315 bytes   oldest 2026-11-28T17:10Z   63 subjects
+
+messages   account          kinds
+ 956,056   paper, one       positions, orders, margin, balances: 239,014 each
+ 568,604   hyperliquid, A   balances, token_margin, portfolio_margin,
+                            positions, margin: 108–120k each; pnl_history 45k
+ 161,019   hyperliquid, B   pnl_history 41k; margin, positions, balances,
+                            token_margin: 29–31k each
+  ~67,500  everything else  48 subjects, none over 2,500
+```
+
+- **One paper account is 55% of the stream's messages.** Each of its four
+  state kinds is published about every 2.5 s for the whole week: galata-paper
+  publishes all four sets of an account whenever a price it holds has moved,
+  at most once a second (`Engine::publish`). Positions and margin change with
+  the mark; open orders and balances mostly do not, and are published anyway.
+- **Hyperliquid account A publishes each state kind about every 5.5 s**, the
+  venue's 5 s push with positions marked to market: a change each time, as
+  the ledger's coalescing intends (2026-11-28, "The rate published").
+- The 2026-11-28 projection (0.26 GB a week) did not include a paper account
+  in positions; at 3.03 GB the stream gains about 0.43 GB a day.
+
+**The broker's own memory is not what fills its limit.** In the container at
+17:11, nats-server's peak resident set (VmHWM) was 377 MiB and its current
+317 MiB, while the container reported 943 MiB of its 2 GiB in use: the rest
+is the guest's page cache over a 3.5 GB store, read whole at each start
+("Stream state outdated, will rebuild"). A smaller store is less to rebuild
+and less to cache.

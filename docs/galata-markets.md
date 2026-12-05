@@ -272,7 +272,8 @@ curl -NsH "$T" "$M/v1/accounts/live?accounts=derive-xyz/example_derive_s3&kinds=
   token margin and open orders. For Derive it is margin state, position
   state, collateral and open orders.
   - Each set comes from the stream's last message on its subject, or, where
-    the stream (seven days) holds none, from the projection.
+    the stream (seven days, within its byte cap) holds none, from the
+    projection.
   - Each says `read_micros`, its `source` and its rows. A flat account's
     positions are an empty set at the time they were read.
   - A kind held nowhere is listed under `absent`, not answered as empty.
@@ -312,7 +313,9 @@ curl -NsH "$T" "$M/v1/accounts/live?accounts=derive-xyz/example_derive_s3&kinds=
   - It resumes with `Last-Event-ID` or `after`, and starts at a moment with
     `from`.
   - A position the stream no longer holds is refused (`410`), naming the
-    oldest it does.
+    oldest it does. So is a `from` before the oldest message it holds
+    (`cap-bus-streams`): the stream keeps seven days or its 1.5 GiB cap,
+    whichever is less, and what it removed is read from history.
   - A client that falls behind is disconnected, as on the market stream.
 - **Every account route is a read.** galata-markets holds no venue
   credential, and its bus identity may read the account stream and the

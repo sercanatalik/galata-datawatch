@@ -10,8 +10,8 @@
 //!
 //! ```text
 //!   MARKETS       markets.>          two hours, within a byte cap    lossy; holes declared
-//!   ACCOUNTS      accounts.>         seven days                      complete; acknowledged
-//!   RISK          risk.>             seven days                      complete; acknowledged
+//!   ACCOUNTS      accounts.>         seven days, within a byte cap   complete; acknowledged
+//!   RISK          risk.>             seven days, within a byte cap   complete; acknowledged
 //!   STATUS        status.>           the last message per subject    each venue's latest
 //!   LISTINGS      listings.>         the last message per subject    what each venue lists
 //!   KV_WATCHLIST  $KV.WATCHLIST.>    a key-value bucket              what is watched
@@ -60,6 +60,17 @@
 //! acknowledges each message only once stored, and its publisher republishes
 //! what was not acknowledged from its own record.
 //!
+//! **Every stream fits the broker's file store** (`cap-bus-streams`). A stream
+//! with no byte cap is bounded only by the store, and a full store refuses
+//! account messages as readily as market ones. On 2026-12-05 `ACCOUNTS`,
+//! uncapped, held 3.02 GB of the 4 GiB store, twelve times its projected
+//! week. So the large streams carry a byte cap beside their age, the oldest
+//! removed at whichever limit comes first, and [`FILE_STORE_BYTES`] is
+//! budgeted: the caps and a stated allowance for each small uncapped stream
+//! ([`UNCAPPED_ALLOWANCE`]) leave a quarter of the store free. The ledger's record, not
+//! the stream, is the complete history; a read from before what the stream
+//! holds is refused as aged.
+//!
 //! **Applied by the broker's start, and by nothing else** (`galata-bus`), with
 //! the one identity that may create, update and read streams
 //! ([`crate::grants::BUS_ADMIN`]). A producer publishes into a stream and can
@@ -72,15 +83,67 @@ use async_nats::jetstream::stream::{Config, DiscardPolicy, RetentionPolicy, Stor
 /// How long the market window keeps a message.
 pub const MARKET_WINDOW: Duration = Duration::from_secs(2 * 60 * 60);
 
+const MIB: i64 = 1024 * 1024;
+
 /// The market window's byte cap: age, not size, is what should remove a
-/// message. **Twice the two hours expected at fifty instruments**, as measured
-/// on the deployment with nine (`design/measured.md`, "The bus's window,
-/// full"): a message stored is about 330 bytes and an instrument about nine
-/// messages a second, so two hours of fifty is about 1.04 GB.
-pub const MARKET_WINDOW_BYTES: i64 = 2 * 1024 * 1024 * 1024;
+/// message. Two hours of fifty instruments is about 1.04 GB, as measured on
+/// the deployment with nine (`design/measured.md`, "The bus's window, full"):
+/// a message stored is about 330 bytes and an instrument about nine messages a
+/// second. 1 GiB is about that, and more than twice the 0.43 GB the window
+/// held on 2026-12-05 with today's instruments, inside the store's budget
+/// (`cap-bus-streams`).
+pub const MARKET_WINDOW_BYTES: i64 = 1024 * MIB;
 
 /// How long account data is kept.
 pub const ACCOUNTS_KEPT: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// The account stream's byte cap, beside its seven days: about 3.5 days at the
+/// 0.43 GB a day it gained in the week to 2026-12-05 (`design/measured.md`,
+/// "What fills the account stream"), and about six times the week projected
+/// for it before a paper account held positions.
+pub const ACCOUNTS_BYTES: i64 = 1536 * MIB;
+
+/// The risk stream's byte cap, beside its seven days: about 2.7 times the
+/// 95 MB it held on 2026-12-05.
+pub const RISK_BYTES: i64 = 256 * MIB;
+
+/// The broker's file store, `max_file_store` in `config/nats-server.conf`
+/// (the server reads `4GB` as GiB).
+pub const FILE_STORE_BYTES: i64 = 4096 * MIB;
+
+/// **What each stream with no byte cap is allowed in the budget**: bounded by
+/// message count or small by nature, each named so that a new uncapped stream
+/// must be sized before it is deployed.
+pub const UNCAPPED_ALLOWANCE: [(&str, i64); 10] = [
+    (STATUS_STREAM, MIB),
+    (LISTINGS_STREAM, 16 * MIB),
+    (WATCHLIST_STREAM, MIB),
+    (STRATEGIES_STREAM, 16 * MIB),
+    (PAPER_ORDER_STREAM, 64 * MIB),
+    (ALGOS_STREAM, MIB),
+    (ALGO_CHANGES_STREAM, 16 * MIB),
+    (EXEC_ORDER_STREAM, 64 * MIB),
+    (STRATEGY_WINDOW_STREAM, 64 * MIB),
+    (EXEC_STREAM, MIB),
+];
+
+/// The bytes the table may come to: each cap, and each uncapped stream's
+/// allowance, or `Err` naming a stream with neither.
+pub fn budgeted(streams: &[Stream]) -> Result<i64, String> {
+    let mut total = 0;
+    for stream in streams {
+        total += if stream.max_bytes > 0 {
+            stream.max_bytes
+        } else {
+            UNCAPPED_ALLOWANCE
+                .iter()
+                .find(|(name, _)| *name == stream.name)
+                .map(|(_, bytes)| *bytes)
+                .ok_or_else(|| format!("{} has no byte cap and no allowance", stream.name))?
+        };
+    }
+    Ok(total)
+}
 
 /// How long the paper order stream refuses a message id it already stored:
 /// longer than any client's retry of one request.
@@ -399,7 +462,7 @@ pub fn table() -> Vec<Stream> {
             name: ACCOUNT_STREAM,
             subjects: vec!["accounts.>".into()],
             max_age: ACCOUNTS_KEPT,
-            max_bytes: -1,
+            max_bytes: ACCOUNTS_BYTES,
             max_messages_per_subject: -1,
             duplicate_window: Duration::ZERO,
         },
@@ -408,7 +471,7 @@ pub fn table() -> Vec<Stream> {
             name: RISK_STREAM,
             subjects: vec!["risk.>".into()],
             max_age: ACCOUNTS_KEPT,
-            max_bytes: -1,
+            max_bytes: RISK_BYTES,
             max_messages_per_subject: -1,
             duplicate_window: Duration::ZERO,
         },
@@ -526,10 +589,56 @@ mod tests {
     }
 
     #[test]
-    fn account_data_is_kept_seven_days() {
+    fn account_data_is_kept_seven_days_within_a_cap() {
         let accounts = named("ACCOUNTS");
         assert_eq!(accounts.subjects, vec!["accounts.>"]);
         assert_eq!(accounts.max_age, Duration::from_secs(7 * 86_400));
+        assert_eq!(accounts.max_bytes, ACCOUNTS_BYTES);
+        assert_eq!(named("RISK").max_bytes, RISK_BYTES);
+    }
+
+    #[test]
+    fn the_streams_leave_a_quarter_of_the_file_store_free() {
+        let total = budgeted(&table()).unwrap();
+        assert!(
+            total * 4 <= FILE_STORE_BYTES * 3,
+            "the streams may hold {} MiB of a {} MiB store",
+            total / MIB,
+            FILE_STORE_BYTES / MIB
+        );
+    }
+
+    #[test]
+    fn a_cap_raised_past_the_budget_is_refused() {
+        let mut streams = table();
+        streams[0].max_bytes = 3 * 1024 * MIB;
+        let total = budgeted(&streams).unwrap();
+        assert!(total * 4 > FILE_STORE_BYTES * 3, "{total}");
+        streams.push(Stream {
+            name: "NEW",
+            max_bytes: -1,
+            ..streams[1].clone()
+        });
+        assert_eq!(
+            budgeted(&streams),
+            Err("NEW has no byte cap and no allowance".into())
+        );
+    }
+
+    #[test]
+    fn the_budgeted_store_is_the_deployed_one() {
+        let conf = include_str!("../../../config/nats-server.conf");
+        let line = conf
+            .lines()
+            .map(str::trim)
+            .find(|l| l.starts_with("max_file_store:"))
+            .expect("the deployed store states its cap");
+        let value = line.trim_start_matches("max_file_store:").trim();
+        let gib: i64 = value
+            .strip_suffix("GB")
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("{value} is not N GB"));
+        assert_eq!(gib * 1024 * MIB, FILE_STORE_BYTES);
     }
 
     #[test]
