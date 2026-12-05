@@ -211,6 +211,7 @@ mod tests {
             (Kind::Orders, "orders"),
             (Kind::OrderUpdates, "order_updates"),
             (Kind::PnlHistory, "pnl_history"),
+            (Kind::Liquidations, "liquidations"),
         ] {
             let subject = Subject::account(&derive, &alias, kind).unwrap();
             assert_eq!(

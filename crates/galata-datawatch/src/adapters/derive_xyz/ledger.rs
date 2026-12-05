@@ -47,8 +47,9 @@
 use std::collections::BTreeMap;
 
 use galata_wire::{
-    Account, Collateral, Envelope, Event, Fill, FundingPayment, MarginState, Num, Order, PnlPoint,
-    PositionState, Side, Ticker, Venue, millis_to_micros,
+    Account, Collateral, Counterparty, DexEffect, Direction, Effect, Envelope, Event, Fill,
+    FundingPayment, LedgerUpdate, Liquidation, LiquidationEntry, LiquidationPhase, MarginState,
+    Num, Order, PnlPoint, PositionState, Side, Ticker, Venue, millis_to_micros,
 };
 use serde_json::Value;
 
@@ -73,6 +74,14 @@ pub const TRADE_HISTORY_CHANNEL: &str = "private/get_trade_history";
 pub const FUNDING_HISTORY_CHANNEL: &str = "private/get_funding_history";
 /// The channel a window of a wallet's value history is recorded under.
 pub const VALUE_HISTORY_CHANNEL: &str = "private/get_subaccount_value_history";
+/// A wallet's deposits, withdrawals and transfers: the three answers of
+/// `private/get_deposit_history`, `private/get_withdrawal_history` and
+/// `private/get_erc20_transfer_history`, verbatim, recorded as one
+/// ([`transfers_window`]).
+pub const TRANSFERS_CHANNEL: &str = "history/transfers";
+/// The liquidation auctions of a wallet's subaccounts: every page of each
+/// one's `public/get_liquidation_history`, verbatim, as one window.
+pub const LIQUIDATION_HISTORY_CHANNEL: &str = "public/get_liquidation_history";
 
 /// The streamed channels (`add-realtime-account-ledger`, design D2), each
 /// subaccount's, after a login signed with the ledger's key. Their shapes are
@@ -218,6 +227,20 @@ pub fn history_window(period_secs: Option<i64>, pages: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
+/// A wallet's deposits, withdrawals and transfers as they are archived: the
+/// three answers verbatim, each under its own name.
+pub fn transfers_window(deposits: &[u8], withdrawals: &[u8], transfers: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(deposits.len() + withdrawals.len() + transfers.len() + 48);
+    out.extend_from_slice(b"{\"deposits\":");
+    out.extend_from_slice(deposits);
+    out.extend_from_slice(b",\"withdrawals\":");
+    out.extend_from_slice(withdrawals);
+    out.extend_from_slice(b",\"transfers\":");
+    out.extend_from_slice(transfers);
+    out.push(b'}');
+    out
+}
+
 /// How many pages a history answer says its window holds; one where it says
 /// nothing.
 pub fn num_pages(answer: &[u8]) -> u32 {
@@ -283,6 +306,7 @@ pub fn wallet_bytes(
     answer: &[u8],
 ) -> Vec<u8> {
     let mut named = serde_json::Map::new();
+    let mut parties = std::collections::BTreeSet::new();
     if let Ok(parsed) = serde_json::from_slice::<Value>(answer) {
         // Every subaccount the answer names, wherever: a portfolio, or a row
         // of a history window.
@@ -293,10 +317,26 @@ pub fn wallet_bytes(
                 named.insert(id, Value::String(alias.to_string()));
             }
         }
+        addresses(&parsed, &mut parties);
     }
     let mut out = Vec::with_capacity(answer.len() + 64 * named.len() + 32);
     out.extend_from_slice(b"{\"aliases\":");
     out.extend_from_slice(Value::Object(named).to_string().as_bytes());
+    // **The fingerprint of each address the answer holds**, so that a row
+    // can name a counterparty without the key and without the address
+    // (`capture-liquidations-and-transfers`). Left out where it holds none,
+    // which leaves every answer without one archived as before.
+    if !parties.is_empty() {
+        let fingerprints: serde_json::Map<String, Value> = parties
+            .into_iter()
+            .map(|address| {
+                let fp = fingerprint(key, &address);
+                (address, Value::String(fp))
+            })
+            .collect();
+        out.extend_from_slice(b",\"parties\":");
+        out.extend_from_slice(Value::Object(fingerprints).to_string().as_bytes());
+    }
     out.extend_from_slice(b",\"answer\":");
     out.extend_from_slice(answer);
     out.push(b'}');
@@ -329,12 +369,29 @@ pub fn wallet_names(key: &FingerprintKey, answer: &[u8]) -> Vec<(String, Option<
         .collect()
 }
 
-/// Every `subaccount_id` an answer holds, at any depth.
+/// Every address an answer holds, at any depth: a string of `0x` and forty
+/// hex digits. A transaction's hash is longer and is not one.
+fn addresses(v: &Value, out: &mut std::collections::BTreeSet<String>) {
+    match v {
+        Value::String(s) => {
+            if s.len() == 42 && s.starts_with("0x") && s[2..].bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                out.insert(s.to_ascii_lowercase());
+            }
+        }
+        Value::Object(map) => map.values().for_each(|x| addresses(x, out)),
+        Value::Array(items) => items.iter().for_each(|x| addresses(x, out)),
+        _ => {}
+    }
+}
+
+/// Every `subaccount_id` an answer holds, at any depth, and each side of a
+/// transfer (`from_subaccount_id`, `to_subaccount_id`).
 fn subaccount_ids(v: &Value, out: &mut std::collections::BTreeSet<String>) {
     match v {
         Value::Object(map) => {
             for (k, x) in map {
-                if k == "subaccount_id"
+                if k.ends_with("subaccount_id")
                     && let Some(id) = identifier(x)
                 {
                     out.insert(id);
@@ -643,6 +700,321 @@ pub fn history_rows(
     Ok(out)
 }
 
+/// Whether an archived wallet snapshot says a **bound** subaccount is being
+/// liquidated, or is about to be: `is_under_liquidation`, or a maintenance
+/// margin below zero, which is net of the requirement on this venue. Read
+/// from the rows, so it says what the projection says.
+pub fn states_liquidation(composed: &[u8]) -> bool {
+    let Ok(venue) = Venue::new(VENUE) else {
+        return false;
+    };
+    wallet_rows(&venue, 0, composed).is_ok_and(|rows| {
+        rows.iter().any(|row| match &row.event {
+            Event::MarginState(m) => {
+                m.under_liquidation == Some(true)
+                    || m.maintenance_margin
+                        .is_some_and(|margin| margin < Num::ZERO)
+            }
+            _ => false,
+        })
+    })
+}
+
+/// A composed wallet payload's parts: the alias of each subaccount it names,
+/// the fingerprint of each address, and the answer.
+struct Composed {
+    whole: Value,
+}
+
+impl Composed {
+    fn read(bytes: &[u8], kind: &'static str) -> Result<Composed, NormaliseError> {
+        let whole: Value =
+            serde_json::from_slice(bytes).map_err(|e| NormaliseError::Json(e.to_string()))?;
+        if whole.get("aliases").and_then(Value::as_object).is_none()
+            || whole.get("answer").is_none()
+        {
+            return Err(NormaliseError::Shape {
+                kind,
+                detail: "a window without its aliases or its answer".into(),
+            });
+        }
+        Ok(Composed { whole })
+    }
+
+    fn answer(&self) -> &Value {
+        &self.whole["answer"]
+    }
+
+    /// The alias a subaccount identifier is bound to, where it is.
+    fn alias(&self, id: Option<&Value>) -> Option<Account> {
+        let id = identifier(id?)?;
+        let alias = self.whole["aliases"].get(&id)?.as_str()?;
+        Account::new(alias).ok()
+    }
+
+    /// The fingerprint of an address the answer holds.
+    fn party(&self, address: Option<&Value>) -> Option<Counterparty> {
+        let address = address?.as_str()?.to_ascii_lowercase();
+        let fp = self.whole.get("parties")?.get(&address)?.as_str()?;
+        Some(Counterparty::Fingerprint(fp.to_string()))
+    }
+}
+
+/// What a movement of `asset` did to the subaccount's cash: its amount,
+/// signed by its direction, where the asset is USDC, and nothing where it is
+/// another (a collateral the fold holds no book of).
+fn cash_effect(asset: Option<&str>, amount: Option<Num>, direction: Direction) -> Effect {
+    match (asset, amount) {
+        (Some("USDC"), Some(amount)) => Effect::Known(vec![DexEffect {
+            dex: None,
+            usdc: match direction {
+                Direction::In => amount,
+                Direction::Out => -amount,
+            },
+        }]),
+        _ => Effect::Known(Vec::new()),
+    }
+}
+
+/// The rows of a wallet's deposits, withdrawals and transfers
+/// ([`TRANSFERS_CHANNEL`]): one ledger update for each movement, under the
+/// alias of the subaccount it moved into or out of, at the venue's time.
+///
+/// - **Its type is the list the venue states it in**: `deposit`,
+///   `withdrawal`, `transfer`. The amount is unsigned as stated, and the
+///   direction says which way.
+/// - **A transfer between two subaccounts of the wallet is stated twice**,
+///   once outgoing and once incoming (measured 2026-12-05): each is the row
+///   of its own side, naming the other by alias.
+/// - **Only a settled movement is one**: a row whose `batch_status` is stated
+///   and is not `Settled` moved nothing yet, and is read again once it has.
+/// - **No address, identifier or hash reaches a row**: another party is its
+///   keyed fingerprint, made when the answer was archived.
+/// - A withdrawal is read **in the shape a deposit has**: the wallet had made
+///   none to measure. Its other side is `recipient`, where that is stated.
+pub fn transfer_rows(
+    venue: &Venue,
+    recv_micros: i64,
+    bytes: &[u8],
+) -> Result<Vec<Envelope>, NormaliseError> {
+    let composed = Composed::read(bytes, "transfers")?;
+    let answer = composed.answer();
+    let listed = |part: &str, list: &str| -> Result<&[Value], NormaliseError> {
+        answer[part]["result"]
+            .get(list)
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .ok_or_else(|| NormaliseError::Shape {
+                kind: "transfers",
+                detail: format!("no {list} list"),
+            })
+    };
+    let settled = |row: &Value| {
+        row.get("batch_status")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s == "Settled")
+    };
+    let mut out = Vec::new();
+    let mut push = |row: &Value,
+                    account: Option<Account>,
+                    kind: &str,
+                    direction: Direction,
+                    counterparty: Option<Counterparty>| {
+        let Some(account) = account else {
+            return;
+        };
+        if !settled(row) {
+            return;
+        }
+        let asset = row.get("asset").and_then(Value::as_str);
+        let amount = num(row.get("amount"));
+        out.push(Envelope::for_account(
+            venue.clone(),
+            account,
+            row.get("timestamp")
+                .and_then(Value::as_i64)
+                .map(millis_to_micros),
+            recv_micros,
+            Event::LedgerUpdate(LedgerUpdate {
+                kind: kind.to_string(),
+                effect: cash_effect(asset, amount, direction),
+                counterparty,
+                token: asset.filter(|a| *a != "USDC").map(str::to_string),
+                amount,
+                fee: num(row.get("fee")),
+                direction: Some(direction),
+            }),
+        ));
+    };
+    for row in listed("deposits", "deposits")? {
+        push(
+            row,
+            composed.alias(row.get("subaccount_id")),
+            "deposit",
+            Direction::In,
+            composed.party(row.get("l1_sender")),
+        );
+    }
+    for row in listed("withdrawals", "withdrawals")? {
+        push(
+            row,
+            composed.alias(row.get("subaccount_id")),
+            "withdrawal",
+            Direction::Out,
+            composed.party(row.get("recipient")),
+        );
+    }
+    for row in listed("transfers", "transfers")? {
+        let Some(outgoing) = row.get("is_outgoing").and_then(Value::as_bool) else {
+            continue;
+        };
+        let (own, other, wallet, direction) = if outgoing {
+            (
+                "from_subaccount_id",
+                "to_subaccount_id",
+                "to_wallet",
+                Direction::Out,
+            )
+        } else {
+            (
+                "to_subaccount_id",
+                "from_subaccount_id",
+                "from_wallet",
+                Direction::In,
+            )
+        };
+        // The other side by alias where it is one of the wallet's own, else
+        // by the fingerprint of the wallet that holds it.
+        let counterparty = composed
+            .alias(row.get(other))
+            .map(Counterparty::Account)
+            .or_else(|| composed.party(row.get(wallet)));
+        push(
+            row,
+            composed.alias(row.get(own)),
+            "transfer",
+            direction,
+            counterparty,
+        );
+    }
+    Ok(out)
+}
+
+/// The rows of a window of liquidation histories
+/// ([`LIQUIDATION_HISTORY_CHANNEL`]): for each auction of a bound
+/// subaccount, **its opening** and **each taking** (a bid), every figure as
+/// the venue stated it (`capture-liquidations-and-transfers`, design D2).
+///
+/// - **The opening** is at the auction's start, with its fee, which the
+///   venue charges then, apart from any bid. An auction with no bid yet is
+///   an opening alone.
+/// - **A taking** is at the bid's time, with the share taken, the cash
+///   received and the signed change in each balance: an instrument's among
+///   `positions`, an asset's (the cash slice, under `USDC`) among
+///   `collateral`. It is identified by the bid's operation.
+/// - **The auction is named by its start second.** The venue's identifier
+///   also holds the subaccount's, which never leaves the archived answer;
+///   nor does the bidder's.
+/// - **No realised PnL is stated**: the venue's fields for it read "0" and
+///   empty on every bid (measured 2026-12-05), which is not a stated zero.
+pub fn liquidation_rows(
+    venue: &Venue,
+    recv_micros: i64,
+    bytes: &[u8],
+) -> Result<Vec<Envelope>, NormaliseError> {
+    let composed = Composed::read(bytes, "liquidations")?;
+    let shape = |detail: &str| NormaliseError::Shape {
+        kind: "liquidations",
+        detail: detail.into(),
+    };
+    let pages = composed.answer()["pages"]
+        .as_array()
+        .ok_or_else(|| shape("a window without its pages"))?;
+    let mut out = Vec::new();
+    for page in pages {
+        let auctions = page["result"]
+            .get("auctions")
+            .and_then(Value::as_array)
+            .ok_or_else(|| shape("a page without its auctions"))?;
+        for auction in auctions {
+            let Some(account) = composed.alias(auction.get("subaccount_id")) else {
+                continue;
+            };
+            let Some(start) = auction.get("start_timestamp").and_then(Value::as_i64) else {
+                continue;
+            };
+            let named = (start / 1_000).to_string();
+            let method = text(auction.get("auction_type"));
+            let blank = |phase: LiquidationPhase, id: String| Liquidation {
+                phase,
+                id,
+                auction: Some(named.clone()),
+                method: method.clone(),
+                share: None,
+                cash: None,
+                fee: None,
+                discount: None,
+                realised_pnl: None,
+                notional: None,
+                account_value: None,
+                positions: Vec::new(),
+                collateral: Vec::new(),
+                trade_ids: Vec::new(),
+            };
+            let mut opening = blank(LiquidationPhase::Opened, named.clone());
+            opening.fee = num(auction.get("fee"));
+            out.push(Envelope::for_account(
+                venue.clone(),
+                account.clone(),
+                Some(millis_to_micros(start)),
+                recv_micros,
+                Event::Liquidation(opening),
+            ));
+            for bid in list(auction, "bids") {
+                let Some(at) = bid.get("timestamp").and_then(Value::as_i64) else {
+                    continue;
+                };
+                let id = text(bid.get("operation_id")).unwrap_or_else(|| format!("{named}:{at}"));
+                let mut taking = blank(LiquidationPhase::Taken, id);
+                taking.share = num(bid.get("percent_liquidated"));
+                taking.cash = num(bid.get("cash_received"));
+                for (name, amount) in bid
+                    .get("amounts_liquidated")
+                    .and_then(Value::as_object)
+                    .into_iter()
+                    .flatten()
+                {
+                    let Some(amount) = num(Some(amount)) else {
+                        continue;
+                    };
+                    let entry = LiquidationEntry {
+                        dex: None,
+                        market: name.clone(),
+                        amount,
+                        price: None,
+                        realised_pnl: None,
+                    };
+                    // An instrument is named with its underlying
+                    // (`ETH-PERP`, `ETH-20261225-4000-C`); an asset is not.
+                    if name.contains('-') {
+                        taking.positions.push(entry);
+                    } else {
+                        taking.collateral.push(entry);
+                    }
+                }
+                out.push(Envelope::for_account(
+                    venue.clone(),
+                    account.clone(),
+                    Some(millis_to_micros(at)),
+                    recv_micros,
+                    Event::Liquidation(taking),
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn list<'a>(portfolio: &'a Value, field: &str) -> &'a [Value] {
     portfolio
         .get(field)
@@ -741,6 +1113,10 @@ impl Normalise for LedgerNormaliser {
                     payload.recv_micros,
                     &payload.payload,
                 )
+            }
+            TRANSFERS_CHANNEL => transfer_rows(&self.venue, payload.recv_micros, &payload.payload),
+            LIQUIDATION_HISTORY_CHANNEL => {
+                liquidation_rows(&self.venue, payload.recv_micros, &payload.payload)
             }
             other => Err(NormaliseError::UnknownChannel(other.to_string())),
         }
@@ -858,6 +1234,285 @@ mod tests {
             KEY.to_uppercase().replace("0X", "0x")
         )
         .into_bytes()
+    }
+
+    const DEPOSITS: &[u8] =
+        include_bytes!("../../../tests/fixtures/derive_xyz/ledger/get_deposit_history.json");
+    const NO_WITHDRAWALS: &[u8] =
+        include_bytes!("../../../tests/fixtures/derive_xyz/ledger/get_withdrawal_history.json");
+    const TRANSFERS: &[u8] =
+        include_bytes!("../../../tests/fixtures/derive_xyz/ledger/get_erc20_transfer_history.json");
+    const LIQUIDATIONS: &[u8] =
+        include_bytes!("../../../tests/fixtures/derive_xyz/ledger/get_liquidation_history.json");
+    const OPEN_AUCTION: &[u8] = include_bytes!(
+        "../../../tests/fixtures/derive_xyz/ledger/get_liquidation_history_open.json"
+    );
+
+    fn fp_key() -> FingerprintKey {
+        FingerprintKey::new(crate::config::Secret::new("k"))
+    }
+
+    /// A wallet payload as the loop archives it, subaccounts `1001` and
+    /// `1002` bound to `acct_s1` and `acct_s2`.
+    fn archived(answer: &[u8]) -> Vec<u8> {
+        let aliases: BTreeMap<String, Account> = [("1001", "acct_s1"), ("1002", "acct_s2")]
+            .into_iter()
+            .map(|(id, alias)| (fingerprint(&fp_key(), id), Account::new(alias).unwrap()))
+            .collect();
+        wallet_bytes(&fp_key(), &aliases, answer)
+    }
+
+    fn venue() -> Venue {
+        Venue::new(VENUE).unwrap()
+    }
+
+    fn updates(rows: &[Envelope]) -> Vec<(String, i64, &LedgerUpdate)> {
+        rows.iter()
+            .map(|r| match &r.event {
+                Event::LedgerUpdate(u) => {
+                    (r.account().unwrap().to_string(), r.at_micros.unwrap(), u)
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    fn n(v: &str) -> Num {
+        v.parse().unwrap()
+    }
+
+    /// `account-transfers`: a deposit, and a transfer between two subaccounts
+    /// of the wallet recorded under both, each naming the other by alias.
+    #[test]
+    fn a_wallets_deposits_and_transfers_are_ledger_updates_with_a_direction() {
+        let bytes = archived(&transfers_window(DEPOSITS, NO_WITHDRAWALS, TRANSFERS));
+        let rows = transfer_rows(&venue(), 9, &bytes).unwrap();
+        let stated = updates(&rows);
+        assert_eq!(stated.len(), 4, "two deposits, and a transfer's two sides");
+
+        let (account, at, deposit) = &stated[0];
+        assert_eq!((account.as_str(), *at), ("acct_s1", 1_796_300_000_000_000));
+        assert_eq!(deposit.kind, "deposit");
+        assert_eq!(deposit.direction, Some(Direction::In));
+        assert_eq!(deposit.amount, Some(n("100")), "unsigned, as stated");
+        assert_eq!(deposit.fee, Some(n("0")));
+        assert_eq!(deposit.token, None, "USDC");
+        assert_eq!(
+            deposit.effect,
+            Effect::Known(vec![DexEffect {
+                dex: None,
+                usdc: n("100")
+            }])
+        );
+        // Its sender, by keyed fingerprint.
+        assert_eq!(
+            deposit.counterparty,
+            Some(Counterparty::Fingerprint(fingerprint(
+                &fp_key(),
+                "0x00000000000000000000000000000000000000bb"
+            )))
+        );
+        assert_eq!(stated[1].0, "acct_s2", "the deposit that made a subaccount");
+
+        let (account, _, out) = &stated[2];
+        assert_eq!(account, "acct_s2");
+        assert_eq!(
+            (out.kind.as_str(), out.direction),
+            ("transfer", Some(Direction::Out))
+        );
+        assert_eq!(
+            out.counterparty,
+            Some(Counterparty::Account(Account::new("acct_s1").unwrap()))
+        );
+        assert_eq!(
+            out.effect,
+            Effect::Known(vec![DexEffect {
+                dex: None,
+                usdc: n("-100")
+            }])
+        );
+        let (account, _, into) = &stated[3];
+        assert_eq!(account, "acct_s1");
+        assert_eq!(into.direction, Some(Direction::In));
+        assert_eq!(
+            into.counterparty,
+            Some(Counterparty::Account(Account::new("acct_s2").unwrap()))
+        );
+        assert_eq!(into.amount, out.amount);
+
+        // No address, subaccount identifier or hash reaches a row.
+        let json = serde_json::to_string(&rows).unwrap();
+        for held in ["0x", "1001", "1002", "00000000-0000"] {
+            assert!(!json.contains(held), "{held} in {json}");
+        }
+    }
+
+    /// A withdrawal, **in the shape a deposit has**: the wallet had made none
+    /// to measure (2026-12-05). Another asset moves no cash, an unsettled
+    /// row is not a movement yet, and one of an unbound subaccount is left.
+    #[test]
+    fn a_withdrawal_is_out_and_names_its_recipient_by_fingerprint() {
+        let withdrawals = br#"{"id":"x","result":{"withdrawals":[
+            {"amount":"40","asset":"USDC","batch_status":"Settled","fee":"1","subaccount_id":1001,"timestamp":1796400000000,"recipient":"0x00000000000000000000000000000000000000CC","tx_hash":"0x00000000000000000000000000000000000000000000000000000000000000aa"},
+            {"amount":"2","asset":"ETH","batch_status":"Settled","fee":"0","subaccount_id":1002,"timestamp":1796400001000},
+            {"amount":"7","asset":"USDC","batch_status":"Pending","fee":"0","subaccount_id":1001,"timestamp":1796400002000},
+            {"amount":"7","asset":"USDC","batch_status":"Settled","fee":"0","subaccount_id":7777,"timestamp":1796400003000}
+        ]}}"#;
+        let none = br#"{"id":"x","result":{"deposits":[]}}"#;
+        let no_transfers = br#"{"id":"x","result":{"transfers":[]}}"#;
+        let bytes = archived(&transfers_window(none, withdrawals, no_transfers));
+        let rows = transfer_rows(&venue(), 9, &bytes).unwrap();
+        let stated = updates(&rows);
+        assert_eq!(stated.len(), 2);
+        let (account, _, w) = &stated[0];
+        assert_eq!(account, "acct_s1");
+        assert_eq!(
+            (w.kind.as_str(), w.direction),
+            ("withdrawal", Some(Direction::Out))
+        );
+        assert_eq!((w.amount, w.fee), (Some(n("40")), Some(n("1"))));
+        assert_eq!(
+            w.effect,
+            Effect::Known(vec![DexEffect {
+                dex: None,
+                usdc: n("-40")
+            }])
+        );
+        assert_eq!(
+            w.counterparty,
+            Some(Counterparty::Fingerprint(fingerprint(
+                &fp_key(),
+                "0x00000000000000000000000000000000000000cc"
+            )))
+        );
+        let (_, _, other) = &stated[1];
+        assert_eq!(other.token.as_deref(), Some("ETH"));
+        assert_eq!(other.effect, Effect::Known(Vec::new()), "no cash moved");
+        assert_eq!(other.counterparty, None);
+        assert!(!serde_json::to_string(&rows).unwrap().contains("0x"));
+
+        // An answer missing a list is not read as holding none.
+        let broken = archived(&transfers_window(
+            none,
+            br#"{"id":"x","result":{}}"#,
+            no_transfers,
+        ));
+        assert!(transfer_rows(&venue(), 9, &broken).is_err());
+    }
+
+    fn liquidations(rows: &[Envelope]) -> Vec<(String, i64, &Liquidation)> {
+        rows.iter()
+            .map(|r| match &r.event {
+                Event::Liquidation(l) => {
+                    (r.account().unwrap().to_string(), r.at_micros.unwrap(), l)
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    /// `account-liquidations`: an auction is its opening and each taking,
+    /// with what the venue states of each and nobody's identifier.
+    #[test]
+    fn an_auction_is_its_opening_and_each_taking() {
+        let bytes = archived(&history_window(None, &[LIQUIDATIONS.to_vec()]));
+        let rows = liquidation_rows(&venue(), 9, &bytes).unwrap();
+        let stated = liquidations(&rows);
+        // Two auctions: one with two takings, one with one.
+        assert_eq!(stated.len(), 5);
+        assert!(stated.iter().all(|(account, _, _)| account == "acct_s1"));
+
+        let (_, at, opening) = &stated[0];
+        assert_eq!(opening.phase, LiquidationPhase::Opened);
+        assert_eq!(*at, 1_796_500_200_000_000, "the auction's start");
+        assert_eq!(opening.id, "1796500200");
+        assert_eq!(opening.auction.as_deref(), Some("1796500200"));
+        assert_eq!(opening.method.as_deref(), Some("solvent"));
+        assert_eq!(opening.fee, Some(n("1.5")));
+        assert!(opening.share.is_none() && opening.cash.is_none());
+        assert!(opening.positions.is_empty() && opening.collateral.is_empty());
+
+        let (_, at, first) = &stated[1];
+        assert_eq!(first.phase, LiquidationPhase::Taken);
+        assert_eq!(*at, 1_796_500_260_000_000, "the bid's own time");
+        assert_eq!(first.id, "00000000-0000-4000-8000-000000000021");
+        assert_eq!(first.auction, opening.auction, "of that auction");
+        assert_eq!((first.share, first.cash), (Some(n("0.2")), Some(n("5"))));
+        assert_eq!(first.fee, None, "the fee is the opening's");
+        assert_eq!(
+            first.realised_pnl, None,
+            "a placeholder is not a stated zero"
+        );
+        let amounts: Vec<(&str, Num)> = first
+            .positions
+            .iter()
+            .map(|e| (e.market.as_str(), e.amount))
+            .collect();
+        assert_eq!(amounts.len(), 3);
+        assert!(amounts.contains(&("ETH-20261225-4000-C", n("-1.6"))));
+        assert!(amounts.contains(&("ETH-20261225-3000-P", n("0.8"))));
+        assert!(amounts.contains(&("ETH-PERP", n("-0.1"))));
+        assert_eq!(first.collateral.len(), 1, "the cash slice");
+        assert_eq!(
+            (
+                first.collateral[0].market.as_str(),
+                first.collateral[0].amount
+            ),
+            ("USDC", n("-20"))
+        );
+
+        let (_, at, second) = &stated[2];
+        assert_eq!(*at, 1_796_500_290_000_000);
+        assert_eq!((second.share, second.cash), (Some(n("0.25")), Some(n("4"))));
+        assert_ne!(second.id, first.id, "two takings, two rows");
+
+        assert_eq!(stated[3].2.phase, LiquidationPhase::Opened);
+        assert_eq!(stated[4].2.share, Some(n("0.1")));
+        assert_eq!(stated[4].2.positions.len(), 2);
+
+        // Neither the bidder's identifier, the subaccount's nor a hash.
+        let json = serde_json::to_string(&rows).unwrap();
+        for held in ["900001", "1001", "0x"] {
+            assert!(!json.contains(held), "{held} in {json}");
+        }
+    }
+
+    #[test]
+    fn an_auction_nobody_has_bid_in_is_an_opening_alone_and_an_unbound_ones_is_left() {
+        let bytes = archived(&history_window(None, &[OPEN_AUCTION.to_vec()]));
+        let rows = liquidation_rows(&venue(), 9, &bytes).unwrap();
+        let stated = liquidations(&rows);
+        assert_eq!(stated.len(), 1);
+        assert_eq!(stated[0].2.phase, LiquidationPhase::Opened);
+        assert_eq!(stated[0].2.fee, Some(n("1")));
+
+        // Bound to nothing, an auction's rows wait for discovery.
+        let unbound = wallet_bytes(
+            &fp_key(),
+            &BTreeMap::new(),
+            &history_window(None, &[LIQUIDATIONS.to_vec()]),
+        );
+        assert!(liquidation_rows(&venue(), 9, &unbound).unwrap().is_empty());
+        // A page that is not an answer is refused, not read as empty.
+        let broken = archived(&history_window(
+            None,
+            &[br#"{"id":"x","result":{}}"#.to_vec()],
+        ));
+        assert!(liquidation_rows(&venue(), 9, &broken).is_err());
+    }
+
+    /// An answer holding no address is archived as it was before fingerprints
+    /// were added to the payload.
+    #[test]
+    fn an_answer_without_an_address_is_archived_without_parties() {
+        let plain = archived(br#"{"result":[{"subaccount_id":1001}]}"#);
+        assert_eq!(
+            String::from_utf8(plain).unwrap(),
+            r#"{"aliases":{"1001":"acct_s1"},"answer":{"result":[{"subaccount_id":1001}]}}"#
+        );
+        let with = archived(DEPOSITS);
+        let v: Value = serde_json::from_slice(&with).unwrap();
+        assert!(v["parties"].as_object().is_some_and(|p| !p.is_empty()));
     }
 
     #[test]

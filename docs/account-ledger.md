@@ -69,6 +69,25 @@ session key ([below](#derive-a-wallet-read-with-a-session-key)).
 - **A market is named as the venue names it**: an order's and a fill's market
   is text, so a spot pair (`@107`, `PURR/USDC`) is kept. The fold counts spot
   fills apart (`spot_fills`), since a spot trade moves no perp position.
+- **A liquidation is a row of its own** (`liquidations`,
+  `capture-liquidations-and-transfers`). On Hyperliquid it is made from the
+  fills that carried it out: the fills on one market at one venue time that
+  name the account as the user liquidated are one liquidation.
+  - It is identified by that market and time, so the stream, the history and
+    a read back of the record state the same one, once.
+  - It names its fills' trade ids, the size taken (signed: a long taken is
+    negative), the mark and the method the venue states. The PnL and fees
+    stay on the fills, which are recorded as fills as before; nothing else is
+    summed.
+  - A liquidator's own fill names somebody else and makes none.
+  - Hyperliquid's `liquidation` ledger update stays a ledger update. None was
+    stated for the liquidations measured (`design/measured.md`, 2026-12-05).
+- **A movement says in or out** where the venue's answer does: a ledger
+  update's `direction` is `in` or `out` of the account, and its amount stays
+  unsigned as stated. A deposit is in, a withdrawal out, a send or transfer
+  by which side the account was on, a vault deposit out and its withdrawal
+  in. A type whose answer does not say (a class transfer inside the account,
+  a liquidation, one this build does not know) has none.
 - **Its cost is declared**: each read's weight counts against `ledger_share`
   of the venue's budget, and a configuration that cannot afford its cadences
   is refused at load. Open orders cost 20 a dex each snapshot, and the order
@@ -175,6 +194,13 @@ session_key_warn_days = 14
                                   private/get_funding_history          ──▶ funding_payments
                                   private/get_subaccount_value_history ──▶ pnl_history, window "3600"
                                   each wallet-wide, a whole window
+                                  private/get_deposit_history          ─┐
+                                  private/get_withdrawal_history        ├▶ ledger_updates, one answer of the three
+                                  private/get_erc20_transfer_history   ─┘
+                                  public/get_liquidation_history       ──▶ liquidations
+                                  UNSIGNED, one read per subaccount
+  a snapshot that states a        public/get_liquidation_history       at once, once a snapshot
+  liquidation
 ```
 
 - **The key.** Make one with `scripts/make-derive-session-key.sh`, which hands
@@ -217,7 +243,88 @@ session_key_warn_days = 14
     between two reads is not seen.
   - The value history is asked hourly, and its points are each subaccount's
     value and margins as stated. Derive states no PnL, and none is computed.
+- **Its movements are ledger updates** (`capture-liquidations-and-transfers`):
+  each deposit, withdrawal and transfer is one, under the subaccount it moved
+  into or out of, with the list it was stated in as its type (`deposit`,
+  `withdrawal`, `transfer`), its asset, its amount unsigned as stated, its fee
+  and its `direction`.
+  - The three answers are wallet-wide and recorded as one, all three or
+    none, from the newest movement held (from the wallet's first, where none
+    is). A refused read is a gap in `ledger_updates` for each subaccount.
+  - A transfer between two subaccounts of the wallet is stated twice, once
+    outgoing and once incoming: each is its own side's row, naming the other
+    by alias.
+  - Another party is a keyed fingerprint, made when the answer is archived
+    (the payload's `parties`). No address, subaccount identifier or
+    transaction hash reaches a row.
+  - Only a settled movement is one. A USDC movement moves the subaccount's
+    cash; another asset's moves none.
+  - Its reach is on the status surface: `consistent` where the earliest
+    movement held precedes everything else held of the subaccount, `lost`
+    where the subaccount traded before it.
+  - A withdrawal is read in the shape a deposit has: the wallet had made none
+    to measure (`design/measured.md`, 2026-12-05).
+- **A liquidation is two kinds of row**, as the venue states an auction:
+  - its **opening**, at the auction's start, with the fee, which is charged
+    then; and each **taking** (a bid), at its own time, with the share of the
+    subaccount taken, the cash received, and the signed change in every
+    balance: instruments as `positions`, the cash slice as `collateral`.
+  - Both carry the auction, named by its start second. The venue's own
+    identifier holds the subaccount's, and stays in the archived answer with
+    the bidder's.
+  - No realised PnL is recorded: the venue's fields for it read zero on every
+    bid, and that is a placeholder, not a figure.
+  - The history is public and stated one subaccount at a time, so it is one
+    unsigned read for each, every page, read whole each time (an auction
+    gains takings after it opens). A refused read is a gap in `liquidations`
+    for each subaccount.
+  - **A snapshot that says so is followed by it at once**: one stating a
+    bound subaccount `under_liquidation`, or its maintenance margin below
+    zero, is followed by the liquidation history without waiting for the
+    events pass, once a snapshot.
 - **Its cost**: Derive allows 300 reads a minute per wallet, shared with the
   owner's own use. A rate refusal's stated wait holds the venue, and a
   snapshot due inside it is a throttled gap. The four history windows cost a
-  read each, a page each as measured.
+  read each, a page each as measured; the three movement histories a read
+  each; the liquidation history a read a subaccount, declared against the
+  wallet though it is public, and once more after a snapshot at worst.
+
+## The fold: liquidations, Derive snapshots and net transfers
+
+The fold report (`ledger-fold-<venue>.json` beside the status surface) is a
+cache derived from the record; `capture-liquidations-and-transfers` added the
+following to it.
+
+- **A liquidation moves the books.** A taking that states the change in each
+  instrument moves each book by it, with no fill: the basis of what remains
+  is unchanged, and what it realised is the venue's where stated and counted
+  as not held where not (`liquidations_applied`).
+  - A Hyperliquid liquidation names its fills, which are applied as fills, so
+    it changes no book again. An auction's opening takes nothing.
+  - A taking that states a share and no amounts is a `liquidation_breaks`
+    entry, and no position is changed by an assumed share.
+- **Derive's snapshots are checked.** Each subaccount's positions as a
+  snapshot states them are compared with its books, as a Hyperliquid
+  snapshot is, once the fills and liquidations before it have been read:
+  `snapshot_agreements`, or a `snapshot_differences` entry with both figures.
+  - Positions only. Derive's average price keeps the whole original cost
+    against a position a liquidation cut, so it is no basis to check.
+  - An option past its expiry (08:00 UTC on the date in its name) that the
+    snapshot no longer holds is closed and listed under `expired`, not
+    reported as a difference. Nothing is realised for it: the fold holds no
+    settlement price.
+- **Net transfers.** `net_transfers` is, per token, what the record shows
+  moved into the account less what moved out: each ledger update's amount by
+  its direction. An update stating neither is no movement across the
+  account's edge.
+- **The value less net transfers is derived, and appears nowhere else.**
+  `stated_value` is the venue's newest statement of the account's value (a
+  Derive snapshot's; the newest point of Hyperliquid's portfolio history),
+  and `value_less_net_transfers` is that less the USDC net. It is not the
+  venue's PnL, it is not recorded, projected or published, and
+  `pnl_history` is unchanged.
+  - `net_transfers_incomplete` says why the two figures are not whole, where
+    they are not: a movement stating an amount without a direction (or the
+    reverse), by its type; movements that do not reach the account's start;
+    or a second token, in which case the value less the net is not stated
+    at all.

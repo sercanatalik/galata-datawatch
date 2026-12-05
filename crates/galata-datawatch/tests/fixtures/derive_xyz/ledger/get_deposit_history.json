@@ -1,0 +1,59 @@
+{
+ "id": "00000000-0000-4000-8000-000000000001",
+ "result": {
+  "deposits": [
+   {
+    "action_id": 2,
+    "amount": "100",
+    "asset": "USDC",
+    "batch_status": "Settled",
+    "batch_uuid": "00000000-0000-4000-8000-000000000002",
+    "bridge_origin": {
+     "rail": "lifi",
+     "source_address": "0x00000000000000000000000000000000000000bb",
+     "source_chain_id": 1,
+     "source_tx_hash": "0x0000000000000000000000000000000000000000000000000000000000000066"
+    },
+    "fallback_error_code": null,
+    "fallback_error_data": null,
+    "fallback_error_message": null,
+    "fee": "0",
+    "is_fallback": false,
+    "l1_sender": "0x00000000000000000000000000000000000000bb",
+    "l1_tx_hash": "0x00000000000000000000000000000000000000000000000000000000000000ca",
+    "new_subaccount": false,
+    "operation_id": "00000000-0000-4000-8000-000000000302",
+    "subaccount_id": 1001,
+    "timestamp": 1796300000000,
+    "tx_hash": "0x0000000000000000000000000000000000000000000000000000000000000192",
+    "wallet": "0x0003000300030003000300030003000300030003"
+   },
+   {
+    "action_id": 1,
+    "amount": "100",
+    "asset": "USDC",
+    "batch_status": "Settled",
+    "batch_uuid": "00000000-0000-4000-8000-000000000001",
+    "bridge_origin": {
+     "rail": "lifi",
+     "source_address": "0x00000000000000000000000000000000000000bb",
+     "source_chain_id": 1,
+     "source_tx_hash": "0x0000000000000000000000000000000000000000000000000000000000000065"
+    },
+    "fallback_error_code": null,
+    "fallback_error_data": null,
+    "fallback_error_message": null,
+    "fee": "0",
+    "is_fallback": false,
+    "l1_sender": "0x00000000000000000000000000000000000000bb",
+    "l1_tx_hash": "0x00000000000000000000000000000000000000000000000000000000000000c9",
+    "new_subaccount": true,
+    "operation_id": "00000000-0000-4000-8000-000000000301",
+    "subaccount_id": 1002,
+    "timestamp": 1796000000000,
+    "tx_hash": "0x0000000000000000000000000000000000000000000000000000000000000191",
+    "wallet": "0x0003000300030003000300030003000300030003"
+   }
+  ]
+ }
+}

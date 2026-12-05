@@ -13,8 +13,9 @@ use galata_wire::{Account, Kind, Series, Venue};
 
 use super::ledger::{self, LedgerNormaliser};
 use super::private::{
-    GET_FUNDING_HISTORY, GET_ORDER_HISTORY, GET_TRADE_HISTORY, GET_VALUE_HISTORY, PrivateClient,
-    PrivateError, RATE_REFUSED, answer_error, refused, retry_after_ms,
+    GET_DEPOSIT_HISTORY, GET_FUNDING_HISTORY, GET_ORDER_HISTORY, GET_TRADE_HISTORY,
+    GET_TRANSFER_HISTORY, GET_VALUE_HISTORY, GET_WITHDRAWAL_HISTORY, PrivateClient, PrivateError,
+    RATE_REFUSED, answer_error, refused, retry_after_ms,
 };
 use super::sign::SessionKey;
 use crate::capture::Refusal;
@@ -110,6 +111,33 @@ const HISTORY_MAX_PAGES: u32 = 20;
 /// The period a value history is asked at, in seconds: hourly.
 const VALUE_PERIOD_SECS: i64 = 3_600;
 
+impl DeriveAccounts {
+    /// Every page of every bound subaccount's liquidation history, as one
+    /// window. **One unsigned read a subaccount**, since the venue states the
+    /// history one account at a time; refused whole if any page is.
+    async fn liquidation_history(&self, subs: &[ResolvedAccount]) -> Result<Vec<u8>, Refused> {
+        let mut pages: Vec<Vec<u8>> = Vec::new();
+        for sub in subs {
+            let id: u64 = sub
+                .address()
+                .expose()
+                .parse()
+                .map_err(|_| Refused::from(Refusal::Unreachable))?;
+            let mut total = 1;
+            let mut page = 1;
+            while page <= total {
+                let answer = answered(self.client.liquidations(id, page, HISTORY_PAGE_SIZE).await)?;
+                if page == 1 {
+                    total = ledger::num_pages(&answer).min(HISTORY_MAX_PAGES);
+                }
+                pages.push(answer);
+                page += 1;
+            }
+        }
+        Ok(ledger::history_window(None, &pages))
+    }
+}
+
 impl AccountVenue for DeriveAccounts {
     fn venue(&self) -> &Venue {
         self.normaliser.venue()
@@ -127,6 +155,8 @@ impl AccountVenue for DeriveAccounts {
             Ask::TradeHistory => ledger::TRADE_HISTORY_CHANNEL,
             Ask::FundingHistory => ledger::FUNDING_HISTORY_CHANNEL,
             Ask::ValueHistory => ledger::VALUE_HISTORY_CHANNEL,
+            Ask::TransferHistory => ledger::TRANSFERS_CHANNEL,
+            Ask::LiquidationHistory => ledger::LIQUIDATION_HISTORY_CHANNEL,
             _ => NOT_ASKED,
         }
     }
@@ -242,13 +272,30 @@ impl AccountVenue for DeriveAccounts {
     /// Orders change after they first appear (Derive states each at its
     /// latest status), so their window always reaches back; trades, funding
     /// and value points do not, and are read from the newest held.
+    ///
+    /// Deposits, withdrawals and transfers are one read, from the newest
+    /// movement held. The liquidation history is read whole each time: an
+    /// auction gains takings after it opens, and the venue's answer takes no
+    /// bound that was measured (`capture-liquidations-and-transfers`).
     fn wallet_history_asks(&self) -> &'static [(Ask, Series, bool)] {
         &[
             (Ask::OrderHistory, Series::OrderUpdates, false),
             (Ask::TradeHistory, Series::Fills, true),
             (Ask::FundingHistory, Series::FundingPayments, true),
             (Ask::ValueHistory, Series::PnlHistory, true),
+            (Ask::TransferHistory, Series::LedgerUpdates, true),
+            (Ask::LiquidationHistory, Series::Liquidations, false),
         ]
+    }
+
+    fn wallet_states_liquidation(&self, composed: &[u8]) -> bool {
+        ledger::states_liquidation(composed)
+    }
+
+    /// A wallet's movements are read from its first, where none is held: its
+    /// value is read net of every deposit, however old.
+    fn wallet_history_from_start(&self, ask: Ask) -> bool {
+        ask == Ask::TransferHistory
     }
 
     /// Every page of the window: the first says how many there are. Each
@@ -256,11 +303,39 @@ impl AccountVenue for DeriveAccounts {
     async fn wallet_history(
         &self,
         master: &ResolvedAccount,
+        subs: &[ResolvedAccount],
         ask: Ask,
         from_micros: i64,
         now_micros: i64,
     ) -> Result<Vec<u8>, Refused> {
+        if ask == Ask::LiquidationHistory {
+            return self.liquidation_history(subs).await;
+        }
         let key = signer(master)?;
+        if ask == Ask::TransferHistory {
+            // Three wallet-wide answers, none paged (measured 2026-12-05),
+            // recorded as one: all three, or nothing.
+            let mut answers = Vec::with_capacity(3);
+            for method in [
+                GET_DEPOSIT_HISTORY,
+                GET_WITHDRAWAL_HISTORY,
+                GET_TRANSFER_HISTORY,
+            ] {
+                let mut window = serde_json::Map::new();
+                window.insert("start_timestamp".into(), (from_micros / 1_000).into());
+                window.insert("end_timestamp".into(), (now_micros / 1_000).into());
+                answers.push(answered(
+                    self.client
+                        .history(method, &key, master.address(), now_micros, window)
+                        .await,
+                )?);
+            }
+            return Ok(ledger::transfers_window(
+                &answers[0],
+                &answers[1],
+                &answers[2],
+            ));
+        }
         let (method, from_key, to_key, period) = match ask {
             Ask::OrderHistory => (GET_ORDER_HISTORY, "from_timestamp", "to_timestamp", None),
             Ask::TradeHistory => (GET_TRADE_HISTORY, "from_timestamp", "to_timestamp", None),
@@ -453,7 +528,7 @@ pub async fn check_key(
 mod tests {
     use super::super::local_server::{header, serve_routes};
     use super::super::private::{
-        GET_ALL_PORTFOLIOS, GET_SUBACCOUNTS, SESSION_KEYS, WALLETS_OF_KEY,
+        GET_ALL_PORTFOLIOS, GET_LIQUIDATION_HISTORY, GET_SUBACCOUNTS, SESSION_KEYS, WALLETS_OF_KEY,
     };
     use super::*;
     use crate::config::{ConfigError, Ledger, LedgerAccount, Secret, SecretSource};
@@ -796,6 +871,36 @@ mod tests {
                         "../../../tests/fixtures/derive_xyz/ledger/get_subaccount_value_history.json"
                     )),
                 ),
+                (
+                    GET_DEPOSIT_HISTORY,
+                    200,
+                    history(include_bytes!(
+                        "../../../tests/fixtures/derive_xyz/ledger/get_deposit_history.json"
+                    )),
+                ),
+                (
+                    GET_WITHDRAWAL_HISTORY,
+                    200,
+                    history(include_bytes!(
+                        "../../../tests/fixtures/derive_xyz/ledger/get_withdrawal_history.json"
+                    )),
+                ),
+                (
+                    GET_TRANSFER_HISTORY,
+                    200,
+                    history(include_bytes!(
+                        "../../../tests/fixtures/derive_xyz/ledger/get_erc20_transfer_history.json"
+                    )),
+                ),
+                // The venue states one subaccount's auctions at a time; the
+                // fixture's are the first's, whichever is asked.
+                (
+                    GET_LIQUIDATION_HISTORY,
+                    200,
+                    history(include_bytes!(
+                        "../../../tests/fixtures/derive_xyz/ledger/get_liquidation_history.json"
+                    )),
+                ),
             ]
         }
 
@@ -806,7 +911,7 @@ mod tests {
                 match v {
                     serde_json::Value::Object(map) => {
                         for (k, x) in map.iter_mut() {
-                            if k == "subaccount_id"
+                            if k.ends_with("subaccount_id")
                                 && let Some(id) = x.as_u64()
                                 && (1001..=1003).contains(&id)
                             {
@@ -860,13 +965,13 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_wallets_history_is_four_windows_each_bound_to_its_subaccount() {
+        async fn a_wallets_history_is_six_windows_each_bound_to_its_subaccount() {
             let dir = tempfile::tempdir().unwrap();
             let (run, asked, _) = ledger_over(dir.path(), &IDS[..2]).await;
             let mut run = folding(run, dir.path());
             run.boot().await.unwrap();
             let pass = run.events_all().await.unwrap();
-            assert_eq!((pass.reads, pass.missed), (4, 0));
+            assert_eq!((pass.reads, pass.missed), (6, 0));
             run.fold_all().unwrap();
 
             // Every window starts thirty days back: nothing is held yet.
@@ -956,7 +1061,7 @@ mod tests {
             );
             run.clock().advance_secs(300);
             let pass = run.events_all().await.unwrap();
-            assert_eq!((pass.reads, pass.missed, pass.gaps), (3, 1, 2));
+            assert_eq!((pass.reads, pass.missed, pass.gaps), (5, 1, 2));
             let fill_gaps: Vec<_> = gaps(dir.path())
                 .into_iter()
                 .filter(|(_, g)| g.series == galata_wire::Series::Fills)
@@ -978,6 +1083,200 @@ mod tests {
                 last_body(&asked, GET_ORDER_HISTORY)["from_timestamp"],
                 (NOW + 600_000_000 - crate::ledger::run::FIRST_REACH_MICROS) / 1_000
             );
+        }
+
+        /// `account-transfers` and `account-liquidations`, through the loop:
+        /// a wallet's movements and its subaccounts' auctions are recorded
+        /// once under each subaccount, however often the venue states them.
+        #[tokio::test]
+        async fn a_wallets_movements_and_liquidations_are_recorded_once_under_each_subaccount() {
+            let dir = tempfile::tempdir().unwrap();
+            let (run, asked, _) = ledger_over(dir.path(), &IDS[..2]).await;
+            let mut run = folding(run, dir.path());
+            run.boot().await.unwrap();
+            run.events_all().await.unwrap();
+            run.fold_all().unwrap();
+
+            // Nothing is held yet: the movements are asked from the first.
+            for method in [
+                GET_DEPOSIT_HISTORY,
+                GET_WITHDRAWAL_HISTORY,
+                GET_TRANSFER_HISTORY,
+            ] {
+                let body = last_body(&asked, method);
+                assert_eq!(body["start_timestamp"], 0, "{method}");
+                assert_eq!(body["end_timestamp"], NOW / 1_000, "{method}");
+                assert_eq!(body["wallet"], WALLET, "{method}: signed, by wallet");
+            }
+            // The auctions are asked of each subaccount, unsigned.
+            {
+                let asked = asked.lock().unwrap();
+                let reads: Vec<&String> = asked
+                    .iter()
+                    .filter(|r| r.contains(GET_LIQUIDATION_HISTORY))
+                    .collect();
+                assert_eq!(reads.len(), 2, "one a subaccount");
+                for (request, id) in reads.iter().zip(&IDS[..2]) {
+                    let body: serde_json::Value = serde_json::from_str(
+                        crate::adapters::derive_xyz::local_server::body(request),
+                    )
+                    .unwrap();
+                    assert_eq!(body["subaccount_id"], *id);
+                    assert_eq!(body["page"], 1);
+                    assert!(body.get("wallet").is_none(), "public: no wallet");
+                    assert!(
+                        !request.to_lowercase().contains("x-derivesignature"),
+                        "and no signature"
+                    );
+                }
+            }
+
+            let tape = dir.path().join("ledger-tape");
+            let counts = |tape: &Path| {
+                (
+                    projected(tape, "purse_s1", Kind::LedgerUpdates),
+                    projected(tape, "purse_s2", Kind::LedgerUpdates),
+                    projected(tape, "purse_s1", Kind::Liquidations),
+                )
+            };
+            // A deposit and one side of the transfer each; and two openings
+            // with three takings of four, four and three balances.
+            assert_eq!(counts(&tape), (2, 2, 13));
+
+            // **The movements' reach, by evidence**: the second subaccount's
+            // deposit precedes everything else held of it; the first traded
+            // before the earliest movement held, so one is missing.
+            let reach = |run: &LedgerRun<DeriveAccounts, TestClock>, alias: &str| {
+                run.status().accounts[alias].events["ledger_updates"].reach
+            };
+            assert_eq!(
+                reach(&run, "purse_s2"),
+                Some(galata_wire::Reach::Consistent)
+            );
+            assert_eq!(reach(&run, "purse_s1"), Some(galata_wire::Reach::Lost));
+
+            // The venue states them all again: nothing new is recorded, and
+            // the movements are asked from the newest held.
+            run.clock().advance_secs(300);
+            let pass = run.events_all().await.unwrap();
+            assert_eq!(pass.missed, 0);
+            run.fold_all().unwrap();
+            assert_eq!(counts(&tape), (2, 2, 13));
+            assert_eq!(
+                last_body(&asked, GET_DEPOSIT_HISTORY)["start_timestamp"],
+                1_796_300_000_000_i64,
+                "the newest movement held"
+            );
+        }
+
+        /// `account-liquidations`: a snapshot stating a subaccount under
+        /// liquidation, or its maintenance margin below zero, is followed by
+        /// the liquidation history at once; one read a snapshot, and none
+        /// after a snapshot that says neither.
+        #[tokio::test]
+        async fn a_snapshot_that_says_so_is_followed_by_the_liquidation_history() {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut run, asked, routes) = ledger_over(dir.path(), &IDS[..2]).await;
+            run.boot().await.unwrap();
+            let reads = |asked: &Mutex<Vec<String>>| {
+                asked
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| r.contains(GET_LIQUIDATION_HISTORY))
+                    .count()
+            };
+            let payloads = |root: &Path| {
+                crate::replay::read_all(root)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|r| r.payload().channel == ledger::LIQUIDATION_HISTORY_CHANNEL)
+                    .count()
+            };
+            let stating = |change: &dyn Fn(&mut serde_json::Value)| {
+                let mut answer: serde_json::Value = serde_json::from_str(&portfolios()).unwrap();
+                change(&mut answer["result"][0]);
+                answer.to_string()
+            };
+
+            // An ordinary snapshot asks nothing more.
+            let pass = run.snapshot_all().await.unwrap();
+            assert_eq!((pass.liquidation_reads, reads(&asked)), (0, 0));
+
+            // Under liquidation: the history of each subaccount, before any
+            // events pass.
+            set(
+                &routes,
+                GET_ALL_PORTFOLIOS,
+                stating(&|p| p["is_under_liquidation"] = true.into()),
+            );
+            run.clock().advance_secs(300);
+            let pass = run.snapshot_all().await.unwrap();
+            assert_eq!(pass.liquidation_reads, 1);
+            assert_eq!(reads(&asked), 2, "one a subaccount");
+            assert_eq!(payloads(dir.path()), 1, "recorded as one answer");
+
+            // The margin below zero says it too; two such snapshots in a row
+            // ask twice, not more.
+            set(
+                &routes,
+                GET_ALL_PORTFOLIOS,
+                stating(&|p| p["maintenance_margin"] = "-76".into()),
+            );
+            run.clock().advance_secs(300);
+            let pass = run.snapshot_all().await.unwrap();
+            assert_eq!((pass.liquidation_reads, reads(&asked)), (1, 4));
+            assert_eq!(payloads(dir.path()), 2);
+
+            // A subaccount the ledger has not bound says nothing to it.
+            let mut unbound: serde_json::Value = serde_json::from_str(&portfolios()).unwrap();
+            unbound["result"][1]["is_under_liquidation"] = true.into();
+            set(&routes, GET_ALL_PORTFOLIOS, unbound.to_string());
+            run.clock().advance_secs(300);
+            let pass = run.snapshot_all().await.unwrap();
+            assert_eq!((pass.liquidation_reads, reads(&asked)), (0, 4));
+        }
+
+        /// A refused read is a gap in its own kind for each subaccount, and
+        /// the movements are recorded whole or not at all.
+        #[tokio::test]
+        async fn a_refused_movement_or_liquidation_read_is_a_gap_in_its_kind() {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut run, _, routes) = ledger_over(dir.path(), &IDS[..2]).await;
+            run.boot().await.unwrap();
+            // An answered pass first, so the miss has a span to be a gap of.
+            run.events_all().await.unwrap();
+            let refusal = r#"{"id":"x","error":{"code":10000,"message":"x"}}"#;
+            set(&routes, GET_WITHDRAWAL_HISTORY, refusal.into());
+            set(&routes, GET_LIQUIDATION_HISTORY, refusal.into());
+            run.clock().advance_secs(300);
+            let pass = run.events_all().await.unwrap();
+            assert_eq!((pass.reads, pass.missed, pass.gaps), (4, 2, 4));
+            let by_series = |series: galata_wire::Series| {
+                let mut accounts: Vec<String> = gaps(dir.path())
+                    .into_iter()
+                    .filter(|(_, g)| g.series == series)
+                    .map(|(account, _)| account)
+                    .collect();
+                accounts.sort();
+                accounts
+            };
+            assert_eq!(
+                by_series(galata_wire::Series::LedgerUpdates),
+                ["purse_s1", "purse_s2"]
+            );
+            assert_eq!(
+                by_series(galata_wire::Series::Liquidations),
+                ["purse_s1", "purse_s2"]
+            );
+            // The deposits answered, and are not recorded without the
+            // withdrawals: the cursor never passes an unread answer.
+            let held = crate::replay::read_all(dir.path())
+                .unwrap()
+                .into_iter()
+                .filter(|r| r.payload().channel == ledger::TRANSFERS_CHANNEL)
+                .count();
+            assert_eq!(held, 1, "the answered pass's, and none for the refused one");
         }
 
         fn set(routes: &Routes, path: &str, body: String) {

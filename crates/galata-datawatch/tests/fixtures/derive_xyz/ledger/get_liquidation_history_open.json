@@ -1,0 +1,22 @@
+{
+ "id": "00000000-0000-4000-8000-000000000001",
+ "result": {
+  "auctions": [
+   {
+    "auction_id": "1001-1796600000",
+    "auction_type": "solvent",
+    "bids": [],
+    "end_timestamp": null,
+    "fee": "1",
+    "risk_universe_id": 1,
+    "start_timestamp": 1796600000000,
+    "subaccount_id": 1001,
+    "tx_hash": ""
+   }
+  ],
+  "pagination": {
+   "count": 1,
+   "num_pages": 1
+  }
+ }
+}

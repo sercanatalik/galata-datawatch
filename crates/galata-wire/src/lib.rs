@@ -47,10 +47,11 @@ pub mod watchlist;
 pub use dataset::{Addressing, Kind, Series};
 pub use event::{
     AccountMode, AccountSeen, Address, Balance, Book, BookLevel, BorrowLend, Candle, Clipped,
-    Collateral, Counterparty, DexEffect, Effect, Envelope, Event, EventsReach, Fill, Funding,
-    FundingPayment, Gap, GapCause, Instrument, LedgerUpdate, LendHealth, Margin, MarginState, Mark,
-    Mint, OptionPricing, Order, Origin, PnlPoint, PortfolioMargin, Position, PositionState, Quote,
-    Reach, Reorg, Session, SessionKind, Side, StateSet, TokenMargin, Trade, Transfer, Unparsed,
+    Collateral, Counterparty, DexEffect, Direction, Effect, Envelope, Event, EventsReach, Fill,
+    Funding, FundingPayment, Gap, GapCause, Instrument, LedgerUpdate, LendHealth, Liquidation,
+    LiquidationEntry, LiquidationPhase, Margin, MarginState, Mark, Mint, OptionPricing, Order,
+    Origin, PnlPoint, PortfolioMargin, Position, PositionState, Quote, Reach, Reorg, Session,
+    SessionKind, Side, StateSet, TokenMargin, Trade, Transfer, Unparsed,
 };
 pub use identity::{Account, MAX_TOKEN, Market, Ticker, TokenError, Venue};
 pub use token::{Num, NumError, Token, require};

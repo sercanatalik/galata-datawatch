@@ -140,6 +140,33 @@ pub struct SnapshotDifference {
     pub stated: Option<Num>,
 }
 
+/// A liquidation the fold could not apply: the venue stated that a share of
+/// the account was taken and not how much of each instrument, so every book
+/// the account holds may be wrong from here, and none was changed by an
+/// assumed share.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct LiquidationBreak {
+    /// The liquidation's identifier, as recorded.
+    pub id: String,
+    /// When.
+    pub at_micros: Option<i64>,
+    /// The share of the account the venue says was taken, where it says.
+    pub share: Option<Num>,
+}
+
+/// An option the books held past its expiry, absent from the venue's
+/// snapshot: its book is closed, with nothing realised, since the fold holds
+/// no settlement price.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Expired {
+    /// The instrument.
+    pub ticker: String,
+    /// The snapshot that no longer held it.
+    pub at_micros: i64,
+    /// The position the book held.
+    pub position: Num,
+}
+
 /// One book, as reported.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct BookReport {
@@ -200,6 +227,114 @@ pub struct AccountFold {
     /// Why no equity figure is composed. Always stated: a composed equity
     /// needs a mark, which the venue's snapshot does not carry.
     pub equity_not_held: Vec<String>,
+    /// Liquidations applied to the books: each a taking that stated the
+    /// amount taken of each instrument.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub liquidations_applied: u64,
+    /// Liquidations that stated no amounts, and changed no book.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub liquidation_breaks: Vec<LiquidationBreak>,
+    /// Options closed as expired.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expired: Vec<Expired>,
+    /// **What the record shows moved into the account less what moved out**,
+    /// per token (`USDC` where the venue names none): deposits, withdrawals
+    /// and transfers, by their stated amount and direction
+    /// (`capture-liquidations-and-transfers`, design D7).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub net_transfers: BTreeMap<String, Num>,
+    /// The venue's newest stated value of the account, and when it stated it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stated_value: Option<StatedValue>,
+    /// **Derived, and nowhere else**: the stated value less the net
+    /// transfers. It is not the venue's PnL, and is absent unless every
+    /// movement is in USDC, which the value is stated in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_less_net_transfers: Option<Num>,
+    /// Why the two figures above are incomplete, where they are: a movement
+    /// without a direction or an amount, a second token, a history that does
+    /// not reach the account's start. Empty where nothing says so.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub net_transfers_incomplete: Vec<String>,
+}
+
+/// An account's value as its venue stated it.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct StatedValue {
+    /// When: the venue's time, or the read's where it states none.
+    pub at_micros: i64,
+    /// The value.
+    pub value: Num,
+}
+
+impl AccountFold {
+    /// State the value the venue gives, where the fold's own rows carried
+    /// none newer, and derive the value less net transfers from it. `reason`
+    /// is why the transfers are incomplete from outside the fold (their
+    /// reach), where they are.
+    pub fn conclude(&mut self, value: Option<StatedValue>, reason: Option<String>) {
+        if let Some(value) = value
+            && self
+                .stated_value
+                .is_none_or(|held| held.at_micros < value.at_micros)
+        {
+            self.stated_value = Some(value);
+        }
+        if let Some(reason) = reason
+            && !self.net_transfers_incomplete.contains(&reason)
+        {
+            self.net_transfers_incomplete.push(reason);
+        }
+        let others: Vec<&String> = self
+            .net_transfers
+            .keys()
+            .filter(|token| token.as_str() != VALUE_TOKEN)
+            .collect();
+        if !others.is_empty() {
+            let reason = format!(
+                "movements in {}: the value is stated in {VALUE_TOKEN}, and no price is held to net another token",
+                others
+                    .iter()
+                    .map(|t| t.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            if !self.net_transfers_incomplete.contains(&reason) {
+                self.net_transfers_incomplete.push(reason);
+            }
+            self.value_less_net_transfers = None;
+            return;
+        }
+        self.value_less_net_transfers = self.stated_value.map(|stated| {
+            stated.value
+                - self
+                    .net_transfers
+                    .get(VALUE_TOKEN)
+                    .copied()
+                    .unwrap_or(Num::ZERO)
+        });
+    }
+}
+
+/// Why an account's net transfers are incomplete for the reach of the
+/// movements held ([`crate::ledger::events::movements_reach`]), where they
+/// are: `None` for a history nothing contradicts.
+pub fn movements_incomplete(reach: galata_wire::Reach) -> Option<String> {
+    match reach {
+        galata_wire::Reach::Consistent => None,
+        galata_wire::Reach::Lost => {
+            Some("the movements held do not reach the account's start".to_string())
+        }
+        _ => Some("the reach of the movements held is not known".to_string()),
+    }
+}
+
+/// The token an account's value is stated in, and a movement naming no token
+/// is in.
+pub const VALUE_TOKEN: &str = "USDC";
+
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Every polled account, folded: the report the ledger writes after each
@@ -224,12 +359,17 @@ pub struct FoldReport {
 }
 
 /// The kinds a fold reads.
-pub const FOLD_KINDS: [galata_wire::Kind; 5] = [
+pub const FOLD_KINDS: [galata_wire::Kind; 8] = [
     galata_wire::Kind::Fills,
     galata_wire::Kind::FundingPayments,
     galata_wire::Kind::LedgerUpdates,
     galata_wire::Kind::Margin,
     galata_wire::Kind::Positions,
+    // A liquidation's takings, and a venue read by wallet's snapshots
+    // (`capture-liquidations-and-transfers`, design D6).
+    galata_wire::Kind::Liquidations,
+    galata_wire::Kind::MarginState,
+    galata_wire::Kind::PositionState,
 ];
 
 /// A book's dex and market: a fill names its market as text, a position as a
@@ -274,12 +414,15 @@ pub fn fold(rows: &[Envelope], tolerances: &Tolerances) -> AccountFold {
 /// its moment: so the order may not rest on the order rows were handed over
 /// in (it did, until `bound-ledger-memory` folded in batches).
 pub fn fold_order(e: &Envelope) -> (i64, bool, i64, bool) {
-    let snapshot = matches!(e.event, Event::Margin(_) | Event::Position(_));
+    let snapshot = matches!(
+        e.event,
+        Event::Margin(_) | Event::Position(_) | Event::MarginState(_) | Event::PositionState(_)
+    );
     (
         e.at_micros.unwrap_or(e.recv_micros),
         snapshot,
         e.recv_micros,
-        matches!(e.event, Event::Position(_)),
+        matches!(e.event, Event::Position(_) | Event::PositionState(_)),
     )
 }
 
@@ -376,19 +519,52 @@ fn apply_ordered(
                     .or_default()
                     .funding += p.usdc;
             }
-            Event::LedgerUpdate(u) => match &u.effect {
-                Effect::Known(effects) => {
-                    for e in effects {
-                        out.cash
-                            .entry(e.dex.clone().unwrap_or_default())
-                            .or_default()
-                            .usdc += e.usdc;
+            Event::LedgerUpdate(u) => {
+                match &u.effect {
+                    Effect::Known(effects) => {
+                        for e in effects {
+                            out.cash
+                                .entry(e.dex.clone().unwrap_or_default())
+                                .or_default()
+                                .usdc += e.usdc;
+                        }
+                    }
+                    Effect::Unknown => {
+                        out.cash.entry(String::new()).or_default().unknown += 1;
                     }
                 }
-                Effect::Unknown => {
-                    out.cash.entry(String::new()).or_default().unknown += 1;
+                net_transfer(out, u);
+            }
+            Event::Liquidation(l) => liquidate(books, out, row, l),
+            // **A venue read by wallet's snapshot** (Derive): the margin row,
+            // then the positions sharing its moment. Positions only: the
+            // venue's average price keeps the whole original cost against a
+            // position a liquidation cut, so it is no basis to check.
+            Event::MarginState(m) => {
+                let at = row.at_micros.unwrap_or(row.recv_micros);
+                if let Some(value) = m.value
+                    && out.stated_value.is_none_or(|held| held.at_micros <= at)
+                {
+                    out.stated_value = Some(StatedValue {
+                        at_micros: at,
+                        value,
+                    });
                 }
-            },
+                let mut held: BTreeMap<String, (Num, Option<Num>)> = BTreeMap::new();
+                let mut j = i + 1;
+                while j < ordered.len()
+                    && ordered[j].at_micros.unwrap_or(ordered[j].recv_micros) == at
+                {
+                    if let Event::PositionState(p) = &ordered[j].event
+                        && let Some(amount) = p.amount
+                    {
+                        held.insert(p.instrument.clone(), (amount, None));
+                    }
+                    j += 1;
+                }
+                expire(books, out, at, &held);
+                check_snapshot(books, out, &None, at, &held, tolerances);
+            }
             Event::Margin(m) => {
                 let dex = m.dex.clone();
                 modes.insert(dex.clone().unwrap_or_default(), m.mode);
@@ -528,6 +704,141 @@ fn apply(
     } else if book.position.is_sign_positive() != position.is_sign_positive() {
         // A flip realised the whole old position; the rest opens here.
         book.basis = Some(Basis::Known(price));
+    }
+}
+
+/// A movement into or out of the account, summed by token. One that states
+/// neither an amount nor a direction moved nothing across the account's edge
+/// (a transfer between its own classes, a type that names no token); one
+/// that states only one of them leaves the sum incomplete, by its type.
+fn net_transfer(out: &mut AccountFold, update: &galata_wire::LedgerUpdate) {
+    let signed = match (update.amount, update.direction) {
+        (None, None) => return,
+        (Some(amount), Some(galata_wire::Direction::In)) => amount,
+        (Some(amount), Some(galata_wire::Direction::Out)) => -amount,
+        (amount, _) => {
+            let reason = format!(
+                "a {} states no {}",
+                update.kind,
+                if amount.is_none() {
+                    "amount"
+                } else {
+                    "direction"
+                }
+            );
+            if !out.net_transfers_incomplete.contains(&reason) {
+                out.net_transfers_incomplete.push(reason);
+            }
+            return;
+        }
+    };
+    let token = update
+        .token
+        .clone()
+        .unwrap_or_else(|| VALUE_TOKEN.to_string());
+    *out.net_transfers.entry(token).or_default() += signed;
+}
+
+/// **A liquidation, applied** (design D6). A taking that names the fills
+/// that carried it out changes nothing: those fills are applied as fills. A
+/// taking that states the change in each instrument moves each book by it,
+/// with no fill: the basis of what remains is unchanged, and what was
+/// realised is the venue's where it states it, and not held where it does
+/// not. One that states no amounts is a break, and changes no book. An
+/// opening takes nothing.
+fn liquidate(
+    books: &mut BTreeMap<Key, Book>,
+    out: &mut AccountFold,
+    row: &Envelope,
+    liquidation: &galata_wire::Liquidation,
+) {
+    if liquidation.phase != galata_wire::LiquidationPhase::Taken
+        || !liquidation.trade_ids.is_empty()
+    {
+        return;
+    }
+    if liquidation.positions.is_empty() {
+        // Cash alone taken is no change to a position. Nothing stated at
+        // all is a share taken of books the fold cannot name.
+        if liquidation.collateral.is_empty() {
+            out.liquidation_breaks.push(LiquidationBreak {
+                id: liquidation.id.clone(),
+                at_micros: row.at_micros,
+                share: liquidation.share,
+            });
+        }
+        return;
+    }
+    out.liquidations_applied += 1;
+    for entry in &liquidation.positions {
+        let book = books
+            .entry((entry.dex.clone(), entry.market.clone()))
+            .or_default();
+        if book.poisoned_by.is_some() {
+            continue;
+        }
+        book.position += entry.amount;
+        match entry.realised_pnl {
+            Some(realised) => book.realised += realised,
+            None => book.realised_not_held += 1,
+        }
+        if book.position.is_zero() {
+            book.basis = Some(Basis::Flat);
+        }
+    }
+}
+
+/// When an option named as Derive names one (`ETH-20261225-4000-C`) expires,
+/// in microseconds: 08:00 UTC on its date. `None` for any other name.
+fn option_expiry_micros(instrument: &str) -> Option<i64> {
+    let mut parts = instrument.split('-');
+    let (_, date, _, right) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || !matches!(right, "C" | "P") || date.len() != 8 {
+        return None;
+    }
+    let (y, m, d): (i64, i64, i64) = (
+        date[..4].parse().ok()?,
+        date[4..6].parse().ok()?,
+        date[6..].parse().ok()?,
+    );
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some((days * 86_400 + 8 * 3_600) * 1_000_000)
+}
+
+/// Close the book of every option past its expiry that the snapshot no
+/// longer holds: it expired, and is not a difference.
+fn expire(
+    books: &mut BTreeMap<Key, Book>,
+    out: &mut AccountFold,
+    at: i64,
+    held: &BTreeMap<String, (Num, Option<Num>)>,
+) {
+    for ((dex, ticker), book) in books.iter_mut() {
+        if dex.is_some()
+            || book.position.is_zero()
+            || book.poisoned_by.is_some()
+            || held.contains_key(ticker)
+            || option_expiry_micros(ticker).is_none_or(|expiry| expiry > at)
+        {
+            continue;
+        }
+        out.expired.push(Expired {
+            ticker: ticker.clone(),
+            at_micros: at,
+            position: book.position,
+        });
+        book.position = Num::ZERO;
+        book.basis = Some(Basis::Flat);
+        book.realised_not_held += 1;
     }
 }
 
@@ -852,6 +1163,354 @@ mod tests {
         assert_eq!(f.skews[0].difference, n("0.000656"));
     }
 
+    // ---- capture-liquidations-and-transfers ---------------------------------
+
+    const CALL: &str = "ETH-20261225-4000-C";
+    const PUT: &str = "ETH-20261225-3000-P";
+    const PERP: &str = "ETH-PERP";
+    const OLD: &str = "ETH-20261127-3500-C";
+    /// 2026-12-01 00:00 UTC, in microseconds: after `OLD` expired, before
+    /// `CALL` does.
+    const DEC_1: i64 = 1_796_083_200_000_000;
+
+    /// A fill as Derive states one: no start position.
+    fn trade(id: u64, at: i64, market: &str, size: &str, price: &str) -> Envelope {
+        let mut row = fill(id, at, size, price, "0");
+        if let Event::Fill(f) = &mut row.event {
+            f.market = market.into();
+            f.start_position = None;
+        }
+        row
+    }
+
+    /// A wallet venue's snapshot of one subaccount: its margin row, stating
+    /// `value`, and a position row for each instrument held.
+    fn state(at: i64, value: Option<&str>, positions: &[(&str, &str)]) -> Vec<Envelope> {
+        let margin: galata_wire::MarginState = serde_json::from_value(serde_json::json!({
+            "margin_type": null, "manager": null, "risk_universe": null,
+            "value": value, "initial_margin": null, "maintenance_margin": null,
+            "positions_value": null, "collateral_value": null,
+            "open_orders_margin": null, "under_liquidation": false,
+        }))
+        .unwrap();
+        let mut rows = vec![env(at, Event::MarginState(margin))];
+        for (instrument, amount) in positions {
+            let position: galata_wire::PositionState = serde_json::from_value(serde_json::json!({
+                "instrument": instrument, "instrument_type": null, "amount": amount,
+                // The venue's average keeps the whole original cost: never
+                // compared.
+                "average_price": "999", "mark_price": null, "mark_value": null,
+                "unrealised_pnl": null, "delta": null, "gamma": null, "theta": null,
+                "vega": null, "initial_margin": null, "maintenance_margin": null,
+                "liquidation_price": null, "cumulative_funding": null,
+            }))
+            .unwrap();
+            rows.push(env(at, Event::PositionState(position)));
+        }
+        rows
+    }
+
+    fn taking(at: i64, id: &str, share: &str, positions: &[(&str, &str)]) -> Envelope {
+        let entry = |(market, amount): &(&str, &str)| galata_wire::LiquidationEntry {
+            dex: None,
+            market: market.to_string(),
+            amount: n(amount),
+            price: None,
+            realised_pnl: None,
+        };
+        env(
+            at,
+            Event::Liquidation(galata_wire::Liquidation {
+                phase: galata_wire::LiquidationPhase::Taken,
+                id: id.into(),
+                auction: Some("1".into()),
+                method: None,
+                share: Some(n(share)),
+                cash: Some(n("3")),
+                fee: None,
+                discount: None,
+                realised_pnl: None,
+                notional: None,
+                account_value: None,
+                positions: positions.iter().map(entry).collect(),
+                collateral: if positions.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![entry(&("USDC", "-10"))]
+                },
+                trade_ids: Vec::new(),
+            }),
+        )
+    }
+
+    fn position_of(report: &AccountFold, ticker: &str) -> Num {
+        report
+            .books
+            .iter()
+            .find(|b| b.ticker == ticker)
+            .and_then(|b| b.position)
+            .unwrap()
+    }
+
+    /// `account-ledger`: a share of every position is taken, with no fill.
+    #[test]
+    fn a_taking_moves_each_book_by_what_it_states_and_the_snapshot_after_agrees() {
+        let mut rows = vec![
+            trade(1, 10, CALL, "-10", "5"),
+            trade(2, 11, PUT, "5", "4"),
+            trade(3, 12, PERP, "-1", "3000"),
+            taking(
+                DEC_1,
+                "op-1",
+                "0.1",
+                &[(CALL, "1"), (PUT, "-0.5"), (PERP, "0.1")],
+            ),
+        ];
+        rows.extend(state(
+            DEC_1 + 5,
+            None,
+            &[(CALL, "-9"), (PUT, "4.5"), (PERP, "-0.9")],
+        ));
+        let report = fold(&rows, &tol());
+        // Nine tenths of each, with no fill applied.
+        assert_eq!(position_of(&report, CALL), n("-9"));
+        assert_eq!(position_of(&report, PUT), n("4.5"));
+        assert_eq!(position_of(&report, PERP), n("-0.9"));
+        assert_eq!(report.liquidations_applied, 1);
+        assert!(report.liquidation_breaks.is_empty());
+        // The basis of what remains is unchanged, and what was realised is
+        // not held: the venue stated none.
+        let call = report.books.iter().find(|b| b.ticker == CALL).unwrap();
+        assert_eq!(call.basis, Basis::Known(n("5")));
+        assert_eq!(call.realised_not_held, 1);
+        assert_eq!(call.realised, n("0"));
+        // The cash slice is no book.
+        assert!(report.books.iter().all(|b| b.ticker != "USDC"));
+        // The snapshot after it agrees, a position each; the venue's average
+        // price is not checked.
+        assert_eq!(report.snapshot_agreements, 3);
+        assert!(report.snapshot_differences.is_empty(), "{report:?}");
+    }
+
+    #[test]
+    fn a_position_that_shrank_with_nothing_recorded_is_a_difference_with_both_figures() {
+        let mut rows = vec![trade(1, 10, CALL, "-10", "5")];
+        rows.extend(state(DEC_1, None, &[(CALL, "-9")]));
+        let report = fold(&rows, &tol());
+        assert_eq!(report.snapshot_agreements, 0);
+        assert_eq!(
+            report.snapshot_differences,
+            vec![SnapshotDifference {
+                dex: None,
+                ticker: CALL.into(),
+                at_micros: DEC_1,
+                quantity: "position",
+                folded: Some(n("-10")),
+                stated: Some(n("-9")),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_liquidation_naming_its_fills_changes_no_book_again() {
+        // Hyperliquid: the fills are applied as fills.
+        let mut named = taking(21, "BTC:21", "0", &[("BTC", "-1")]);
+        if let Event::Liquidation(l) = &mut named.event {
+            l.trade_ids = vec!["2".into()];
+            l.share = None;
+        }
+        let rows = [
+            fill(1, 20, "1", "100", "0"),
+            fill(2, 21, "-1", "90", "1"),
+            named,
+        ];
+        let report = fold(&rows, &tol());
+        assert_eq!(position_of(&report, "BTC"), n("0"), "once, by the fill");
+        assert_eq!(report.liquidations_applied, 0);
+        // An opening takes nothing either.
+        let mut opening = taking(30, "1", "0", &[]);
+        if let Event::Liquidation(l) = &mut opening.event {
+            l.phase = galata_wire::LiquidationPhase::Opened;
+        }
+        let report = fold(&[fill(1, 20, "1", "100", "0"), opening], &tol());
+        assert_eq!(position_of(&report, "BTC"), n("1"));
+        assert!(report.liquidation_breaks.is_empty());
+    }
+
+    #[test]
+    fn a_liquidation_with_no_amounts_is_a_break_and_changes_nothing() {
+        let rows = [
+            trade(1, 10, CALL, "-10", "5"),
+            taking(20, "op-9", "0.1", &[]),
+        ];
+        let report = fold(&rows, &tol());
+        assert_eq!(position_of(&report, CALL), n("-10"), "no assumed share");
+        assert_eq!(
+            report.liquidation_breaks,
+            vec![LiquidationBreak {
+                id: "op-9".into(),
+                at_micros: Some(20),
+                share: Some(n("0.1")),
+            }]
+        );
+        assert_eq!(report.liquidations_applied, 0);
+    }
+
+    #[test]
+    fn an_option_past_its_expiry_and_gone_from_the_snapshot_is_expired_not_a_difference() {
+        // 08:00 UTC on the date in the name.
+        assert_eq!(option_expiry_micros(OLD), Some(1_795_766_400_000_000));
+        assert_eq!(option_expiry_micros(PERP), None);
+        assert_eq!(option_expiry_micros("BTC"), None);
+        assert_eq!(option_expiry_micros("ETH-20261340-1-C"), None);
+
+        let mut rows = vec![trade(1, 10, OLD, "2", "5"), trade(2, 11, CALL, "-10", "5")];
+        // Before it expires, it is held, and agrees.
+        rows.extend(state(
+            1_795_000_000_000_000,
+            None,
+            &[(OLD, "2"), (CALL, "-10")],
+        ));
+        // After, the venue no longer states it.
+        rows.extend(state(DEC_1, None, &[(CALL, "-10")]));
+        let report = fold(&rows, &tol());
+        assert!(report.snapshot_differences.is_empty(), "{report:?}");
+        assert_eq!(
+            report.expired,
+            vec![Expired {
+                ticker: OLD.into(),
+                at_micros: DEC_1,
+                position: n("2"),
+            }]
+        );
+        assert_eq!(position_of(&report, OLD), n("0"));
+        let old = report.books.iter().find(|b| b.ticker == OLD).unwrap();
+        assert_eq!(old.realised_not_held, 1, "no settlement price is held");
+
+        // One not yet expired and absent is a difference, as before.
+        let mut rows = vec![trade(2, 11, CALL, "-10", "5")];
+        rows.extend(state(DEC_1, None, &[]));
+        let report = fold(&rows, &tol());
+        assert!(report.expired.is_empty());
+        assert_eq!(report.snapshot_differences.len(), 1);
+    }
+
+    fn movement(
+        at: i64,
+        kind: &str,
+        token: Option<&str>,
+        amount: Option<&str>,
+        direction: Option<galata_wire::Direction>,
+    ) -> Envelope {
+        env(
+            at,
+            Event::LedgerUpdate(galata_wire::LedgerUpdate {
+                kind: kind.into(),
+                effect: Effect::Known(Vec::new()),
+                counterparty: None,
+                token: token.map(str::to_string),
+                amount: amount.map(n),
+                fee: None,
+                direction,
+            }),
+        )
+    }
+
+    /// `account-ledger`: net transfers, and the value less them.
+    #[test]
+    fn two_deposits_and_a_stated_value_give_the_net_and_the_value_less_it() {
+        use galata_wire::Direction::{In, Out};
+        let mut rows = vec![
+            movement(1, "deposit", None, Some("5000"), Some(In)),
+            movement(2, "deposit", None, Some("2500"), Some(In)),
+        ];
+        rows.extend(state(10, Some("1800"), &[]));
+        let mut report = fold(&rows, &tol());
+        report.conclude(None, None);
+        assert_eq!(
+            report.net_transfers,
+            BTreeMap::from([("USDC".to_string(), n("7500"))])
+        );
+        assert_eq!(
+            report.stated_value,
+            Some(StatedValue {
+                at_micros: 10,
+                value: n("1800")
+            })
+        );
+        assert_eq!(report.value_less_net_transfers, Some(n("-5700")));
+        assert!(report.net_transfers_incomplete.is_empty());
+
+        // A withdrawal comes off the net; a transfer inside the account,
+        // which states neither an amount nor a direction, is no movement.
+        rows.push(movement(3, "withdrawal", None, Some("500"), Some(Out)));
+        rows.push(movement(4, "accountClassTransfer", None, None, None));
+        let mut report = fold(&rows, &tol());
+        // A value the venue's history states later is the newest.
+        report.conclude(
+            Some(StatedValue {
+                at_micros: 20,
+                value: n("1900"),
+            }),
+            None,
+        );
+        assert_eq!(report.net_transfers["USDC"], n("7000"));
+        assert_eq!(report.value_less_net_transfers, Some(n("-5100")));
+        assert!(report.net_transfers_incomplete.is_empty());
+
+        // Where the history does not reach the start, both are incomplete.
+        let mut report = fold(&rows, &tol());
+        report.conclude(None, movements_incomplete(galata_wire::Reach::Lost));
+        assert_eq!(report.net_transfers_incomplete.len(), 1);
+    }
+
+    #[test]
+    fn a_movement_without_a_direction_leaves_the_net_incomplete_by_its_type() {
+        use galata_wire::Direction::In;
+        let rows = [
+            movement(1, "deposit", None, Some("100"), Some(In)),
+            movement(2, "vaultDistribution", None, Some("7"), None),
+            movement(3, "vaultDistribution", None, Some("8"), None),
+            movement(4, "somethingNew", None, None, Some(In)),
+        ];
+        let mut report = fold(&rows, &tol());
+        report.conclude(None, None);
+        assert_eq!(report.net_transfers["USDC"], n("100"), "what is known");
+        assert_eq!(
+            report.net_transfers_incomplete,
+            [
+                "a vaultDistribution states no direction",
+                "a somethingNew states no amount"
+            ]
+        );
+    }
+
+    #[test]
+    fn movements_in_two_tokens_are_netted_each_and_the_value_less_them_is_not_stated() {
+        use galata_wire::Direction::{In, Out};
+        let mut rows = vec![
+            movement(1, "deposit", None, Some("100"), Some(In)),
+            movement(2, "deposit", Some("ETH"), Some("2"), Some(In)),
+            movement(3, "withdrawal", Some("ETH"), Some("0.5"), Some(Out)),
+        ];
+        rows.extend(state(10, Some("900"), &[]));
+        let mut report = fold(&rows, &tol());
+        report.conclude(None, None);
+        assert_eq!(
+            report.net_transfers,
+            BTreeMap::from([
+                ("ETH".to_string(), n("1.5")),
+                ("USDC".to_string(), n("100"))
+            ])
+        );
+        assert_eq!(report.value_less_net_transfers, None);
+        assert_eq!(report.net_transfers_incomplete.len(), 1);
+        assert!(report.net_transfers_incomplete[0].contains("ETH"));
+        // Concluded again, it says so once.
+        report.conclude(None, None);
+        assert_eq!(report.net_transfers_incomplete.len(), 1);
+    }
+
     fn snapshot(at: i64, positions: &[(&str, &str, &str)], mode: AccountMode) -> Vec<Envelope> {
         let mut rows = vec![env(
             at,
@@ -945,6 +1604,7 @@ mod tests {
                     token: None,
                     amount: None,
                     fee: None,
+                    direction: None,
                 }),
             )
         };

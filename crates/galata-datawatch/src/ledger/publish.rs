@@ -42,12 +42,13 @@ use crate::record::Payload;
 /// The event kinds the ledger publishes, each event once. An account's other
 /// rows are state ([`Kind::is_state`]), or the ledger's own (its bindings and
 /// reach, its gaps), which stay in the record.
-pub const PUBLISHED_EVENTS: [Kind; 5] = [
+pub const PUBLISHED_EVENTS: [Kind; 6] = [
     Kind::Fills,
     Kind::FundingPayments,
     Kind::LedgerUpdates,
     Kind::OrderUpdates,
     Kind::PnlHistory,
+    Kind::Liquidations,
 ];
 
 /// The least time between two sets of one account and kind.

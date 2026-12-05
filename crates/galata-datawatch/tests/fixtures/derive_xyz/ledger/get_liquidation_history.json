@@ -1,0 +1,97 @@
+{
+ "id": "00000000-0000-4000-8000-000000000001",
+ "result": {
+  "auctions": [
+   {
+    "auction_id": "1001-1796500200",
+    "auction_type": "solvent",
+    "bids": [
+     {
+      "amounts_liquidated": {
+       "ETH-20261225-4000-C": "-1.6",
+       "ETH-20261225-3000-P": "0.8",
+       "ETH-PERP": "-0.1",
+       "USDC": "-20"
+      },
+      "bidder_id": 900001,
+      "cash_received": "5",
+      "discount_pnl": "0",
+      "operation_id": "00000000-0000-4000-8000-000000000021",
+      "percent_liquidated": "0.2",
+      "positions_realized_pnl": {},
+      "positions_realized_pnl_excl_fees": {},
+      "realized_pnl": "0",
+      "realized_pnl_excl_fees": "0",
+      "risk_universe_id": 1,
+      "timestamp": 1796500260000,
+      "tx_hash": "0x0000000000000000000000000000000000000000000000000000000000000015",
+      "unit_price": "100"
+     },
+     {
+      "amounts_liquidated": {
+       "ETH-20261225-4000-C": "-1.6",
+       "ETH-20261225-3000-P": "0.8",
+       "ETH-PERP": "-0.1",
+       "USDC": "-20"
+      },
+      "bidder_id": 900001,
+      "cash_received": "4",
+      "discount_pnl": "0",
+      "operation_id": "00000000-0000-4000-8000-000000000022",
+      "percent_liquidated": "0.25",
+      "positions_realized_pnl": {},
+      "positions_realized_pnl_excl_fees": {},
+      "realized_pnl": "0",
+      "realized_pnl_excl_fees": "0",
+      "risk_universe_id": 1,
+      "timestamp": 1796500290000,
+      "tx_hash": "0x0000000000000000000000000000000000000000000000000000000000000016",
+      "unit_price": "100"
+     }
+    ],
+    "end_timestamp": 1796500290000,
+    "fee": "1.5",
+    "risk_universe_id": 1,
+    "start_timestamp": 1796500200000,
+    "subaccount_id": 1001,
+    "tx_hash": "0x000000000000000000000000000000000000000000000000000000000000000b"
+   },
+   {
+    "auction_id": "1001-1796400000",
+    "auction_type": "solvent",
+    "bids": [
+     {
+      "amounts_liquidated": {
+       "ETH-20261225-4000-C": "-1",
+       "ETH-20261225-3000-P": "0.5",
+       "USDC": "-10"
+      },
+      "bidder_id": 900001,
+      "cash_received": "3",
+      "discount_pnl": "0",
+      "operation_id": "00000000-0000-4000-8000-000000000020",
+      "percent_liquidated": "0.1",
+      "positions_realized_pnl": {},
+      "positions_realized_pnl_excl_fees": {},
+      "realized_pnl": "0",
+      "realized_pnl_excl_fees": "0",
+      "risk_universe_id": 1,
+      "timestamp": 1796400100000,
+      "tx_hash": "0x0000000000000000000000000000000000000000000000000000000000000014",
+      "unit_price": "100"
+     }
+    ],
+    "end_timestamp": 1796400100000,
+    "fee": "1",
+    "risk_universe_id": 1,
+    "start_timestamp": 1796400000000,
+    "subaccount_id": 1001,
+    "tx_hash": "0x000000000000000000000000000000000000000000000000000000000000000a"
+   }
+  ],
+  "pagination": {
+   "count": 2,
+   "num_pages": 1
+  }
+ }
+}

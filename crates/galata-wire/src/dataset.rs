@@ -67,6 +67,9 @@ pub enum Series {
     /// The account-value and PnL history the venue states, read by the ledger
     /// at the events cadence.
     PnlHistory,
+    /// An account's liquidations, read by the ledger at the events cadence
+    /// and when a snapshot says one is under way.
+    Liquidations,
 }
 
 /// A dataset a store writes, and the last token of a market-data subject.
@@ -158,6 +161,9 @@ pub enum Kind {
     OrderUpdates,
     /// [`Series::PnlHistory`]: the venue's account-value and PnL points, once.
     PnlHistory,
+    /// [`Series::Liquidations`]: each liquidation of the account, once, as
+    /// the venue states it.
+    Liquidations,
 }
 
 /// The partition level a dataset sits under, above `date=`.
@@ -190,7 +196,7 @@ impl Addressing {
 impl Series {
     /// Every series, for a loader that must refuse an unknown one by listing
     /// the known ones.
-    pub const ALL: [Series; 17] = [
+    pub const ALL: [Series; 18] = [
         Series::Trades,
         Series::Book,
         Series::Candles,
@@ -208,6 +214,7 @@ impl Series {
         Series::Orders,
         Series::OrderUpdates,
         Series::PnlHistory,
+        Series::Liquidations,
     ];
 
     /// The discriminator written to disk and to a subject.
@@ -230,6 +237,7 @@ impl Series {
             Series::Orders => "orders",
             Series::OrderUpdates => "order_updates",
             Series::PnlHistory => "pnl_history",
+            Series::Liquidations => "liquidations",
         }
     }
 
@@ -253,6 +261,7 @@ impl Series {
             Series::Orders => Kind::Orders,
             Series::OrderUpdates => Kind::OrderUpdates,
             Series::PnlHistory => Kind::PnlHistory,
+            Series::Liquidations => Kind::Liquidations,
         }
     }
 }
@@ -288,7 +297,7 @@ impl Kind {
     /// variant without extending this array is a length mismatch and the build
     /// fails — which is the check a consumer cannot have, offered to it as a
     /// list it can iterate.
-    pub const ALL: [Kind; 32] = [
+    pub const ALL: [Kind; 33] = [
         Kind::Trades,
         Kind::Book,
         Kind::Candles,
@@ -321,6 +330,7 @@ impl Kind {
         Kind::Orders,
         Kind::OrderUpdates,
         Kind::PnlHistory,
+        Kind::Liquidations,
     ];
 
     /// How this dataset is addressed above `date=`.
@@ -359,7 +369,8 @@ impl Kind {
             | Kind::Collateral
             | Kind::Orders
             | Kind::OrderUpdates
-            | Kind::PnlHistory => Addressing::Account,
+            | Kind::PnlHistory
+            | Kind::Liquidations => Addressing::Account,
             Kind::Signals => Addressing::Market,
         }
     }
@@ -387,6 +398,7 @@ impl Kind {
             | Kind::LedgerUpdates
             | Kind::OrderUpdates
             | Kind::PnlHistory
+            | Kind::Liquidations
             | Kind::Accounts
             | Kind::Trades
             | Kind::Book
@@ -441,6 +453,7 @@ impl Kind {
             Kind::Orders => "orders",
             Kind::OrderUpdates => "order_updates",
             Kind::PnlHistory => "pnl_history",
+            Kind::Liquidations => "liquidations",
         }
     }
 }
@@ -477,7 +490,7 @@ mod tests {
         for kind in Kind::ALL {
             let _ = kind.addressing().key();
         }
-        assert_eq!(Kind::ALL.len(), 32);
+        assert_eq!(Kind::ALL.len(), 33);
     }
 
     #[test]
@@ -491,6 +504,7 @@ mod tests {
             Kind::OrderUpdates,
             Kind::FundingPayments,
             Kind::PnlHistory,
+            Kind::Liquidations,
         ] {
             assert!(!kind.is_state(), "{kind} is an event");
         }
@@ -580,6 +594,7 @@ mod tests {
             Kind::Orders,
             Kind::OrderUpdates,
             Kind::PnlHistory,
+            Kind::Liquidations,
         ] {
             assert!(matches!(kind.addressing(), Addressing::Account), "{kind}");
         }

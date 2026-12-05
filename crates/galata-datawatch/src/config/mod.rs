@@ -1487,7 +1487,7 @@ mod tests {
                 // A venue whose ledger signs its reads and reads a wallet whole.
                 "derive-xyz" => Some(LedgerCost {
                     budget_per_minute: 300.0,
-                    snapshot: 1.0,
+                    snapshot: 2.0,
                     discovery: 2.0,
                     mode: 0.0,
                     events: 0.0,
@@ -1495,7 +1495,7 @@ mod tests {
                     borrow_lend: 0.0,
                     reference: 0.0,
                     open_orders: 0.0,
-                    history: 4.0,
+                    history: 8.0,
                     has_dexes: false,
                     reads_with_key: true,
                 }),

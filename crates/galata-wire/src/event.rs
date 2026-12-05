@@ -267,6 +267,8 @@ pub enum Event {
     OrderUpdate(Order),
     /// One point of the account-value and PnL history the venue states.
     PnlPoint(PnlPoint),
+    /// A liquidation of the account, or one part of one, as the venue states it.
+    Liquidation(Liquidation),
     /// **One read's whole set** of an account's state of one kind, as the bus
     /// carries it: the newest message on a subject is the account's state of
     /// that kind, and an empty set says it holds none.
@@ -308,6 +310,7 @@ impl Event {
             Event::Order(_) => Kind::Orders,
             Event::OrderUpdate(_) => Kind::OrderUpdates,
             Event::PnlPoint(_) => Kind::PnlHistory,
+            Event::Liquidation(_) => Kind::Liquidations,
             Event::StateSet(set) => set.kind,
         }
     }
@@ -1153,6 +1156,117 @@ pub struct LedgerUpdate {
     /// folded into it**: whether an amount is gross or net of its fee is the
     /// venue's convention, and the fold's to reconcile.
     pub fee: Option<Num>,
+    /// Whether it moved the token into or out of the account, wherever the
+    /// venue's answer says which. **Absent is not known**, never assumed, and
+    /// `amount` stays unsigned as stated
+    /// (`capture-liquidations-and-transfers`, design D4).
+    #[serde(default)]
+    pub direction: Option<Direction>,
+}
+
+/// Which way a ledger update moved its token, seen from the account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    /// Into the account.
+    In,
+    /// Out of the account.
+    Out,
+}
+
+impl Direction {
+    /// The spelling a projection writes.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Direction::In => "in",
+            Direction::Out => "out",
+        }
+    }
+}
+
+/// Which part of a liquidation a row states.
+///
+/// Derive charges and dates the two apart (measured 2026-12-05): an auction
+/// opens and its fee is taken, and minutes later a bid takes a share of the
+/// account. Hyperliquid states one event, a taking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiquidationPhase {
+    /// The venue opened a liquidation of the account. Nothing is taken yet.
+    Opened,
+    /// A share of the account, or a position of it, was taken.
+    Taken,
+}
+
+impl LiquidationPhase {
+    /// The spelling a projection writes.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LiquidationPhase::Opened => "opened",
+            LiquidationPhase::Taken => "taken",
+        }
+    }
+}
+
+/// One balance a liquidation changed: a position, or a collateral asset.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LiquidationEntry {
+    /// The dex, where the venue has them. `None` is the main one.
+    pub dex: Option<String>,
+    /// The instrument or asset, as the venue names it.
+    pub market: String,
+    /// **The change in the account's balance**, signed: a long taken reads
+    /// negative, a short taken positive.
+    pub amount: Num,
+    /// The price it was taken at, where the venue states one.
+    pub price: Option<Num>,
+    /// The PnL it realised, where the venue states one.
+    pub realised_pnl: Option<Num>,
+}
+
+/// A liquidation of an account, **as the venue states it**: nothing here is
+/// computed from positions, marks or cash, and a figure the venue does not
+/// state is absent. Its time is the envelope's `at_micros`.
+///
+/// No party is named: not the liquidator, not a bidder, not the account.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Liquidation {
+    /// Which part this row states.
+    pub phase: LiquidationPhase,
+    /// What makes this row itself, stable across reads: Derive's bid
+    /// operation for a taking and the auction's start second for an opening;
+    /// on Hyperliquid, the market and venue time of the fills.
+    pub id: String,
+    /// The liquidation this row is part of, where the venue groups them: a
+    /// Derive auction, by its start second. Never an account's identifier.
+    pub auction: Option<String>,
+    /// The venue's type for it, verbatim (`solvent`, `insolvent`, `market`).
+    pub method: Option<String>,
+    /// The share of the account taken, as a fraction, where stated.
+    pub share: Option<Num>,
+    /// The cash the account received for what was taken, signed as stated.
+    pub cash: Option<Num>,
+    /// The fee the venue charged, where stated.
+    pub fee: Option<Num>,
+    /// The discount the taker got, where stated.
+    pub discount: Option<Num>,
+    /// The PnL the liquidation realised, where stated.
+    pub realised_pnl: Option<Num>,
+    /// The notional taken, where the venue states that instead.
+    pub notional: Option<Num>,
+    /// The account's value when it happened, where stated.
+    pub account_value: Option<Num>,
+    /// The positions taken, one entry an instrument.
+    #[serde(default)]
+    pub positions: Vec<LiquidationEntry>,
+    /// The collateral taken with them, one entry an asset.
+    #[serde(default)]
+    pub collateral: Vec<LiquidationEntry>,
+    /// The fills that carried it out, by trade identifier, where it was
+    /// carried out by fills. Those fills are recorded as fills too, and a
+    /// fold applies them once, as fills.
+    #[serde(default)]
+    pub trade_ids: Vec<String>,
 }
 
 /// What the record says about how much of a kind's history it holds.
@@ -2004,6 +2118,7 @@ mod tests {
                 token: None,
                 amount: None,
                 fee: None,
+                direction: None,
             }),
             Event::Order(stop_order(None)),
             Event::OrderUpdate(stop_order(Some("triggered"))),
@@ -2465,5 +2580,106 @@ mod tests {
             serde_json::from_str::<Event>(&json).unwrap(),
             Event::Fill(paper)
         );
+    }
+
+    #[test]
+    fn a_ledger_update_written_before_direction_reads_back_with_none() {
+        // The shape every recorded and published update had before the field.
+        let old = r#"{"kind":"send","effect":{"known":[]},"counterparty":null,"token":"USDC","amount":"5","fee":null}"#;
+        let back: LedgerUpdate = serde_json::from_str(old).unwrap();
+        assert_eq!(back.direction, None);
+        assert_eq!(back.amount, num("5"), "and its amount is as stated");
+        let out = LedgerUpdate {
+            direction: Some(Direction::Out),
+            ..back
+        };
+        let json = serde_json::to_value(&out).unwrap();
+        assert_eq!(json["direction"], "out");
+        assert_eq!(serde_json::from_value::<LedgerUpdate>(json).unwrap(), out);
+    }
+
+    fn a_taking() -> Liquidation {
+        Liquidation {
+            phase: LiquidationPhase::Taken,
+            id: "00000000-0000-4000-8000-000000000021".into(),
+            auction: Some("1796500200".into()),
+            method: Some("solvent".into()),
+            share: num("0.2"),
+            cash: num("5"),
+            fee: None,
+            discount: None,
+            realised_pnl: None,
+            notional: None,
+            account_value: None,
+            positions: vec![
+                LiquidationEntry {
+                    dex: None,
+                    market: "ETH-20261225-4000-C".into(),
+                    amount: Decimal::from_str("-1.6").unwrap(),
+                    price: None,
+                    realised_pnl: None,
+                },
+                LiquidationEntry {
+                    dex: None,
+                    market: "ETH-PERP".into(),
+                    amount: Decimal::from_str("-0.1").unwrap(),
+                    price: None,
+                    realised_pnl: None,
+                },
+            ],
+            collateral: vec![LiquidationEntry {
+                dex: None,
+                market: "USDC".into(),
+                amount: Decimal::from_str("-20").unwrap(),
+                price: None,
+                realised_pnl: None,
+            }],
+            trade_ids: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_liquidation_lands_in_its_own_dataset_and_reads_back() {
+        let event = Event::Liquidation(a_taking());
+        assert_eq!(event.kind(), Kind::Liquidations);
+        assert!(matches!(
+            event.kind().addressing(),
+            crate::Addressing::Account
+        ));
+        assert!(
+            !event.kind().is_state(),
+            "a liquidation is an event, published once"
+        );
+        let json = serde_json::to_value(&event).unwrap();
+        assert_eq!(json["Liquidation"]["phase"], "taken");
+        assert_eq!(json["Liquidation"]["positions"][0]["amount"], "-1.6");
+        assert_eq!(serde_json::from_value::<Event>(json).unwrap(), event);
+    }
+
+    #[test]
+    fn an_opening_states_no_entries_and_reads_back_without_them() {
+        // An opening as a build that wrote no empty lists would have it.
+        let opening = r#"{"phase":"opened","id":"1796600000","auction":"1796600000","method":"solvent","share":null,"cash":null,"fee":"1","discount":null,"realised_pnl":null,"notional":null,"account_value":null}"#;
+        let back: Liquidation = serde_json::from_str(opening).unwrap();
+        assert_eq!(back.phase, LiquidationPhase::Opened);
+        assert!(
+            back.positions.is_empty() && back.collateral.is_empty() && back.trade_ids.is_empty()
+        );
+        assert_eq!(back.fee, num("1"));
+    }
+
+    #[test]
+    fn an_event_serialised_before_liquidations_still_reads() {
+        // A fill, as every earlier build wrote it: adding a variant changes
+        // no other variant's shape.
+        let fill = Event::PnlPoint(PnlPoint {
+            window: "day".into(),
+            account_value: num("1"),
+            pnl: None,
+            initial_margin: None,
+            maintenance_margin: None,
+        });
+        let old = r#"{"PnlPoint":{"window":"day","account_value":"1","pnl":null,"initial_margin":null,"maintenance_margin":null}}"#;
+        assert_eq!(serde_json::from_str::<Event>(old).unwrap(), fill);
     }
 }
