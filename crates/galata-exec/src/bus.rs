@@ -352,6 +352,9 @@ pub struct Serving {
     pub wallet: WalletCheck,
     /// The time the strategy window's books start, where one is set.
     pub books_from_ms: Option<u64>,
+    /// How long an algo account's coin may differ before the difference is
+    /// adopted as the hand's, in ms; zero never.
+    pub adopt_after_ms: u64,
 }
 
 /// **Serve one venue's accounts until `stop`**, or until something it cannot
@@ -369,6 +372,7 @@ pub async fn serve<V: Venue>(
         status,
         wallet,
         books_from_ms,
+        adopt_after_ms,
     } = serving;
     let (venue_name, aliases) = (venue_name.as_str(), aliases.as_slice());
     let js = jetstream::new(client);
@@ -442,7 +446,7 @@ pub async fn serve<V: Venue>(
             windows.insert(alias.clone(), window);
             continue;
         }
-        let mut window = Window::default();
+        let mut window = Window::adopting(adopt_after_ms);
         let unbuilt = match rebuild(
             venue,
             sub,

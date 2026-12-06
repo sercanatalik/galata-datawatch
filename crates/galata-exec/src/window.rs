@@ -39,6 +39,26 @@
 //! A mismatch there means what it means on an algo account: the venue saw a
 //! fill that galata's history did not. A position opened or changed by hand
 //! is not one. Restarting takes a new baseline.
+//!
+//! # The hand's position on an algo account (`adopt-hand-positions-on-algo-accounts`)
+//!
+//! Where adoption is on ([`Window::adopting`]), what the venue holds beyond
+//! the strategies' positions is **the hand's**, and no mismatch:
+//!
+//! ```text
+//!   sum of strategies + the hand's  == the venue's ?
+//!        |                |                 | no, for SETTLE_MS:  mismatched
+//!        |                |                 | no, for the grace:  adopted
+//!        |                +-- no algo's stated fills + what was adopted
+//!        +-- unchanged by an adoption, always
+//! ```
+//!
+//! A hand fill the account window states moves the hand's position at once.
+//! A difference no fill states is mismatched as before, and after the grace
+//! is adopted: the hand's position takes it, and the coin is matched. No
+//! order is sent. Nothing is stored: after a restart the same remainder is
+//! adopted again. A fill the history missed is adopted the same way, and
+//! adopted back once it is read and its strategy takes it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -132,7 +152,29 @@ pub struct Window {
     /// **A shared account's position at start**, by coin, and the venue's
     /// time of it. `None` on an algo account, whose history is rebuilt.
     baseline: Option<Baseline>,
+    /// How long a coin may differ before the difference is adopted as the
+    /// hand's, in ms; zero never adopts, and no algo's fills then mismatch
+    /// their coin as they always did.
+    adopt_after_ms: u64,
+    /// What was adopted as the hand's and no stated fill accounts for, by
+    /// coin, signed.
+    adopted: BTreeMap<String, Decimal>,
+    /// Each adoption since the start, oldest first, the newest
+    /// [`ADOPTIONS_KEPT`].
+    pub adoptions: Vec<Adoption>,
 }
+
+/// One adoption: a coin's difference taken as the hand's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Adoption {
+    /// The coin.
+    pub coin: String,
+    /// When, in ms.
+    pub at_ms: u64,
+}
+
+/// How many adoptions a window remembers.
+pub const ADOPTIONS_KEPT: usize = 32;
 
 /// What a shared account held when galata-exec started.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -174,6 +216,35 @@ impl Window {
             last_frame_ms: self.last_frame_ms,
             ..Window::shared(held, at_ms)
         };
+    }
+
+    /// **An algo account's window that adopts** what the venue holds beyond
+    /// its strategies as the hand's, once it has differed for
+    /// `adopt_after_ms`; zero is [`Window::default`], which never does.
+    pub fn adopting(adopt_after_ms: u64) -> Window {
+        Window {
+            adopt_after_ms,
+            ..Window::default()
+        }
+    }
+
+    /// Whether this window adopts: an algo account's with a grace set.
+    fn adopts(&self) -> bool {
+        self.adopt_after_ms > 0 && self.baseline.is_none()
+    }
+
+    /// **The hand's position in each coin** on an adopting algo account: no
+    /// algo's stated fills and what was adopted. Empty anywhere else.
+    pub fn hand(&self) -> BTreeMap<String, Decimal> {
+        if !self.adopts() {
+            return BTreeMap::new();
+        }
+        let mut hand = self.adopted.clone();
+        for (coin, h) in self.held.get(NO_ALGO).into_iter().flatten() {
+            *hand.entry(coin.clone()).or_default() += h.size;
+        }
+        hand.retain(|_, size| !size.is_zero());
+        hand
     }
 
     /// Whether this is a shared account's window.
@@ -308,15 +379,20 @@ impl Window {
     }
 
     /// **Reconcile with the venue's positions as last stated** by coin: a
-    /// coin is mismatched once its strategies' sizes, no algo's excluded,
-    /// have not summed to the venue's for [`SETTLE_MS`], and no longer as
-    /// soon as they do. Called at each statement of the venue's positions,
-    /// after each fill and on a tick. Whether the set changed.
+    /// coin is mismatched once its strategies' sizes have not summed to the
+    /// venue's for [`SETTLE_MS`], and no longer as soon as they do. No
+    /// algo's fills are left out of the sum, unless the window adopts: then
+    /// the hand's position is in it, and a coin that has differed for the
+    /// grace has its difference adopted. Called at each statement of the
+    /// venue's positions, after each fill and on a tick. Whether the set
+    /// changed.
     pub fn reconcile(&mut self, now_ms: u64) -> bool {
         let Some(venue) = &self.venue else {
             return false;
         };
-        let mut sums: BTreeMap<String, Decimal> = BTreeMap::new();
+        let adopts = self.adopts();
+        let mut sums: BTreeMap<String, Decimal> =
+            if adopts { self.hand() } else { BTreeMap::new() };
         if self.baseline.is_some() {
             // A shared account: its position at start and every fill since,
             // whoever placed it, against the venue's.
@@ -336,7 +412,7 @@ impl Window {
             }
         }
         let coins: BTreeSet<&String> = sums.keys().chain(venue.keys()).collect();
-        let differs: BTreeMap<String, u64> = coins
+        let mut differs: BTreeMap<String, u64> = coins
             .into_iter()
             .filter(|c| {
                 sums.get(*c).copied().unwrap_or_default()
@@ -344,6 +420,30 @@ impl Window {
             })
             .map(|c| (c.clone(), self.differs.get(c).copied().unwrap_or(now_ms)))
             .collect();
+        if adopts {
+            // What has differed for the grace is the hand's from now on.
+            let due: Vec<String> = differs
+                .iter()
+                .filter(|(_, since)| now_ms.saturating_sub(**since) >= self.adopt_after_ms)
+                .map(|(c, _)| c.clone())
+                .collect();
+            for coin in due {
+                let difference = venue.get(&coin).copied().unwrap_or_default()
+                    - sums.get(&coin).copied().unwrap_or_default();
+                let adopted = self.adopted.entry(coin.clone()).or_default();
+                *adopted += difference;
+                if adopted.is_zero() {
+                    self.adopted.remove(&coin);
+                }
+                differs.remove(&coin);
+                self.adoptions.push(Adoption {
+                    coin,
+                    at_ms: now_ms,
+                });
+            }
+            let over = self.adoptions.len().saturating_sub(ADOPTIONS_KEPT);
+            self.adoptions.drain(..over);
+        }
         let mismatched: BTreeSet<String> = differs
             .iter()
             .filter(|(_, since)| now_ms.saturating_sub(**since) >= SETTLE_MS)
@@ -645,8 +745,9 @@ mod tests {
     }
 
     #[test]
-    fn a_hand_order_is_no_algos_and_mismatches_its_coin_until_undone() {
-        let mut w = Window::default();
+    fn with_adoption_off_a_hand_order_mismatches_its_coin_until_undone() {
+        let mut w = Window::adopting(0);
+        assert!(w.hand().is_empty(), "nothing is the hand's when it is off");
         let of = strategy_by_number(&numbers());
         let (strategy, _) = w
             .take(fill("1", None, Side::Bid, "0.1", "3000"), &of)
@@ -661,6 +762,167 @@ mod tests {
         w.take(fill("2", None, Side::Ask, "0.1", "3000"), &of);
         assert!(w.venue_holds(BTreeMap::new(), SETTLE_MS + 1));
         assert!(w.mismatched.is_empty());
+    }
+
+    // --- An adopting algo account: what no algo holds is the hand's.
+
+    /// The adoption grace the tests use.
+    const GRACE: u64 = 60_000;
+
+    #[test]
+    fn a_stated_hand_fill_moves_the_hands_position_and_is_no_mismatch() {
+        let mut w = Window::adopting(GRACE);
+        let of = strategy_by_number(&numbers());
+        let (strategy, _) = w
+            .take(fill("1", None, Side::Bid, "0.1", "3000"), &of)
+            .unwrap();
+        assert_eq!(strategy, None);
+        assert!(w.no_algo.contains_key("BTC"), "still stated as no algo's");
+        assert_eq!(w.hand(), holds("0.1"));
+        assert!(!w.venue_holds(holds("0.1"), 0));
+        assert!(!w.reconcile(GRACE * 2));
+        assert!(w.mismatched.is_empty() && w.adoptions.is_empty());
+        assert!(w.positions("s1").is_empty(), "no strategy's");
+        assert!(w.strategies().is_empty());
+    }
+
+    #[test]
+    fn an_algo_trading_beside_the_hand_leaves_the_coin_matched() {
+        let mut w = Window::adopting(GRACE);
+        let of = strategy_by_number(&numbers());
+        w.take(fill("1", None, Side::Bid, "300", "100"), &of);
+        w.take(fill("2", Some(&c(7)), Side::Bid, "10", "100"), &of);
+        assert!(!w.venue_holds(holds("310"), 0));
+        assert!(!w.reconcile(GRACE * 2));
+        assert!(w.mismatched.is_empty());
+        assert_eq!(w.positions("s1")[0].size, d("10"));
+        assert_eq!(w.hand(), holds("300"));
+    }
+
+    #[test]
+    fn a_move_no_fill_explains_is_mismatched_then_adopted_at_the_grace() {
+        // A long held from before the books' start: no fill states it.
+        let mut w = Window::adopting(GRACE);
+        assert!(!w.venue_holds(holds("300"), 1_000), "not yet: on its way");
+        assert!(
+            w.reconcile(1_000 + SETTLE_MS),
+            "mismatched once it has lasted"
+        );
+        assert_eq!(w.mismatched, BTreeSet::from(["BTC".to_string()]));
+        assert!(
+            !w.reconcile(1_000 + GRACE - 1),
+            "and not adopted before the grace"
+        );
+        assert!(w.hand().is_empty() && w.adoptions.is_empty());
+        assert!(w.reconcile(1_000 + GRACE), "adopted: matched");
+        assert!(w.mismatched.is_empty());
+        assert_eq!(w.hand(), holds("300"));
+        assert_eq!(
+            w.adoptions,
+            [Adoption {
+                coin: "BTC".into(),
+                at_ms: 1_000 + GRACE
+            }]
+        );
+        // It stands: nothing more is adopted, and no strategy holds it.
+        assert!(!w.reconcile(1_000 + GRACE * 10));
+        assert_eq!(w.adoptions.len(), 1);
+        assert!(w.strategies().is_empty());
+        // An algo's order beside it changes its own position only.
+        let of = strategy_by_number(&numbers());
+        w.take(fill("9", Some(&c(7)), Side::Bid, "10", "100"), &of);
+        assert!(!w.venue_holds(holds("310"), 1_000 + GRACE * 11));
+        assert_eq!(w.positions("s1")[0].size, d("10"));
+        assert_eq!(w.hand(), holds("300"));
+    }
+
+    #[test]
+    fn the_hands_position_closed_is_adopted_back_to_nothing() {
+        let mut w = Window::adopting(GRACE);
+        w.venue_holds(holds("300"), 0);
+        w.reconcile(GRACE);
+        assert_eq!(w.hand(), holds("300"));
+        // Closed by hand, and the fill is stated.
+        let of = strategy_by_number(&numbers());
+        w.take(fill("1", None, Side::Ask, "300", "100"), &of);
+        assert!(!w.venue_holds(BTreeMap::new(), GRACE + 1_000));
+        assert!(w.hand().is_empty());
+        assert!(w.mismatched.is_empty());
+    }
+
+    #[test]
+    fn a_missed_algo_fill_adopted_returns_to_its_algo_when_it_is_read() {
+        let mut w = Window::adopting(GRACE);
+        let of = strategy_by_number(&numbers());
+        w.venue_holds(holds("300"), 0);
+        w.reconcile(GRACE);
+        // s1 buys 10; the venue states it and the history misses the fill.
+        let t = GRACE * 2;
+        w.venue_holds(holds("310"), t);
+        w.reconcile(t + GRACE);
+        assert_eq!(w.hand(), holds("310"), "adopted as the hand's");
+        assert!(w.positions("s1").is_empty());
+        // The fill is read: s1 takes it, and after the grace the hand's
+        // position is what it was.
+        let read = t + GRACE * 2;
+        w.take(fill("7", Some(&c(7)), Side::Bid, "10", "100"), &of);
+        assert!(!w.reconcile(read), "inside the settling time");
+        assert!(w.reconcile(read + SETTLE_MS), "mismatched for the grace");
+        assert!(w.reconcile(read + GRACE));
+        assert!(w.mismatched.is_empty());
+        assert_eq!(w.positions("s1")[0].size, d("10"));
+        assert_eq!(w.hand(), holds("300"));
+        assert_eq!(w.adoptions.len(), 3);
+    }
+
+    #[test]
+    fn a_shared_account_adopts_nothing() {
+        let mut w = Window {
+            adopt_after_ms: GRACE,
+            ..Window::shared(holds("3"), 1_000)
+        };
+        w.venue_holds(holds("3.1"), 2_000);
+        assert!(w.reconcile(2_000 + SETTLE_MS));
+        assert!(!w.reconcile(2_000 + GRACE * 2));
+        assert_eq!(w.mismatched, BTreeSet::from(["BTC".to_string()]));
+        assert!(w.hand().is_empty() && w.adoptions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_rebuilt_window_adopts_the_same_position_again_after_the_grace() {
+        // Books started at 7: a hand fill since is in the history, the long
+        // from before is not.
+        let v = crate::standin::Standin::default();
+        let sub = crate::sign::Address([0x22; 20]);
+        v.with(|s| {
+            s.fills.insert(
+                sub.text(),
+                vec![
+                    serde_json::json!({"coin": "BTC", "side": "B", "sz": "2", "px": "100",
+                        "oid": 1, "cloid": null, "tid": 11, "time": 5, "fee": "0.1"}),
+                    serde_json::json!({"coin": "BTC", "side": "B", "sz": "1", "px": "101",
+                        "oid": 2, "cloid": null, "tid": 12, "time": 8, "fee": "0.1"}),
+                    serde_json::json!({"coin": "BTC", "side": "B", "sz": "0.5", "px": "101",
+                        "oid": 3, "cloid": c(7), "tid": 13, "time": 9, "fee": "0.1"}),
+                ],
+            )
+        });
+        let mut hands = Vec::new();
+        for _ in 0..2 {
+            // Each start: a new window, the same history, the same venue.
+            let mut w = Window::adopting(GRACE);
+            rebuild(&v, sub, &mut w, strategy_by_number(&numbers()), 7)
+                .await
+                .unwrap();
+            w.venue_holds(holds("3.5"), 100);
+            assert!(w.reconcile(100 + SETTLE_MS), "mismatched until the grace");
+            assert!(w.reconcile(100 + GRACE));
+            assert!(w.mismatched.is_empty());
+            assert_eq!(w.positions("s1")[0].size, d("0.5"));
+            hands.push(w.hand());
+        }
+        assert_eq!(hands, [holds("3"), holds("3")]);
+        assert!(v.with(|s| s.sent.is_empty()), "no order sent");
     }
 
     // --- A shared account: reconciled against its position at start.

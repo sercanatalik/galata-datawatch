@@ -197,6 +197,7 @@ async fn start(
                     warn_days: 14,
                 },
                 books_from_ms: None,
+                adopt_after_ms: 0,
             },
             async {
                 let _ = stopped.await;
@@ -615,6 +616,7 @@ async fn a_shared_account_whose_position_cannot_be_read_takes_no_order() {
                     warn_days: 14,
                 },
                 books_from_ms: None,
+                adopt_after_ms: 0,
             },
             async {
                 let _ = stopped.await;

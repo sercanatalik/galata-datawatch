@@ -164,6 +164,12 @@ curl -sH "$T" "$M/v1/watchlist/candidates/derive-xyz/BTC/2026-12-25"
   - `capture:hyperliquid/not-reporting`;
   - `flows/refused`.
 
+  **A finding of kind `adopted` is a statement and lowers no state**: a
+  service whose only findings are `exec:<venue>/adopted/<alias>/<coin>`, a
+  position on an algo account adopted as the hand's
+  ([execution](execution.md#a-position-held-by-hand-on-an-algo-account)),
+  is `well`. galata-watcher says it once and sends no recovery.
+
   It needs no token: galata-markets is on the tailnet only, and a finding
   names service names, aliases, counts, times and reasons, never an address,
   an identifier or an amount. galata-watcher asks it every minute, and tells

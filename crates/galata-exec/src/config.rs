@@ -14,6 +14,7 @@
 //! guard_key_var = "GALATA_EXEC_HL_AGENT_KEY"   # the same wallet, or one of its own
 //! heartbeat_stale_secs = 20      # the guard cancels past this
 //! books_from_ms = 1796330000000  # optional: the window counts fills from here
+//! adopt_after_ms = 60000         # a position no algo holds is the hand's after this; 0 never
 //! action_cap_share = 0.9         # new orders stop at this share of the venue's daily cap
 //!
 //! [exec.hyperliquid.clients.mcp] # optional: a client granted real orders
@@ -91,10 +92,21 @@ pub struct ExecVenue {
     /// an algo's books after hand trades it cannot explain (2026-12-03).
     #[serde(default)]
     pub books_from_ms: Option<u64>,
+    /// **How long an algo account's coin may differ from the venue's
+    /// position before the difference is adopted as the hand's**, in ms
+    /// (`adopt-hand-positions-on-algo-accounts`): from then the coin is no
+    /// longer mismatched, and no order is sent. Zero never adopts, and a
+    /// hand position then mismatches its coin for as long as it stands.
+    #[serde(default = "adopt_after")]
+    pub adopt_after_ms: u64,
     /// The share of the venue's daily action cap from which new orders are
     /// refused.
     #[serde(default = "cap_share")]
     pub action_cap_share: f64,
+}
+
+fn adopt_after() -> u64 {
+    60_000
 }
 
 fn warn_days() -> u32 {
@@ -261,6 +273,16 @@ impl ExecVenue {
                 "agent_key_warn_days",
                 self.agent_key_warn_days.to_string(),
                 "1..=365",
+            ));
+        }
+        // Not before a fill and its position have both had time to arrive.
+        if self.adopt_after_ms != 0
+            && !(crate::window::SETTLE_MS * 2..=3_600_000).contains(&self.adopt_after_ms)
+        {
+            return Err(bounds(
+                "adopt_after_ms",
+                self.adopt_after_ms.to_string(),
+                "0, or 10000..=3600000",
             ));
         }
         if !(5..=300).contains(&self.heartbeat_stale_secs) {
@@ -441,6 +463,18 @@ guard_key_var = "GUARD_KEY"
         assert_eq!(e.agent_key_warn_days, 14);
         assert_eq!(e.heartbeat_stale_secs, 20);
         assert_eq!(e.action_cap_share, 0.9);
+        assert_eq!(e.adopt_after_ms, 60_000, "adoption is on where not set");
+    }
+
+    #[test]
+    fn the_adoption_grace_is_zero_or_longer_than_the_settling_time() {
+        let with = |v: &str| exec(&format!("{GOOD}adopt_after_ms = {v}\n"));
+        assert_eq!(with("0").unwrap().adopt_after_ms, 0, "off");
+        assert_eq!(with("120000").unwrap().adopt_after_ms, 120_000);
+        for refused in ["1", "5000", "9999", "3600001"] {
+            let error = with(refused).unwrap_err().to_string();
+            assert!(error.contains("adopt_after_ms"), "{error}");
+        }
     }
 
     #[test]

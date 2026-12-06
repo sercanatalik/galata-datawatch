@@ -940,6 +940,35 @@ fn exec(reports: &ExecReports, now: i64) -> (String, Judged) {
                 None,
             );
         }
+        // **What the hand holds on an algo account is stated, and is no
+        // fault** (`adopt-hand-positions-on-algo-accounts`): it lowers no
+        // state, and stands for as long as the hand holds the coin.
+        for coin in a["hand"].as_array().into_iter().flatten() {
+            let coin = coin.as_str().unwrap_or_default();
+            let adopted = a["adoptions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|x| x["coin"] == coin)
+                .filter_map(|x| ms(&x["at_ms"]))
+                .max();
+            judged.say(
+                State::Well,
+                format!("{service}/adopted/{alias}/{coin}"),
+                "adopted",
+                match adopted {
+                    Some(at) => format!(
+                        "on {alias}, a {coin} position no algo holds was adopted as the hand's at {}: no order was sent",
+                        time_of(at)
+                    ),
+                    None => format!(
+                        "on {alias}, the hand holds a {coin} position beside the algos': no order was sent"
+                    ),
+                },
+                "nothing to do: the algos trade the coin beside it".into(),
+                adopted,
+            );
+        }
         for (coin, at) in a["no_algo_fills"].as_object().into_iter().flatten() {
             let Some(at) = ms(at) else { continue };
             if now - at > EXEC_RECENT_SECS * SECOND {
@@ -1992,6 +2021,48 @@ mod tests {
         let text = serde_json::to_string(halted).unwrap();
         assert!(text.contains("by operator"), "{text}");
         assert!(findings_of(&j, "exec-guard:hyperliquid").is_empty());
+    }
+
+    #[test]
+    fn a_position_adopted_as_the_hands_is_stated_and_lowers_no_state() {
+        let now_ms = T / 1_000;
+        let exec = |account: serde_json::Value| {
+            let reports = exec_reports(
+                json!({"heartbeat_ms": now_ms - 3_000, "accounts": {"acct_s1": account}}),
+                json!({"checked_ms": now_ms - 2_000, "last_cancelled": null}),
+            );
+            let j = judge(&reports, T);
+            let s = j
+                .services
+                .iter()
+                .find(|s| s.service == "exec:hyperliquid")
+                .unwrap()
+                .clone();
+            (s.state, s.findings)
+        };
+        // An adoption and nothing else: stated, and well.
+        let (state, findings) = exec(json!({
+            "window_rebuilt": true, "mismatched": [], "hand": ["SOL"],
+            "adoptions": [{"coin": "SOL", "at_ms": now_ms - 600_000}],
+        }));
+        assert_eq!(state, State::Well);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].id, "exec:hyperliquid/adopted/acct_s1/SOL");
+        assert_eq!(findings[0].kind, "adopted");
+        assert!(findings[0].observed.contains("no order was sent"));
+        assert_eq!(findings[0].since_micros, Some((now_ms - 600_000) * 1_000));
+        // Beside a real finding: that finding's state.
+        let (state, findings) = exec(json!({
+            "window_rebuilt": true, "mismatched": ["BTC"], "hand": ["SOL"],
+        }));
+        assert_eq!(state, State::Warning);
+        assert_eq!(findings.len(), 2);
+        // The hand's position closed: no longer stated, whatever was adopted.
+        let (state, findings) = exec(json!({
+            "window_rebuilt": true, "mismatched": [],
+            "adoptions": [{"coin": "SOL", "at_ms": now_ms - 600_000}],
+        }));
+        assert_eq!((state, findings.len()), (State::Well, 0));
     }
 
     #[test]
