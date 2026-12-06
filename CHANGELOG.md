@@ -26,6 +26,21 @@ break.
 
 ### Added
 
+**A position held by hand on an algo account is adopted, not mismatched**
+(`galata-exec`, `galata-datawatch`, `adopt-hand-positions-on-algo-accounts`)
+
+- galata-exec's strategy window keeps the hand's position per coin on an algo
+  account: no algo's stated fills, and any difference from the venue's
+  position that has lasted `[exec.<venue>] adopt_after_ms` (60 s by default;
+  `0` never adopts, and restores the old behaviour). An adopted coin is no
+  longer `mismatched` and takes algo orders again. No order is sent and
+  nothing is stored. Before this, a hand position on an algo account stopped
+  new algo orders on its coin until it was closed.
+- galata-exec's report gains `hand` (coins) and `adoptions` (coin and time)
+  per account, each left out while empty.
+- The deployment's health states `exec:<venue>/adopted/<alias>/<coin>`, a
+  finding of kind `adopted` that lowers no service's state.
+
 **Liquidations and transfers are recorded, on both venues**
 (`galata-wire`, `galata-datawatch`, `galata-markets`,
 `capture-liquidations-and-transfers`)

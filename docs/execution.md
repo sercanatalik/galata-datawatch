@@ -56,8 +56,8 @@ galata-exec-guard: heartbeat stale --> cancel every open order on the sub-accoun
 
 1. A sub-account of the master the ledger declares. The ledger binds it at its
    next discovery as `<master>_s<n>`; nothing is configured by address.
-   Keep it for algos alone: a hand order on it is a fill no algo placed, and
-   stops new orders on its coin until undone.
+   It is meant for algos; a position held on it by hand is adopted as the
+   hand's and trades beside them ([below](#a-position-held-by-hand-on-an-algo-account)).
 2. Two API wallets approved by the master, one for galata-exec and one for
    the guard, each used by nothing else (nonces are per signer), each valid
    up to 180 days. Each key into the vault, typed:
@@ -78,6 +78,7 @@ agent_key_var = "GALATA_EXEC_HL_AGENT_KEY"
 guard_key_var = "GALATA_EXEC_GUARD_HL_AGENT_KEY"
 exec_share = 0.25              # capture's walk_share + ledger_share + this <= 1
 # agent_key_warn_days = 14, heartbeat_stale_secs = 20, action_cap_share = 0.9
+# adopt_after_ms = 60000       # 0 never adopts; otherwise 10000..=3600000
 ```
 
 Then the two lines in `var/containers.conf`, their tokens
@@ -115,6 +116,38 @@ container still running under a service's name with no agent (TWIN).
 **Small size first.** A new algo on a real account starts with limits sized to
 lose little, and post-only orders, until a week of clean reconciliation,
 no mismatched coin and no hand fill, says the account is what galata says it is.
+
+### A position held by hand on an algo account
+
+galata-exec reconciles each coin: the strategies' positions must sum to what
+the venue states. What the venue holds beyond them is **the hand's position**
+(`adopt-hand-positions-on-algo-accounts`), and no fault:
+
+- **A hand fill the venue states** moves the hand's position at once. The
+  coin is never mismatched, and the fill is still reported as no algo's.
+- **A difference no fill states** (a position from before `books_from_ms`, or
+  a fill not yet read) is `mismatched` once it has lasted 5 s, and new algo
+  orders on that coin are refused. After `adopt_after_ms` (60 s unless set)
+  it is **adopted**: the hand's position takes the difference, the coin is
+  matched, and algo orders on it are taken again.
+- **No order is sent, and nothing is stored.** After a restart the same
+  difference is mismatched for the grace and adopted again.
+- **A fill read late** goes to its strategy; the coin is mismatched for the
+  grace, and the hand's position is adopted back to what it was.
+- **The algos are untouched.** No strategy's position includes the hand's.
+  An algo's reduce-only order is measured against its own position, so it
+  cannot close the hand's. Its `instrument_usd` and `gross_usd` count its
+  own positions alone: the account can hold more in a coin than one algo's
+  limit, by what the hand holds.
+- **It is stated, not alarmed.** galata-exec's report names, per account, the
+  coins the hand holds (`hand`) and each adoption since it started
+  (`adoptions`: coin and time), never a size. Health lists
+  `exec:<venue>/adopted/<alias>/<coin>` while the hand holds the coin, and
+  the service still reads `well`. galata-watcher says a new one once.
+- `adopt_after_ms = 0` turns it off: a hand position then mismatches its
+  coin, and stops new algo orders on it, for as long as it stands.
+
+Nothing is adopted on a shared account, whose position is recorded at start.
 
 ## Shared accounts: an account the owner also trades by hand
 

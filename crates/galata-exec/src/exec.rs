@@ -209,6 +209,9 @@ pub fn galatas(algo_numbers: BTreeSet<u16>) -> impl Fn(Option<&str>) -> bool {
 
 /// **What galata-exec states of one account** in its report: no size,
 /// price, cash amount or address.
+///
+/// `hand` and `adoptions` are left out while empty, so a reader from before
+/// them reads the report as it always did.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct AccountReport {
     /// Whether it is an algo account or a shared one.
@@ -243,6 +246,24 @@ pub struct AccountReport {
     pub no_algo_fills: BTreeMap<String, u64>,
     /// When the account window last delivered.
     pub account_frame_ms: Option<u64>,
+    /// Coins in which the hand holds a position on an algo account: what
+    /// the venue holds beyond the strategies'
+    /// (`adopt-hand-positions-on-algo-accounts`). Never its size.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hand: Vec<String>,
+    /// Each adoption since the start: a coin whose difference no fill
+    /// stated, taken as the hand's, and when.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adoptions: Vec<Adopted>,
+}
+
+/// One adoption, as the report states it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Adopted {
+    /// The coin.
+    pub coin: String,
+    /// When, in ms.
+    pub at_ms: u64,
 }
 
 /// **galata-exec's report**, rewritten at each change and each heartbeat.
@@ -479,6 +500,15 @@ impl<V: Venue> Exec<V> {
         a.mismatched = window.mismatched.iter().cloned().collect();
         a.no_algo_fills = window.no_algo.clone();
         a.account_frame_ms = window.last_frame_ms;
+        a.hand = window.hand().into_keys().collect();
+        a.adoptions = window
+            .adoptions
+            .iter()
+            .map(|x| Adopted {
+                coin: x.coin.clone(),
+                at_ms: x.at_ms,
+            })
+            .collect();
     }
 
     /// The sub-account of `alias`, for the window's reads.
@@ -1085,6 +1115,108 @@ mod tests {
         let (id, outcome) = e.report.last_command.clone().unwrap();
         assert!(id.ends_with(&cloid(7, 1)));
         assert_eq!(outcome, Outcome::Repeat);
+    }
+
+    // --- The hand's position on an algo account
+    //     (`adopt-hand-positions-on-algo-accounts`).
+
+    /// A window holding +3.14159 BTC no fill states, as the venue's at 1 s.
+    fn hand_held() -> crate::window::Window {
+        let mut w = crate::window::Window::adopting(60_000);
+        w.rebuilt = true;
+        w.venue_holds(
+            BTreeMap::from([("BTC".to_string(), Decimal::from_str("3.14159").unwrap())]),
+            1_000,
+        );
+        w
+    }
+
+    #[tokio::test]
+    async fn an_algos_order_is_refused_inside_the_grace_and_sent_once_the_coin_is_adopted() {
+        let v = Standin::default();
+        let mut e = exec(&v).await;
+        let mut w = hand_held();
+        w.reconcile(1_000 + crate::window::SETTLE_MS);
+        e.set_window("acct_s1", &w, None);
+        let first = message("acct_s1", "s1", place(&cloid(7, 1), "BTC", None));
+        match e.handle(&first, false).await {
+            Outcome::Refused(why) => assert!(why.contains("BTC is mismatched"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(e.report.accounts["acct_s1"].hand.is_empty());
+
+        w.reconcile(61_000);
+        e.set_window("acct_s1", &w, None);
+        let second = message("acct_s1", "s1", place(&cloid(7, 2), "BTC", None));
+        assert_eq!(
+            e.handle(&second, false).await,
+            Outcome::Sent("resting".into())
+        );
+        assert_eq!(
+            v.with(|s| s.sent.len()),
+            1,
+            "the algo's order, and none for the adoption"
+        );
+
+        // The report names the coin and the time, never the size.
+        let report = serde_json::to_value(&e.report).unwrap();
+        let account = &report["accounts"]["acct_s1"];
+        assert_eq!(account["hand"], serde_json::json!(["BTC"]));
+        assert_eq!(
+            account["adoptions"],
+            serde_json::json!([{"coin": "BTC", "at_ms": 61_000}])
+        );
+        assert_eq!(account["mismatched"], serde_json::json!([]));
+        assert!(!report.to_string().contains("3.14159"), "{report}");
+        // An account with none states neither field.
+        let mut plain = exec(&v).await;
+        plain.set_window("acct_s1", &crate::window::Window::default(), None);
+        let text = serde_json::to_string(&plain.report).unwrap();
+        assert!(
+            !text.contains("hand") && !text.contains("adoptions"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_hands_position_is_no_strategys_to_reduce_or_to_count() {
+        let v = Standin::default();
+        let mut e = exec(&v).await;
+        let mut w = hand_held();
+        w.reconcile(61_000);
+        e.set_window("acct_s1", &w, None);
+        assert!(w.positions("s1").is_empty() && w.strategies().is_empty());
+        // s1 holds nothing: its reduce-only sell has nothing to reduce,
+        // whatever the hand holds.
+        let reduce = Command::Place(Place {
+            cloid: cloid(7, 1),
+            ticker: Ticker::new("BTC").unwrap(),
+            dex: None,
+            side: Side::Ask,
+            size: Decimal::from_str("0.00100").unwrap(),
+            price: Decimal::from_str("41000.0").unwrap(),
+            time_in_force: TimeInForce::Alo,
+            reduce_only: true,
+            venue_reduce_only: false,
+        });
+        match e.handle(&message("acct_s1", "s1", reduce), false).await {
+            Outcome::Refused(why) => assert!(why.contains("reduce"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(v.with(|s| s.sent.is_empty()));
+        // An algo's instrument limit is on its own position: the hand's
+        // +3.14159 BTC, worth far more than 100, does not count against it.
+        let tight = checks::Limits {
+            order_usd: Decimal::from(100),
+            instrument_usd: Decimal::from(100),
+            gross_usd: Decimal::from(100),
+        };
+        e.set_limits(BTreeMap::from([(
+            "s1".to_string(),
+            checks::AlgoLimits::flat(tight),
+        )]));
+        let buy = message("acct_s1", "s1", place(&cloid(7, 2), "BTC", None));
+        assert_eq!(e.handle(&buy, false).await, Outcome::Sent("resting".into()));
     }
 
     #[tokio::test]

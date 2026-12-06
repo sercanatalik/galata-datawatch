@@ -151,6 +151,7 @@ async fn start(
                     warn_days: 14,
                 },
                 books_from_ms: None,
+                adopt_after_ms: 0,
             },
             async {
                 let _ = stopped.await;

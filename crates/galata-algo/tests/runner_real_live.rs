@@ -267,6 +267,7 @@ async fn two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone() {
                         warn_days: 14,
                     },
                     books_from_ms: None,
+                    adopt_after_ms: 0,
                 },
                 std::future::pending(),
             )
