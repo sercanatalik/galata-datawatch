@@ -365,8 +365,13 @@ scripts/install-services.sh --status                     # CONTAINER: state, ima
   exited, and an algo with open positions could neither hear the market nor
   send a stop. The service is a launchd job on this Mac itself, in no
   container and with no secret: every ten minutes, and once when loaded, it
-  runs `scripts/tailnet-up.sh`, which does `tailscale up` when Tailscale
-  reports `Stopped` and nothing in any other state. A Tailscale that needs
+  runs `scripts/tailnet-up.sh`, which does a bare `tailscale up` when
+  Tailscale reports `Stopped` (with any flag, a Tailscale whose settings are
+  not the defaults refuses it). **Running is not always up**: when
+  galata-markets answers `/v1/health` on its container's own address but not
+  on the tailnet address, twice, the pass restarts Tailscale (`down`, `up`);
+  when galata-markets answers nowhere, or is stopped, it does nothing. Any
+  other state is left alone. A Tailscale that needs
   signing in, or whose app is not running, is reported and left for a
   person. It writes to `var/logs/tailnet.log`, one line when the state
   changes and one for each start. **To stop Tailscale on purpose, remove the
