@@ -531,8 +531,12 @@ case "$service" in
         secrets=(); only=()
         while read -r name; do secrets+=("$name"); only+=(--only "$name"); done < <(markets_secrets)
         tailnet="$(tailnet_address 2>&1)" || refuse "$tailnet"
+        # Two malloc arenas, not glibc's eight per CPU: an answer built on a
+        # blocking thread left its arena at that answer's peak, and with
+        # fourteen arenas of 64 MiB resident the container crept from 1.0 to
+        # 1.4 GiB between answers and was killed at 2G (2026-12-07).
         in_container markets "$MARKETS_IMAGE" -i "${mounts[@]}" "${CONFIG_MOUNT[@]}" \
-            --publish "$tailnet:$MARKETS_PORT:8780"
+            -e MALLOC_ARENA_MAX=2 --publish "$tailnet:$MARKETS_PORT:8780"
         from_vault markets "${only[@]}" -- \
             /bin/bash "$ROOT/scripts/lib/hand-secrets.sh" "${secrets[@]}" -- \
             "${CONTAINER_RUN[@]}" with-secrets "${secrets[@]}" -- galata-markets

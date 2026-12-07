@@ -926,6 +926,15 @@ take tens of seconds.
 
 ### Fixed
 
+- **galata-markets no longer creeps to its memory limit between answers**
+  (`scripts/run-service.sh`). Its container now runs with
+  `MALLOC_ARENA_MAX=2`. With glibc's default of eight arenas per CPU, each
+  large answer built on a blocking thread left its arena resident at that
+  answer's peak: on 2026-12-07 fourteen arenas of 64 MiB held the container at
+  1.4 GiB between answers, one account history then took it past 2G, and it
+  was killed after a 24-minute hang. The example's `markets` limit is 3G until
+  an account history of a snapshot kind is bounded.
+
 - **An algo runner's market and account windows outlive a restart of the
   broker** (`galata-algo`, `runner-windows-recover`). Each window's consumer
   was made once, and its first error ended it: after the broker restarted,

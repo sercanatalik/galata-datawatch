@@ -46,6 +46,11 @@
 #           largest the limits allow (1.9 million rows, 167 MB) took the
 #           container to 536 MiB, idle is 30 MiB, and ten live clients on
 #           every instrument 115; 2G holds three of the largest at once.
+#           On 2026-12-07 it was killed at 2G: an account history of a
+#           snapshot kind (positions, position_state) took 600 MiB, and
+#           glibc's arenas kept each answer's peak, so the floor crept from
+#           1.0 to 1.4 GiB. It runs with MALLOC_ARENA_MAX=2
+#           (scripts/run-service.sh), at 3G until that history is bounded.
 #   risk    galata-risk (add-risk-controls): a handful of positions, a year of
 #           daily bars per held factor, one small matrix; 256M is generous.
 #   paper   galata-paper (add-paper-trading): the newest quote, mark and terms
@@ -81,7 +86,7 @@
 flows                  4     12G
 nats                   1     1G
 capture:hyperliquid    2     2G
-markets                2     2G
+markets                2     3G
 risk                   1     256M
 paper                  1     512M
 ledger:hyperliquid     1     1G
