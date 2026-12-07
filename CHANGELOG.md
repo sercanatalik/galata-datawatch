@@ -907,6 +907,22 @@ take tens of seconds.
 
 ### Fixed
 
+- **An algo runner's market and account windows outlive a restart of the
+  broker** (`galata-algo`, `runner-windows-recover`). Each window's consumer
+  was made once, and its first error ended it: after the broker restarted,
+  the first pull answered "consumer not found" and the reader returned, while
+  the runner ran on, enabled and reporting, with no prices and no fills. On
+  2026-12-05 that kept the live algo from placing anything for a day and a
+  half. Each window is now a `bus::Window`, followed for good: a consumer that
+  errs or ends is made again by the runner, waiting 1 s and doubling to 30 s
+  while the broker refuses. An account's or a strategy's window takes up after
+  the last message it handed, so a fill published meanwhile is handed once;
+  the market window takes up at the newest, so no stale price is handed as
+  news. A message before the window's next sequence is dropped, so a consumer
+  async-nats makes again from the stream's first message (its rule for one
+  that has delivered nothing) never hands a quiet strategy's history as new
+  fills.
+
 - **`install-services.sh --status` no longer lists galata-exec and its guard
   as twins.** The label a service's launchd job is looked up by was a list of
   kinds that `exec` and `exec-guard` were never added to, so the status found

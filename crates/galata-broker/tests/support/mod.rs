@@ -111,7 +111,21 @@ impl Broker {
     /// A broker whose config and store are in `dir`, which may already hold a
     /// store from an earlier broker: what a restart is.
     pub fn start_in(dir: &Path) -> Broker {
-        let port = free_port();
+        Broker::start_on(dir, free_port())
+    }
+
+    /// **The same broker started again**: stopped, then started on its port
+    /// with its config and store, as a restart of the deployment's is. Its
+    /// clients reconnect to the same address.
+    pub fn restart(mut self) -> Broker {
+        self.halt();
+        let scratch = self._scratch.take();
+        let mut broker = Broker::start_on(&self.dir, self.port);
+        broker._scratch = scratch;
+        broker
+    }
+
+    fn start_on(dir: &Path, port: u16) -> Broker {
         let store = dir.join("jetstream");
         let config = format!(
             "listen: 127.0.0.1:{port}\n\

@@ -20,11 +20,17 @@ public; the algos are not, and this repository names none of them.
 - **One algo per process**, named at its start with `--algo <name>`, as
   `algo:<name>` with that algo's own galata-markets token.
 - **Its inputs**: the market data it declares, from the bus's market window
-  through one consumer; its own paper account's events; the newest rows of the
+  through one consumer; its own paper account's events (on a real account,
+  its strategy's window and the account's balances and margin); the newest rows of the
   signals it declares, from galata-markets, each once per new `asof` and step
   ahead `h` (a forecast of several steps is handed as one row per step, each
   with its `h` and `target_micros`); and its timer. One at a time, never
   concurrently.
+- **Its windows are followed for good** (`bus::Window`): a consumer the broker
+  loses, at a restart of the broker say, is made again by the runner, waiting
+  1 s and doubling to 30 s. Its account's or strategy's window takes up after
+  the last message it handed, so nothing is missed or handed twice; the market
+  window takes up at the newest, so no stale price is handed.
 - **Its instruments' terms**, readable in any callback as
   `ctx.terms(venue, ticker)`: the size step (`lot_size`), minimum size,
   minimum notional and tick of each instrument it declares, read from
