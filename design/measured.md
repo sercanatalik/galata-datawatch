@@ -7224,3 +7224,51 @@ restarted together at 19:37 UTC. Counts only; no figure of the book.
   subaccount it would be under 6 a minute. The venue allows 75 and the
   declared cost at these cadences is 2.2. The ledger's log names no rate
   refusal in the hour.
+
+## galata-markets' memory, on the deployment and a copy of the projection — 2026-12-07
+
+galata-markets (2G) stopped answering for 24 minutes and was killed (137).
+Read on the deployment, from `/proc/<pid>/smaps` and `status` inside its
+container, and on a copy of two accounts' snapshot projections with
+`examples/history_memory.rs` (macOS peak resident, which reads high: compare
+the columns, not the figures, with Linux).
+
+**What held it.** 1.25 GiB anonymous, 17 MiB of mapped files. Fourteen
+anonymous mappings of 64 MiB each, all resident: glibc's per-thread arenas.
+Between answers the process crept from 1.0 to 1.4 GiB in 40 minutes; at the
+top of an hour 14 blocking threads took it from 1.24 to 1.76 GiB and back to
+1.06. With `MALLOC_ARENA_MAX=2` (`scripts/run-service.sh`) it starts at
+26 MiB.
+
+**What costs.** Each figure is one answer, asked by hand:
+
+| answer | rows read | rows answered | process grew |
+|---|---|---|---|
+| `/v1/candles`, 8 at once, as the market update asks | — | 25 bars each | 18 MiB |
+| `/v1/strategies/…?period=all`, `/v1/risk` | — | — | 0 |
+| an account's fills, 24 hours | — | — | 15 MiB |
+| an account's `pnl_history`, 24 hours | — | — | 61 MiB |
+| an account's `positions`, 24 hours | 113,858 | 102,149 | **603 MiB, killed at 2G** |
+
+On the copy, `accounts::join` before and after this change (the same answer
+each time):
+
+| `positions`, window | rows read | answered | before | after |
+|---|---|---|---|---|
+| the last 24 hours | 113,858 | 102,149 | 555 MB | 542 MB |
+| the last 2 hours | 12,415 | 10,850 | 70 MB | 67 MB |
+| 2 hours, a day ago | 113,858 | 0 | 477 MB | 81 MB |
+| `position_state`, 2 hours a day ago (the watcher's read) | 4,650 | 120 | 33 MB | 20 MB |
+
+- **A row as JSON costs many times its columns.** A history reads every
+  segment from its window's start, so a narrow window on a snapshot kind made
+  JSON of a day of snapshots and kept a few. `join` now makes JSON of the
+  window's rows only, and refuses on the projection's count first.
+- **A day of one account's positions is itself 102,149 rows**, and the row
+  limit (200,000) allows it: no client asks for it, and this change does not
+  make it small.
+- **Gap fills were held for good.** `fill::FillCache` kept every span
+  declared since the start, each up to `FILL_CAP` (500,000) events; it now
+  keeps the newest `FILLS_HELD` (8). Whether fills were what the
+  deployment held is not established: it was not measurable from outside the
+  process.

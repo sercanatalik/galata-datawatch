@@ -110,8 +110,41 @@ pub type Filled = Arc<Result<Vec<FillEvent>, String>>;
 #[derive(Debug, Clone, Default)]
 pub struct FillCache(Arc<tokio::sync::Mutex<FillMap>>);
 
-/// Fills by (venue, from, to).
-type FillMap = HashMap<(String, i64, i64), Filled>;
+/// **How many fills are kept**, the newest made. A fill is a function of the
+/// record and its span, so one dropped is made again if it is asked for
+/// again; it is shared so that the clients a declaration reaches together
+/// ask the record once. Unbounded, every span declared since the start was
+/// held for good, each up to [`FILL_CAP`] events: an outage declares a span
+/// for every pair (2026-12-07).
+pub const FILLS_HELD: usize = 8;
+
+/// A fill's key: venue, from, to.
+type FillKey = (String, i64, i64);
+
+/// The fills kept, and the order they were made in.
+#[derive(Debug, Default)]
+struct FillMap {
+    by_span: HashMap<FillKey, Filled>,
+    made: std::collections::VecDeque<FillKey>,
+}
+
+impl FillMap {
+    fn get(&self, key: &FillKey) -> Option<Filled> {
+        self.by_span.get(key).cloned()
+    }
+
+    /// Keep `filled`, dropping the oldest made past [`FILLS_HELD`].
+    fn keep(&mut self, key: FillKey, filled: Filled) {
+        if self.by_span.insert(key.clone(), filled).is_none() {
+            self.made.push_back(key);
+        }
+        while self.made.len() > FILLS_HELD {
+            if let Some(oldest) = self.made.pop_front() {
+                self.by_span.remove(&oldest);
+            }
+        }
+    }
+}
 
 /// The settings a fill is made under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -248,11 +281,11 @@ impl FillCache {
         let mut held = self.0.lock().await;
         let key = (venue.to_string(), from, to);
         if let Some(filled) = held.get(&key) {
-            return filled.clone();
+            return filled;
         }
         let filled =
             Arc::new(compute(js, normalisers, archive, venue, from, to, until, limits).await);
-        held.insert(key, filled.clone());
+        held.keep(key, filled.clone());
         filled
     }
 }
@@ -314,4 +347,43 @@ async fn compute(
         .collect();
     fill.sort_by_key(|e| (e.recv_micros, e.seq));
     Ok(fill)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn filled(n: usize) -> Filled {
+        Arc::new(Err(format!("fill {n}")))
+    }
+
+    #[test]
+    fn the_newest_fills_are_kept_and_the_oldest_dropped() {
+        let mut map = FillMap::default();
+        let key = |n: i64| ("hyperliquid".to_string(), n, n + 1);
+        for n in 0..(FILLS_HELD as i64 + 3) {
+            map.keep(key(n), filled(n as usize));
+        }
+        assert_eq!(map.by_span.len(), FILLS_HELD);
+        assert_eq!(map.made.len(), FILLS_HELD);
+        for n in 0..3 {
+            assert!(
+                map.get(&key(n)).is_none(),
+                "span {n} was the oldest: dropped"
+            );
+        }
+        for n in 3..(FILLS_HELD as i64 + 3) {
+            assert!(map.get(&key(n)).is_some(), "span {n} is among the newest");
+        }
+    }
+
+    #[test]
+    fn a_span_kept_again_is_not_counted_twice() {
+        let mut map = FillMap::default();
+        let key = ("hyperliquid".to_string(), 1, 2);
+        map.keep(key.clone(), filled(1));
+        map.keep(key.clone(), filled(2));
+        assert_eq!((map.by_span.len(), map.made.len()), (1, 1));
+        assert_eq!(map.get(&key).unwrap().as_ref(), &Err("fill 2".to_string()));
+    }
 }

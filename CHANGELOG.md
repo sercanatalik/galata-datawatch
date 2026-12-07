@@ -926,6 +926,19 @@ take tens of seconds.
 
 ### Fixed
 
+- **An account history makes JSON of its window's rows only**
+  (`galata-markets`, `accounts::join`). A history reads every projection
+  segment from its window's start, and every row read was made JSON before the
+  window was applied: two hours of a snapshot kind a day ago made JSON of a day
+  of snapshots, 113,858 rows, to answer none (477 MB, now 81 MB, measured on a
+  copy). The bound is still the whole projection's newest receipt, the answer
+  is unchanged, and a window over the row limit is refused on the projection's
+  count before a row is made.
+
+- **galata-markets keeps the newest eight gap fills** (`fill::FILLS_HELD`).
+  Every span declared since the start was held for good, each up to
+  `FILL_CAP` events; a fill dropped is made again if it is asked for again.
+
 - **galata-markets no longer creeps to its memory limit between answers**
   (`scripts/run-service.sh`). Its container now runs with
   `MALLOC_ARENA_MAX=2`. With glibc's default of eight arenas per CPU, each
