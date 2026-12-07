@@ -26,6 +26,17 @@ break.
 
 ### Added
 
+**A stopped Tailscale is started again** (`scripts/tailnet-up.sh`, the
+`tailnet` service)
+
+- `scripts/install-services.sh tailnet` loads a launchd job that runs
+  `scripts/tailnet-up.sh` every ten minutes and once when loaded: it does
+  `tailscale up` when Tailscale reports `Stopped`, and nothing in any other
+  state. Every service answers on the tailnet address, so a stopped Tailscale
+  took the whole deployment off the air for 68 minutes on 2026-12-07 with
+  each service still shown as running. To stop Tailscale on purpose, remove
+  the service first (`--uninstall tailnet`).
+
 **A position held by hand on an algo account is adopted, not mismatched**
 (`galata-exec`, `galata-datawatch`, `adopt-hand-positions-on-algo-accounts`)
 

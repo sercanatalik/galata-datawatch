@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  One galata watch, for launchd: a short script run at a fixed interval, on
+  this Mac itself and in no container. Today there is one, `tailnet`, which
+  starts Tailscale when it is stopped (scripts/tailnet-up.sh).
+
+  A TEMPLATE, never loaded as it stands: @LABEL@, @REPO@, @SCRIPT@, @LOG@ and
+  @INTERVAL@ are rendered by scripts/install-services.sh into
+  ~/Library/LaunchAgents/@LABEL@.plist, which is untracked.
+
+  It runs the script itself, not scripts/run-service.sh: a watch reads no
+  secret and starts no container. It runs once when loaded and then every
+  @INTERVAL@ seconds, and is not restarted when it exits: the next pass is
+  its retry. NO SECRET GOES HERE.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>@LABEL@</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>@REPO@/scripts/@SCRIPT@</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>@REPO@</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StartInterval</key>
+    <integer>@INTERVAL@</integer>
+    <key>StandardOutPath</key>
+    <string>@LOG@</string>
+    <key>StandardErrorPath</key>
+    <string>@LOG@</string>
+</dict>
+</plist>
