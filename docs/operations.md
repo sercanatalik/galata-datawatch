@@ -357,6 +357,22 @@ scripts/install-services.sh --status                     # CONTAINER: state, ima
   machine both reach; `tailscale serve` does not answer a container. While
   the tailnet is down the broker is refused, not published elsewhere. Set
   `[broker] url` to `nats://<this Mac's tailnet name>:4222` when it moves.
+- **A stopped Tailscale is started again within ten minutes**, by the
+  `tailnet` service (`scripts/install-services.sh tailnet`). Every service
+  answers on the tailnet address and reaches the others by it, so a stopped
+  Tailscale takes the deployment off the air while each service still shows
+  as running: on 2026-12-07 it was stopped for 68 minutes, galata-exec
+  exited, and an algo with open positions could neither hear the market nor
+  send a stop. The service is a launchd job on this Mac itself, in no
+  container and with no secret: every ten minutes, and once when loaded, it
+  runs `scripts/tailnet-up.sh`, which does `tailscale up` when Tailscale
+  reports `Stopped` and nothing in any other state. A Tailscale that needs
+  signing in, or whose app is not running, is reported and left for a
+  person. It writes to `var/logs/tailnet.log`, one line when the state
+  changes and one for each start. **To stop Tailscale on purpose, remove the
+  service first** (`install-services.sh --uninstall tailnet`), or it is
+  started again at the next pass. `--status` lists it as
+  `com.galata.tailnet`.
 - **The broker keeps its streams on a volume of its own**, `galata-nats-store`
   at `/data`, made at its first start and handed once to the image's user.
   Nothing else reads it: it is **a cache of what the archive, the ledger and
