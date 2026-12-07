@@ -6,11 +6,20 @@
 //!   ACCOUNTS  one ordered consumer, accounts.paper.<alias>.>, and each state kind's newest set
 //!   ALGOS     a watch of its own record
 //! ```
+//!
+//! **Each window is followed for good** ([`Window`]). A consumer the broker
+//! loses (a restart of the broker, say) is made again by the runner itself,
+//! from a sequence it chose: an account's or a strategy's window from the
+//! message after the last one handed, so nothing is missed and nothing is
+//! handed twice; the market window from the newest message, so no price that
+//! went stale meanwhile is handed as news. Until 2026-12-06 the first error of
+//! a market or account window ended it, and the runner ran on, enabled and
+//! reporting, with neither (`runner-windows-recover`).
 
 use std::time::Duration;
 
 use async_nats::jetstream::consumer::DeliverPolicy;
-use async_nats::jetstream::consumer::pull::OrderedConfig;
+use async_nats::jetstream::consumer::pull::{Ordered, OrderedConfig};
 use async_nats::jetstream::{self, kv};
 use futures_util::StreamExt;
 use galata_broker::streams::{ACCOUNT_STREAM, ALGOS_BUCKET, MARKET_STREAM};
@@ -81,8 +90,198 @@ pub async fn watch_record(js: jetstream::Context, name: String, tx: Sender<Input
     }
 }
 
+/// Where a window takes up again once its consumer is made anew.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resume {
+    /// From the message after the last one handed: what was published while
+    /// it was lost is handed, once. An account's and a strategy's window.
+    Gapless,
+    /// From the newest message: what was published while it was lost is
+    /// skipped. The market window, whose missed prices are stale by then.
+    Latest,
+}
+
+/// The first wait before a lost window's consumer is made again.
+pub const RETRY_FIRST: Duration = Duration::from_secs(1);
+/// The longest wait between attempts.
+pub const RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// **The first stream sequence a new consumer delivers**: after the last one
+/// handed where the window resumes gapless and has handed one; else after the
+/// stream's newest, as `DeliverPolicy::New` would, but known.
+pub fn resume_from(resume: Resume, next: Option<u64>, newest: u64) -> u64 {
+    match (resume, next) {
+        (Resume::Gapless, Some(next)) => next,
+        _ => newest + 1,
+    }
+}
+
+/// **One window of a stream, followed for good.** [`Window::next`] answers
+/// the next message and never fails: a consumer that errs or ends is dropped
+/// and made again, by [`resume_from`], waiting [`RETRY_FIRST`] and doubling to
+/// [`RETRY_MAX`] while the broker refuses.
+///
+/// **Nothing is handed twice.** A message at a sequence before the window's
+/// next is dropped. async-nats makes an ordered consumer again by itself on a
+/// deleted consumer or missed heartbeats, from its own last sequence, and
+/// from the stream's very first where it has delivered none (`DeliverPolicy::
+/// All`): a quiet strategy window would hand its whole history as new fills.
+pub struct Window {
+    js: jetstream::Context,
+    stream: &'static str,
+    filters: Vec<String>,
+    what: &'static str,
+    resume: Resume,
+    next: Option<u64>,
+    messages: Option<Ordered>,
+    wait: Duration,
+}
+
+impl Window {
+    /// A window of `stream` through `filters`, named `what` in the log. It is
+    /// opened at the first [`Window::next`].
+    pub fn new(
+        js: jetstream::Context,
+        stream: &'static str,
+        filters: Vec<String>,
+        what: &'static str,
+        resume: Resume,
+    ) -> Window {
+        Window {
+            js,
+            stream,
+            filters,
+            what,
+            resume,
+            next: None,
+            messages: None,
+            wait: RETRY_FIRST,
+        }
+    }
+
+    /// The first sequence not yet handed, once the window has been opened.
+    pub fn next_sequence(&self) -> Option<u64> {
+        self.next
+    }
+
+    /// **A consumer from the sequence [`resume_from`] chooses**, refused where
+    /// the broker did not take every filter.
+    async fn open(&mut self) -> Result<Ordered, String> {
+        let stream = self
+            .js
+            .get_stream(self.stream)
+            .await
+            .map_err(|e| format!("{}: {e}", self.what))?;
+        let from = resume_from(
+            self.resume,
+            self.next,
+            stream.cached_info().state.last_sequence,
+        );
+        let mut config = OrderedConfig {
+            deliver_policy: DeliverPolicy::ByStartSequence {
+                start_sequence: from,
+            },
+            ..Default::default()
+        };
+        // One filter as `filter_subject`, as the broker states one back.
+        match self.filters.as_slice() {
+            [one] => config.filter_subject = one.clone(),
+            _ => config.filter_subjects = self.filters.clone(),
+        }
+        let consumer = stream
+            .create_consumer(config)
+            .await
+            .map_err(|e| format!("a consumer of {}: {e}", self.what))?;
+        if self.filters.len() > 1 {
+            // A server before 2.10 takes `filter_subjects` and ignores it.
+            let mut held = consumer.cached_info().config.filter_subjects.clone();
+            let mut wanted = self.filters.clone();
+            held.sort();
+            wanted.sort();
+            if held != wanted {
+                return Err(format!(
+                    "the broker holds the filters {held:?}, not {wanted:?}: multi-filter \
+                     consumers need nats-server 2.10 or later"
+                ));
+            }
+        }
+        let messages = consumer
+            .messages()
+            .await
+            .map_err(|e| format!("the messages of {}: {e}", self.what))?;
+        self.next = Some(from);
+        Ok(messages)
+    }
+
+    /// **The next message**, waiting as long as it takes.
+    pub async fn next(&mut self) -> jetstream::Message {
+        loop {
+            if self.messages.is_none() {
+                match self.open().await {
+                    Ok(messages) => {
+                        tracing::info!(window = self.what, from = self.next, "following");
+                        self.messages = Some(messages);
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            window = self.what,
+                            %error,
+                            retry_in_s = self.wait.as_secs(),
+                            "not being read; asking again"
+                        );
+                        self.pause().await;
+                        continue;
+                    }
+                }
+            }
+            let Some(messages) = self.messages.as_mut() else {
+                continue;
+            };
+            let lost = match messages.next().await {
+                Some(Ok(message)) => {
+                    let Ok(info) = message.info() else {
+                        continue;
+                    };
+                    let seq = info.stream_sequence;
+                    if self.next.is_some_and(|next| seq < next) {
+                        continue;
+                    }
+                    self.next = Some(seq + 1);
+                    self.wait = RETRY_FIRST;
+                    return message;
+                }
+                Some(Err(error)) => error.to_string(),
+                None => "its consumer ended".to_string(),
+            };
+            tracing::warn!(
+                window = self.what,
+                error = lost,
+                resume = ?self.resume,
+                after = self.next,
+                "lost; following it again"
+            );
+            self.messages = None;
+            self.pause().await;
+        }
+    }
+
+    async fn pause(&mut self) {
+        tokio::time::sleep(self.wait).await;
+        self.wait = (self.wait * 2).min(RETRY_MAX);
+    }
+}
+
+/// A window as a stream of its messages that never ends: polled in a
+/// `select!` beside a timer, a pending [`Window::next`] is kept, not dropped.
+fn messages_of(window: Window) -> impl futures_util::Stream<Item = jetstream::Message> {
+    futures_util::stream::unfold(window, |mut window| async move {
+        let message = window.next().await;
+        Some((message, window))
+    })
+}
+
 /// **The market window, through one consumer** whose filters are one
-/// wildcard per instrument; refused where the broker did not take them all.
+/// wildcard per instrument, followed for good from the newest message.
 pub async fn market(
     js: jetstream::Context,
     filters: Vec<String>,
@@ -91,36 +290,21 @@ pub async fn market(
     if filters.is_empty() {
         return Ok(());
     }
-    let consumer = js
-        .get_stream(MARKET_STREAM)
-        .await
-        .map_err(|e| format!("the market window: {e}"))?
-        .create_consumer(OrderedConfig {
-            filter_subjects: filters.clone(),
-            deliver_policy: DeliverPolicy::New,
-            ..Default::default()
-        })
-        .await
-        .map_err(|e| format!("a consumer of the market window: {e}"))?;
-    // A server before 2.10 takes `filter_subjects` and ignores it.
-    let mut held = consumer.cached_info().config.filter_subjects.clone();
-    held.sort();
-    if held != filters {
-        return Err(format!(
-            "the broker holds the filters {held:?}, not {filters:?}: multi-filter consumers \
-             need nats-server 2.10 or later"
-        ));
-    }
-    let mut messages = consumer.messages().await.map_err(|e| e.to_string())?;
-    while let Some(message) = messages.next().await {
-        let message = message.map_err(|e| e.to_string())?;
+    let mut window = Window::new(
+        js,
+        MARKET_STREAM,
+        filters,
+        "the market window",
+        Resume::Latest,
+    );
+    loop {
+        let message = window.next().await;
         if let Ok(envelope) = galata_broker::decode(&message.payload)
             && tx.send(Input::Market(envelope)).await.is_err()
         {
             return Ok(());
         }
     }
-    Ok(())
 }
 
 /// The subjects of one paper account.
@@ -128,35 +312,28 @@ pub fn account_filter(alias: &str) -> String {
     format!("accounts.{PAPER_VENUE}.{alias}.>")
 }
 
-/// **Its own paper account's events** from now on.
+/// **Its own paper account's events** from now on, followed for good with
+/// no gap.
 pub async fn account(
     js: jetstream::Context,
     alias: String,
     tx: Sender<Input>,
 ) -> Result<(), String> {
-    let mut messages = js
-        .get_stream(ACCOUNT_STREAM)
-        .await
-        .map_err(|e| format!("the account window: {e}"))?
-        .create_consumer(OrderedConfig {
-            filter_subject: account_filter(&alias),
-            deliver_policy: DeliverPolicy::New,
-            ..Default::default()
-        })
-        .await
-        .map_err(|e| format!("a consumer of the account window: {e}"))?
-        .messages()
-        .await
-        .map_err(|e| e.to_string())?;
-    while let Some(message) = messages.next().await {
-        let message = message.map_err(|e| e.to_string())?;
+    let mut window = Window::new(
+        js,
+        ACCOUNT_STREAM,
+        vec![account_filter(&alias)],
+        "the account window",
+        Resume::Gapless,
+    );
+    loop {
+        let message = window.next().await;
         if let Ok(envelope) = galata_broker::decode(&message.payload)
             && tx.send(Input::Account(envelope)).await.is_err()
         {
             return Ok(());
         }
     }
-    Ok(())
 }
 
 /// **Its account as it stands**: each state kind's newest complete set, the
@@ -210,49 +387,38 @@ impl RealAccount {
 }
 
 /// **Its strategy's window, and the account's shared balances and margin**,
-/// from now on, handed as a paper account's events are.
+/// from now on, handed as a paper account's events are; each followed for
+/// good with no gap.
 pub async fn real_account(
     js: jetstream::Context,
     account: RealAccount,
     tx: Sender<Input>,
 ) -> Result<(), String> {
     use galata_wire::exec::window::{OpenOrders, Positions, Refusal, StrategyFill};
-    let window = js
-        .get_stream(galata_broker::streams::STRATEGY_WINDOW_STREAM)
-        .await
-        .map_err(|e| format!("the strategy window: {e}"))?
-        .create_consumer(OrderedConfig {
-            filter_subjects: crate::real::WINDOW_KINDS
-                .iter()
-                .map(|k| account.window(k))
-                .collect(),
-            deliver_policy: DeliverPolicy::New,
-            ..Default::default()
-        })
-        .await
-        .map_err(|e| format!("a consumer of the strategy window: {e}"))?
-        .messages()
-        .await
-        .map_err(|e| e.to_string())?;
-    let shared = js
-        .get_stream(ACCOUNT_STREAM)
-        .await
-        .map_err(|e| format!("the account window: {e}"))?
-        .create_consumer(OrderedConfig {
-            filter_subjects: crate::real::SHARED_KINDS
-                .iter()
-                .map(|k| account.shared(*k))
-                .collect(),
-            deliver_policy: DeliverPolicy::New,
-            ..Default::default()
-        })
-        .await
-        .map_err(|e| format!("a consumer of the account window: {e}"))?
-        .messages()
-        .await
-        .map_err(|e| e.to_string())?;
-    let mut both =
-        futures_util::stream::select(window.map(|m| (true, m)), shared.map(|m| (false, m)));
+    let window = Window::new(
+        js.clone(),
+        galata_broker::streams::STRATEGY_WINDOW_STREAM,
+        crate::real::WINDOW_KINDS
+            .iter()
+            .map(|k| account.window(k))
+            .collect(),
+        "the strategy window",
+        Resume::Gapless,
+    );
+    let shared = Window::new(
+        js,
+        ACCOUNT_STREAM,
+        crate::real::SHARED_KINDS
+            .iter()
+            .map(|k| account.shared(*k))
+            .collect(),
+        "the account window",
+        Resume::Gapless,
+    );
+    let mut both = Box::pin(futures_util::stream::select(
+        messages_of(window).map(|m| (true, m)),
+        messages_of(shared).map(|m| (false, m)),
+    ));
     let (v, a, name) = (&account.venue, &account.alias, &account.name);
     // Each order's life told from the sets (`real::Lifecycle`), and a tick so
     // an order gone with no fill is told once its grace has passed.
@@ -275,7 +441,6 @@ pub async fn real_account(
             }
         };
         let (from_window, message) = message;
-        let message = message.map_err(|e| e.to_string())?;
         let mut told = Vec::new();
         let mut before = None;
         let input = if from_window {
@@ -378,4 +543,22 @@ pub async fn real_book(js: &jetstream::Context, account: &RealAccount) -> Result
         book.sets.insert(kind, rows_of(shared));
     }
     Ok(book)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_resumes_after_its_last_message_or_after_the_newest() {
+        // Opened the first time: after the stream's newest, either way.
+        assert_eq!(resume_from(Resume::Gapless, None, 41), 42);
+        assert_eq!(resume_from(Resume::Latest, None, 41), 42);
+        // Lost after handing up to 9: an account's window takes up at 10,
+        // whatever came since; the market window at the newest.
+        assert_eq!(resume_from(Resume::Gapless, Some(10), 41), 10);
+        assert_eq!(resume_from(Resume::Latest, Some(10), 41), 42);
+        // An empty stream: its first message.
+        assert_eq!(resume_from(Resume::Gapless, None, 0), 1);
+    }
 }
