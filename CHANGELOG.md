@@ -36,6 +36,14 @@ break.
   took the whole deployment off the air for 68 minutes on 2026-12-07 with
   each service still shown as running. To stop Tailscale on purpose, remove
   the service first (`--uninstall tailnet`).
+- `tailscale up` is run bare and bounded by the script, not with
+  `--timeout`: a Tailscale with settings that are not the defaults refuses
+  `up` with any flag, so the first version could not have started it.
+- A Tailscale that reports `Running` while its address does not answer is
+  restarted (`down`, then `up`): when galata-markets answers `/v1/health` on
+  its container's own address and not on the tailnet address, twice. Seen on
+  2026-12-07, when the live algo could read no signals for minutes. When
+  galata-markets answers nowhere, or is not running, nothing is done.
 
 **A position held by hand on an algo account is adopted, not mismatched**
 (`galata-exec`, `galata-datawatch`, `adopt-hand-positions-on-algo-accounts`)
