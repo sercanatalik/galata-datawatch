@@ -395,8 +395,24 @@ pub fn join(
     window: (i64, i64),
     limit: usize,
 ) -> Result<History, Refused> {
-    let projected = projection.map(rows_json).unwrap_or_default();
-    let bound = projected.iter().filter_map(|r| int(r, "recv_micros")).max();
+    // **The bound is the whole projection's; only the rows inside the window
+    // become JSON.** A history of a snapshot kind reads every segment from
+    // the window's start, and a row as JSON takes many times its columnar
+    // size: a day of one account's positions was 600 MiB on 2026-12-07.
+    let bound = projection.and_then(newest_receipt);
+    let projected = match projection {
+        Some(batch) => {
+            let inside = inside_window(batch, window)?;
+            if inside.num_rows() > limit {
+                return Err(Refused::TooManyRows {
+                    rows: inside.num_rows(),
+                    limit,
+                });
+            }
+            rows_json(&inside)
+        }
+        None => Vec::new(),
+    };
     let past: Vec<Envelope> = stream
         .iter()
         .filter(|e| bound.is_none_or(|b| e.recv_micros > b))
@@ -425,6 +441,33 @@ pub fn join(
         position,
         rows,
     })
+}
+
+/// The newest receipt a projection holds: the bound a history joins at.
+fn newest_receipt(batch: &RecordBatch) -> Option<i64> {
+    batch
+        .column_by_name("recv_micros")
+        .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+        .and_then(arrow::compute::max)
+}
+
+/// **The projection's rows inside `window`**, still columns: a row's time is
+/// its venue time, else its receipt, as [`time_of`] reads it from JSON.
+fn inside_window(batch: &RecordBatch, window: (i64, i64)) -> Result<RecordBatch, Refused> {
+    let times = |name: &str| {
+        batch
+            .column_by_name(name)
+            .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+    };
+    let (at, recv) = (times("at_micros"), times("recv_micros"));
+    let value = |c: Option<&Int64Array>, i: usize| c.filter(|c| c.is_valid(i)).map(|c| c.value(i));
+    let keep: arrow::array::BooleanArray = (0..batch.num_rows())
+        .map(|i| {
+            let t = value(at, i).or_else(|| value(recv, i)).unwrap_or_default();
+            Some(window.0 <= t && t < window.1)
+        })
+        .collect();
+    arrow::compute::filter_record_batch(batch, &keep).map_err(unreadable)
 }
 
 /// A moment, as async-nats takes one.
@@ -585,19 +628,9 @@ pub async fn rows_between(
     let projection = match projection_root(markets, venue) {
         Some(root) => {
             let (v, a) = (venue.to_string(), alias.to_string());
-            // **Segments wholly received before the window are skipped**
-            // (`bound-ledger-memory`, D5). Only below it: a row is never
-            // stated before it happened, so one received before `from`
-            // happened before it; above it, a row can be received after the
-            // window closes that happened inside it, and the newest segments
-            // are where the bound below comes from.
-            let from = window.0;
-            tokio::task::spawn_blocking(move || {
-                project::read_window(&root, &v, &a, kind, Some((from, i64::MAX)))
-            })
-            .await
-            .map_err(unreadable)?
-            .map_err(unreadable)?
+            tokio::task::spawn_blocking(move || projection_window(&root, &v, &a, kind, window))
+                .await
+                .map_err(unreadable)??
         }
         None => None,
     };
@@ -624,6 +657,23 @@ pub async fn rows_between(
         window,
         limits.rows,
     )
+}
+
+/// **What the projection holds of one kind for a history over `window`**.
+///
+/// **Segments wholly received before the window are skipped**
+/// (`bound-ledger-memory`, D5). Only below it: a row is never stated before
+/// it happened, so one received before `from` happened before it; above it,
+/// a row can be received after the window closes that happened inside it,
+/// and the newest segments are where the bound comes from.
+pub fn projection_window(
+    root: &Path,
+    venue: &str,
+    alias: &str,
+    kind: Kind,
+    window: (i64, i64),
+) -> Result<Option<RecordBatch>, Refused> {
+    project::read_window(root, venue, alias, kind, Some((window.0, i64::MAX))).map_err(unreadable)
 }
 
 /// **One kind's `n` oldest rows of an account in the projection**, oldest
@@ -1560,6 +1610,56 @@ mod tests {
         .unwrap();
         assert_eq!(streamed.bound, None);
         assert_eq!(tids(&streamed.rows), ["4", "3", "5"]);
+    }
+
+    #[test]
+    fn rows_outside_the_window_are_never_counted_but_the_bound_is_the_whole_projection() {
+        let dir = root();
+        // Five fills before the window, two inside, one after it.
+        let mut fills: Vec<_> = (1..=5).map(|n| fill(n, n as i64, 100)).collect();
+        fills.extend([fill(6, 50, 150), fill(7, 60, 150), fill(8, 900, 300)]);
+        project::write(dir.path(), "hyperliquid", "acct", &fills).unwrap();
+        let projection = project::read(dir.path(), "hyperliquid", "acct", Kind::Fills)
+            .unwrap()
+            .unwrap();
+        let inside = join(
+            Kind::Fills,
+            "hyperliquid",
+            "acct",
+            Some(&projection),
+            &[],
+            1,
+            (40, 100),
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            tids(&inside.rows),
+            ["6", "7"],
+            "only the window's, within a limit of two"
+        );
+        assert_eq!(
+            inside.bound,
+            Some(300),
+            "the newest receipt held, outside the window too"
+        );
+
+        let refused = join(
+            Kind::Fills,
+            "hyperliquid",
+            "acct",
+            Some(&projection),
+            &[],
+            1,
+            (0, 100),
+            3,
+        )
+        .unwrap_err();
+        assert_eq!(
+            refused,
+            Refused::TooManyRows { rows: 7, limit: 3 },
+            "refused on the projection's count, before a row is made"
+        );
     }
 
     #[test]
