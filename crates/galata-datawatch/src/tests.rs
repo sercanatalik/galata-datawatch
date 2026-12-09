@@ -664,6 +664,7 @@ fn capture_seeds_the_archive_from_the_clock_it_owns() {
         declared: Vec::new(),
         clipped: galata_wire::Clipped::Continuous,
         config_hash: "test".into(),
+        staging: None,
     });
 
     // The first payload it takes carries a sequence at or past the clock, not

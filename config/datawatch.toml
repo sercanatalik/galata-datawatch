@@ -19,6 +19,14 @@ tape = "var/tape"
 # Seconds between commits. A CRASH CONVERTS THIS WINDOW INTO A GAP, which is
 # why it is declared rather than defaulted.
 flush_secs = 2
+# Staging (stage-capture-segments-in-its-volume): each flush durable in a
+# volume of capture's own, the archive receiving one merged segment per
+# partition every promote_secs. Stated together or not at all; staging is an
+# absolute path inside the container, where run-service.sh attaches
+# galata-capture-<venue>-staging. Before uncommenting, deploy an image that
+# knows these keys: an older one refuses them. See docs/operations.md.
+# staging = "/staging"
+# promote_secs = 300
 # How often the full status snapshot is written.
 status_secs = 1
 # How far back a cold start of the walk goes. The venue's own reach clips this

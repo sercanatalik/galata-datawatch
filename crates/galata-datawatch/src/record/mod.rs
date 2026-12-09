@@ -220,6 +220,39 @@ pub struct Archive {
     next_seq: u64,
     buffered: Vec<Payload>,
     failures: Vec<Failure>,
+    /// Where commits are made durable first, where staging is on
+    /// (`stage-capture-segments-in-its-volume`). See [`Archive::with_staging`].
+    staging: Option<PathBuf>,
+    /// What staging holds, as last counted.
+    staged: Staged,
+    /// When a promotion last finished, and why the last one did not.
+    last_promoted_micros: Option<i64>,
+    promote_error: Option<String>,
+    /// The newest receipt any promotion has put in the archive.
+    promoted_through: Option<i64>,
+}
+
+/// What staging holds: payloads and failure rows, their bytes, and the
+/// receipt of the oldest. All zero where nothing is staged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Staged {
+    /// Rows staged, payloads and failure rows alike.
+    pub rows: usize,
+    /// Bytes of the staged segments.
+    pub bytes: u64,
+    /// The earliest receipt staged.
+    pub oldest_micros: Option<i64>,
+}
+
+/// What one promotion did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Promoted {
+    /// Segments written into the archive.
+    pub segments: usize,
+    /// Rows they hold.
+    pub rows: usize,
+    /// Staged segments found already in the archive, whole, and removed.
+    pub already_there: usize,
 }
 
 impl Archive {
@@ -239,7 +272,42 @@ impl Archive {
             next_seq: 0,
             buffered: Vec::new(),
             failures: Vec::new(),
+            staging: None,
+            staged: Staged::default(),
+            last_promoted_micros: None,
+            promote_error: None,
+            promoted_through: None,
         }
+    }
+
+    /// **Make each commit durable in `staging` first**, and send the archive
+    /// only what [`Archive::promote`] merges (`stage-capture-segments-in-its-
+    /// volume`).
+    ///
+    /// Staging is laid out as the archive is, partition for partition, so a
+    /// flush there is the same write with the same guarantees: what is staged
+    /// is durable, and a crash costs what it costs today, the flush window.
+    /// The archive then receives one segment per partition per promotion
+    /// rather than one per flush.
+    ///
+    /// Why it exists: where each container is a VM sharing the archive with
+    /// the host, every file capture has seen pins one of the host's vnodes
+    /// until its VM stops once another VM's compaction removes it. At a
+    /// two-second flush that was about 5,700 an hour for one venue, measured
+    /// 2026-12-09, and the host ran out of vnodes for every process.
+    ///
+    /// Nothing is moved here: call [`Archive::promote`] before reading the
+    /// archive at a start, which promotes whatever a previous process left.
+    pub fn with_staging(mut self, staging: impl Into<PathBuf>) -> Archive {
+        self.staging = Some(staging.into());
+        self.staged = self.count_staged();
+        self
+    }
+
+    /// Where this handle's commits land: staging where it is on, else the
+    /// archive.
+    fn write_root(&self) -> &Path {
+        self.staging.as_deref().unwrap_or(&self.root)
     }
 
     /// Start numbering from a given position.
@@ -450,20 +518,33 @@ impl Archive {
         partition: PathBuf,
         group: &[Payload],
     ) -> Result<PathBuf, RecordError> {
-        let dir = self.root.join(partition);
+        let dir = self.write_root().join(partition);
         let batch = payload_batch(group).map_err(|e| RecordError::Arrow(e.to_string()))?;
         let cursor = self.cursor_for(group.iter().map(|p| p.recv_micros));
         // One partition is one address, so the first payload's labels are
         // every payload's.
         let labels = group[0].address.labels();
-        Ok(write_segment_labelled(
-            &dir,
-            cursor,
-            &batch,
-            self.codec,
-            &[PRUNE_COLUMN],
-            &labels,
-        )?)
+        let path =
+            write_segment_labelled(&dir, cursor, &batch, self.codec, &[PRUNE_COLUMN], &labels)?;
+        self.note_staged(
+            &path,
+            group.len(),
+            group.iter().map(|p| p.recv_micros).min(),
+        );
+        Ok(path)
+    }
+
+    /// Count a commit into staging, where staging is on.
+    fn note_staged(&mut self, path: &Path, rows: usize, oldest: Option<i64>) {
+        if self.staging.is_none() {
+            return;
+        }
+        self.staged.rows += rows;
+        self.staged.bytes += std::fs::metadata(path).map_or(0, |m| m.len());
+        self.staged.oldest_micros = match (self.staged.oldest_micros, oldest) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
     }
 
     fn commit_failures(&mut self, failures: Vec<Failure>) -> Result<Vec<PathBuf>, RecordError> {
@@ -471,7 +552,7 @@ impl Archive {
         for (partition, group) in group_failures_by_partition(failures) {
             // The `failures/` sibling of the partition holding the bytes, so
             // the two are found together.
-            let dir = self.root.join(partition).join("failures");
+            let dir = self.write_root().join(partition).join("failures");
             let batch = failure_batch(&group).map_err(|e| RecordError::Arrow(e.to_string()))?;
             let cursor = self.cursor_for(group.iter().map(|f| f.recv_micros));
             let address = group[0].account.clone().map(PayloadAddress::Account);
@@ -479,14 +560,14 @@ impl Archive {
                 .as_ref()
                 .map(PayloadAddress::labels)
                 .unwrap_or_default();
-            written.push(write_segment_labelled(
-                &dir,
-                cursor,
-                &batch,
-                self.codec,
-                &[PRUNE_COLUMN],
-                &labels,
-            )?);
+            let path =
+                write_segment_labelled(&dir, cursor, &batch, self.codec, &[PRUNE_COLUMN], &labels)?;
+            self.note_staged(
+                &path,
+                group.len(),
+                group.iter().map(|f| f.recv_micros).min(),
+            );
+            written.push(path);
         }
         Ok(written)
     }
@@ -505,8 +586,26 @@ impl Archive {
 
     /// The last moment this handle's scope is durable to, read from segment
     /// names alone — **no file is opened**.
+    ///
+    /// **Staging counts**: a payload staged is durable, so a start whose
+    /// promotion failed still dates its gap from what is staged rather than
+    /// from the archive's older end.
     pub fn last_durable(&self) -> Option<i64> {
-        last_durable(&self.scope_path()).map(|(_, position)| position as i64)
+        let archived = last_durable(&self.scope_path()).map(|(_, position)| position as i64);
+        let staged = self
+            .staged_scope_path()
+            .and_then(|path| last_durable(&path))
+            .map(|(_, position)| position as i64);
+        archived.max(staged)
+    }
+
+    /// Staging's subtree for this handle's scope, where staging is on.
+    fn staged_scope_path(&self) -> Option<PathBuf> {
+        let staging = self.staging.as_ref()?;
+        Some(match &self.scope {
+            Some(scope) => staging.join(scope),
+            None => staging.clone(),
+        })
     }
 
     /// The last moment **one venue's one kind** is durable to.
@@ -520,11 +619,14 @@ impl Archive {
     /// Unscoped on purpose: it names the venue it is asking about, so a handle
     /// scoped to one venue can still ask about another's subtree.
     pub fn last_durable_for(&self, venue: &str, kind: &str) -> Option<i64> {
-        let path = self
-            .root
-            .join(format!("venue={venue}"))
-            .join(format!("kind={kind}"));
-        last_durable(&path).map(|(_, position)| position as i64)
+        let below = PathBuf::from(format!("venue={venue}")).join(format!("kind={kind}"));
+        let archived = last_durable(&self.root.join(&below)).map(|(_, position)| position as i64);
+        let staged = self
+            .staging
+            .as_ref()
+            .and_then(|staging| last_durable(&staging.join(&below)))
+            .map(|(_, position)| position as i64);
+        archived.max(staged)
     }
 
     /// The venue symbols this handle's scope holds records of, in one kind,
@@ -645,6 +747,305 @@ impl Archive {
             None => GapCause::CrashUnflushed,
         };
         Some((from, now_micros, cause))
+    }
+}
+
+/// **Promotion**: what is staged, into the archive, a merged segment per
+/// partition (`stage-capture-segments-in-its-volume`, design D2 and D3).
+///
+/// ```text
+///   staging/<partition>/  t-…_1_7  t-…_1_8  t-…_1_9     every flush
+///        | compact_partition, inside staging: the VM's own disk
+///        v
+///   staging/<partition>/  t-a_b_1_0                       one segment
+///        | copied under the SAME name: temp, synced, renamed
+///        v
+///   archive/<partition>/  t-a_b_1_0                       then staged removed
+/// ```
+///
+/// **Exactly once across a crash, by name and then by sequence.** Before a
+/// staged segment is copied, the archive is asked whether it already holds
+/// it: a file of its name means a copy finished (a rename is atomic) and the
+/// staged one is removed. Absent that, its sequences are looked for in the
+/// archive's segments overlapping its receipt range, because flows'
+/// compaction may have merged a finished copy away since: all there, the
+/// staged one is removed; some, only the rest is written. **Never by range
+/// alone**: a compacted hour spans every segment inside it, promoted or not,
+/// and taking range for presence would drop rows never promoted. Promotions
+/// are disjoint in receipt time, so outside a crash nothing overlaps and the
+/// question reads no file.
+impl Archive {
+    /// Promote everything staged. A no-op without staging.
+    ///
+    /// Called at a start before the archive is read, every promotion interval,
+    /// at every flush while a span the broker missed is pending, and at a
+    /// clean stop. What fails stays staged, is counted, and is tried again.
+    pub fn promote(&mut self, now_micros: i64) -> Result<Promoted, RecordError> {
+        let Some(staging) = self.staging.clone() else {
+            return Ok(Promoted::default());
+        };
+        let result = self.promote_from(&staging);
+        self.staged = self.count_staged();
+        match &result {
+            Ok(_) => {
+                self.last_promoted_micros = Some(now_micros);
+                self.promote_error = None;
+            }
+            Err(error) => self.promote_error = Some(error.to_string()),
+        }
+        result
+    }
+
+    fn promote_from(&mut self, staging: &Path) -> Result<Promoted, RecordError> {
+        let mut done = Promoted::default();
+        for dir in galata_segments::partitions(staging) {
+            let Ok(below) = dir.strip_prefix(staging) else {
+                continue;
+            };
+            let below = below.to_path_buf();
+            // Merged where it lies, on staging's own disk. Partitions whose
+            // segments state different labels are left as they are and each
+            // promoted alone, which is what an unstaged write gave.
+            galata_segments::compact_partition(&dir, self.codec)?;
+            for (cursor, path) in list_segments(&dir) {
+                self.promote_segment(&below, cursor, &path, &mut done)?;
+            }
+            remove_empty_dirs(&dir, staging);
+        }
+        Ok(done)
+    }
+
+    fn promote_segment(
+        &mut self,
+        below: &Path,
+        cursor: Cursor,
+        staged: &Path,
+        done: &mut Promoted,
+    ) -> Result<(), RecordError> {
+        let dir = self.root.join(below);
+        let target = dir.join(cursor.file_name());
+        if target.exists() {
+            done.already_there += 1;
+            return remove_staged(staged);
+        }
+        let batches = galata_segments::read_segment(staged)?;
+        let staged_seqs = seqs_of(&batches);
+        let present = archived_seqs(&dir, cursor, &staged_seqs);
+        if present.len() == staged_seqs.len() {
+            done.already_there += 1;
+            return remove_staged(staged);
+        }
+        let rows = if present.is_empty() {
+            copy_segment(staged, &dir, cursor)?;
+            staged_seqs.len()
+        } else {
+            self.write_missing(staged, &dir, &batches, &present)?
+        };
+        if let Cursor::Time { last_micros, .. } = cursor {
+            self.promoted_through = self.promoted_through.max(Some(last_micros));
+        }
+        done.segments += 1;
+        done.rows += rows;
+        remove_staged(staged)
+    }
+
+    /// A staged segment some of whose rows are already archived: the rest,
+    /// as a segment of their own with the staged one's labels.
+    fn write_missing(
+        &mut self,
+        staged: &Path,
+        dir: &Path,
+        batches: &[arrow::record_batch::RecordBatch],
+        present: &std::collections::HashSet<u64>,
+    ) -> Result<usize, RecordError> {
+        let arrow_error = |e: arrow::error::ArrowError| RecordError::Arrow(e.to_string());
+        let mut kept = Vec::new();
+        for batch in batches {
+            let Some(seqs) = seq_column(batch) else {
+                continue;
+            };
+            let mask: arrow::array::BooleanArray = (0..seqs.len())
+                .map(|i| Some(!present.contains(&seqs.value(i))))
+                .collect();
+            let filtered =
+                arrow::compute::filter_record_batch(batch, &mask).map_err(arrow_error)?;
+            if filtered.num_rows() > 0 {
+                kept.push(filtered);
+            }
+        }
+        let Some(schema) = kept.first().map(|b| b.schema()) else {
+            return Ok(0);
+        };
+        let batch = arrow::compute::concat_batches(&schema, &kept).map_err(arrow_error)?;
+        let recv = batch
+            .column_by_name(PRUNE_COLUMN)
+            .and_then(|c| c.as_any().downcast_ref::<arrow::array::Int64Array>())
+            .map(|a| a.values().to_vec())
+            .unwrap_or_default();
+        let cursor = self.cursor_for(recv.into_iter());
+        let labels = galata_segments::labels(staged)?;
+        let stated: Vec<(&str, &str)> = labels
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        write_segment_labelled(dir, cursor, &batch, self.codec, &[PRUNE_COLUMN], &stated)?;
+        if let Cursor::Time { last_micros, .. } = cursor {
+            self.promoted_through = self.promoted_through.max(Some(last_micros));
+        }
+        Ok(batch.num_rows())
+    }
+
+    /// What staging holds, counted from its segments' names and footers.
+    fn count_staged(&self) -> Staged {
+        let Some(staging) = &self.staging else {
+            return Staged::default();
+        };
+        let mut staged = Staged::default();
+        for dir in galata_segments::partitions(staging) {
+            for (cursor, path) in list_segments(&dir) {
+                if let Ok(segment) = galata_segments::Segment::open(&path) {
+                    staged.rows += (0..segment.row_groups())
+                        .map(|g| segment.rows_in(g))
+                        .sum::<usize>();
+                }
+                staged.bytes += std::fs::metadata(&path).map_or(0, |m| m.len());
+                if let Cursor::Time { first_micros, .. } = cursor {
+                    staged.oldest_micros = Some(
+                        staged
+                            .oldest_micros
+                            .map_or(first_micros, |o| o.min(first_micros)),
+                    );
+                }
+            }
+        }
+        staged
+    }
+
+    /// What staging holds, where staging is on.
+    pub fn staged(&self) -> Staged {
+        self.staged
+    }
+
+    /// Whether this handle stages its commits.
+    pub fn is_staging(&self) -> bool {
+        self.staging.is_some()
+    }
+
+    /// When a promotion last finished.
+    pub fn last_promoted_micros(&self) -> Option<i64> {
+        self.last_promoted_micros
+    }
+
+    /// Why the last promotion did not finish, until one does.
+    pub fn promote_error(&self) -> Option<&str> {
+        self.promote_error.as_deref()
+    }
+
+    /// The newest receipt a promotion has put in the archive.
+    pub fn promoted_through(&self) -> Option<i64> {
+        self.promoted_through
+    }
+}
+
+/// The `seq` column of a record batch: payloads and failure rows both have one.
+fn seq_column(batch: &arrow::record_batch::RecordBatch) -> Option<&arrow::array::UInt64Array> {
+    batch
+        .column_by_name("seq")
+        .and_then(|c| c.as_any().downcast_ref::<arrow::array::UInt64Array>())
+}
+
+fn seqs_of(batches: &[arrow::record_batch::RecordBatch]) -> Vec<u64> {
+    batches
+        .iter()
+        .filter_map(seq_column)
+        .flat_map(|a| a.values().iter().copied())
+        .collect()
+}
+
+/// Which of `seqs` the archive partition `dir` already holds, read only from
+/// segments whose names overlap `cursor`'s receipt range.
+fn archived_seqs(dir: &Path, cursor: Cursor, seqs: &[u64]) -> std::collections::HashSet<u64> {
+    let mut present = std::collections::HashSet::new();
+    let Cursor::Time {
+        first_micros,
+        last_micros,
+        ..
+    } = cursor
+    else {
+        return present;
+    };
+    let wanted: std::collections::HashSet<u64> = seqs.iter().copied().collect();
+    for (other, path) in list_segments(dir) {
+        let Cursor::Time {
+            first_micros: lo,
+            last_micros: hi,
+            ..
+        } = other
+        else {
+            continue;
+        };
+        if hi < first_micros || lo > last_micros {
+            continue;
+        }
+        let Ok(batches) = read_segment_range(&path, first_micros, last_micros.saturating_add(1))
+        else {
+            continue;
+        };
+        for seq in seqs_of(&batches) {
+            if wanted.contains(&seq) {
+                present.insert(seq);
+            }
+        }
+    }
+    present
+}
+
+/// Copy a staged segment into `dir` under the same name: written to the
+/// segment's temporary name, synced, then renamed, so a reader sees all of it
+/// or nothing, and its name in the archive is proof the copy finished.
+fn copy_segment(staged: &Path, dir: &Path, cursor: Cursor) -> Result<(), RecordError> {
+    let io = |path: &Path, source: std::io::Error| {
+        RecordError::Segment(SegmentError::Write {
+            path: path.to_path_buf(),
+            source,
+        })
+    };
+    std::fs::create_dir_all(dir).map_err(|e| io(dir, e))?;
+    let temp = dir.join(cursor.temp_file_name());
+    let target = dir.join(cursor.file_name());
+    std::fs::copy(staged, &temp).map_err(|e| io(&temp, e))?;
+    std::fs::File::open(&temp)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| io(&temp, e))?;
+    std::fs::rename(&temp, &target).map_err(|e| io(&target, e))?;
+    // The rename durable too, where the platform allows syncing a directory.
+    let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    Ok(())
+}
+
+fn remove_staged(path: &Path) -> Result<(), RecordError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(RecordError::Segment(SegmentError::Write {
+            path: path.to_path_buf(),
+            source,
+        })),
+    }
+}
+
+/// Remove `dir` and its parents up to, not including, `root`, while each is
+/// empty. Best effort: staging keeps no empty partitions.
+fn remove_empty_dirs(dir: &Path, root: &Path) {
+    let mut at = dir.to_path_buf();
+    while at.starts_with(root) && at != root {
+        if std::fs::remove_dir(&at).is_err() {
+            return;
+        }
+        let Some(parent) = at.parent() else {
+            return;
+        };
+        at = parent.to_path_buf();
     }
 }
 
@@ -804,5 +1205,465 @@ mod tests {
                 .join("venue=hyperliquid/account=acct/kind=margin/date=2025-09-20/failures")
                 .is_dir()
         );
+    }
+
+    // ---- stage-capture-segments-in-its-volume ------------------------------
+
+    const T0: i64 = 1_796_774_400_000_000; // 2026-12-09T00:00:00Z
+    const SEC: i64 = 1_000_000;
+
+    fn quote(seq: u64, recv: i64, kind: &str) -> Payload {
+        Payload {
+            seq,
+            recv_micros: recv,
+            address: PayloadAddress::Venue("hyperliquid".into()),
+            channel: "bbo".into(),
+            kind: kind.into(),
+            symbol: Some("BTC".into()),
+            origin: Origin::Streamed,
+            payload: format!(r#"{{"seq":{seq}}}"#).into_bytes(),
+        }
+    }
+
+    fn failure(seq: u64, recv: i64, kind: &str) -> Failure {
+        Failure {
+            seq,
+            recv_micros: recv,
+            venue: "hyperliquid".into(),
+            account: None,
+            channel: "bbo".into(),
+            kind: kind.into(),
+            error: "would not parse".into(),
+        }
+    }
+
+    struct Roots {
+        _dir: tempfile::TempDir,
+        archive: PathBuf,
+        staging: PathBuf,
+    }
+
+    fn roots() -> Roots {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("archive");
+        let staging = dir.path().join("staging");
+        std::fs::create_dir_all(&archive).unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+        Roots {
+            _dir: dir,
+            archive,
+            staging,
+        }
+    }
+
+    fn staged_archive(r: &Roots) -> Archive {
+        Archive::open(&r.archive)
+            .scoped_to("hyperliquid")
+            .with_staging(&r.staging)
+    }
+
+    /// Segment files under `root`, temporaries excluded.
+    fn segments_under(root: &Path) -> Vec<PathBuf> {
+        galata_segments::partitions(root)
+            .into_iter()
+            .flat_map(|dir| list_segments(&dir).into_iter().map(|(_, p)| p))
+            .collect()
+    }
+
+    fn quotes_dir(root: &Path) -> PathBuf {
+        root.join("venue=hyperliquid/kind=quotes/date=2026-12-09")
+    }
+
+    /// Each payload's sequence in the archive, as replay reads it back.
+    fn archived(root: &Path) -> Vec<u64> {
+        crate::replay::read_all(root)
+            .unwrap()
+            .iter()
+            .map(|r| r.seq())
+            .collect()
+    }
+
+    /// Three flushes of quotes and one of trades, with a failure row.
+    fn three_flushes(archive: &mut Archive) {
+        for i in 0..3u64 {
+            archive
+                .append(quote(10 + i, T0 + i as i64 * 2 * SEC, "quotes"))
+                .unwrap();
+            archive.flush().unwrap();
+        }
+        archive.append(quote(20, T0 + 7 * SEC, "trades")).unwrap();
+        archive.append_failure(failure(21, T0 + 7 * SEC, "quotes"));
+        archive.flush().unwrap();
+    }
+
+    #[test]
+    fn a_staged_flush_lands_in_staging_and_not_in_the_archive() {
+        let r = roots();
+        let mut archive = staged_archive(&r);
+        three_flushes(&mut archive);
+        // A fetched payload is committed at once, into staging too.
+        archive
+            .append(Payload {
+                origin: Origin::Fetched,
+                ..quote(30, T0 + 9 * SEC, "candles")
+            })
+            .unwrap();
+        assert!(segments_under(&r.archive).is_empty());
+        assert_eq!(
+            segments_under(&r.staging).len(),
+            6,
+            "3 + trades + failure + candles"
+        );
+        let staged = archive.staged();
+        assert_eq!(staged.rows, 6);
+        assert_eq!(staged.oldest_micros, Some(T0));
+        assert!(staged.bytes > 0);
+        assert_eq!(
+            archive.last_durable(),
+            Some(T0 + 9 * SEC),
+            "what is staged is durable"
+        );
+    }
+
+    #[test]
+    fn without_staging_nothing_changes() {
+        let r = roots();
+        let mut archive = Archive::open(&r.archive).scoped_to("hyperliquid");
+        three_flushes(&mut archive);
+        assert_eq!(segments_under(&r.archive).len(), 5);
+        assert_eq!(archive.staged(), Staged::default());
+        assert_eq!(archive.promote(T0).unwrap(), Promoted::default());
+    }
+
+    #[test]
+    fn a_staged_flush_that_fails_keeps_its_payloads_and_marks_the_earliest() {
+        let r = roots();
+        // Staging that cannot hold a directory.
+        std::fs::remove_dir(&r.staging).unwrap();
+        std::fs::write(&r.staging, b"not a directory").unwrap();
+        let mut archive = staged_archive(&r);
+        archive.append(quote(1, T0 + 5 * SEC, "quotes")).unwrap();
+        assert!(archive.flush().is_err());
+        assert_eq!(archive.buffered(), 1, "nothing lost");
+        let marked =
+            std::fs::read_to_string(r.archive.join("venue=hyperliquid").join(UNFLUSHED)).unwrap();
+        assert_eq!(marked, (T0 + 5 * SEC).to_string());
+    }
+
+    #[test]
+    fn a_promotion_merges_each_partition_into_one_archive_segment() {
+        let r = roots();
+        let mut archive = staged_archive(&r);
+        three_flushes(&mut archive);
+        let done = archive.promote(T0 + 60 * SEC).unwrap();
+        assert_eq!(done.rows, 5);
+        assert_eq!(
+            list_segments(&quotes_dir(&r.archive)).len(),
+            1,
+            "three flushes, one segment"
+        );
+        assert_eq!(
+            list_segments(&quotes_dir(&r.archive).join("failures")).len(),
+            1
+        );
+        assert_eq!(archived(&r.archive), vec![10, 11, 12, 20]);
+        assert!(segments_under(&r.staging).is_empty());
+        assert!(
+            std::fs::read_dir(&r.staging).unwrap().next().is_none(),
+            "staging keeps no empty partitions"
+        );
+        assert_eq!(archive.staged(), Staged::default());
+        assert_eq!(archive.last_promoted_micros(), Some(T0 + 60 * SEC));
+        assert_eq!(archive.promoted_through(), Some(T0 + 7 * SEC));
+    }
+
+    #[test]
+    fn a_promoted_account_segment_keeps_its_labels() {
+        let r = roots();
+        let mut archive = Archive::open(&r.archive).with_staging(&r.staging);
+        for i in 0..2u64 {
+            archive
+                .append(Payload {
+                    address: PayloadAddress::Account(main_account()),
+                    origin: Origin::Fetched,
+                    ..quote(i + 1, T0 + i as i64 * SEC, "margin")
+                })
+                .unwrap();
+        }
+        archive.promote(T0).unwrap();
+        let dir = r
+            .archive
+            .join("venue=hyperliquid/account=acct/kind=margin/date=2026-12-09");
+        let segments = list_segments(&dir);
+        assert_eq!(segments.len(), 1);
+        assert_eq!(
+            galata_segments::label(&segments[0].1, ACCOUNT_FP_LABEL)
+                .unwrap()
+                .as_deref(),
+            Some("0123456789abcdef")
+        );
+    }
+
+    /// The staged segment a promotion would copy, merged as it merges it.
+    fn merged_in_staging(r: &Roots) -> (Cursor, PathBuf) {
+        galata_segments::compact_partition(&quotes_dir(&r.staging), Codec::Zstd).unwrap();
+        let mut listed = list_segments(&quotes_dir(&r.staging));
+        assert_eq!(listed.len(), 1);
+        listed.remove(0)
+    }
+
+    #[test]
+    fn killed_after_the_merge_in_staging() {
+        let r = roots();
+        let mut archive = staged_archive(&r);
+        three_flushes(&mut archive);
+        merged_in_staging(&r);
+        drop(archive);
+        let mut next = staged_archive(&r);
+        next.promote(T0 + 60 * SEC).unwrap();
+        assert_eq!(archived(&r.archive), vec![10, 11, 12, 20]);
+        assert!(segments_under(&r.staging).is_empty());
+    }
+
+    #[test]
+    fn killed_while_the_copy_was_a_temporary() {
+        let r = roots();
+        let mut archive = staged_archive(&r);
+        three_flushes(&mut archive);
+        let (cursor, staged) = merged_in_staging(&r);
+        let dir = quotes_dir(&r.archive);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Half a file, under the temporary name: never read.
+        let bytes = std::fs::read(&staged).unwrap();
+        std::fs::write(dir.join(cursor.temp_file_name()), &bytes[..bytes.len() / 2]).unwrap();
+        drop(archive);
+        let mut next = staged_archive(&r);
+        next.promote(T0 + 60 * SEC).unwrap();
+        assert_eq!(archived(&r.archive), vec![10, 11, 12, 20]);
+    }
+
+    #[test]
+    fn killed_after_the_rename_before_the_staged_copy_was_removed() {
+        let r = roots();
+        let mut archive = staged_archive(&r);
+        three_flushes(&mut archive);
+        let (cursor, staged) = merged_in_staging(&r);
+        copy_segment(&staged, &quotes_dir(&r.archive), cursor).unwrap();
+        drop(archive);
+        let mut next = staged_archive(&r);
+        let done = next.promote(T0 + 60 * SEC).unwrap();
+        assert_eq!(done.already_there, 1);
+        assert_eq!(archived(&r.archive), vec![10, 11, 12, 20], "each once");
+        assert!(segments_under(&r.staging).is_empty());
+    }
+
+    #[test]
+    fn a_copy_compacted_away_before_the_drain_is_found_by_its_sequences() {
+        let r = roots();
+        // An archived segment from later in the same hour and day.
+        let mut earlier = Archive::open(&r.archive).scoped_to("hyperliquid");
+        earlier.append(quote(1, T0 + 600 * SEC, "quotes")).unwrap();
+        earlier.flush().unwrap();
+        let mut archive = staged_archive(&r);
+        three_flushes(&mut archive);
+        let (cursor, staged) = merged_in_staging(&r);
+        copy_segment(&staged, &quotes_dir(&r.archive), cursor).unwrap();
+        // Flows' compaction merges the copy away under another name.
+        galata_segments::compact_partition(&quotes_dir(&r.archive), Codec::Zstd).unwrap();
+        assert!(!quotes_dir(&r.archive).join(cursor.file_name()).exists());
+        drop(archive);
+        let mut next = staged_archive(&r);
+        let done = next.promote(T0 + 60 * SEC).unwrap();
+        assert_eq!(done.already_there, 1);
+        assert_eq!(archived(&r.archive), vec![10, 11, 12, 20, 1], "none twice");
+    }
+
+    #[test]
+    fn a_staged_segment_inside_a_compacted_hour_is_promoted_not_dropped() {
+        let r = roots();
+        // The archive holds receipts on both sides of the staged range,
+        // compacted into one segment whose range spans it.
+        let mut around = Archive::open(&r.archive).scoped_to("hyperliquid");
+        around.append(quote(1, T0 + SEC, "quotes")).unwrap();
+        around.flush().unwrap();
+        around.append(quote(99, T0 + 100 * SEC, "quotes")).unwrap();
+        around.flush().unwrap();
+        galata_segments::compact_partition(&quotes_dir(&r.archive), Codec::Zstd).unwrap();
+        let spanning = list_segments(&quotes_dir(&r.archive));
+        assert_eq!(spanning.len(), 1, "one compacted segment");
+        let mut archive = staged_archive(&r);
+        for i in 0..3u64 {
+            archive
+                .append(quote(10 + i, T0 + (20 + i as i64 * 2) * SEC, "quotes"))
+                .unwrap();
+            archive.flush().unwrap();
+        }
+        archive.promote(T0 + 120 * SEC).unwrap();
+        assert_eq!(archived(&r.archive), vec![1, 10, 11, 12, 99]);
+    }
+
+    #[test]
+    fn a_staged_segment_partly_archived_writes_only_the_rest() {
+        let r = roots();
+        let mut archive = staged_archive(&r);
+        for i in 0..3u64 {
+            archive
+                .append(quote(10 + i, T0 + i as i64 * 2 * SEC, "quotes"))
+                .unwrap();
+            archive.flush().unwrap();
+        }
+        // The archive somehow already holds the middle row.
+        let mut other = Archive::open(&r.archive).scoped_to("hyperliquid");
+        other.append(quote(11, T0 + 2 * SEC, "quotes")).unwrap();
+        other.flush().unwrap();
+        archive.promote(T0 + 60 * SEC).unwrap();
+        assert_eq!(archived(&r.archive), vec![10, 11, 12], "11 once");
+    }
+
+    #[test]
+    fn staged_and_unstaged_writes_read_back_the_same() {
+        // Promotions at irregular points, fetched rows, failure rows, two
+        // days: the record replay reads is the record an unstaged write gave.
+        let plain = roots();
+        let staged = roots();
+        let mut a = Archive::open(&plain.archive).scoped_to("hyperliquid");
+        let mut b = staged_archive(&staged);
+        let mut seq = 0u64;
+        for step in 0..200i64 {
+            for kind in ["quotes", "trades"] {
+                seq += 1;
+                let recv = T0 - 60 * SEC + step * 2 * SEC + seq as i64;
+                let row = if step % 37 == 0 {
+                    Payload {
+                        origin: Origin::Fetched,
+                        ..quote(seq, recv, "candles")
+                    }
+                } else {
+                    quote(seq, recv, kind)
+                };
+                a.append(row.clone()).unwrap();
+                b.append(row).unwrap();
+                if step % 23 == 0 {
+                    a.append_failure(failure(seq, recv, kind));
+                    b.append_failure(failure(seq, recv, kind));
+                }
+            }
+            a.flush().unwrap();
+            b.flush().unwrap();
+            if [11, 12, 50, 97, 150].contains(&step) {
+                b.promote(T0).unwrap();
+            }
+        }
+        b.promote(T0).unwrap();
+        assert_eq!(
+            crate::replay::read_all(&plain.archive).unwrap(),
+            crate::replay::read_all(&staged.archive).unwrap()
+        );
+        let failures = |root: &Path| -> Vec<u64> {
+            let mut all: Vec<u64> = galata_segments::partitions(root)
+                .into_iter()
+                .filter(|d| d.ends_with("failures"))
+                .flat_map(|d| list_segments(&d).into_iter().map(|(_, p)| p))
+                .flat_map(|p| seqs_of(&galata_segments::read_segment(&p).unwrap()))
+                .collect();
+            all.sort_unstable();
+            all
+        };
+        assert_eq!(failures(&plain.archive), failures(&staged.archive));
+        assert!(!failures(&plain.archive).is_empty());
+    }
+
+    #[test]
+    fn an_hour_of_two_second_flushes_is_at_most_thirteen_archive_segments() {
+        let r = roots();
+        let mut archive = staged_archive(&r);
+        let start = T0 + 3_600 * SEC; // 01:00, inside one day
+        let mut last_promotion = start;
+        for step in 0..1_800i64 {
+            let now = start + step * 2 * SEC;
+            archive.append(quote(step as u64, now, "quotes")).unwrap();
+            archive.flush().unwrap();
+            if now - last_promotion >= 300 * SEC {
+                archive.promote(now).unwrap();
+                last_promotion = now;
+            }
+        }
+        archive.promote(start + 3_600 * SEC).unwrap();
+        let segments = list_segments(&quotes_dir(&r.archive)).len();
+        assert!(segments <= 13, "{segments} segments for an hour");
+        assert_eq!(archived(&r.archive).len(), 1_800);
+    }
+
+    /// **Measurement, not a check** (task 3.6): one promotion of 300 s of a
+    /// Hyperliquid-shaped load, eight partitions flushed every two seconds,
+    /// about 1.2 MB of payloads. Run with
+    /// `cargo test --release -p galata-datawatch --lib one_promotion_of_five_minutes -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn one_promotion_of_five_minutes() {
+        let r = roots();
+        let mut archive = staged_archive(&r);
+        let kinds = [
+            "candles",
+            "funding",
+            "quotes",
+            "trades",
+            "pong",
+            "instruments",
+            "gaps",
+            "subscriptionResponse",
+        ];
+        let mut seq = 0u64;
+        for step in 0..150i64 {
+            for kind in kinds {
+                for row in 0..10i64 {
+                    seq += 1;
+                    let mut p = quote(seq, T0 + step * 2 * SEC + row, kind);
+                    p.payload = vec![b'x'; 100];
+                    archive.append(p).unwrap();
+                }
+            }
+            archive.flush().unwrap();
+        }
+        let staged = archive.staged();
+        let started = std::time::Instant::now();
+        let done = archive.promote(T0 + 300 * SEC).unwrap();
+        let took = started.elapsed();
+        println!(
+            "promoted {} rows ({} staged bytes) into {} segments in {:?}",
+            done.rows, staged.bytes, done.segments, took
+        );
+        assert_eq!(done.segments, kinds.len());
+    }
+
+    #[test]
+    fn a_failing_promotion_keeps_what_is_staged_and_says_why() {
+        let r = roots();
+        // An archive root that cannot hold a directory.
+        std::fs::remove_dir(&r.archive).unwrap();
+        std::fs::write(&r.archive, b"not a directory").unwrap();
+        let mut archive = staged_archive(&r);
+        for interval in 0..3i64 {
+            archive
+                .append(quote(
+                    interval as u64 + 1,
+                    T0 + interval * 300 * SEC,
+                    "quotes",
+                ))
+                .unwrap();
+            archive.flush().unwrap();
+            assert!(archive.promote(T0 + interval * 300 * SEC).is_err());
+            assert_eq!(archive.staged().rows, interval as usize + 1, "growing");
+            assert_eq!(archive.staged().oldest_micros, Some(T0));
+            assert!(archive.promote_error().is_some());
+            assert_eq!(archive.last_promoted_micros(), None);
+        }
+        // The archive comes back.
+        std::fs::remove_file(&r.archive).unwrap();
+        std::fs::create_dir_all(&r.archive).unwrap();
+        archive.promote(T0 + 900 * SEC).unwrap();
+        assert_eq!(archive.promote_error(), None);
+        assert_eq!(archive.staged(), Staged::default());
+        assert_eq!(archived(&r.archive), vec![1, 2, 3], "nothing lost");
     }
 }

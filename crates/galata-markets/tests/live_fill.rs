@@ -85,6 +85,13 @@ struct Harness {
 
 impl Harness {
     async fn start(archive_readable: bool) -> Harness {
+        Harness::start_with(archive_readable, false).await
+    }
+
+    /// `staged`: the record written as a staging capture writes it
+    /// (`stage-capture-segments-in-its-volume`), a segment per flush into
+    /// staging, then promoted into the archive.
+    async fn start_with(archive_readable: bool, staged: bool) -> Harness {
         let broker = Broker::start();
         let admin = connect_with(
             &broker,
@@ -108,13 +115,24 @@ impl Harness {
         let archive_root = tempfile::tempdir().unwrap();
         let hl = adapter();
         let published = Published::default();
+        let staging = tempfile::tempdir().unwrap();
         let mut archive = Archive::open(archive_root.path());
+        if staged {
+            archive = archive.with_staging(staging.path());
+        }
         for n in 0..10i64 {
             let recv = first + n * 1_000_000;
             let payload = hl.classify(&bbo("BTC", recv / 1_000, 60_000 + n as u32), recv);
             ingest(&mut archive, &hl, &published, payload).unwrap();
+            if staged {
+                archive.flush().unwrap();
+            }
         }
         archive.flush().unwrap();
+        if staged {
+            archive.promote(first + 10_000_000).unwrap();
+            assert_eq!(archive.staged().rows, 0, "everything promoted");
+        }
         drop(archive);
         let produced = published.0.into_inner().unwrap();
         assert_eq!(produced.len(), 10);
@@ -292,6 +310,33 @@ async fn a_declaration_is_replaced_in_place_by_exactly_what_the_bus_missed() {
     assert!(fills[..3].iter().all(|r| r.id.is_none()));
     let declared_at = fills[3].id.expect("the last fill names the declaration");
     assert!(declared_at > got[3].id.unwrap() && declared_at < got[8].id.unwrap());
+}
+
+#[tokio::test]
+async fn a_staged_and_promoted_record_fills_a_declaration_the_same() {
+    // A capture that stages hands the archive merged segments, not one per
+    // flush: the fill markets makes from them is the same, in the same place.
+    let h = Harness::start_with(true, true).await;
+    h.outage().await;
+    let (status, body) = h.open(None).await;
+    assert_eq!(status, StatusCode::OK);
+    let got = read(body, 10).await;
+    let order: Vec<(&str, u64)> = got.iter().map(|r| (r.event.as_str(), r.seq)).collect();
+    assert_eq!(
+        order,
+        [
+            ("message", h.seq(1)),
+            ("message", h.seq(2)),
+            ("message", h.seq(3)),
+            ("message", h.seq(5)),
+            ("fill", h.seq(4)),
+            ("fill", h.seq(6)),
+            ("fill", h.seq(7)),
+            ("fill", h.seq(8)),
+            ("message", h.seq(9)),
+            ("message", h.seq(10)),
+        ],
+    );
 }
 
 #[tokio::test]

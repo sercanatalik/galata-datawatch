@@ -235,6 +235,7 @@ async fn a_connection_that_dies_without_closing_is_found_and_its_silence_is_a_ga
         }],
         clipped: Clipped::Continuous,
         config_hash: "test".into(),
+        staging: None,
     });
 
     let shutdown = tokio_util::sync::CancellationToken::new();

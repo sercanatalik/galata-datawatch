@@ -115,7 +115,36 @@ pub struct Wiring {
     pub clipped: Clipped,
     /// What this process was told.
     pub config_hash: String,
+    /// Where each commit is made durable first, or none
+    /// (`stage-capture-segments-in-its-volume`).
+    pub staging: Option<Staging>,
 }
+
+/// **Staging**: each flush durable in a volume of capture's own, the archive
+/// receiving one merged segment per partition each `promote_secs`.
+///
+/// Where each container is a VM sharing the archive with the host, every
+/// archive file capture has seen holds one of the host's vnodes once another
+/// VM's compaction removes it; at a two-second flush the host ran out
+/// (measured 2026-12-09). Staging keeps the two-second crash window and sends
+/// the archive about twelve segments an hour per partition.
+#[derive(Debug, Clone)]
+pub struct Staging {
+    /// The staging root: a volume of this container's, never a host folder.
+    pub root: PathBuf,
+    /// Seconds between promotions.
+    pub promote_secs: u64,
+    /// The span the broker missed, as the publish task notes it. While one is
+    /// pending, and for [`PROMPT_AFTER_MICROS`] after its end, capture
+    /// promotes at every flush, so the record reaches past a declared span
+    /// within markets' fill wait. `None` where nothing publishes.
+    pub unpublished: Option<crate::sink::Unpublished>,
+}
+
+/// How long after a missed span's last event capture keeps promoting at every
+/// flush: covering the lag between its last look at the span and the publish
+/// task declaring it (a flush at most), and markets' 10-second fill wait.
+pub const PROMPT_AFTER_MICROS: i64 = 30_000_000;
 
 /// The capture process.
 pub struct Capture {
@@ -171,6 +200,10 @@ pub struct Capture {
     /// watchlist is read, so its gap waits until then. Taken by the first
     /// [`Capture::apply_set`]; `None` on a first-ever start.
     pending_restart: Option<(i64, i64, GapCause)>,
+    /// When a promotion was last attempted, where capture stages.
+    last_promote_micros: Option<i64>,
+    /// Until when capture promotes at every flush, after a missed span.
+    prompt_until: Option<i64>,
 }
 
 /// Build the adapter and its subscriptions for a set of instruments: the
@@ -411,9 +444,30 @@ impl Capture {
         // sequence, and the tape's documented road back from a row to its bytes
         // forks. The seed is handed down rather than read here, because nothing
         // below the loop reads a clock.
-        let archive = Archive::open(wiring.archive_root.clone())
+        let mut archive = Archive::open(wiring.archive_root.clone())
             .from_seq(now.max(0) as u64)
             .scoped_to(wiring.adapter.venue().as_str());
+        // **What a previous process staged goes into the archive first**,
+        // before anything reads it: the restart gap, the walk's resume and
+        // the gap fills all read the archive. A promotion that fails here is
+        // on the status surface, and what is staged still counts as durable
+        // when the restart gap is dated.
+        if let Some(staging) = &wiring.staging {
+            archive = archive.with_staging(staging.root.clone());
+            match archive.promote(now) {
+                Ok(done) if done.segments + done.already_there > 0 => tracing::info!(
+                    segments = done.segments,
+                    rows = done.rows,
+                    already_there = done.already_there,
+                    "promoted what a previous process staged"
+                ),
+                Ok(_) => {}
+                Err(error) => tracing::warn!(
+                    %error,
+                    "could not promote what a previous process staged; it stays staged"
+                ),
+            }
+        }
         let mut held = Held::new();
         held.declare(wiring.declared.clone());
         let coverage = Coverage::new(wiring.clipped);
@@ -438,6 +492,8 @@ impl Capture {
             listed: BTreeMap::new(),
             watching: None,
             pending_restart: None,
+            last_promote_micros: Some(now),
+            prompt_until: None,
         }
     }
 
@@ -1152,7 +1208,38 @@ impl Capture {
         }
         self.archive.flush()?;
         self.last_flush_micros = Some(now_micros);
+        self.promote_if_due(now_micros);
         Ok(true)
+    }
+
+    /// Promote what is staged, at the promotion interval, or at every flush
+    /// while the broker is missing events and for [`PROMPT_AFTER_MICROS`]
+    /// after (`stage-capture-segments-in-its-volume`, design D5).
+    ///
+    /// **A promotion that fails does not stop capture.** Its payloads are
+    /// durable where they are, the failure is on the status surface, and the
+    /// next interval tries again: the archive refusing writes is a reason to
+    /// keep recording, not to stop.
+    fn promote_if_due(&mut self, now_micros: i64) {
+        let Some(staging) = &self.wiring.staging else {
+            return;
+        };
+        if let Some((_, to)) = staging.unpublished.as_ref().and_then(|u| u.peek()) {
+            let until = to.saturating_add(PROMPT_AFTER_MICROS);
+            self.prompt_until = Some(self.prompt_until.map_or(until, |u| u.max(until)));
+        }
+        let prompt = self.prompt_until.is_some_and(|until| now_micros <= until);
+        let interval = (staging.promote_secs as i64).saturating_mul(1_000_000);
+        let due = self
+            .last_promote_micros
+            .is_none_or(|last| now_micros - last >= interval);
+        if !(prompt || due) {
+            return;
+        }
+        self.last_promote_micros = Some(now_micros);
+        if let Err(error) = self.archive.promote(now_micros) {
+            tracing::warn!(%error, "could not promote what is staged; it stays staged and is tried again");
+        }
     }
 
     /// The full snapshot, on its timer.
@@ -1300,6 +1387,16 @@ impl Capture {
             subscriptions_per_instrument: self.wiring.adapter.subscriptions_per_instrument(),
             count_window_secs: (self.coverage.window_age_micros(now_micros) / 1_000_000) as u64,
             last_flush_micros: self.last_flush_micros,
+            staging: self.archive.is_staging().then(|| {
+                let staged = self.archive.staged();
+                crate::capture::status::StagingStatus {
+                    staged_payloads: staged.rows,
+                    staged_bytes: staged.bytes,
+                    oldest_staged_micros: staged.oldest_micros,
+                    last_promoted_micros: self.archive.last_promoted_micros(),
+                    promote_error: self.archive.promote_error().map(str::to_string),
+                }
+            }),
             buffered: self.archive.buffered(),
             sink_dropped: self.wiring.sink.dropped(),
             walking: self.walking.clone(),
@@ -1432,9 +1529,18 @@ impl Capture {
 
     /// Stop, having flushed. The marker this writes is what makes the next
     /// start report `downtime` rather than `crash_unflushed`.
+    ///
+    /// **Where capture stages, having promoted too**: a clean stop leaves
+    /// staging empty, so the archive holds everything and an image that knows
+    /// nothing of staging can follow. A promotion that fails leaves the stop
+    /// unmarked; the next start promotes what is staged and reports the
+    /// interval as a crash would, which overstates rather than hides.
     pub fn shutdown(&mut self) -> Result<(), CaptureError> {
         let now = self.wiring.clock.now_micros();
         self.archive.flush()?;
+        if self.archive.is_staging() {
+            self.archive.promote(now)?;
+        }
         self.archive.mark_clean_shutdown(now);
         Ok(())
     }
@@ -2905,6 +3011,7 @@ mod tests {
             declared: declared(),
             clipped: Clipped::Continuous,
             config_hash: "test".into(),
+            staging: None,
         });
         Fixture {
             capture,
@@ -3103,7 +3210,242 @@ mod tests {
             declared: declared(),
             clipped: Clipped::Continuous,
             config_hash: "test".into(),
+            staging: None,
         })
+    }
+
+    // ---- stage-capture-segments-in-its-volume ------------------------------
+
+    /// A capture that stages, over `f`'s record, clock and sink: started
+    /// fresh or again, as a process would be.
+    fn staged(f: &Fixture, unpublished: Option<crate::sink::Unpublished>) -> Capture {
+        Capture::new(Wiring {
+            adapter: adapter(),
+            sink: f.sink.clone(),
+            clock: f.clock.clone(),
+            archive_root: f._root.path().join("archive"),
+            status_dir: f._root.path().join("status"),
+            flush_secs: 2,
+            status_secs: 1,
+            declared: declared(),
+            clipped: Clipped::Continuous,
+            config_hash: "test".into(),
+            staging: Some(Staging {
+                root: f._root.path().join("staging"),
+                promote_secs: 300,
+                unpublished,
+            }),
+        })
+    }
+
+    fn segment_count(root: &std::path::Path) -> usize {
+        galata_segments::partitions(root)
+            .iter()
+            .map(|d| galata_segments::list_segments(d).len())
+            .sum()
+    }
+
+    fn quotes_archived(f: &Fixture) -> usize {
+        crate::replay::read_all(&f._root.path().join("archive"))
+            .unwrap()
+            .iter()
+            .filter(|r| r.payload().kind == "quotes")
+            .count()
+    }
+
+    /// Two quotes a second for `secs`, flushing on the timer.
+    fn quotes_for(f: &mut Fixture, secs: i64) {
+        for _ in 0..secs {
+            f.capture
+                .take_frame(&bbo("BTC", f.clock.now_micros() / 1_000))
+                .unwrap();
+            f.capture
+                .take_frame(&bbo("ETH", f.clock.now_micros() / 1_000))
+                .unwrap();
+            f.clock.advance_secs(1);
+            f.capture.flush_if_due(f.clock.now_micros()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_staged_capture_sends_the_archive_nothing_until_its_interval() {
+        let mut f = fixture(1_000 * SEC);
+        f.capture = staged(&f, None);
+        f.capture.report_restart_gap();
+        quotes_for(&mut f, 60);
+        let archive = f._root.path().join("archive");
+        let staging = f._root.path().join("staging");
+        assert_eq!(segment_count(&archive), 0, "a minute in, nothing promoted");
+        assert!(segment_count(&staging) > 0);
+        let status = f.capture.status(f.clock.now_micros()).staging.unwrap();
+        // Flushed on odd seconds: the frames of the last second are buffered.
+        assert_eq!(status.staged_payloads, 118);
+        assert_eq!(status.oldest_staged_micros, Some(1_000 * SEC));
+        assert_eq!(status.promote_error, None);
+
+        // To 1,301 s: the first flush at least 300 s after the start.
+        quotes_for(&mut f, 241);
+        assert_eq!(segment_count(&staging), 0, "promoted at 300 s");
+        assert_eq!(quotes_archived(&f), 2 * 301);
+        let status = f.capture.status(f.clock.now_micros()).staging.unwrap();
+        assert!(status.last_promoted_micros.is_some());
+    }
+
+    #[test]
+    fn a_kill_leaves_what_is_staged_for_the_next_start_to_promote_first() {
+        let mut f = fixture(1_000 * SEC);
+        f.capture = staged(&f, None);
+        f.capture.report_restart_gap();
+        quotes_for(&mut f, 20);
+        let last_flushed = f.clock.now_micros();
+        assert_eq!(quotes_archived(&f), 0);
+        // Killed: no shutdown.
+        f.clock.advance_secs(10);
+        f.capture = staged(&f, None);
+        // The last second's frames were buffered, not flushed: a crash's loss.
+        assert_eq!(
+            quotes_archived(&f),
+            38,
+            "promoted before anything read the archive"
+        );
+        f.capture.report_restart_gap();
+        let gaps = gaps_emitted(&f);
+        assert!(!gaps.is_empty());
+        for gap in &gaps {
+            assert_eq!(gap.cause, GapCause::CrashUnflushed);
+            assert!(
+                gap.from_micros >= last_flushed - 2 * SEC,
+                "dated from the newest staged receipt: {gap:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_clean_stop_promotes_everything_before_marking_it_clean() {
+        let mut f = fixture(1_000 * SEC);
+        f.capture = staged(&f, None);
+        f.capture.report_restart_gap();
+        quotes_for(&mut f, 20);
+        f.capture
+            .take_frame(&bbo("BTC", f.clock.now_micros() / 1_000))
+            .unwrap();
+        f.capture.shutdown().unwrap();
+        assert_eq!(segment_count(&f._root.path().join("staging")), 0);
+        assert_eq!(quotes_archived(&f), 41, "the unflushed one too");
+
+        f.clock.advance_secs(5);
+        f.capture = staged(&f, None);
+        f.capture.report_restart_gap();
+        assert!(
+            gaps_emitted(&f)
+                .iter()
+                .all(|g| g.cause == GapCause::Downtime)
+        );
+    }
+
+    #[test]
+    fn a_stop_whose_promotion_fails_is_reported_as_a_crash_and_loses_nothing() {
+        let mut f = fixture(1_000 * SEC);
+        f.capture = staged(&f, None);
+        f.capture.report_restart_gap();
+        quotes_for(&mut f, 20);
+        // The archive stops taking writes.
+        let archive = f._root.path().join("archive");
+        std::fs::create_dir_all(&archive).unwrap();
+        let aside = f._root.path().join("archive-aside");
+        std::fs::rename(&archive, &aside).unwrap();
+        std::fs::write(&archive, b"not a directory").unwrap();
+        assert!(f.capture.shutdown().is_err());
+
+        std::fs::remove_file(&archive).unwrap();
+        std::fs::rename(&aside, &archive).unwrap();
+        f.clock.advance_secs(5);
+        f.capture = staged(&f, None);
+        f.capture.report_restart_gap();
+        assert_eq!(quotes_archived(&f), 40);
+        assert!(
+            gaps_emitted(&f)
+                .iter()
+                .all(|g| g.cause == GapCause::CrashUnflushed),
+            "an unmarked stop"
+        );
+    }
+
+    #[test]
+    fn a_missed_span_is_promoted_at_every_flush_and_for_thirty_seconds_after() {
+        let unpublished = crate::sink::Unpublished::default();
+        let mut f = fixture(1_000 * SEC);
+        f.capture = staged(&f, Some(unpublished.clone()));
+        f.capture.report_restart_gap();
+        quotes_for(&mut f, 10);
+        assert_eq!(quotes_archived(&f), 0, "no span: the interval");
+
+        // The broker misses a minute.
+        let hole_from = f.clock.now_micros();
+        for _ in 0..60 {
+            unpublished.note(f.clock.now_micros());
+            quotes_for(&mut f, 1);
+        }
+        let hole_to = f.clock.now_micros() - SEC;
+        assert!(quotes_archived(&f) >= 2 * 60, "promoted while pending");
+
+        // The publish task declares it: the span is taken.
+        assert_eq!(unpublished.take().map(|(from, _)| from), Some(hole_from));
+        let first_after = f.clock.now_micros();
+        quotes_for(&mut f, 4);
+        let back = crate::replay::read_all(&f._root.path().join("archive")).unwrap();
+        assert!(
+            back.iter().any(
+                |r| r.payload().recv_micros > hole_to && r.payload().recv_micros >= first_after
+            ),
+            "within two flushes the record reaches past the span"
+        );
+
+        // Thirty seconds on, back to the interval.
+        quotes_for(&mut f, 40);
+        let before = segment_count(&f._root.path().join("archive"));
+        quotes_for(&mut f, 20);
+        assert_eq!(
+            segment_count(&f._root.path().join("archive")),
+            before,
+            "no promotion between intervals once the span is old"
+        );
+    }
+
+    #[test]
+    fn a_failing_promotion_is_on_the_status_surface_and_capture_goes_on() {
+        let mut f = fixture(1_000 * SEC);
+        f.capture = staged(&f, None);
+        f.capture.report_restart_gap();
+        let archive = f._root.path().join("archive");
+        std::fs::remove_dir_all(&archive).ok();
+        std::fs::write(&archive, b"not a directory").unwrap();
+        quotes_for(&mut f, 900);
+        let status = f.capture.status(f.clock.now_micros()).staging.unwrap();
+        assert_eq!(status.staged_payloads, 1_798, "growing, not lost");
+        assert_eq!(status.oldest_staged_micros, Some(1_000 * SEC));
+        assert!(status.promote_error.is_some());
+        assert_eq!(
+            status.last_promoted_micros,
+            Some(1_000 * SEC),
+            "the promotion at the start, and none since"
+        );
+
+        std::fs::remove_file(&archive).unwrap();
+        quotes_for(&mut f, 300);
+        let status = f.capture.status(f.clock.now_micros()).staging.unwrap();
+        assert_eq!(status.promote_error, None);
+        assert!(status.last_promoted_micros.is_some());
+        f.capture.shutdown().unwrap();
+        assert_eq!(quotes_archived(&f), 2 * 1_200, "nothing lost");
+    }
+
+    #[test]
+    fn an_unstaged_capture_says_nothing_of_staging() {
+        let f = fixture(1_000 * SEC);
+        let status = f.capture.status(1_000 * SEC);
+        assert!(status.staging.is_none());
+        assert!(!status.to_json().contains("staged"));
     }
 
     fn gaps_emitted(f: &Fixture) -> Vec<Gap> {
@@ -3523,6 +3865,7 @@ mod tests {
             declared,
             clipped: Clipped::Continuous,
             config_hash: "test".into(),
+            staging: None,
         });
         Fixture {
             capture,

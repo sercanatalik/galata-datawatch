@@ -208,6 +208,32 @@ pub struct Status {
     /// otherwise** (`venue-instrument-set`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub watchlist: Option<WatchlistStatus>,
+    /// What is staged and not yet in the archive, where capture stages
+    /// (`stage-capture-segments-in-its-volume`) — **absent otherwise**, so an
+    /// unstaged capture's snapshot is what it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub staging: Option<StagingStatus>,
+}
+
+/// What capture holds in staging: durable, and not yet in the archive.
+///
+/// A promotion that keeps failing shows here as payloads growing, an oldest
+/// receipt that does not move and an error, before the volume fills.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct StagingStatus {
+    /// Payloads and failure rows staged.
+    pub staged_payloads: usize,
+    /// Bytes of the staged segments.
+    pub staged_bytes: u64,
+    /// The receipt of the oldest staged payload.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oldest_staged_micros: Option<i64>,
+    /// When a promotion last succeeded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_promoted_micros: Option<i64>,
+    /// Why the last promotion failed, until one succeeds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub promote_error: Option<String>,
 }
 
 /// What this capture makes of the shared watchlist.
@@ -323,6 +349,7 @@ mod tests {
             }],
             left: Vec::new(),
             watchlist: None,
+            staging: None,
         }
     }
 
