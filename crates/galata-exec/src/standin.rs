@@ -77,6 +77,14 @@ pub struct State {
     /// Why the venue refuses every new order, while set: the order's own
     /// status carries it, as the venue's does.
     pub refusing: Option<String>,
+    /// Whether each new order fills at once: its placement is answered
+    /// `filled`, and it is never open.
+    pub filling: bool,
+    /// The orders that filled at once, by sub-account address text.
+    pub filled: BTreeMap<String, Vec<Resting>>,
+    /// The info reads the venue does not answer, by type, while the rest of
+    /// it is up.
+    pub silent: Vec<String>,
     next_oid: u64,
 }
 
@@ -126,7 +134,7 @@ impl Standin {
     }
 
     fn down(&self, what: &str) -> Result<(), VenueError> {
-        if self.with(|s| s.down) {
+        if self.with(|s| s.down || s.silent.iter().any(|kind| kind == what)) {
             Err(VenueError {
                 what: what.into(),
                 why: "connection refused".into(),
@@ -223,7 +231,24 @@ impl Venue for Standin {
                         .flatten()
                         .any(|o| o["c"] == wanted)
                 });
-                if known {
+                // By the venue's own id: the order as the venue states it,
+                // its client id included where it bears one.
+                let by_oid = |orders: &BTreeMap<String, Vec<Resting>>| {
+                    orders
+                        .values()
+                        .flatten()
+                        .find(|o| wanted.as_u64() == Some(o.oid))
+                        .cloned()
+                };
+                if let Some((o, status)) = by_oid(&s.open)
+                    .map(|o| (o, "open"))
+                    .or_else(|| by_oid(&s.filled).map(|o| (o, "filled")))
+                {
+                    json!({"status": "order", "order": {
+                        "order": {"oid": o.oid, "cloid": o.cloid},
+                        "status": status,
+                    }})
+                } else if known {
                     json!({"status": "order", "order": {"status": "open"}})
                 } else {
                     json!({"status": "unknownOid"})
@@ -264,11 +289,19 @@ impl Venue for Standin {
                         }
                         s.next_oid += 1;
                         let oid = 1_000 + s.next_oid;
-                        s.open.entry(vault.clone()).or_default().push(Resting {
+                        let made = Resting {
                             oid,
                             cloid: order["c"].as_str().map(str::to_string),
                             asset: order["a"].as_u64().unwrap_or(0) as u32,
-                        });
+                        };
+                        if s.filling {
+                            s.filled.entry(vault.clone()).or_default().push(made);
+                            statuses.push(json!({"filled": {
+                                "oid": oid, "totalSz": order["s"], "avgPx": order["p"],
+                            }}));
+                            continue;
+                        }
+                        s.open.entry(vault.clone()).or_default().push(made);
                         statuses.push(json!({"resting": {"oid": oid, "cloid": order["c"]}}));
                     }
                     json!({"status": "ok", "response": {"type": "order",

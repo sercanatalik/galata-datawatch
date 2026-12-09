@@ -113,8 +113,12 @@ fn warn_days() -> u32 {
     14
 }
 
+/// How old galata-exec's heartbeat may be before the guard cancels, where
+/// the configuration does not say.
+pub const HEARTBEAT_STALE_SECS: u64 = 20;
+
 fn stale_secs() -> u64 {
-    20
+    HEARTBEAT_STALE_SECS
 }
 
 fn cap_share() -> f64 {

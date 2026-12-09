@@ -255,6 +255,12 @@ pub struct AccountReport {
     /// stated, taken as the hand's, and when.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub adoptions: Vec<Adopted>,
+    /// Coins holding a fill whose owner the venue has not stated yet, each
+    /// with its oldest such fill's time, in ms
+    /// (`reattribute-unanswered-algo-fills`). Never a size. Left out while
+    /// empty, as `hand` is.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub undetermined: BTreeMap<String, u64>,
 }
 
 /// One adoption, as the report states it.
@@ -332,8 +338,8 @@ pub struct Exec<V: Venue> {
     /// The master's alias, where it is declared shared: the one account
     /// signed for with no vault.
     master: Option<String>,
-    /// The venue's order id of each client order placed since last asked,
-    /// with its client id: what tells a later fill whose it is.
+    /// The venue's order id of each order placed since last asked, with its
+    /// client id: what tells a later fill whose it is.
     learned: Vec<(String, String)>,
     /// What it reports.
     pub report: Report,
@@ -393,9 +399,10 @@ impl<V: Venue> Exec<V> {
             .collect()
     }
 
-    /// **The venue's order id of each client order placed since last asked**,
-    /// with its client id. A client's fill names its order by the venue's id
-    /// alone; this is how it is told a client's without asking the venue.
+    /// **The venue's order id of each order placed since last asked**, an
+    /// algo's or a client's, with its client id. A fill names its order by
+    /// the venue's id alone; this is how it is told whose without asking the
+    /// venue (`reattribute-unanswered-algo-fills`).
     pub fn take_learned(&mut self) -> Vec<(String, String)> {
         std::mem::take(&mut self.learned)
     }
@@ -501,6 +508,7 @@ impl<V: Venue> Exec<V> {
         a.no_algo_fills = window.no_algo.clone();
         a.account_frame_ms = window.last_frame_ms;
         a.hand = window.hand().into_keys().collect();
+        a.undetermined = window.undetermined();
         a.adoptions = window
             .adoptions
             .iter()
@@ -706,10 +714,10 @@ impl<V: Venue> Exec<V> {
                     grouping: Grouping::Na,
                 };
                 self.executed.insert(p.cloid.clone());
-                if client.is_some() {
-                    return self.placed(alias, &action, &p.cloid).await;
-                }
-                self.answered(alias, &action).await
+                // An algo's as a client's: a fill names its order by the
+                // venue's id alone, and an order that fills at once is never
+                // in an order set to teach it.
+                self.placed(alias, &action, &p.cloid).await
             }
             Command::Amend {
                 cloid,
@@ -795,8 +803,8 @@ impl<V: Venue> Exec<V> {
         }
     }
 
-    /// Send a client's placement, and keep the venue's id of the order it
-    /// made beside its client id.
+    /// Send a placement, an algo's or a client's, and keep the venue's id of
+    /// the order it made beside its client id: resting or filled at once.
     async fn placed(&mut self, alias: &str, action: &Action, cloid: &str) -> Outcome {
         match self.send(alias, action).await {
             Err(why) => Outcome::Failed(why),
@@ -1095,6 +1103,101 @@ mod tests {
         })
     }
 
+    // --- The venue's id of an algo's order is kept at its placement
+    //     (`reattribute-unanswered-algo-fills`).
+
+    #[tokio::test]
+    async fn an_algos_placement_teaches_its_venue_order_id_resting_or_filled() {
+        let v = Standin::default();
+        let mut e = exec(&v).await;
+        // Resting: the id the venue gave it, handed over once.
+        e.handle(
+            &message("acct_s1", "s1", place(&cloid(7, 1), "BTC", None)),
+            false,
+        )
+        .await;
+        let resting = v.open_on(SUB)[0].oid.to_string();
+        assert_eq!(e.take_learned(), vec![(resting, cloid(7, 1))]);
+        assert!(e.take_learned().is_empty(), "handed over once");
+        // Filled at once: never open, and its id is kept all the same.
+        v.with(|s| s.filling = true);
+        let outcome = e
+            .handle(
+                &message("acct_s1", "s1", place(&cloid(7, 2), "BTC", None)),
+                false,
+            )
+            .await;
+        assert_eq!(outcome, Outcome::Sent("filled".into()));
+        let filled = v.with(|s| s.filled[SUB][0].oid).to_string();
+        assert_eq!(e.take_learned(), vec![(filled, cloid(7, 2))]);
+    }
+
+    /// The incident of 2026-12-08: an order priced through the touch fills
+    /// at once, is never in an order set, and the venue cannot be asked
+    /// whose it is when its fill arrives.
+    #[tokio::test]
+    async fn an_algos_order_that_fills_at_once_is_its_own_with_the_venue_silent() {
+        use crate::window::{FillIn, Window, strategy_by_number};
+        let v = Standin::default();
+        let mut e = exec(&v).await;
+        v.with(|s| s.filling = true);
+        e.handle(
+            &message("acct_s1", "s1", place(&cloid(7, 1), "BTC", None)),
+            false,
+        )
+        .await;
+        let oid = v.with(|s| s.filled[SUB][0].oid).to_string();
+        // As the loop does after every command.
+        let mut w = Window::adopting(60_000);
+        let of = strategy_by_number(e.numbers());
+        for (order_id, c) in e.take_learned() {
+            assert!(
+                w.settle(&order_id, &c, &of).is_none(),
+                "nothing held to move yet"
+            );
+        }
+        // The fill, stated by the account window with no client id, while
+        // the venue answers no read.
+        v.with(|s| s.silent.push("orderStatus".into()));
+        let fill = FillIn {
+            coin: "BTC".into(),
+            side: Side::Bid,
+            size: Decimal::from_str("0.001").unwrap(),
+            price: Decimal::from_str("41000").unwrap(),
+            order_id: oid,
+            cloid: None,
+            trade_id: "t1".into(),
+            time_ms: 5,
+            fee: None,
+        };
+        let sub = Address::parse(SUB).unwrap();
+        let (strategy, published) = crate::bus::take_account_fill(&v, sub, &mut w, fill, &of)
+            .await
+            .unwrap();
+        assert_eq!(strategy.as_deref(), Some("s1"));
+        assert_eq!(published.cloid, cloid(7, 1));
+        assert_eq!(
+            w.positions("s1")[0].size,
+            Decimal::from_str("0.001").unwrap()
+        );
+        assert!(w.no_algo.is_empty() && w.undetermined().is_empty() && w.hand().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refused_placement_teaches_nothing() {
+        let v = Standin::default();
+        let mut e = exec(&v).await;
+        v.with(|s| s.refusing = Some("Insufficient margin to place order.".into()));
+        let outcome = e
+            .handle(
+                &message("acct_s1", "s1", place(&cloid(7, 1), "BTC", None)),
+                false,
+            )
+            .await;
+        assert!(matches!(outcome, Outcome::VenueRefused(_)), "{outcome:?}");
+        assert!(e.take_learned().is_empty());
+    }
+
     #[tokio::test]
     async fn a_placement_is_signed_on_its_sub_account_once_and_never_reduce_only() {
         let v = Standin::default();
@@ -1176,6 +1279,41 @@ mod tests {
             !text.contains("hand") && !text.contains("adoptions"),
             "{text}"
         );
+    }
+
+    #[tokio::test]
+    async fn the_report_states_an_undetermined_fills_coin_and_time_and_no_size() {
+        use crate::window::{FillIn, Window, strategy_by_number};
+        let v = Standin::default();
+        let mut e = exec(&v).await;
+        let of = strategy_by_number(e.numbers());
+        let mut w = Window::adopting(60_000);
+        w.take_unanswered(
+            FillIn {
+                coin: "ETH".into(),
+                side: Side::Ask,
+                size: Decimal::from_str("3.14159").unwrap(),
+                price: Decimal::from_str("2000").unwrap(),
+                order_id: "o1".into(),
+                cloid: None,
+                trade_id: "t1".into(),
+                time_ms: 7_000,
+                fee: None,
+            },
+            &of,
+        );
+        e.set_window("acct_s1", &w, None);
+        let report = serde_json::to_value(&e.report).unwrap();
+        let account = &report["accounts"]["acct_s1"];
+        assert_eq!(account["undetermined"], serde_json::json!({"ETH": 7_000}));
+        assert_eq!(account["no_algo_fills"], serde_json::json!({}));
+        assert!(!report.to_string().contains("3.14159"), "{report}");
+        // Moved to its algo: the coin leaves the statement, and the field
+        // with it, so a reader from before it sees the report it always did.
+        w.settle("o1", &cloid(7, 1), &of).expect("moved");
+        e.set_window("acct_s1", &w, None);
+        let text = serde_json::to_string(&e.report).unwrap();
+        assert!(!text.contains("undetermined"), "{text}");
     }
 
     #[tokio::test]

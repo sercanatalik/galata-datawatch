@@ -926,6 +926,29 @@ take tens of seconds.
 
 ### Fixed
 
+**An algo's own fill is no longer kept from it when the venue is silent**
+(`galata-exec`, `galata-datawatch`, `reattribute-unanswered-algo-fills`)
+
+- galata-exec keeps the venue's order id from its answer to every placement,
+  an algo's as it did a client's. A fill of an order it placed is attributed
+  with no venue read, whether or not the order ever rested.
+- A fill of an order it does not know, where the venue's `orderStatus` fails,
+  times out (2 s) or does not know the order yet, is **undetermined**: held
+  with the hand's position and asked for again (2 s, doubling to 30 s, four
+  orders at a tick; no algo's after 10 minutes). Before this the one failed
+  read was taken as "a hand order" for good: on 2026-12-08 an algo's order
+  that filled at once was booked as no algo's, the algo placed it again, and
+  the account held twice what the algo knew.
+- When an order is learnt to be an algo's, its fills held as undetermined or
+  as no algo's move to that strategy and are published to it, once. No order
+  is sent. An algo can therefore be handed a fill after its order has ended
+  for it.
+- galata-exec's report gains `undetermined` (coin and time) per account, left
+  out while empty. Health lists
+  `exec:<venue>/undetermined-fill/<alias>/<coin>` as a warning once one has
+  stood a minute.
+- `galata_exec::config::HEARTBEAT_STALE_SECS` names the guard's default.
+
 - **An account history makes JSON of its window's rows only**
   (`galata-markets`, `accounts::join`). A history reads every projection
   segment from its window's start, and every row read was made JSON before the

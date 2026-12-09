@@ -170,6 +170,11 @@ curl -sH "$T" "$M/v1/watchlist/candidates/derive-xyz/BTC/2026-12-25"
   ([execution](execution.md#a-position-held-by-hand-on-an-algo-account)),
   is `well`. galata-watcher says it once and sends no recovery.
 
+  `exec:<venue>/undetermined-fill/<alias>/<coin>` is a warning: a fill whose
+  owner the venue has not stated for a minute, held with the hand's while
+  galata-exec asks again
+  ([execution](execution.md#whose-a-fill-is-and-a-fill-not-yet-known)).
+
   It needs no token: galata-markets is on the tailnet only, and a finding
   names service names, aliases, counts, times and reasons, never an address,
   an identifier or an amount. galata-watcher asks it every minute, and tells

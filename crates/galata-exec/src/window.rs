@@ -60,7 +60,30 @@
 //! adopted again. A fill the history missed is adopted the same way, and
 //! adopted back once it is read and its strategy takes it.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+//!
+//! # A fill whose owner the venue did not state (`reattribute-unanswered-algo-fills`)
+//!
+//! The account window states a fill by its venue order id alone. Where
+//! galata-exec does not know the order, it asks the venue whose it is, and
+//! the venue may not answer. Such a fill is **undetermined**, not no algo's:
+//!
+//! ```text
+//!   order known (placed here, or seen in an update or a set) --> its strategy
+//!   unknown, the venue names an algo's client id             --> its strategy
+//!   unknown, the venue states no client id                   --> no algo's
+//!   unknown, the venue does not answer                       --> undetermined:
+//!        held with the hand's, asked again ([`ASK_FIRST_MS`] doubling to
+//!        [`ASK_MOST_MS`]), no algo's after [`ASK_FOR_MS`]
+//!   learnt later to be an algo's, from any of the above       --> moved to it
+//! ```
+//!
+//! Moving a fill takes it out of the hand's position at its own price and
+//! into the strategy's, so the hand's size is what it was and the venue's
+//! sum is unchanged. The hand's average entry is stated nowhere and is not
+//! restored. With adoption off the hand's position is in no sum, and an
+//! undetermined fill mismatches its coin as a no-algo fill does.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use galata_wire::Side;
 use galata_wire::algo_id::AlgoId;
@@ -129,6 +152,47 @@ pub const NO_ALGO: &str = "";
 /// both arrive.
 pub const SETTLE_MS: u64 = 5_000;
 
+/// **What the venue says of whose an order is**, asked by its order id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Owner {
+    /// The order bears this client id.
+    Cloid(String),
+    /// The venue states the order, and it bears no client id: a hand order.
+    Hand,
+    /// The venue did not answer, or does not know the order yet.
+    Unanswered,
+}
+
+/// How long after an undetermined fill the venue is first asked again.
+pub const ASK_FIRST_MS: u64 = 2_000;
+
+/// The longest wait between two asks: each wait is twice the one before.
+pub const ASK_MOST_MS: u64 = 30_000;
+
+/// How long the venue is asked before a fill is called no algo's.
+pub const ASK_FOR_MS: u64 = 600_000;
+
+/// How many orders are asked for at one tick, the oldest first.
+pub const ASKS_A_TICK: usize = 4;
+
+/// How many orders' fills taken with no owner a window remembers, so a
+/// client id learnt later can still move them.
+pub const UNOWNED_KEPT: usize = 256;
+
+/// The fills of one order taken with no owner.
+#[derive(Debug, Clone)]
+struct Unowned {
+    /// As they would have been published.
+    fills: Vec<StrategyFill>,
+    /// Whether the venue has yet to state whose the order is.
+    undetermined: bool,
+    /// The first fill's time, in ms.
+    since_ms: u64,
+    /// When the venue is next asked, and the wait before the ask after.
+    next_ask_ms: u64,
+    wait_ms: u64,
+}
+
 /// **One account's window.**
 #[derive(Debug, Clone, Default)]
 pub struct Window {
@@ -162,6 +226,11 @@ pub struct Window {
     /// Each adoption since the start, oldest first, the newest
     /// [`ADOPTIONS_KEPT`].
     pub adoptions: Vec<Adoption>,
+    /// On an algo account, the fills taken with no owner, by the venue's
+    /// order id, and the order they were first taken in: the newest
+    /// [`UNOWNED_KEPT`] orders, an undetermined one never dropped.
+    unowned: BTreeMap<String, Unowned>,
+    unowned_order: VecDeque<String>,
 }
 
 /// One adoption: a coin's difference taken as the hand's.
@@ -295,6 +364,27 @@ impl Window {
         fill: FillIn,
         strategy_of: impl Fn(&str) -> Option<String>,
     ) -> Option<(Option<String>, StrategyFill)> {
+        self.take_as(fill, strategy_of, true)
+    }
+
+    /// **Take one fill whose owner the venue did not state**, once: where
+    /// its order is still unknown it is undetermined, held with the hand's
+    /// and not stated as no algo's, until [`Window::settle`] or
+    /// [`Window::settle_hand`] says whose it is.
+    pub fn take_unanswered(
+        &mut self,
+        fill: FillIn,
+        strategy_of: impl Fn(&str) -> Option<String>,
+    ) -> Option<(Option<String>, StrategyFill)> {
+        self.take_as(fill, strategy_of, false)
+    }
+
+    fn take_as(
+        &mut self,
+        fill: FillIn,
+        strategy_of: impl Fn(&str) -> Option<String>,
+        answered: bool,
+    ) -> Option<(Option<String>, StrategyFill)> {
         if !self.seen.insert(fill.trade_id.clone()) {
             return None;
         }
@@ -320,31 +410,233 @@ impl Window {
             Side::Ask => -fill.size,
         };
         let key = strategy.clone().unwrap_or_else(|| NO_ALGO.to_string());
-        // On a shared account a fill placed by hand is the owner's own
-        // trading: nothing to state, and no mismatch.
-        if strategy.is_none() && self.baseline.is_none() {
-            self.no_algo.insert(fill.coin.clone(), fill.time_ms);
-        }
         self.held
             .entry(key)
             .or_default()
             .entry(fill.coin.clone())
             .or_default()
             .take(signed, fill.price);
-        Some((
-            strategy,
-            StrategyFill {
-                coin: fill.coin,
-                side: fill.side,
-                size: fill.size,
-                price: fill.price,
-                cloid: cloid.unwrap_or_default(),
-                order_id: fill.order_id,
-                trade_id: fill.trade_id,
-                time_ms: fill.time_ms,
-                fee: fill.fee,
-            },
-        ))
+        let published = StrategyFill {
+            coin: fill.coin,
+            side: fill.side,
+            size: fill.size,
+            price: fill.price,
+            cloid: cloid.clone().unwrap_or_default(),
+            order_id: fill.order_id,
+            trade_id: fill.trade_id,
+            time_ms: fill.time_ms,
+            fee: fill.fee,
+        };
+        // On a shared account a fill placed by hand is the owner's own
+        // trading: nothing to state, and no mismatch.
+        if strategy.is_none() && self.baseline.is_none() {
+            // An order with no client id known may yet be learnt to be an
+            // algo's: its fills are remembered. One whose client id names
+            // no algo is no algo's for good.
+            let undetermined = cloid.is_none() && self.remember(&published, answered);
+            if !undetermined {
+                self.no_algo
+                    .insert(published.coin.clone(), published.time_ms);
+            }
+        }
+        Some((strategy, published))
+    }
+
+    /// Remember a fill taken with no client id known, under its order.
+    /// Whether the order is undetermined: an order stays what it was first
+    /// taken as until it is settled, so one ask serves all its fills.
+    fn remember(&mut self, fill: &StrategyFill, answered: bool) -> bool {
+        if !self.unowned.contains_key(&fill.order_id) {
+            self.unowned_order.push_back(fill.order_id.clone());
+            self.unowned.insert(
+                fill.order_id.clone(),
+                Unowned {
+                    fills: Vec::new(),
+                    undetermined: !answered,
+                    since_ms: fill.time_ms,
+                    next_ask_ms: fill.time_ms + ASK_FIRST_MS,
+                    wait_ms: ASK_FIRST_MS,
+                },
+            );
+        }
+        let order = self.unowned.get_mut(&fill.order_id).expect("just kept");
+        order.fills.push(fill.clone());
+        let undetermined = order.undetermined;
+        // The oldest settled orders go first; an undetermined one is kept.
+        while self.unowned.len() > UNOWNED_KEPT {
+            let Some(at) = self
+                .unowned_order
+                .iter()
+                .position(|id| self.unowned.get(id).is_some_and(|o| !o.undetermined))
+            else {
+                break;
+            };
+            if let Some(id) = self.unowned_order.remove(at) {
+                self.unowned.remove(&id);
+            }
+        }
+        undetermined
+    }
+
+    /// Whether `order_id` has fills held as undetermined.
+    pub fn is_undetermined(&self, order_id: &str) -> bool {
+        self.unowned.get(order_id).is_some_and(|o| o.undetermined)
+    }
+
+    /// **The coins holding an undetermined fill**, each with its oldest
+    /// one's time, in ms.
+    pub fn undetermined(&self) -> BTreeMap<String, u64> {
+        let mut coins: BTreeMap<String, u64> = BTreeMap::new();
+        for order in self.unowned.values().filter(|o| o.undetermined) {
+            for fill in &order.fills {
+                let since = coins.entry(fill.coin.clone()).or_insert(fill.time_ms);
+                *since = (*since).min(fill.time_ms);
+            }
+        }
+        coins
+    }
+
+    /// **The orders to ask the venue for now**: undetermined ones whose wait
+    /// has passed, the oldest first, at most [`ASKS_A_TICK`].
+    pub fn due(&self, now_ms: u64) -> Vec<String> {
+        let mut due: Vec<(&String, &Unowned)> = self
+            .unowned
+            .iter()
+            .filter(|(_, o)| o.undetermined && o.next_ask_ms <= now_ms)
+            .collect();
+        due.sort_by_key(|(id, o)| (o.since_ms, (*id).clone()));
+        due.into_iter()
+            .take(ASKS_A_TICK)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// When the venue is next due to be asked for any order, in ms.
+    pub fn next_ask_ms(&self) -> Option<u64> {
+        self.unowned
+            .values()
+            .filter(|o| o.undetermined)
+            .map(|o| o.next_ask_ms)
+            .min()
+    }
+
+    /// The venue was asked for `order_id` at `now_ms` and did not answer:
+    /// the next ask waits twice as long, [`ASK_MOST_MS`] at most.
+    pub fn asked(&mut self, order_id: &str, now_ms: u64) {
+        if let Some(order) = self.unowned.get_mut(order_id) {
+            order.wait_ms = (order.wait_ms * 2).min(ASK_MOST_MS);
+            order.next_ask_ms = now_ms + order.wait_ms;
+        }
+    }
+
+    /// State an order's fills as no algo's, each coin at its newest fill.
+    fn stamp_no_algo(&mut self, order_id: &str) {
+        let Some(order) = self.unowned.get_mut(order_id) else {
+            return;
+        };
+        order.undetermined = false;
+        for fill in &order.fills {
+            let at = self
+                .no_algo
+                .entry(fill.coin.clone())
+                .or_insert(fill.time_ms);
+            *at = (*at).max(fill.time_ms);
+        }
+    }
+
+    /// **The venue states that `order_id` bears no client id**: its fills
+    /// are no algo's, and the hand's position keeps them.
+    pub fn settle_hand(&mut self, order_id: &str) {
+        self.stamp_no_algo(order_id);
+    }
+
+    /// **Give up asking** for each order undetermined for [`ASK_FOR_MS`]:
+    /// its fills are stated as no algo's, and stay remembered, so a client
+    /// id learnt later still moves them. The orders given up on.
+    pub fn expire(&mut self, now_ms: u64) -> Vec<String> {
+        let old: Vec<String> = self
+            .unowned
+            .iter()
+            .filter(|(_, o)| o.undetermined && now_ms.saturating_sub(o.since_ms) >= ASK_FOR_MS)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &old {
+            self.stamp_no_algo(id);
+        }
+        old
+    }
+
+    /// **Learn an order's client id, and move what it explains**: where the
+    /// client id is an algo's, each fill of the order held as undetermined
+    /// or as no algo's leaves the hand's position at its own price and is
+    /// taken by the strategy. The strategy and the fills to publish to it,
+    /// each once: an order is moved once and then forgotten here. Where the
+    /// client id is no algo's, an undetermined order's fills are no algo's.
+    pub fn settle(
+        &mut self,
+        order_id: &str,
+        cloid: &str,
+        strategy_of: impl Fn(&str) -> Option<String>,
+    ) -> Option<(String, Vec<StrategyFill>)> {
+        self.learn(order_id, cloid);
+        if !self.unowned.contains_key(order_id) {
+            return None;
+        }
+        let Some(strategy) = strategy_of(cloid) else {
+            // The venue has spoken, and it is no algo's: nothing more to learn.
+            self.stamp_no_algo(order_id);
+            self.forget(order_id);
+            return None;
+        };
+        let order = self.unowned.remove(order_id)?;
+        self.unowned_order.retain(|id| id != order_id);
+        let mut moved = Vec::new();
+        for mut fill in order.fills {
+            let signed = match fill.side {
+                Side::Bid => fill.size,
+                Side::Ask => -fill.size,
+            };
+            self.held
+                .entry(NO_ALGO.to_string())
+                .or_default()
+                .entry(fill.coin.clone())
+                .or_default()
+                .take(-signed, fill.price);
+            self.held
+                .entry(strategy.clone())
+                .or_default()
+                .entry(fill.coin.clone())
+                .or_default()
+                .take(signed, fill.price);
+            fill.cloid = cloid.to_string();
+            moved.push(fill);
+        }
+        // A coin stated as no algo's on these fills' word is stated on what
+        // is left of that kind, or no longer.
+        for fill in &moved {
+            if self.no_algo.get(&fill.coin) != Some(&fill.time_ms) {
+                continue;
+            }
+            let left = self
+                .unowned
+                .values()
+                .filter(|o| !o.undetermined)
+                .flat_map(|o| &o.fills)
+                .filter(|f| f.coin == fill.coin)
+                .map(|f| f.time_ms)
+                .max();
+            match left {
+                Some(at) => self.no_algo.insert(fill.coin.clone(), at),
+                None => self.no_algo.remove(&fill.coin),
+            };
+        }
+        Some((strategy, moved))
+    }
+
+    /// Forget an order's remembered fills: nothing can move them any more.
+    fn forget(&mut self, order_id: &str) {
+        self.unowned.remove(order_id);
+        self.unowned_order.retain(|id| id != order_id);
     }
 
     /// A strategy's positions, none where flat.
@@ -1145,5 +1437,208 @@ mod tests {
         assert!(!w.reconcile(1_000 + SETTLE_MS - 1));
         assert!(w.reconcile(1_000 + SETTLE_MS));
         assert!(w.mismatched.contains("BTC"));
+    }
+
+    // --- A fill whose owner the venue did not state
+    //     (`reattribute-unanswered-algo-fills`).
+
+    /// A fill of order `order` in `coin`, with no client id known.
+    fn unknown(tid: &str, order: &str, time_ms: u64, coin: &str, side: Side, size: &str) -> FillIn {
+        FillIn {
+            coin: coin.into(),
+            order_id: order.into(),
+            time_ms,
+            ..fill(tid, None, side, size, "100")
+        }
+    }
+
+    #[test]
+    fn an_unanswered_fill_is_undetermined_held_with_the_hands_and_not_no_algos() {
+        let mut w = Window::adopting(GRACE);
+        let of = strategy_by_number(&numbers());
+        let (strategy, _) = w
+            .take_unanswered(unknown("1", "o1", 1_000, "BTC", Side::Ask, "2"), &of)
+            .unwrap();
+        assert_eq!(strategy, None);
+        assert!(w.is_undetermined("o1"));
+        assert_eq!(
+            w.undetermined(),
+            BTreeMap::from([("BTC".to_string(), 1_000)])
+        );
+        assert!(w.no_algo.is_empty(), "not stated as no algo's");
+        assert_eq!(w.hand(), holds("-2"), "held with the hand's");
+        // The venue's position is explained: no mismatch, and nothing adopted.
+        assert!(!w.venue_holds(holds("-2"), 1_000));
+        assert!(!w.reconcile(1_000 + GRACE * 2));
+        assert!(w.mismatched.is_empty() && w.adoptions.is_empty());
+        // A second fill of the same order is undetermined with it.
+        w.take(unknown("2", "o1", 1_500, "BTC", Side::Ask, "1"), &of);
+        assert!(w.no_algo.is_empty());
+        assert_eq!(w.undetermined()["BTC"], 1_000, "since its oldest");
+    }
+
+    #[test]
+    fn a_fill_the_venue_called_a_hand_orders_is_no_algos_at_once() {
+        let mut w = Window::adopting(GRACE);
+        let of = strategy_by_number(&numbers());
+        w.take(unknown("1", "o1", 1_000, "BTC", Side::Bid, "1"), &of);
+        assert!(!w.is_undetermined("o1") && w.undetermined().is_empty());
+        assert_eq!(w.no_algo, BTreeMap::from([("BTC".to_string(), 1_000)]));
+    }
+
+    #[test]
+    fn the_venue_answering_none_makes_an_undetermined_fill_no_algos() {
+        let mut w = Window::adopting(GRACE);
+        let of = strategy_by_number(&numbers());
+        w.take_unanswered(unknown("1", "o1", 1_000, "BTC", Side::Bid, "1"), &of);
+        w.settle_hand("o1");
+        assert!(w.undetermined().is_empty());
+        assert_eq!(w.no_algo, BTreeMap::from([("BTC".to_string(), 1_000)]));
+        assert_eq!(w.hand(), holds("1"), "the hand keeps it");
+        assert!(
+            w.due(u64::MAX).is_empty(),
+            "and the venue is not asked again"
+        );
+    }
+
+    #[test]
+    fn an_undetermined_fill_moves_to_its_algo_when_its_order_is_learnt() {
+        let mut w = Window::adopting(GRACE);
+        let of = strategy_by_number(&numbers());
+        // The hand held 5 before; the algo's sell of 2 is undetermined.
+        w.take(unknown("1", "hand", 500, "BTC", Side::Bid, "5"), &of);
+        w.take_unanswered(unknown("2", "o2", 1_000, "BTC", Side::Ask, "2"), &of);
+        assert_eq!(w.hand(), holds("3"));
+        assert!(!w.venue_holds(holds("3"), 1_000));
+
+        let (strategy, moved) = w.settle("o2", &c(7), &of).expect("moved");
+        assert_eq!(strategy, "s1");
+        assert_eq!(moved.len(), 1);
+        assert_eq!(
+            (
+                moved[0].trade_id.as_str(),
+                moved[0].cloid.clone(),
+                moved[0].time_ms
+            ),
+            ("2", c(7), 1_000),
+            "published as it happened, under its client id"
+        );
+        assert_eq!(w.positions("s1")[0].size, d("-2"));
+        assert_eq!(w.positions("s1")[0].entry_price, d("100"));
+        assert_eq!(w.hand(), holds("5"), "the hand's is what it was");
+        assert!(w.undetermined().is_empty());
+        assert_eq!(w.no_algo["BTC"], 500, "the hand's own fill is still stated");
+        // The venue's sum is unchanged by the move: still matched.
+        assert!(!w.reconcile(1_000 + GRACE * 2));
+        assert!(w.mismatched.is_empty() && w.adoptions.is_empty());
+    }
+
+    #[test]
+    fn an_order_learnt_twice_is_moved_once() {
+        let mut w = Window::adopting(GRACE);
+        let of = strategy_by_number(&numbers());
+        w.take_unanswered(unknown("1", "o1", 1_000, "BTC", Side::Bid, "1"), &of);
+        assert!(w.settle("o1", &c(7), &of).is_some());
+        assert!(
+            w.settle("o1", &c(7), &of).is_none(),
+            "the venue, then an update"
+        );
+        assert_eq!(w.positions("s1")[0].size, d("1"));
+        // And the fill itself is never taken again.
+        assert!(
+            w.take(unknown("1", "o1", 1_000, "BTC", Side::Bid, "1"), &of)
+                .is_none()
+        );
+        assert_eq!(w.positions("s1")[0].size, d("1"));
+    }
+
+    #[test]
+    fn a_fill_called_no_algos_still_moves_when_its_order_is_learnt_later() {
+        let mut w = Window::adopting(GRACE);
+        let of = strategy_by_number(&numbers());
+        w.take_unanswered(unknown("1", "o1", 1_000, "BTC", Side::Bid, "1"), &of);
+        // Ten minutes of silence: no algo's, and no longer asked for.
+        assert!(w.expire(1_000 + ASK_FOR_MS - 1).is_empty());
+        assert_eq!(w.expire(1_000 + ASK_FOR_MS), vec!["o1".to_string()]);
+        assert!(w.undetermined().is_empty() && w.due(u64::MAX).is_empty());
+        assert_eq!(w.no_algo["BTC"], 1_000);
+        // An order update names it after all.
+        let (strategy, moved) = w.settle("o1", &c(8), &of).expect("moved");
+        assert_eq!((strategy.as_str(), moved.len()), ("s2", 1));
+        assert!(w.no_algo.is_empty(), "no longer stated as no algo's");
+        assert!(w.hand().is_empty());
+    }
+
+    #[test]
+    fn a_client_id_that_names_no_algo_settles_the_fill_as_no_algos() {
+        let mut w = Window::adopting(GRACE);
+        let of = strategy_by_number(&numbers());
+        w.take_unanswered(unknown("1", "o1", 1_000, "BTC", Side::Bid, "1"), &of);
+        assert!(
+            w.settle("o1", &c(99), &of).is_none(),
+            "number 99 is no strategy"
+        );
+        assert!(w.undetermined().is_empty());
+        assert_eq!(w.no_algo["BTC"], 1_000);
+        assert_eq!(w.hand(), holds("1"));
+    }
+
+    #[test]
+    fn the_venue_is_asked_again_after_two_seconds_then_twice_as_long_up_to_thirty() {
+        let mut w = Window::adopting(GRACE);
+        let of = strategy_by_number(&numbers());
+        w.take_unanswered(unknown("1", "o1", 10_000, "BTC", Side::Bid, "1"), &of);
+        assert!(w.due(11_999).is_empty());
+        assert_eq!(w.next_ask_ms(), Some(12_000));
+        let mut now = 12_000;
+        let mut waits = Vec::new();
+        for _ in 0..6 {
+            assert_eq!(w.due(now), vec!["o1".to_string()]);
+            w.asked("o1", now);
+            let next = w.next_ask_ms().unwrap();
+            waits.push(next - now);
+            assert!(w.due(next - 1).is_empty());
+            now = next;
+        }
+        assert_eq!(waits, [4_000, 8_000, 16_000, 30_000, 30_000, 30_000]);
+    }
+
+    #[test]
+    fn at_most_four_orders_are_asked_for_at_a_tick_the_oldest_first() {
+        let mut w = Window::adopting(GRACE);
+        let of = strategy_by_number(&numbers());
+        for i in 0..6u64 {
+            let (tid, order) = (format!("t{i}"), format!("o{i}"));
+            // Taken newest first: the order asked in is by the fill's time.
+            w.take_unanswered(
+                unknown(&tid, &order, 6_000 - i * 100, "BTC", Side::Bid, "1"),
+                &of,
+            );
+        }
+        assert_eq!(ASKS_A_TICK, 4);
+        assert_eq!(w.due(60_000), ["o5", "o4", "o3", "o2"]);
+    }
+
+    #[test]
+    fn settled_orders_are_forgotten_past_what_is_kept_and_an_undetermined_one_never() {
+        let mut w = Window::adopting(GRACE);
+        let of = strategy_by_number(&numbers());
+        w.take_unanswered(unknown("u", "open", 1, "ETH", Side::Bid, "1"), &of);
+        for i in 0..(UNOWNED_KEPT as u64 + 10) {
+            let (tid, order) = (format!("t{i}"), format!("h{i}"));
+            w.take(unknown(&tid, &order, 2 + i, "BTC", Side::Bid, "1"), &of);
+        }
+        assert_eq!(w.unowned.len(), UNOWNED_KEPT);
+        assert!(w.is_undetermined("open"), "the oldest, and still kept");
+        assert!(!w.unowned.contains_key("h10") && w.unowned.contains_key("h11"));
+        assert_eq!(w.unowned_order.len(), UNOWNED_KEPT);
+    }
+
+    #[test]
+    fn nothing_is_undetermined_on_a_shared_account() {
+        let mut w = Window::shared(holds("1"), 100);
+        w.take_unanswered(at("1", 200, None, Side::Bid, "1"), nobody);
+        assert!(w.undetermined().is_empty() && w.unowned.is_empty());
+        assert!(w.no_algo.is_empty());
     }
 }
