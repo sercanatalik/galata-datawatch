@@ -1293,3 +1293,185 @@ async fn two_algos_on_one_coin_each_hold_their_own_book_and_their_orders_never_m
         .await;
     assert!(strategy(&after, "s2").is_some(), "{after}");
 }
+
+/// `resync-algo-to-venue`: on an algo account, an order no algo placed and
+/// an opening holding, in an instrument one algo trades, are that algo's, as
+/// galata-exec's strategy window has them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hand_order_and_an_opening_in_an_instrument_one_algo_trades_are_that_algos() {
+    use galata_wire::algo_id::AlgoId;
+    use std::collections::BTreeMap;
+    const DAY: i64 = 86_400_000_000;
+    let rig = rig().await;
+    let t = now();
+    kept(&rig, "a1", 7, "s1", t - 10 * DAY).await;
+    kept(&rig, "a2", 8, "s2", t - 10 * DAY).await;
+    let btc = galata_markets::algos::ScopeEntry {
+        venue: "hyperliquid".into(),
+        ticker: "BTC".into(),
+        ..Default::default()
+    };
+    let a1 = galata_markets::algos::Record {
+        strategy: "s1".into(),
+        venue: "hyperliquid".into(),
+        alias: "acct".into(),
+        number: Some(7),
+        limits: None,
+        token_sha256: galata_markets::algos::digest(b"t1"),
+        scope: vec![btc.clone()],
+        // Disabled: it owns its instrument all the same.
+        enabled: false,
+        paused: false,
+        params: Default::default(),
+        changed_by: "operator".into(),
+        changed_at: t - 10 * DAY,
+    };
+    rig.markets.algos.take("a1", Some(a1.clone()));
+
+    let run = u32::try_from((t - 5 * DAY) / 1_000_000).unwrap();
+    let cid = AlgoId {
+        number: 7,
+        run,
+        seq: 1,
+    }
+    .to_cloid();
+    let broker = &rig._broker;
+    // galata-exec's window over the same fills, BTC owned by s1: what the
+    // drill-down must agree with.
+    let mut window = galata_exec::window::Window::adopting(60_000);
+    window.set_owners(BTreeMap::from([("BTC".to_string(), "s1".to_string())]), 0);
+    let of = galata_exec::window::strategy_by_number(&BTreeMap::from([("s1".to_string(), 7)]));
+    let mut exec_takes = |order: &str, cloid: Option<&str>, side, size: &str, price: &str| {
+        window.take(
+            galata_exec::window::FillIn {
+                coin: "BTC".into(),
+                side,
+                size: size.parse().unwrap(),
+                price: price.parse().unwrap(),
+                order_id: order.into(),
+                cloid: cloid.map(str::to_string),
+                trade_id: format!("t{order}"),
+                time_ms: 1,
+                fee: None,
+            },
+            &of,
+        );
+        window
+            .positions("s1")
+            .first()
+            .map(|p| (p.size.to_string(), p.entry_price.to_string()))
+    };
+
+    // s1 buys 2 at 90,000; half is closed by hand at 92,000.
+    ledger(broker, t - 4 * DAY, real_order("601", Some(&cid))).await;
+    ledger(
+        broker,
+        t - 4 * DAY,
+        algo_fill("601", "bid", "Open Long", "2", "90000"),
+    )
+    .await;
+    ledger(broker, t - 3 * DAY, real_fill("610", "ask", "1", "92000")).await;
+    ledger(broker, t - 2 * DAY, btc_held("1")).await;
+    exec_takes("601", Some(&cid), galata_wire::Side::Bid, "2", "90000");
+    let in_window = exec_takes("610", None, galata_wire::Side::Ask, "1", "92000");
+    assert_eq!(in_window, Some(("1".to_string(), "90000".to_string())));
+    let half = rig
+        .until("/v1/strategies/hyperliquid/acct/s1", "watcher", |s, b| {
+            s == StatusCode::OK && b["instruments"][0]["size"] == "1"
+        })
+        .await;
+    assert_eq!(
+        half["instruments"][0]["entry"], "90000",
+        "the drill-down holds what the window holds: {half}"
+    );
+
+    // The rest is closed by hand at 93,000: both are flat.
+    ledger(broker, t - DAY, real_fill("611", "ask", "1", "93000")).await;
+    ledger(broker, t, btc_held("0")).await;
+    assert_eq!(
+        exec_takes("611", None, galata_wire::Side::Ask, "1", "93000"),
+        None
+    );
+    let all = rig
+        .until("/v1/strategies/hyperliquid/acct", "watcher", |s, b| {
+            s == StatusCode::OK && strategy(b, "s1").is_some_and(|s1| s1["realised"] == "5000")
+        })
+        .await;
+    assert!(
+        strategy(&all, "hyperliquid").is_none(),
+        "the hand close is s1's, not the venue's name: {all}"
+    );
+    assert!(strategy(&all, "opening").is_none(), "{all}");
+    assert_eq!(
+        strategy(&all, "s1").unwrap()["exposure"],
+        json!({}),
+        "flat, as the venue is: {all}"
+    );
+
+    // It is moved no more than an algo's own order is.
+    for (method, path, body) in [
+        (
+            "PUT",
+            "/v1/strategies/hyperliquid/acct/orders/610",
+            json!({"strategy": "manual"}),
+        ),
+        (
+            "POST",
+            "/v1/strategies/hyperliquid/acct/move",
+            json!({"strategy": "manual", "order_ids": ["610"]}),
+        ),
+    ] {
+        let (status, body) = rig.ask(method, path, "operator", Some(body)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(
+            body["error"].as_str().unwrap().contains("a1's order"),
+            "{body}"
+        );
+    }
+
+    // What the venue holds that no fill explains is s1's too, and stays.
+    ledger(broker, t + 1, btc_held("0.5")).await;
+    let held = rig
+        .until("/v1/strategies/hyperliquid/acct", "watcher", |s, b| {
+            s == StatusCode::OK && strategy(b, "s1").is_some_and(|s1| s1["exposure"] != json!({}))
+        })
+        .await;
+    assert!(strategy(&held, "opening").is_none(), "{held}");
+    assert!(strategy(&held, "hyperliquid").is_none(), "{held}");
+    let (status, body) = rig
+        .ask(
+            "PUT",
+            "/v1/strategies/hyperliquid/acct/openings/BTC",
+            "operator",
+            Some(json!({"strategy": "manual"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("a1's instrument"),
+        "{body}"
+    );
+
+    // A second algo takes BTC into its scope: owned by none, and the same
+    // fills are attributed as they were before this rule.
+    let mut a2 = a1;
+    a2.strategy = "s2".into();
+    a2.number = Some(8);
+    a2.token_sha256 = galata_markets::algos::digest(b"t2");
+    rig.markets.algos.take("a2", Some(a2));
+    let shared = rig
+        .until("/v1/strategies/hyperliquid/acct", "watcher", |s, b| {
+            s == StatusCode::OK && strategy(b, "hyperliquid").is_some()
+        })
+        .await;
+    assert!(strategy(&shared, "opening").is_some(), "{shared}");
+    let (status, body) = rig
+        .ask(
+            "PUT",
+            "/v1/strategies/hyperliquid/acct/orders/610",
+            "operator",
+            Some(json!({"strategy": "manual"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}

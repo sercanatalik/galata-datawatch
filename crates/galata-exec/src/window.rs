@@ -77,6 +77,24 @@
 //!   learnt later to be an algo's, from any of the above       --> moved to it
 //! ```
 //!
+//! # An instrument one algo owns (`resync-algo-to-venue`)
+//!
+//! On an algo account, a coin in exactly one algo's scope is that algo's
+//! ([`Window::set_owners`]), and its strategy follows the venue there:
+//!
+//! ```text
+//!   a fill no algo placed, in an owned coin  --> the owner's, at its price
+//!   an unknown order's fill, in an owned coin --> the owner's at once
+//!   the venue differs for the grace           --> the owner's position is
+//!                                                 the venue's, size and entry
+//!   the hand holds a coin that becomes owned  --> the owner takes it
+//! ```
+//!
+//! Each of these but a fill of the owner's own order is a **resync**: no
+//! order is sent, the strategy's position set names the coin and when
+//! ([`Window::resynced`]), and the report states it. The hand holds nothing
+//! in an owned coin. A rebuild states no resync: it only folds.
+//!
 //! Moving a fill takes it out of the hand's position at its own price and
 //! into the strategy's, so the hand's size is what it was and the venue's
 //! sum is unchanged. The hand's average entry is stated nowhere and is not
@@ -191,6 +209,9 @@ struct Unowned {
     /// When the venue is next asked, and the wait before the ask after.
     next_ask_ms: u64,
     wait_ms: u64,
+    /// The strategy that owns the order's coin, where one did when it was
+    /// taken: its fills are under that strategy, not the hand's.
+    owner: Option<String>,
 }
 
 /// **One account's window.**
@@ -231,7 +252,47 @@ pub struct Window {
     /// [`UNOWNED_KEPT`] orders, an undetermined one never dropped.
     unowned: BTreeMap<String, Unowned>,
     unowned_order: VecDeque<String>,
+    /// **Each owned ticker's strategy** (`resync-algo-to-venue`): the
+    /// instruments exactly one algo of the account has in its scope. Empty
+    /// on a shared account.
+    owners: BTreeMap<String, String>,
+    /// The venue's entry price of each coin it holds, as last stated.
+    venue_entry: BTreeMap<String, Decimal>,
+    /// When each owned coin's position was last made the venue's: a fill
+    /// from then or before is already in it.
+    owner_adopted: BTreeMap<String, u64>,
+    /// By strategy, each coin resynced and when it last was, in ms.
+    resynced: BTreeMap<String, BTreeMap<String, u64>>,
+    /// Each resync since the start, oldest first, the newest
+    /// [`RESYNCS_KEPT`].
+    pub resyncs: Vec<Resync>,
+    /// The strategies whose positions changed by other than a fill handed
+    /// back to the caller, until [`Window::take_changed`].
+    changed: BTreeSet<String>,
 }
+
+/// One resync: a strategy's position in a coin it owns brought to the
+/// venue's, by a fill no algo placed or by an adoption.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resync {
+    /// The strategy.
+    pub strategy: String,
+    /// The coin.
+    pub coin: String,
+    /// When, in ms.
+    pub at_ms: u64,
+    /// What made it: [`BY_FILL`] or [`BY_ADOPTION`].
+    pub by: &'static str,
+}
+
+/// A resync made by a fill no algo placed.
+pub const BY_FILL: &str = "fill";
+
+/// A resync made by taking the venue's position, or the hand's holding.
+pub const BY_ADOPTION: &str = "adoption";
+
+/// How many resyncs a window remembers.
+pub const RESYNCS_KEPT: usize = 32;
 
 /// One adoption: a coin's difference taken as the hand's.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -319,6 +380,118 @@ impl Window {
     /// Whether this is a shared account's window.
     pub fn is_shared(&self) -> bool {
         self.baseline.is_some()
+    }
+
+    /// The strategy that owns `coin`, where one algo does.
+    fn owner_of(&self, coin: &str) -> Option<&String> {
+        self.owners.get(galata_wire::ownership::ticker_of(coin))
+    }
+
+    /// **Each owned ticker's strategy, as the algos' records now stand**
+    /// ([`galata_wire::ownership::owned`]). A shared account owns nothing.
+    /// What the hand holds in a coin that is now owned is the owner's from
+    /// here on, at the venue's entry where it states one: a resync.
+    pub fn set_owners(&mut self, owners: BTreeMap<String, String>, now_ms: u64) {
+        if self.baseline.is_some() || self.owners == owners {
+            return;
+        }
+        self.owners = owners;
+        // Fills remembered with no owner, in a coin that now has one, are
+        // under it from here on.
+        let owned: Vec<(String, String)> = self
+            .unowned
+            .iter()
+            .filter(|(_, o)| o.owner.is_none())
+            .filter_map(|(id, o)| {
+                let owner = self.owner_of(&o.fills.first()?.coin)?;
+                Some((id.clone(), owner.clone()))
+            })
+            .collect();
+        for (id, owner) in owned {
+            if let Some(order) = self.unowned.get_mut(&id) {
+                order.owner = Some(owner);
+            }
+        }
+        let coins: BTreeSet<String> = self
+            .held
+            .get(NO_ALGO)
+            .into_iter()
+            .flatten()
+            .map(|(coin, _)| coin.clone())
+            .chain(self.adopted.keys().cloned())
+            .collect();
+        for coin in coins {
+            let Some(owner) = self.owner_of(&coin).cloned() else {
+                continue;
+            };
+            let stated = self
+                .held
+                .get_mut(NO_ALGO)
+                .and_then(|coins| coins.remove(&coin))
+                .unwrap_or_default();
+            let size = stated.size + self.adopted.remove(&coin).unwrap_or_default();
+            self.no_algo.remove(&coin);
+            if size.is_zero() {
+                continue;
+            }
+            let price = self
+                .venue_entry
+                .get(&coin)
+                .copied()
+                .filter(|p| !p.is_zero())
+                .unwrap_or(stated.entry);
+            self.held
+                .entry(owner.clone())
+                .or_default()
+                .entry(coin.clone())
+                .or_default()
+                .take(size, price);
+            self.resync(&owner, &coin, now_ms, BY_ADOPTION);
+        }
+    }
+
+    /// **State a resync** of `strategy`'s `coin`: its positions are to be
+    /// published again, and, once the window is rebuilt, the coin is named
+    /// as resynced at a time later than any it was named at before.
+    fn resync(&mut self, strategy: &str, coin: &str, at_ms: u64, by: &'static str) {
+        self.changed.insert(strategy.to_string());
+        if !self.rebuilt {
+            return;
+        }
+        let last = self
+            .resynced
+            .entry(strategy.to_string())
+            .or_default()
+            .entry(coin.to_string())
+            .or_insert(0);
+        *last = at_ms.max(*last + 1);
+        let at_ms = *last;
+        tracing::warn!(strategy, coin, by, at_ms, "resynced to the venue");
+        self.resyncs.push(Resync {
+            strategy: strategy.to_string(),
+            coin: coin.to_string(),
+            at_ms,
+            by,
+        });
+        let over = self.resyncs.len().saturating_sub(RESYNCS_KEPT);
+        self.resyncs.drain(..over);
+    }
+
+    /// Each coin of `strategy` resynced, and when it last was, in ms.
+    pub fn resynced(&self, strategy: &str) -> BTreeMap<String, u64> {
+        self.resynced.get(strategy).cloned().unwrap_or_default()
+    }
+
+    /// **The strategies whose positions are to be published again**: each
+    /// one resynced, or changed by a move, since this was last asked.
+    pub fn take_changed(&mut self) -> BTreeSet<String> {
+        std::mem::take(&mut self.changed)
+    }
+
+    /// The venue's entry price of each coin it holds, as it states them
+    /// with its positions: what an owned coin's adoption takes.
+    pub fn venue_entries(&mut self, entries: BTreeMap<String, Decimal>) {
+        self.venue_entry = entries;
     }
 
     /// Whether `at_ms` is before a shared account's position was recorded:
@@ -409,13 +582,33 @@ impl Window {
             Side::Bid => fill.size,
             Side::Ask => -fill.size,
         };
-        let key = strategy.clone().unwrap_or_else(|| NO_ALGO.to_string());
-        self.held
-            .entry(key)
-            .or_default()
-            .entry(fill.coin.clone())
-            .or_default()
-            .take(signed, fill.price);
+        // In a coin one algo owns, a fill no algo placed is the owner's.
+        let owner = match &strategy {
+            None => self.owner_of(&fill.coin).cloned(),
+            Some(_) => None,
+        };
+        // An owned coin's position was made the venue's at its last
+        // adoption: a fill from then or before is already in it.
+        let adopted_since = self.owner_of(&fill.coin).is_some()
+            && self
+                .owner_adopted
+                .get(&fill.coin)
+                .is_some_and(|at| fill.time_ms <= *at);
+        if adopted_since && strategy.is_none() {
+            return None;
+        }
+        let key = strategy
+            .clone()
+            .or_else(|| owner.clone())
+            .unwrap_or_else(|| NO_ALGO.to_string());
+        if !adopted_since {
+            self.held
+                .entry(key)
+                .or_default()
+                .entry(fill.coin.clone())
+                .or_default()
+                .take(signed, fill.price);
+        }
         let published = StrategyFill {
             coin: fill.coin,
             side: fill.side,
@@ -433,19 +626,29 @@ impl Window {
             // An order with no client id known may yet be learnt to be an
             // algo's: its fills are remembered. One whose client id names
             // no algo is no algo's for good.
-            let undetermined = cloid.is_none() && self.remember(&published, answered);
-            if !undetermined {
-                self.no_algo
-                    .insert(published.coin.clone(), published.time_ms);
+            let undetermined =
+                cloid.is_none() && self.remember(&published, answered, owner.clone());
+            match &owner {
+                // The owner's own order, for all that is known yet: a
+                // resync only once it is known to be no algo's.
+                Some(_) if undetermined => {}
+                Some(owner) => {
+                    self.resync(owner, &published.coin, published.time_ms, BY_FILL);
+                }
+                None if undetermined => {}
+                None => {
+                    self.no_algo
+                        .insert(published.coin.clone(), published.time_ms);
+                }
             }
         }
-        Some((strategy, published))
+        Some((strategy.or(owner), published))
     }
 
     /// Remember a fill taken with no client id known, under its order.
     /// Whether the order is undetermined: an order stays what it was first
     /// taken as until it is settled, so one ask serves all its fills.
-    fn remember(&mut self, fill: &StrategyFill, answered: bool) -> bool {
+    fn remember(&mut self, fill: &StrategyFill, answered: bool, owner: Option<String>) -> bool {
         if !self.unowned.contains_key(&fill.order_id) {
             self.unowned_order.push_back(fill.order_id.clone());
             self.unowned.insert(
@@ -456,6 +659,7 @@ impl Window {
                     since_ms: fill.time_ms,
                     next_ask_ms: fill.time_ms + ASK_FIRST_MS,
                     wait_ms: ASK_FIRST_MS,
+                    owner,
                 },
             );
         }
@@ -534,7 +738,23 @@ impl Window {
         let Some(order) = self.unowned.get_mut(order_id) else {
             return;
         };
+        let was_undetermined = order.undetermined;
         order.undetermined = false;
+        if let Some(owner) = order.owner.clone() {
+            // Under its coin's owner already: known now to be no algo's,
+            // it is a resync, stated once.
+            let fills: Vec<(String, u64)> = order
+                .fills
+                .iter()
+                .map(|f| (f.coin.clone(), f.time_ms))
+                .collect();
+            if was_undetermined {
+                for (coin, at_ms) in fills {
+                    self.resync(&owner, &coin, at_ms, BY_FILL);
+                }
+            }
+            return;
+        }
         for fill in &order.fills {
             let at = self
                 .no_algo
@@ -590,6 +810,16 @@ impl Window {
         };
         let order = self.unowned.remove(order_id)?;
         self.unowned_order.retain(|id| id != order_id);
+        // Where its coin has an owner the fills are under that strategy,
+        // not the hand's. The owner's own order: they are where they
+        // belong, and it was no resync.
+        let from = order.owner.clone().unwrap_or_else(|| NO_ALGO.to_string());
+        if from == strategy {
+            return None;
+        }
+        if order.owner.is_some() {
+            self.changed.insert(from.clone());
+        }
         let mut moved = Vec::new();
         for mut fill in order.fills {
             let signed = match fill.side {
@@ -597,7 +827,7 @@ impl Window {
                 Side::Ask => -fill.size,
             };
             self.held
-                .entry(NO_ALGO.to_string())
+                .entry(from.clone())
                 .or_default()
                 .entry(fill.coin.clone())
                 .or_default()
@@ -679,7 +909,7 @@ impl Window {
     /// venue's positions, after each fill and on a tick. Whether the set
     /// changed.
     pub fn reconcile(&mut self, now_ms: u64) -> bool {
-        let Some(venue) = &self.venue else {
+        let Some(venue) = self.venue.clone() else {
             return false;
         };
         let adopts = self.adopts();
@@ -722,6 +952,27 @@ impl Window {
             for coin in due {
                 let difference = venue.get(&coin).copied().unwrap_or_default()
                     - sums.get(&coin).copied().unwrap_or_default();
+                if let Some(owner) = self.owner_of(&coin).cloned() {
+                    // An owned coin: its strategy's position is the
+                    // venue's from now on, size and entry.
+                    let entry = self.venue_entry.get(&coin).copied();
+                    let held = self
+                        .held
+                        .entry(owner.clone())
+                        .or_default()
+                        .entry(coin.clone())
+                        .or_default();
+                    held.size += difference;
+                    held.entry = if held.size.is_zero() {
+                        Decimal::ZERO
+                    } else {
+                        entry.filter(|p| !p.is_zero()).unwrap_or(held.entry)
+                    };
+                    self.owner_adopted.insert(coin.clone(), now_ms);
+                    differs.remove(&coin);
+                    self.resync(&owner, &coin, now_ms, BY_ADOPTION);
+                    continue;
+                }
                 let adopted = self.adopted.entry(coin.clone()).or_default();
                 *adopted += difference;
                 if adopted.is_zero() {
@@ -1034,6 +1285,40 @@ mod tests {
         fresh.venue_holds(flat, 0);
         fresh.reconcile(SETTLE_MS);
         assert!(fresh.mismatched.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rebuilt_over_a_hand_close_in_a_coin_its_algo_owns_the_books_are_flat() {
+        // The same history, BTC owned by s1 (`resync-algo-to-venue`): the
+        // hand close is s1's, so its whole history matches a flat venue.
+        let v = crate::standin::Standin::default();
+        let sub = crate::sign::Address([0x22; 20]);
+        v.with(|s| {
+            s.fills.insert(
+                sub.text(),
+                vec![
+                    serde_json::json!({"coin": "BTC", "side": "A", "sz": "1", "px": "100",
+                        "oid": 1, "cloid": c(7), "tid": 11, "time": 5, "fee": "0.1"}),
+                    serde_json::json!({"coin": "BTC", "side": "B", "sz": "1", "px": "101",
+                        "oid": 2, "cloid": null, "tid": 12, "time": 6, "fee": "0.1"}),
+                ],
+            )
+        });
+        let mut w = Window::adopting(60_000);
+        w.set_owners(BTreeMap::from([("BTC".to_string(), "s1".to_string())]), 0);
+        rebuild(&v, sub, &mut w, strategy_by_number(&numbers()), 0)
+            .await
+            .unwrap();
+        assert!(w.rebuilt);
+        assert!(w.positions("s1").is_empty() && w.hand().is_empty());
+        assert!(
+            w.resyncs.is_empty() && w.resynced("s1").is_empty(),
+            "a rebuild states none"
+        );
+        w.venue_holds(BTreeMap::new(), 0);
+        w.reconcile(SETTLE_MS);
+        assert!(w.mismatched.is_empty());
+        assert!(v.with(|s| s.sent.is_empty()), "nothing sent");
     }
 
     #[test]
@@ -1640,5 +1925,286 @@ mod tests {
         w.take_unanswered(at("1", 200, None, Side::Bid, "1"), nobody);
         assert!(w.undetermined().is_empty() && w.unowned.is_empty());
         assert!(w.no_algo.is_empty());
+    }
+
+    // --- An instrument one algo owns: its strategy follows the venue
+    // (`resync-algo-to-venue`).
+
+    /// An adopting window, rebuilt, in which `s1` alone trades BTC.
+    fn owned_by_s1() -> Window {
+        let mut w = Window::adopting(GRACE);
+        w.set_owners(BTreeMap::from([("BTC".to_string(), "s1".to_string())]), 0);
+        w.rebuilt = true;
+        w
+    }
+
+    fn s1_holds(w: &Window) -> (Decimal, Decimal) {
+        w.positions("s1")
+            .first()
+            .map(|p| (p.size, p.entry_price))
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_hand_close_in_an_owned_coin_is_the_owners_and_a_resync() {
+        // 2026-12-09: a long closed whole by hand left its algo long in its
+        // books and the hand short against it, the venue flat.
+        let mut w = owned_by_s1();
+        let of = strategy_by_number(&numbers());
+        w.take(fill("1", Some(&c(7)), Side::Bid, "2", "100"), &of);
+        assert!(w.resyncs.is_empty(), "the owner's own fill is no resync");
+        let (strategy, published) = w
+            .take(at("2", 500, None, Side::Ask, "2"), &of)
+            .expect("taken once");
+        assert_eq!(strategy.as_deref(), Some("s1"), "published to the owner");
+        assert_eq!(published.cloid, "", "with no client id");
+        assert!(w.positions("s1").is_empty(), "flat, as the venue is");
+        assert!(
+            w.hand().is_empty(),
+            "the hand holds nothing in an owned coin"
+        );
+        assert!(w.no_algo.is_empty(), "not stated among the no-algo fills");
+        assert!(!w.venue_holds(BTreeMap::new(), 600));
+        assert!(!w.reconcile(600 + GRACE * 2));
+        assert!(w.mismatched.is_empty() && w.adoptions.is_empty());
+        assert_eq!(w.resynced("s1"), BTreeMap::from([("BTC".to_string(), 500)]));
+        assert_eq!(w.resyncs.len(), 1);
+        assert_eq!(
+            (w.resyncs[0].coin.as_str(), w.resyncs[0].by),
+            ("BTC", BY_FILL)
+        );
+        assert_eq!(w.take_changed(), BTreeSet::from(["s1".to_string()]));
+        assert!(w.take_changed().is_empty(), "asked for once");
+    }
+
+    #[test]
+    fn a_hand_order_partly_closing_keeps_the_owners_entry() {
+        let mut w = owned_by_s1();
+        let of = strategy_by_number(&numbers());
+        w.take(fill("1", Some(&c(7)), Side::Bid, "2", "100"), &of);
+        w.take(fill("2", None, Side::Ask, "1", "110"), &of);
+        assert_eq!(s1_holds(&w), (d("1"), d("100")));
+    }
+
+    #[test]
+    fn a_coin_two_algos_trade_or_none_trades_stays_the_hands() {
+        // Owned by none: as before this change.
+        let mut w = Window::adopting(GRACE);
+        w.set_owners(BTreeMap::from([("ETH".to_string(), "s1".to_string())]), 0);
+        w.rebuilt = true;
+        let of = strategy_by_number(&numbers());
+        let (strategy, _) = w
+            .take(fill("1", None, Side::Bid, "0.1", "3000"), &of)
+            .unwrap();
+        assert_eq!(strategy, None);
+        assert_eq!(w.hand(), holds("0.1"));
+        assert!(w.resyncs.is_empty() && w.take_changed().is_empty());
+    }
+
+    #[test]
+    fn a_dex_coin_is_owned_by_its_ticker() {
+        let mut w = Window::adopting(GRACE);
+        w.set_owners(BTreeMap::from([("GOLD".to_string(), "s1".to_string())]), 0);
+        w.rebuilt = true;
+        let of = strategy_by_number(&numbers());
+        let (strategy, _) = w
+            .take(unknown("1", "o1", 10, "xyz:GOLD", Side::Bid, "1"), &of)
+            .unwrap();
+        assert_eq!(strategy.as_deref(), Some("s1"));
+        assert_eq!(w.positions("s1")[0].coin, "xyz:GOLD");
+    }
+
+    #[test]
+    fn an_unknown_orders_fill_in_an_owned_coin_is_the_owners_at_once_and_a_resync_when_a_hands() {
+        let mut w = owned_by_s1();
+        let of = strategy_by_number(&numbers());
+        let (strategy, _) = w
+            .take_unanswered(unknown("1", "o1", 1_000, "BTC", Side::Ask, "2"), &of)
+            .unwrap();
+        assert_eq!(strategy.as_deref(), Some("s1"), "counted with its owner");
+        assert_eq!(s1_holds(&w).0, d("-2"));
+        assert!(w.hand().is_empty() && w.no_algo.is_empty());
+        assert!(w.is_undetermined("o1"), "the venue is still asked");
+        assert!(w.resyncs.is_empty(), "no resync yet");
+        assert!(!w.venue_holds(holds("-2"), 1_000));
+        // The venue states a hand order: a resync, and no position moves.
+        w.settle_hand("o1");
+        assert_eq!(s1_holds(&w).0, d("-2"));
+        assert_eq!(
+            w.resynced("s1"),
+            BTreeMap::from([("BTC".to_string(), 1_000)])
+        );
+        assert!(w.no_algo.is_empty() && w.undetermined().is_empty());
+        // Stated once: asking again changes nothing.
+        w.settle_hand("o1");
+        assert_eq!(w.resyncs.len(), 1);
+    }
+
+    #[test]
+    fn an_unknown_order_learnt_to_be_the_owners_own_is_no_resync() {
+        let mut w = owned_by_s1();
+        let of = strategy_by_number(&numbers());
+        w.take_unanswered(unknown("1", "o1", 1_000, "BTC", Side::Bid, "2"), &of);
+        assert!(
+            w.settle("o1", &c(7), &of).is_none(),
+            "nothing moves: it is where it belongs"
+        );
+        assert_eq!(s1_holds(&w).0, d("2"));
+        assert!(w.resyncs.is_empty() && w.undetermined().is_empty());
+    }
+
+    #[test]
+    fn an_unknown_order_never_answered_for_is_a_resync_at_ten_minutes() {
+        let mut w = owned_by_s1();
+        let of = strategy_by_number(&numbers());
+        w.take_unanswered(unknown("1", "o1", 1_000, "BTC", Side::Bid, "2"), &of);
+        assert!(w.expire(1_000 + ASK_FOR_MS - 1).is_empty());
+        assert_eq!(w.expire(1_000 + ASK_FOR_MS), ["o1".to_string()]);
+        assert_eq!(w.resyncs.len(), 1);
+        assert!(w.no_algo.is_empty());
+    }
+
+    #[test]
+    fn a_difference_in_an_owned_coin_makes_the_owners_position_the_venues() {
+        let mut w = owned_by_s1();
+        let of = strategy_by_number(&numbers());
+        w.take(fill("1", Some(&c(7)), Side::Bid, "2", "100"), &of);
+        w.venue_entries(holds("105"));
+        w.venue_holds(holds("1"), 1_000);
+        assert!(w.reconcile(1_000 + GRACE - 1), "mismatched meanwhile");
+        assert_eq!(
+            s1_holds(&w),
+            (d("2"), d("100")),
+            "inside the grace: unchanged"
+        );
+        assert!(w.resyncs.is_empty());
+        assert!(w.reconcile(1_000 + GRACE), "adopted: matched");
+        assert_eq!(
+            s1_holds(&w),
+            (d("1"), d("105")),
+            "the venue's size and entry"
+        );
+        assert!(
+            w.hand().is_empty() && w.adoptions.is_empty(),
+            "not the hand's"
+        );
+        assert!(w.mismatched.is_empty());
+        assert_eq!(
+            w.resynced("s1"),
+            BTreeMap::from([("BTC".to_string(), 1_000 + GRACE)])
+        );
+        assert_eq!(w.resyncs[0].by, BY_ADOPTION);
+        assert_eq!(w.take_changed(), BTreeSet::from(["s1".to_string()]));
+        // The fill the history had missed is read: it is already in it.
+        assert!(w.take(at("2", 900, None, Side::Ask, "1"), &of).is_none());
+        assert_eq!(s1_holds(&w).0, d("1"));
+        assert!(!w.reconcile(1_000 + GRACE * 3));
+        // One that happened after the adoption is taken as any other.
+        w.take(at("3", 1_000 + GRACE + 1, None, Side::Ask, "1"), &of);
+        assert!(w.positions("s1").is_empty());
+    }
+
+    #[test]
+    fn the_owners_own_missed_fill_after_an_adoption_is_published_and_not_counted_twice() {
+        let mut w = owned_by_s1();
+        let of = strategy_by_number(&numbers());
+        w.venue_holds(holds("2"), 1_000);
+        w.reconcile(1_000 + GRACE);
+        assert_eq!(s1_holds(&w).0, d("2"));
+        let (strategy, _) = w
+            .take(at("1", 900, Some(&c(7)), Side::Bid, "2"), &of)
+            .expect("its algo is still told of its own fill");
+        assert_eq!(strategy.as_deref(), Some("s1"));
+        assert_eq!(s1_holds(&w).0, d("2"));
+    }
+
+    #[test]
+    fn with_a_grace_of_zero_an_owned_coins_difference_is_not_adopted() {
+        let mut w = Window::default();
+        w.set_owners(BTreeMap::from([("BTC".to_string(), "s1".to_string())]), 0);
+        w.rebuilt = true;
+        w.venue_holds(holds("1"), 1_000);
+        assert!(w.reconcile(1_000 + SETTLE_MS), "mismatched");
+        assert!(!w.reconcile(1_000 + GRACE * 10));
+        assert!(w.positions("s1").is_empty() && w.resyncs.is_empty());
+        assert!(w.mismatched.contains("BTC"));
+    }
+
+    #[test]
+    fn a_coin_that_becomes_owned_gives_its_owner_what_the_hand_held() {
+        let mut w = Window::adopting(GRACE);
+        w.rebuilt = true;
+        let of = strategy_by_number(&numbers());
+        // The hand: 1 by a stated fill, 2 more adopted.
+        w.take(at("1", 100, None, Side::Bid, "1"), &of);
+        w.venue_entries(holds("90"));
+        w.venue_holds(holds("3"), 200);
+        w.reconcile(200 + GRACE);
+        assert_eq!(w.hand(), holds("3"));
+        w.set_owners(
+            BTreeMap::from([("BTC".to_string(), "s1".to_string())]),
+            500_000,
+        );
+        assert_eq!(s1_holds(&w), (d("3"), d("90")), "at the venue's entry");
+        assert!(w.hand().is_empty() && w.no_algo.is_empty());
+        assert_eq!(w.resyncs.len(), 1, "one resync");
+        assert_eq!(w.resynced("s1")["BTC"], 500_000);
+        assert!(!w.reconcile(500_000 + GRACE * 2), "still matched");
+        // The same owners again: nothing more.
+        w.set_owners(
+            BTreeMap::from([("BTC".to_string(), "s1".to_string())]),
+            600_000,
+        );
+        assert_eq!(w.resyncs.len(), 1);
+        // The hand's fill, remembered, is learnt to be the owner's own
+        // order after all: it is where it belongs already.
+        assert!(w.settle("o1", &c(7), &of).is_none());
+        assert_eq!(s1_holds(&w).0, d("3"));
+    }
+
+    #[test]
+    fn the_position_set_names_each_resync_later_than_the_last_and_keeps_naming_it() {
+        let mut w = owned_by_s1();
+        let of = strategy_by_number(&numbers());
+        w.take(at("1", 500, None, Side::Bid, "1"), &of);
+        assert_eq!(w.resynced("s1")["BTC"], 500);
+        // The owner's own fill adds none.
+        w.take(at("2", 600, Some(&c(7)), Side::Bid, "1"), &of);
+        assert_eq!(w.resynced("s1")["BTC"], 500);
+        // A hand fill whose stated time is no later still reads as newer.
+        w.take(at("3", 400, None, Side::Ask, "1"), &of);
+        assert_eq!(w.resynced("s1")["BTC"], 501);
+        assert!(
+            w.resynced("s2").is_empty(),
+            "another strategy's set names none"
+        );
+    }
+
+    #[test]
+    fn a_window_not_yet_rebuilt_folds_a_hand_fill_to_its_owner_and_states_no_resync() {
+        // The rebuild: the history's hand close is its owner's, and the
+        // books that come out are flat with nothing to tell the algo.
+        let mut w = Window::adopting(GRACE);
+        w.set_owners(BTreeMap::from([("BTC".to_string(), "s1".to_string())]), 0);
+        let of = strategy_by_number(&numbers());
+        w.take(fill("1", Some(&c(7)), Side::Bid, "2", "100"), &of);
+        w.take(fill("2", None, Side::Ask, "2", "110"), &of);
+        w.rebuilt = true;
+        assert!(w.positions("s1").is_empty() && w.hand().is_empty());
+        assert!(w.resyncs.is_empty() && w.resynced("s1").is_empty());
+    }
+
+    #[test]
+    fn a_shared_account_owns_nothing() {
+        let mut w = Window::shared(holds("3"), 1_000);
+        w.set_owners(
+            BTreeMap::from([("BTC".to_string(), "s1".to_string())]),
+            1_000,
+        );
+        let (strategy, _) = w
+            .take(at("1", 2_000, None, Side::Bid, "1"), nobody)
+            .unwrap();
+        assert_eq!(strategy, None);
+        assert!(w.resyncs.is_empty() && w.positions("s1").is_empty());
     }
 }

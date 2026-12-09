@@ -81,6 +81,16 @@ pub fn positions(venue: &str, alias: &str, p: &Positions) -> Option<Envelope> {
     )
 }
 
+/// **Each instrument its positions name as resynced**, with when it last
+/// was, in ms (`resync-algo-to-venue`): a coin is named as its positions'
+/// rows name it, by galata's ticker.
+pub fn resynced(venue: &str, p: &Positions) -> Vec<(crate::algo::Instrument, u64)> {
+    p.resynced
+        .iter()
+        .map(|(coin, at_ms)| (crate::algo::Instrument::new(venue, split(coin).1), *at_ms))
+        .collect()
+}
+
 /// Its open orders' complete set, each named by the runner's own id.
 pub fn open_orders(venue: &str, alias: &str, name: &str, o: &OpenOrders) -> Option<Envelope> {
     let rows = o
@@ -335,6 +345,7 @@ mod tests {
                 size: n("-1.5"),
                 entry_price: n("91000"),
             }],
+            resynced: Default::default(),
         };
         let Event::StateSet(set) = positions("hyperliquid", "acct_s1", &p).unwrap().event else {
             panic!("a set")

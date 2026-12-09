@@ -63,6 +63,9 @@ fn n(s: &str) -> Num {
 struct Poster {
     placed: bool,
     fills: Arc<Mutex<Vec<String>>>,
+    /// Each position set and each reset, in the order handed
+    /// (`resync-algo-to-venue`).
+    handed: Arc<Mutex<Vec<String>>>,
 }
 
 impl Algo for Poster {
@@ -83,6 +86,32 @@ impl Algo for Poster {
         if let Event::Fill(f) = &envelope.event {
             self.fills.lock().unwrap().push(f.trade_id.clone());
         }
+        if let Event::StateSet(set) = &envelope.event
+            && set.kind == Kind::Positions
+        {
+            let held: Vec<String> = set
+                .rows
+                .iter()
+                .filter_map(|row| match row {
+                    Event::Position(p) => Some(format!("{}={}", p.ticker.as_str(), p.size)),
+                    _ => None,
+                })
+                .collect();
+            self.handed
+                .lock()
+                .unwrap()
+                .push(format!("positions:{}", held.join(",")));
+        }
+    }
+    fn on_resync(&mut self, _ctx: &mut Ctx, instrument: &Instrument, book: &Book) {
+        let held = book
+            .positions()
+            .iter()
+            .any(|p| p.ticker.as_str() == instrument.ticker);
+        self.handed
+            .lock()
+            .unwrap()
+            .push(format!("reset:{}:{held}", instrument.ticker));
     }
 }
 
@@ -135,12 +164,15 @@ async fn two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone() {
             dex: None,
             read_at_micros: galata_markets::now_micros(),
             refresh_secs: 300,
-            instruments: vec![Listed {
-                name: "BTC".into(),
-                ticker: "BTC".into(),
-                contract: Contract::Perpetual,
-                active: true,
-            }],
+            instruments: ["BTC", "ETH"]
+                .into_iter()
+                .map(|ticker| Listed {
+                    name: ticker.into(),
+                    ticker: ticker.into(),
+                    contract: Contract::Perpetual,
+                    active: true,
+                })
+                .collect(),
         };
         async_nats::jetstream::new(capture)
             .publish(
@@ -204,15 +236,20 @@ async fn two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone() {
         }
     };
 
-    // Both algos' records, on the one account, enabled.
+    // Both algos' records, on the one account, enabled. Both trade BTC; ETH
+    // is in a1's scope alone, so on this account ETH is a1's.
     for (name, strategy) in [("a1", "s1"), ("a2", "s2")] {
+        let mut scope = vec![json!({"venue": "hyperliquid", "ticker": "BTC"})];
+        if name == "a1" {
+            scope.push(json!({"venue": "hyperliquid", "ticker": "ETH"}));
+        }
         let (status, body) = op(
             reqwest::Method::PUT,
             format!("/v1/algos/{name}"),
             Some(json!({
                 "strategy": strategy, "venue": "hyperliquid", "alias": "acct_s1",
                 "token_sha256": digest(token(name).as_bytes()),
-                "scope": [{"venue": "hyperliquid", "ticker": "BTC"}],
+                "scope": scope,
                 "limits": {"order_usd": "100", "instrument_usd": "100", "gross_usd": "100"},
             })),
         )
@@ -282,13 +319,17 @@ async fn two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone() {
 
     // The two runners.
     let mut fills = BTreeMap::new();
+    let mut handed = BTreeMap::new();
     for name in ["a1", "a2"] {
         let seen = Arc::new(Mutex::new(Vec::new()));
         fills.insert(name, seen.clone());
+        let sets = Arc::new(Mutex::new(Vec::new()));
+        handed.insert(name, sets.clone());
         let registry = Registry::new().register(name, move || {
             Box::new(Poster {
                 placed: false,
                 fills: seen.clone(),
+                handed: sets.clone(),
             })
         });
         let settings = Settings {
@@ -416,4 +457,96 @@ async fn two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone() {
         fills["a2"].lock().unwrap().is_empty(),
         "a2 hears none of a1's fills"
     );
+    assert!(
+        handed
+            .values()
+            .all(|h| !h.lock().unwrap().iter().any(|e| e.starts_with("reset:"))),
+        "an algo's own fill, in a coin two algos trade, resets nobody"
+    );
+
+    // `resync-algo-to-venue`: an order placed by hand sells ETH, which a1
+    // alone trades. The venue states the order, with no client id.
+    let hand_order = venue.rest(SUB, None);
+    let sent_before = venue.with(|s| s.sent.len());
+    let at = galata_markets::now_micros();
+    let envelope = Envelope::for_account(
+        Venue::new("hyperliquid").unwrap(),
+        Account::new("acct_s1").unwrap(),
+        Some(at),
+        at,
+        Event::Fill(
+            serde_json::from_value(json!({
+                "market": "ETH", "side": "ask", "price": "2000", "size": "0.5",
+                "fee": "0", "fee_token": "USDC", "order_id": hand_order.to_string(),
+                "trade_id": "t-hand",
+            }))
+            .unwrap(),
+        ),
+    );
+    ledger
+        .publish(
+            "accounts.hyperliquid.acct_s1.fills".to_string(),
+            galata_broker::encode(&envelope).unwrap().into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    // a1 is handed the fill as its own, its positions with the short, and
+    // then one reset for ETH, in that order.
+    until("a1 is handed a reset for ETH", || async {
+        handed["a1"]
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e == "reset:ETH:true")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let a1 = handed["a1"].lock().unwrap().clone();
+    let reset = a1.iter().position(|e| e == "reset:ETH:true").unwrap();
+    assert!(
+        a1[..reset]
+            .last()
+            .is_some_and(|set| set.contains("ETH=-0.5")),
+        "the position set first, holding what the venue holds: {a1:?}"
+    );
+    assert_eq!(
+        a1.iter().filter(|e| e.starts_with("reset:")).count(),
+        1,
+        "once: {a1:?}"
+    );
+    assert!(fills["a1"].lock().unwrap().contains(&"t-hand".to_string()));
+    let a2 = handed["a2"].lock().unwrap().clone();
+    assert!(
+        !a2.iter()
+            .any(|e| e.starts_with("reset:") || e.contains("ETH")),
+        "a2 is told nothing of it: {a2:?}"
+    );
+    assert_eq!(
+        venue.with(|s| s.sent.len()),
+        sent_before,
+        "no order and no cancel is sent for a resync"
+    );
+    // Both reports state it, and neither a size.
+    until("a1's report states the reset", || async {
+        std::fs::read_to_string(status.join("algo-a1.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .is_some_and(|r| r["last_reset"]["instrument"] == "hyperliquid:ETH")
+    })
+    .await;
+    until("galata-exec's report states the resync", || async {
+        std::fs::read_to_string(status.join("exec-hyperliquid.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .is_some_and(|r| {
+                let account = &r["accounts"]["acct_s1"];
+                account["resyncs"][0]["algo"] == "a1"
+                    && account["resyncs"][0]["coin"] == "ETH"
+                    && account["resyncs"][0]["by"] == "fill"
+                    && account.get("hand").is_none()
+            })
+    })
+    .await;
 }

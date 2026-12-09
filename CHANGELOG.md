@@ -76,6 +76,27 @@ written without `..Default::default()`.
   2026-12-07, when the live algo could read no signals for minutes. When
   galata-markets answers nowhere, or is not running, nothing is done.
 
+**A coin one algo trades follows the venue** (`galata-exec`, `galata-algo`,
+`galata-markets`, `resync-algo-to-venue`)
+
+- On an algo account, a coin in exactly one algo's scope is that algo's.
+  galata-exec's strategy window books a fill of an order placed by hand in it
+  to the algo's strategy at the fill's price, sets the algo's position to the
+  venue's size and entry where a difference has lasted `adopt_after_ms`, and
+  moves a hand holding to the algo when the coin becomes its own. No order is
+  sent. A coin two algos trade, or none, is adopted as the hand's as before.
+- The strategy's position set gains `resynced` (coin and time, left out while
+  empty): `galata_wire::exec::window::Positions` gains a public field, which
+  breaks a struct literal. galata-exec's report gains `resyncs` per account
+  (algo, coin, time, and `fill` or `adoption`).
+- `Algo::on_resync(ctx, instrument, book)`, with a default that does nothing, is
+  called after the position set, once per resync newer than the algo's last
+  start. `Book` gains `resynced`, `galata_algo::core::Input` gains
+  `Resynced`, and the runner's report gains `last_reset`.
+- galata-markets' strategy drill-down attributes by the same rule, above any
+  override, and refuses a move of an opening holding in an algo's instrument.
+- `galata_wire::ownership` holds the rule for both.
+
 **A position held by hand on an algo account is adopted, not mismatched**
 (`galata-exec`, `galata-datawatch`, `adopt-hand-positions-on-algo-accounts`)
 
