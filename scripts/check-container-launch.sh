@@ -296,11 +296,13 @@ mkdir -p "$scratch/var/archive"
 # Capture's staging volume (stage-capture-segments-in-its-volume): attached
 # where the configuration stages, named for its venue and attached to no
 # other container; never a folder on the host. The committed configuration
-# states [capture], which an overlay may not, so the scratch copy is edited.
-line="$(would_start || true)"
-[[ "$line" == *"-staging"* ]] && say "capture is given a staging volume though the configuration stages nothing: $line"
+# states [capture], which an overlay may not, so the scratch copy is edited:
+# first to state no staging, whatever the committed file says, then to state it.
 committed="$scratch/config/datawatch.toml"
 cp "$committed" "$committed.orig"
+sed -i.bak -e '/^staging = /d' -e '/^promote_secs = /d' "$committed"
+line="$(would_start || true)"
+[[ "$line" == *"-staging"* ]] && say "capture is given a staging volume though the configuration stages nothing: $line"
 sed -i.bak -e 's#^flush_secs = 2$#flush_secs = 2\
 staging = "/staging"\
 promote_secs = 300#' "$committed"
