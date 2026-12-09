@@ -23,10 +23,11 @@ flush_secs = 2
 # volume of capture's own, the archive receiving one merged segment per
 # partition every promote_secs. Stated together or not at all; staging is an
 # absolute path inside the container, where run-service.sh attaches
-# galata-capture-<venue>-staging. Before uncommenting, deploy an image that
-# knows these keys: an older one refuses them. See docs/operations.md.
-# staging = "/staging"
-# promote_secs = 300
+# galata-capture-<venue>-staging. An image older than these keys refuses
+# them: to roll back, stop each capture cleanly (which empties staging), then
+# remove both lines before starting an older image. See docs/operations.md.
+staging = "/staging"
+promote_secs = 300
 # How often the full status snapshot is written.
 status_secs = 1
 # How far back a cold start of the walk goes. The venue's own reach clips this
