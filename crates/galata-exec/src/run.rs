@@ -147,6 +147,15 @@ impl Started {
         secrets: &dyn SecretSource,
     ) -> Result<Started, String> {
         let exec = ExecVenue::from_config(config, venue).map_err(|e| e.to_string())?;
+        // **Not before its module is built** (`add-derive-algo-execution`,
+        // tasks 7.2 onward): its configuration is checked, and nothing of
+        // Hyperliquid's is started for it.
+        if venue == crate::config::DERIVE {
+            return Err(format!(
+                "galata-exec trades {venue} once its Derive module is built; its configuration \
+                 is read and checked, and nothing is started"
+            ));
+        }
         let ledger = config
             .ledger
             .as_ref()
