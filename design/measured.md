@@ -7313,3 +7313,98 @@ Hyperliquid-shaped load, release build, this Mac:
 ```
 
 Well under a flush interval, so promotion runs on capture's loop.
+
+## Derive's risk universes, RWA instruments and their hours — 2026-12-09
+
+`add-derive-algo-execution` task 1.1. Public REST only, mainnet, each request
+once: `public/get_all_currencies`, `public/get_all_instruments` per currency
+and type, and `public/get_trade_history` per currency and type over
+2026-12-02 to 2026-12-09. The venue's answers for one perpetual and one
+active option per underlying, and each currency's managers, are kept in
+`tests/fixtures/derive_xyz/venue_facts/`. Public trades name other traders'
+wallets and subaccounts, so only counts are restated here.
+
+**Risk universes are four, and each currency names its managers.**
+`get_all_currencies` gives `managers[]: {risk_universe_id,
+risk_universe_name, sm, pm}`. The universe is a property of the currency,
+and every instrument repeats it as `risk_universe_id`:
+
+```text
+  universe       id  standard  portfolio  options/perps on
+  PRIME           1     1          5      BTC, ETH
+  MIDCAP          2     2          6      HYPE
+  ALT             3     3          7      SOL, ADA, XRP, ...
+  RWA             4     4          8      NVDA, US500, US100, WTI, XAUT, ANT
+  FALLBACK        0     0          -      (USDC only)
+```
+
+So "crypto" is three universes, not one, and RWA has a portfolio manager.
+Collateral currencies (USDC, ETH, wrapped BTC and others) list a manager in
+several universes; an option or perpetual's underlying lists one.
+
+**No RWA name carries a risk-universe suffix.** Of every non-expired
+instrument on BTC and the six RWA underlyings (about 2,400), none has a fifth
+name part; the universe is read from `risk_universe_id`.
+
+**What an instrument states** (`get_all_instruments`): `tick_size`,
+`amount_step`, `minimum_amount`, `maximum_amount`, `quote_currency` (USDC for
+all), `base_asset_address` and `base_asset_sub_id` (an option's sub id
+differs per option, a perpetual's is 0), fee rates and `base_fee`,
+`risk_universe_id`, `scheduled_activation`/`scheduled_deactivation`,
+`is_active`, and `option_details{index, expiry, strike, option_type}` or
+`perp_details{index, ...}`. **No field states trading hours.**
+
+```text
+  underlying  option tick  option step / min   perp tick  perp step / min  option expiry (UTC)
+  BTC         1            0.00001 / 0.01      0.1        0.0001 / 0.01    08:00
+  NVDA        0.01         1 / 1               0.01       0.001 / 0.1      21:00
+  US500       0.1          0.01 / 0.1          0.01       0.001 / 0.1      21:00
+  US100       0.1          0.01 / 0.1          0.01       0.001 / 0.1      21:00
+  WTI         0.01         1 / 10              0.001      0.001 / 0.1      19:30
+  XAUT        0.1          0.01 / 0.1          0.01       0.001 / 0.1      08:00
+  ANT         0.01         1 / 1               0.01       0.001 / 0.1      21:00
+```
+
+**RWA order books trade around the clock.** The venue's RWA page describes
+23/5 markets (Sunday 17:00 to Friday 16:00 ET, closed 16:00–17:00 ET Monday
+to Thursday). Its books do not close. Public trades over one week, by when
+they fell in New York time:
+
+```text
+                  in the 23/5 session   daily 16-17 ET   Fri 16:00 - Sun 17:00 ET
+  NVDA options          1,436                  70               428
+  NVDA-PERP             7,296 *               162             2,562 *
+  US500 options           474                  10                78
+  US500-PERP            1,778                 122               470
+  WTI options             174                   8                32
+  WTI-PERP              2,070                  20               298
+  XAUT options            900                  32               640
+  XAUT-PERP             3,596                  24             2,260
+  * first 12,000 trades of the week; the rest were not read
+```
+
+The index moves while the home market is shut: over Saturday and Sunday,
+2026-12-05 and -06, the NVDA-USD index the trades carry spanned about 8%,
+priced every few minutes. Galata's `hours: "continuous"` for every Derive
+instrument is therefore what the venue does. The 23/5 schedule describes the
+underlying's home market and its settlement fixings, not when Derive matches.
+
+## How soon a Derive fill reaches the ledger — 2026-12-09
+
+`add-derive-algo-execution` task 1.2, for design D11. Every fill the ledger
+holds for one Derive subaccount since 2026-11-29: 21 fills, options and the
+perpetual, read through galata-markets' fills answer. For each, the ledger's
+receipt (`recv_micros`) less the venue's trade time (`at_micros`):
+
+```text
+  fills       21
+  median      0.40 s
+  80th pct    0.53 s
+  worst       1.29 s
+  best        0.14 s
+```
+
+Publication on `accounts.derive-xyz.*` follows the receipt on the same host
+and was not timed separately. Half a second is well inside what a hedge that
+reprices at most once a minute needs, so the strategy window can fold the
+ledger's stream as it does for Hyperliquid and no second fill path is needed.
