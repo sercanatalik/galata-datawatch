@@ -454,8 +454,10 @@ async fn each_strategy_sees_its_own_book_and_a_hand_fill_mismatches_its_coin() {
         serde_json::json!([])
     );
 
-    // A hand order fills 0.1: no algo's, and BTC no longer sums.
-    ledger(&broker, fill_event("777", "9003", "bid", "0.1")).await;
+    // A hand order fills 0.1: the venue states it with no client id, so it
+    // is no algo's, and BTC no longer sums.
+    let hand = venue.rest(SUB, None).to_string();
+    ledger(&broker, fill_event(&hand, "9003", "bid", "0.1")).await;
     ledger(&broker, positions_event("0.6")).await;
     until("the mismatch", || {
         report()["accounts"]["acct_s1"]["mismatched"] == serde_json::json!(["BTC"])
@@ -475,5 +477,99 @@ async fn each_strategy_sees_its_own_book_and_a_hand_fill_mismatches_its_coin() {
             .is_some_and(|r| r["by"] == "exec" && r["reason"].as_str().unwrap().contains("halted"))
     })
     .await;
+    let _ = stop.send(());
+}
+
+/// `reattribute-unanswered-algo-fills`: an algo's fill is its own whether
+/// its order ever rested or not, and whether the venue answers or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_algos_fill_reaches_it_with_the_venue_silent_at_once_or_late() {
+    let broker = Broker::start();
+    let admin = as_identity(&broker, BUS_ADMIN, BUS_ADMIN_INBOX).await;
+    streams::apply(&admin).await;
+    let markets = as_identity(&broker, GALATA_MARKETS, GALATA_MARKETS_INBOX).await;
+    record(&markets, "a1", "s1", 7).await;
+    let status = tempfile::tempdir().unwrap();
+    let venue = Standin::default();
+    let stop = start(&broker, &venue, status.path()).await;
+    let report = || -> serde_json::Value {
+        std::fs::read(status.path().join("exec-hyperliquid.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    };
+    until("the report", || {
+        report()["accounts"]["acct_s1"]["window_rebuilt"] == true
+    })
+    .await;
+
+    // An order priced through the touch: the venue answers its placement as
+    // filled, and it is never open. From here the venue says nothing of
+    // whose any order is.
+    venue.with(|s| s.filling = true);
+    publish(&markets, &place(1), "acct_s1:place:1").await;
+    until("the placement", || {
+        venue.with(|s| s.filled.contains_key(SUB))
+    })
+    .await;
+    let oid = venue.with(|s| s.filled[SUB][0].oid).to_string();
+    venue.with(|s| s.silent.push("orderStatus".into()));
+    ledger(&broker, fill_event(&oid, "9101", "bid", "0.001")).await;
+    until_async("the fill of an order placed here", || async {
+        newest(&broker, "s1", "fills")
+            .await
+            .is_some_and(|f| f["trade_id"] == "9101")
+    })
+    .await;
+    assert_eq!(
+        newest(&broker, "s1", "positions").await.unwrap()["positions"][0]["size"],
+        "0.001"
+    );
+    assert!(report()["accounts"]["acct_s1"]["no_algo_fills"]["BTC"].is_null());
+    assert!(report()["accounts"]["acct_s1"]["undetermined"].is_null());
+
+    // An order galata-exec does not know, with the venue still silent:
+    // undetermined, stated as such and not as no algo's, and kept from s1.
+    ledger(&broker, fill_event("888", "9102", "bid", "0.002")).await;
+    until("the undetermined fill", || {
+        report()["accounts"]["acct_s1"]["undetermined"]["BTC"].is_u64()
+    })
+    .await;
+    assert!(report()["accounts"]["acct_s1"]["no_algo_fills"]["BTC"].is_null());
+    assert_eq!(
+        newest(&broker, "s1", "fills").await.unwrap()["trade_id"],
+        "9101"
+    );
+
+    // An order update names it as s1's: the fill moves to s1, once.
+    let late = AlgoId {
+        number: 7,
+        run: 1,
+        seq: 2,
+    }
+    .to_cloid();
+    ledger(&broker, order_event("888", &late)).await;
+    until_async("the fill moved to its algo", || async {
+        newest(&broker, "s1", "fills")
+            .await
+            .is_some_and(|f| f["trade_id"] == "9102" && f["cloid"] == late.as_str())
+    })
+    .await;
+    until_async("s1's position with it", || async {
+        newest(&broker, "s1", "positions")
+            .await
+            .is_some_and(|p| p["positions"][0]["size"] == "0.003")
+    })
+    .await;
+    until("the report without it", || {
+        report()["accounts"]["acct_s1"]["undetermined"].is_null()
+    })
+    .await;
+    assert!(report()["accounts"]["acct_s1"]["no_algo_fills"]["BTC"].is_null());
+    assert_eq!(
+        placed(&venue),
+        1,
+        "one order sent in all: no move sends one"
+    );
     let _ = stop.send(());
 }

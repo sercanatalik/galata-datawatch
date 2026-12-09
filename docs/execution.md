@@ -149,6 +149,55 @@ the venue states. What the venue holds beyond them is **the hand's position**
 
 Nothing is adopted on a shared account, whose position is recorded at start.
 
+### Whose a fill is, and a fill not yet known
+
+The account's stream states a fill by the venue's order id alone, with no
+client id. galata-exec tells whose it is, in this order
+(`reattribute-unanswered-algo-fills`):
+
+```text
+  the order is known: placed by galata-exec (the venue's answer to every
+  placement names its id, resting or filled at once), or seen in an
+  order update or an order set                           --> its strategy
+  not known: the venue is asked once (orderStatus, 2 s)
+      it names an algo's client id                        --> its strategy
+      it states the order with no client id               --> no algo's
+      it does not answer, or does not know the order yet  --> undetermined
+```
+
+- **An undetermined fill is held with the hand's position**, so the coin is
+  not mismatched and no algo's order is refused for it. It is not reported
+  as no algo's. The report lists its coin and time under `undetermined`,
+  never a size.
+- **The venue is asked again**: 2 s after the fill, then after twice as long
+  each time, 30 s at most, four orders at a tick. Each ask and its outcome
+  is logged with the order id. After 10 minutes of silence the fill is
+  reported as no algo's.
+- **Once its order is learnt to be an algo's**, by the venue's answer, an
+  order update or an order set, the fill **moves to that algo**: it leaves
+  the hand's position at its own price, the strategy takes it, and the fill
+  and the strategy's positions are published to it, once. This holds for a
+  fill already called no algo's too. No order is sent. The hand's size is
+  what it was; its average entry, which is stated nowhere, is not restored.
+- **The algo hears the fill late.** Its order may have ended for it by then;
+  its published positions carry the size either way.
+- **Health** says nothing of an undetermined fill for its first minute, then
+  lists `exec:<venue>/undetermined-fill/<alias>/<coin>` as a warning until
+  it settles. While it stands the coin is also listed as held by the hand.
+- With `adopt_after_ms = 0` the hand's position is in no sum, so an
+  undetermined fill mismatches its coin as a no-algo fill does.
+- A tick of asks can hold the loop for 8 s (four asks of 2 s). Keep
+  `heartbeat_stale_secs` above that; the default is 20.
+
+Until 2026-12-09 the one ask's failure read as "a hand order" and nothing
+asked again: on 2026-12-08 an algo's order that filled at once was kept from
+it, the algo placed it again, and the account held twice what the algo knew.
+
+**A restart reads every fill's client id from the venue's history.** A fill
+booked as no algo's before the restart is its algo's after it, so the
+position an algo is told it holds can change at a restart. Compare each
+algo's positions with galata-markets' strategy view before restarting.
+
 ## Shared accounts: an account the owner also trades by hand
 
 An account under `accounts` is an **algo account**: galata-exec owns every

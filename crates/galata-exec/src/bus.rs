@@ -39,7 +39,9 @@ use galata_broker::streams::{
 use galata_broker::{GALATA_EXEC, GALATA_EXEC_INBOX};
 use galata_wire::client_id::{self, ClientId};
 use galata_wire::exec::checks;
-use galata_wire::exec::window::{OpenOrder, OpenOrders, OrderUpdate, Positions, Refusal};
+use galata_wire::exec::window::{
+    OpenOrder, OpenOrders, OrderUpdate, Positions, Refusal, StrategyFill,
+};
 use galata_wire::exec::{Command, Message};
 use galata_wire::{Event, Kind, Side};
 use rust_decimal::Decimal;
@@ -50,7 +52,9 @@ use crate::exec::{Assets, Exec, Outcome};
 use crate::run::{exec_status, write_status};
 use crate::sign::Address;
 use crate::venue::{Venue, now_ms};
-use crate::window::{Window, account_fill, baseline, rebuild, strategy_by_number};
+use crate::window::{
+    ASKS_A_TICK, FillIn, Owner, Window, account_fill, baseline, rebuild, strategy_by_number,
+};
 
 /// How often galata-exec says it is alive.
 pub const HEARTBEAT: Duration = Duration::from_secs(5);
@@ -97,17 +101,143 @@ async fn publish_positions(
     .await;
 }
 
-/// The client id the venue holds for an order, asked before a fill is called
-/// no algo's.
-async fn cloid_from_venue<V: Venue>(venue: &V, sub: Address, order_id: &str) -> Option<String> {
-    let oid: u64 = order_id.parse().ok()?;
-    let status = venue
-        .info(serde_json::json!({"type": "orderStatus", "user": sub.text(), "oid": oid}))
-        .await
-        .ok()?;
-    status["order"]["order"]["cloid"]
-        .as_str()
-        .map(str::to_string)
+/// How long the venue is given to say whose an order is: the account loop
+/// waits for it, and the guard watches the loop's heartbeat.
+pub const ASK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How often the loop looks for undetermined fills due to be asked for.
+pub const ASK_EVERY: Duration = Duration::from_secs(1);
+
+/// **Whose an order is, as the venue states it**, asked before a fill is
+/// called no algo's (`reattribute-unanswered-algo-fills`). Only a statement
+/// of the order is an answer: a failed read, one that outlasts
+/// [`ASK_TIMEOUT`], and an order the venue does not know yet are all
+/// [`Owner::Unanswered`], never "a hand order". Until 2026-12-09 they read
+/// the same, and an algo's own fill was kept from it for good.
+async fn owner_from_venue<V: Venue>(venue: &V, sub: Address, order_id: &str) -> Owner {
+    let Ok(oid) = order_id.parse::<u64>() else {
+        return Owner::Unanswered;
+    };
+    let ask =
+        venue.info(serde_json::json!({"type": "orderStatus", "user": sub.text(), "oid": oid}));
+    let Ok(Ok(status)) = tokio::time::timeout(ASK_TIMEOUT, ask).await else {
+        return Owner::Unanswered;
+    };
+    let order = &status["order"]["order"];
+    if status["status"] != "order" || !order.is_object() {
+        return Owner::Unanswered;
+    }
+    match order["cloid"].as_str() {
+        Some(cloid) => Owner::Cloid(cloid.to_string()),
+        None => Owner::Hand,
+    }
+}
+
+/// **Take an algo account's fill from the account window**: by the client
+/// id its order is known by, else by the venue's word, asked once per order.
+/// Where the venue does not answer the fill is undetermined
+/// ([`Window::take_unanswered`]) and [`ask_again`] asks later.
+pub(crate) async fn take_account_fill<V: Venue>(
+    venue: &V,
+    sub: Address,
+    window: &mut Window,
+    mut fill: FillIn,
+    strategy_of: impl Fn(&str) -> Option<String>,
+) -> Option<(Option<String>, StrategyFill)> {
+    if window.cloid_of(&fill.order_id).is_some() {
+        return window.take(fill, strategy_of);
+    }
+    if window.is_undetermined(&fill.order_id) {
+        // Already being asked for: its fills wait together.
+        return window.take_unanswered(fill, strategy_of);
+    }
+    match owner_from_venue(venue, sub, &fill.order_id).await {
+        Owner::Cloid(cloid) => {
+            fill.cloid = Some(cloid);
+            window.take(fill, strategy_of)
+        }
+        Owner::Hand => window.take(fill, strategy_of),
+        Owner::Unanswered => {
+            tracing::warn!(
+                order_id = fill.order_id,
+                "the venue did not say whose the order is: its fill is undetermined"
+            );
+            window.take_unanswered(fill, strategy_of)
+        }
+    }
+}
+
+/// **Ask the venue again** for the orders of `window`'s undetermined fills
+/// that are due, at most `most` of them, after giving up on those the venue
+/// has been silent on for too long. Each strategy with the fills that moved
+/// to it, and how many asks were made.
+async fn ask_again<V: Venue>(
+    venue: &V,
+    sub: Address,
+    alias: &str,
+    window: &mut Window,
+    strategy_of: impl Fn(&str) -> Option<String>,
+    now_ms: u64,
+    most: usize,
+) -> (Vec<(String, Vec<StrategyFill>)>, usize) {
+    for order_id in window.expire(now_ms) {
+        tracing::warn!(
+            alias,
+            order_id,
+            "the venue never said whose the order is: its fills are no algo's"
+        );
+    }
+    let mut moved = Vec::new();
+    let mut asked = 0;
+    for order_id in window.due(now_ms).into_iter().take(most) {
+        asked += 1;
+        match owner_from_venue(venue, sub, &order_id).await {
+            Owner::Cloid(cloid) => {
+                tracing::info!(
+                    alias,
+                    order_id,
+                    "asked again: the venue names its client id"
+                );
+                moved.extend(window.settle(&order_id, &cloid, &strategy_of));
+            }
+            Owner::Hand => {
+                tracing::info!(alias, order_id, "asked again: a hand order");
+                window.settle_hand(&order_id);
+            }
+            Owner::Unanswered => {
+                tracing::info!(alias, order_id, "asked again: the venue did not answer");
+                window.asked(&order_id, now_ms);
+            }
+        }
+    }
+    (moved, asked)
+}
+
+/// **Publish fills that moved to their algo**: each fill, then the
+/// strategy's complete positions, and the view its commands are checked
+/// against. A fill is here once: the window forgets an order as it moves it.
+async fn publish_moved<V: Venue>(
+    js: &jetstream::Context,
+    exec: &mut Exec<V>,
+    venue: &str,
+    alias: &str,
+    window: &Window,
+    moved: Vec<(String, Vec<StrategyFill>)>,
+) {
+    for (strategy, fills) in moved {
+        for fill in &fills {
+            tracing::warn!(
+                alias,
+                strategy,
+                order_id = fill.order_id,
+                trade_id = fill.trade_id,
+                "a fill held with the hand's is its algo's: moved to it"
+            );
+            send(js, strategy_subject(venue, alias, &strategy, "fills"), fill).await;
+        }
+        publish_positions(js, venue, alias, &strategy, window).await;
+        keep_positions(exec, alias, &strategy, window);
+    }
 }
 
 /// **The name a client order is published under**, by its client id: the
@@ -541,6 +671,8 @@ pub async fn serve<V: Venue>(
     let mut renew = tokio::time::interval(DEADLINE_RENEW);
     let mut daily = tokio::time::interval(DAILY);
     let mut minute = tokio::time::interval(Duration::from_secs(60));
+    let mut asks = tokio::time::interval(ASK_EVERY);
+    asks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tokio::pin!(stop);
     loop {
         tokio::select! {
@@ -581,28 +713,37 @@ pub async fn serve<V: Venue>(
                                 );
                                 send(&js, subject, &refusal).await;
                             }
-                            if command.client.is_some() {
-                                // The venue's id of an order just placed: a
-                                // fill names its order by that id alone.
-                                let learned = exec.take_learned();
-                                if let Some(window) = windows.get_mut(command.alias.as_str()) {
-                                    for (order_id, cloid) in &learned {
+                            // The venue's id of an order just placed, an
+                            // algo's or a client's: a fill names its order
+                            // by that id alone, and one that fills at once
+                            // is never in an order set.
+                            let learned = exec.take_learned();
+                            if let Some(window) = windows.get_mut(command.alias.as_str()) {
+                                let of = strategy_by_number(exec.numbers());
+                                let mut moved = Vec::new();
+                                for (order_id, cloid) in &learned {
+                                    if window.is_shared() {
                                         window.learn(order_id, cloid);
+                                    } else {
+                                        moved.extend(window.settle(order_id, cloid, &of));
                                     }
                                 }
-                                if let Some(mut update) = exec_update(&command.command, &outcome) {
-                                    update.order_id = learned
-                                        .iter()
-                                        .find(|(_, c)| *c == update.cloid)
-                                        .map(|(order_id, _)| order_id.clone());
-                                    let subject = strategy_subject(
-                                        venue_name,
-                                        command.alias.as_str(),
-                                        &name,
-                                        "order_updates",
-                                    );
-                                    send(&js, subject, &update).await;
-                                }
+                                publish_moved(&js, &mut exec, venue_name, command.alias.as_str(), window, moved).await;
+                            }
+                            if command.client.is_some()
+                                && let Some(mut update) = exec_update(&command.command, &outcome)
+                            {
+                                update.order_id = learned
+                                    .iter()
+                                    .find(|(_, c)| *c == update.cloid)
+                                    .map(|(order_id, _)| order_id.clone());
+                                let subject = strategy_subject(
+                                    venue_name,
+                                    command.alias.as_str(),
+                                    &name,
+                                    "order_updates",
+                                );
+                                send(&js, subject, &update).await;
                             }
                         }
                         Err(e) => tracing::warn!(error = %e, "a command that is not one was acknowledged and dropped"),
@@ -630,7 +771,14 @@ pub async fn serve<V: Venue>(
                     match &envelope.event {
                         Event::OrderUpdate(o) => {
                             if let Some(c) = &o.client_id {
-                                window.learn(&o.order_id, c);
+                                if shared {
+                                    window.learn(&o.order_id, c);
+                                } else {
+                                    // It may name the order of a fill held
+                                    // with the hand's meanwhile.
+                                    let moved = window.settle(&o.order_id, c, strategy_by_number(exec.numbers()));
+                                    publish_moved(&js, &mut exec, venue_name, &alias, window, moved.into_iter().collect()).await;
+                                }
                                 // The venue's own word on a client's order.
                                 if shared
                                     && !window.before_baseline(happened_ms)
@@ -676,11 +824,8 @@ pub async fn serve<V: Venue>(
                         Event::Fill(f) => {
                             let mut fill = account_fill(f);
                             fill.time_ms = at_ms;
-                            if window.cloid_of(&fill.order_id).is_none() {
-                                fill.cloid = cloid_from_venue(venue, sub, &fill.order_id).await;
-                            }
                             if let Some((Some(strategy), published)) =
-                                window.take(fill, strategy_by_number(exec.numbers()))
+                                take_account_fill(venue, sub, window, fill, strategy_by_number(exec.numbers())).await
                             {
                                 send(&js, strategy_subject(venue_name, &alias, &strategy, "fills"), &published)
                                     .await;
@@ -733,10 +878,11 @@ pub async fn serve<V: Venue>(
                             let of = strategy_by_number(exec.numbers());
                             let mut by: BTreeMap<String, Vec<OpenOrder>> =
                                 exec.numbers().keys().map(|s| (s.clone(), Vec::new())).collect();
+                            let mut moved = Vec::new();
                             for row in &set.rows {
                                 let (Event::Order(o) | Event::OrderUpdate(o)) = row else { continue };
                                 let Some(c) = &o.client_id else { continue };
-                                window.learn(&o.order_id, c);
+                                moved.extend(window.settle(&o.order_id, c, &of));
                                 if let Some(strategy) = of(c) {
                                     by.entry(strategy).or_default().push(OpenOrder {
                                         coin: Assets::coin(&o.market, o.dex.as_deref()),
@@ -754,6 +900,7 @@ pub async fn serve<V: Venue>(
                                 send(&js, strategy_subject(venue_name, &alias, &strategy, "open_orders"), &set)
                                     .await;
                             }
+                            publish_moved(&js, &mut exec, venue_name, &alias, window, moved).await;
                         }
                         Event::StateSet(set) if set.kind == Kind::Positions => {
                             let venue_held: BTreeMap<String, Decimal> = set
@@ -810,6 +957,26 @@ pub async fn serve<V: Venue>(
                     exec.beat();
                     write(&exec);
                 }
+                _ = asks.tick(), if windows.values().any(|w| w.next_ask_ms().is_some()) => {
+                    // Undetermined fills: the venue is asked again whose
+                    // their orders are, a few at a tick so the loop and its
+                    // heartbeat are never held for long.
+                    let mut left = ASKS_A_TICK;
+                    let now = now_ms();
+                    for (alias, window) in windows.iter_mut() {
+                        if window.next_ask_ms().is_none() {
+                            continue;
+                        }
+                        let Some(sub) = exec.sub_of(alias) else { continue };
+                        let of = strategy_by_number(exec.numbers());
+                        let (moved, asked) = ask_again(venue, sub, alias, window, of, now, left).await;
+                        left = left.saturating_sub(asked);
+                        publish_moved(&js, &mut exec, venue_name, alias, window, moved).await;
+                        let unbuilt = exec.report.accounts.get(alias).and_then(|a| a.window_unbuilt.clone());
+                        exec.set_window(alias, window, unbuilt);
+                    }
+                    write(&exec);
+                }
                 _ = renew.tick(), if exec.deadline_set() => {
                     exec.deadline().await;
                 }
@@ -850,5 +1017,216 @@ pub async fn serve<V: Venue>(
                     write(&exec);
                 }
             }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::standin::Standin;
+    use crate::venue::VenueError;
+    use galata_wire::algo_id::AlgoId;
+    use std::str::FromStr;
+
+    const SUB: &str = "0x2222222222222222222222222222222222222222";
+
+    fn sub() -> Address {
+        Address::parse(SUB).unwrap()
+    }
+
+    fn cloid(number: u16) -> String {
+        AlgoId {
+            number,
+            run: 1,
+            seq: 1,
+        }
+        .to_cloid()
+    }
+
+    fn of() -> impl Fn(&str) -> Option<String> {
+        strategy_by_number(&BTreeMap::from([("s1".to_string(), 7)]))
+    }
+
+    /// A fill of the venue's order `oid`, as the account window states it:
+    /// with no client id.
+    fn fill(tid: &str, oid: u64, time_ms: u64) -> FillIn {
+        FillIn {
+            coin: "BTC".into(),
+            side: Side::Ask,
+            size: Decimal::from_str("2").unwrap(),
+            price: Decimal::from_str("100").unwrap(),
+            order_id: oid.to_string(),
+            cloid: None,
+            trade_id: tid.into(),
+            time_ms,
+            fee: None,
+        }
+    }
+
+    /// A venue that never answers a read.
+    struct Hung;
+
+    impl Venue for Hung {
+        async fn info(&self, _: Value) -> Result<Value, VenueError> {
+            std::future::pending().await
+        }
+        async fn exchange(&self, _: Value) -> Result<Value, VenueError> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_venues_statement_of_an_order_says_whose_it_is() {
+        let v = Standin::default();
+        let algo = v.rest(SUB, Some(&cloid(7)));
+        let hand = v.rest(SUB, None);
+        assert_eq!(
+            owner_from_venue(&v, sub(), &algo.to_string()).await,
+            Owner::Cloid(cloid(7))
+        );
+        assert_eq!(
+            owner_from_venue(&v, sub(), &hand.to_string()).await,
+            Owner::Hand
+        );
+        // An order the venue does not know yet is no answer.
+        assert_eq!(
+            owner_from_venue(&v, sub(), "999999").await,
+            Owner::Unanswered
+        );
+        // Nor is a read that fails, while the rest of the venue is up.
+        v.with(|s| s.silent.push("orderStatus".into()));
+        assert_eq!(
+            owner_from_venue(&v, sub(), &algo.to_string()).await,
+            Owner::Unanswered
+        );
+        assert_eq!(
+            owner_from_venue(&v, sub(), "not-a-number").await,
+            Owner::Unanswered
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_venue_that_hangs_is_given_two_seconds_and_is_no_answer() {
+        let before = tokio::time::Instant::now();
+        assert_eq!(owner_from_venue(&Hung, sub(), "1").await, Owner::Unanswered);
+        assert_eq!(before.elapsed(), ASK_TIMEOUT);
+        assert_eq!(ASK_TIMEOUT, Duration::from_secs(2));
+    }
+
+    /// The loop is held for at most this at one tick of asks, against how
+    /// old the guard lets the heartbeat grow before it cancels: 8 s under
+    /// 20 s. A deployment that sets `heartbeat_stale_secs` under 8 gives a
+    /// silent venue room to trip its guard.
+    #[test]
+    fn a_tick_of_asks_holds_the_loop_for_less_than_the_guards_patience() {
+        let worst = ASK_TIMEOUT.as_secs() * ASKS_A_TICK as u64;
+        assert_eq!(worst, 8);
+        assert_eq!(crate::config::HEARTBEAT_STALE_SECS, 20);
+        assert!(worst + HEARTBEAT.as_secs() < crate::config::HEARTBEAT_STALE_SECS);
+    }
+
+    #[tokio::test]
+    async fn a_fill_the_venue_is_silent_on_is_undetermined_and_asked_for_once_per_order() {
+        let v = Standin::default();
+        let oid = v.rest(SUB, Some(&cloid(7)));
+        v.with(|s| s.silent.push("orderStatus".into()));
+        let mut w = Window::adopting(60_000);
+        let (strategy, _) = take_account_fill(&v, sub(), &mut w, fill("1", oid, 1_000), of())
+            .await
+            .unwrap();
+        assert_eq!(strategy, None);
+        assert!(w.is_undetermined(&oid.to_string()) && w.no_algo.is_empty());
+        // The venue answers again, but a second fill of the order does not
+        // ask: it waits with the first for the timer.
+        v.with(|s| s.silent.clear());
+        take_account_fill(&v, sub(), &mut w, fill("2", oid, 1_100), of()).await;
+        assert!(w.is_undetermined(&oid.to_string()));
+        assert!(w.positions("s1").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_hand_orders_fill_is_no_algos_at_once_when_the_venue_answers() {
+        let v = Standin::default();
+        let oid = v.rest(SUB, None);
+        let mut w = Window::adopting(60_000);
+        take_account_fill(&v, sub(), &mut w, fill("1", oid, 1_000), of()).await;
+        assert!(w.undetermined().is_empty());
+        assert_eq!(w.no_algo["BTC"], 1_000);
+    }
+
+    #[tokio::test]
+    async fn asked_again_twice_in_vain_the_fill_moves_at_the_third_ask() {
+        let v = Standin::default();
+        let oid = v.rest(SUB, Some(&cloid(7)));
+        let id = oid.to_string();
+        v.with(|s| s.silent.push("orderStatus".into()));
+        let mut w = Window::adopting(60_000);
+        take_account_fill(&v, sub(), &mut w, fill("1", oid, 10_000), of()).await;
+
+        // Not due before two seconds: nothing is asked.
+        let (moved, asked) = ask_again(&v, sub(), "acct_s1", &mut w, of(), 11_999, 4).await;
+        assert!(moved.is_empty() && asked == 0);
+        // Asked at 2 s and again 4 s later, in vain.
+        for now in [12_000, 16_000] {
+            let (moved, asked) = ask_again(&v, sub(), "acct_s1", &mut w, of(), now, 4).await;
+            assert!(moved.is_empty() && asked == 1, "at {now}");
+            assert!(w.is_undetermined(&id));
+        }
+        // The venue answers the third ask, 8 s after the second.
+        v.with(|s| s.silent.clear());
+        let (moved, asked) = ask_again(&v, sub(), "acct_s1", &mut w, of(), 23_999, 4).await;
+        assert!(moved.is_empty() && asked == 0, "not yet due");
+        let (moved, asked) = ask_again(&v, sub(), "acct_s1", &mut w, of(), 24_000, 4).await;
+        assert_eq!(asked, 1);
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].0, "s1");
+        assert_eq!(moved[0].1[0].trade_id, "1");
+        assert_eq!(moved[0].1[0].cloid, cloid(7));
+        assert_eq!(w.positions("s1")[0].size, Decimal::from_str("-2").unwrap());
+        assert!(w.hand().is_empty() && w.undetermined().is_empty() && w.no_algo.is_empty());
+        // Nothing is left to ask for, and nothing moves twice.
+        let (moved, asked) = ask_again(&v, sub(), "acct_s1", &mut w, of(), 600_000, 4).await;
+        assert!(moved.is_empty() && asked == 0);
+    }
+
+    #[tokio::test]
+    async fn never_answered_it_is_no_algos_at_ten_minutes_and_an_update_still_moves_it() {
+        let v = Standin::default();
+        let oid = v.rest(SUB, Some(&cloid(7)));
+        let id = oid.to_string();
+        v.with(|s| s.silent.push("orderStatus".into()));
+        let mut w = Window::adopting(60_000);
+        take_account_fill(&v, sub(), &mut w, fill("1", oid, 0), of()).await;
+        let mut now = 0;
+        while now < 600_000 {
+            ask_again(&v, sub(), "acct_s1", &mut w, of(), now, 4).await;
+            assert!(w.is_undetermined(&id), "still asked for at {now}");
+            now += 1_000;
+        }
+        let (moved, asked) = ask_again(&v, sub(), "acct_s1", &mut w, of(), 600_000, 4).await;
+        assert!(moved.is_empty() && asked == 0, "given up, not asked");
+        assert!(!w.is_undetermined(&id));
+        assert_eq!(w.no_algo["BTC"], 0);
+        // An order update names it after all.
+        let (strategy, fills) = w.settle(&id, &cloid(7), of()).expect("moved");
+        assert_eq!((strategy.as_str(), fills.len()), ("s1", 1));
+        assert!(w.no_algo.is_empty() && w.hand().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_asks_of_one_tick_are_shared_between_accounts() {
+        let v = Standin::default();
+        v.with(|s| s.silent.push("orderStatus".into()));
+        let mut w = Window::adopting(60_000);
+        for i in 0..6u64 {
+            let oid = v.rest(SUB, Some(&cloid(7)));
+            take_account_fill(&v, sub(), &mut w, fill(&format!("t{i}"), oid, 1_000), of()).await;
+        }
+        let (_, asked) = ask_again(&v, sub(), "acct_s1", &mut w, of(), 60_000, ASKS_A_TICK).await;
+        assert_eq!(asked, 4);
+        let (_, asked) = ask_again(&v, sub(), "acct_s2", &mut w, of(), 60_000, 1).await;
+        assert_eq!(asked, 1, "what the tick has left");
+        let (_, asked) = ask_again(&v, sub(), "acct_s2", &mut w, of(), 60_000, 0).await;
+        assert_eq!(asked, 0);
     }
 }

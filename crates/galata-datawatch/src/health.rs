@@ -158,6 +158,10 @@ pub const EXEC_REPORT_SECS: i64 = 60;
 /// How long a hand fill on an algo account, or a guard's cancel, stays said.
 pub const EXEC_RECENT_SECS: i64 = 86_400;
 
+/// How long a fill may stand with its owner unknown before it is a finding:
+/// galata-exec asks the venue again within seconds, and most settle there.
+pub const EXEC_UNDETERMINED_SECS: i64 = 60;
+
 /// How galata-markets follows the algo records (`add-algo-runner`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AlgoRecords {
@@ -967,6 +971,28 @@ fn exec(reports: &ExecReports, now: i64) -> (String, Judged) {
                 },
                 "nothing to do: the algos trade the coin beside it".into(),
                 adopted,
+            );
+        }
+        // **A fill whose owner the venue has not stated yet**
+        // (`reattribute-unanswered-algo-fills`): held with the hand's while
+        // galata-exec asks again. Nothing for its first minute; a warning
+        // of its own from then, apart from a fill known to be no algo's. A
+        // report from before the field states none.
+        for (coin, at) in a["undetermined"].as_object().into_iter().flatten() {
+            let Some(at) = ms(at) else { continue };
+            if now - at < EXEC_UNDETERMINED_SECS * SECOND {
+                continue;
+            }
+            judged.say(
+                State::Warning,
+                format!("{service}/undetermined-fill/{alias}/{coin}"),
+                "undetermined-fill",
+                format!(
+                    "a fill on {alias} in {coin} at {} is not yet known to be an algo's or the hand's: the venue is still being asked",
+                    time_of(at)
+                ),
+                "the venue saying whose each fill's order is, within a minute".into(),
+                Some(at),
             );
         }
         for (coin, at) in a["no_algo_fills"].as_object().into_iter().flatten() {
@@ -2062,6 +2088,63 @@ mod tests {
             "window_rebuilt": true, "mismatched": [],
             "adoptions": [{"coin": "SOL", "at_ms": now_ms - 600_000}],
         }));
+        assert_eq!((state, findings.len()), (State::Well, 0));
+    }
+
+    #[test]
+    fn a_fill_whose_owner_is_not_yet_known_is_a_warning_once_it_has_stood_a_minute() {
+        let now_ms = T / 1_000;
+        let exec = |account: serde_json::Value| {
+            let reports = exec_reports(
+                json!({"heartbeat_ms": now_ms - 3_000, "accounts": {"acct_s1": account}}),
+                json!({"checked_ms": now_ms - 2_000, "last_cancelled": null}),
+            );
+            let j = judge(&reports, T);
+            let s = j
+                .services
+                .iter()
+                .find(|s| s.service == "exec:hyperliquid")
+                .unwrap()
+                .clone();
+            (s.state, s.findings)
+        };
+        // Settled within the minute: never said.
+        let (state, findings) = exec(json!({
+            "window_rebuilt": true, "mismatched": [],
+            "undetermined": {"ETH": now_ms - 59_000},
+        }));
+        assert_eq!((state, findings.len()), (State::Well, 0));
+        // The venue stays silent: a warning of its own, since the fill.
+        let (state, findings) = exec(json!({
+            "window_rebuilt": true, "mismatched": [],
+            "undetermined": {"ETH": now_ms - 120_000},
+        }));
+        assert_eq!(state, State::Warning);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(
+            findings[0].id,
+            "exec:hyperliquid/undetermined-fill/acct_s1/ETH"
+        );
+        assert_eq!(findings[0].kind, "undetermined-fill");
+        assert!(findings[0].observed.contains("still being asked"));
+        assert_eq!(findings[0].since_micros, Some((now_ms - 120_000) * 1_000));
+        // Apart from a fill known to be no algo's, which keeps its own.
+        let (_, findings) = exec(json!({
+            "window_rebuilt": true, "mismatched": [],
+            "undetermined": {"ETH": now_ms - 120_000},
+            "no_algo_fills": {"SOL": now_ms - 60_000},
+        }));
+        let ids: Vec<&str> = findings.iter().map(|f| f.id.as_str()).collect();
+        assert!(
+            ids.contains(&"exec:hyperliquid/undetermined-fill/acct_s1/ETH"),
+            "{ids:?}"
+        );
+        assert!(
+            ids.contains(&"exec:hyperliquid/no-algo-fill/acct_s1/SOL"),
+            "{ids:?}"
+        );
+        // A report from a galata-exec built before the field: as before.
+        let (state, findings) = exec(json!({"window_rebuilt": true, "mismatched": []}));
         assert_eq!((state, findings.len()), (State::Well, 0));
     }
 

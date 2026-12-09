@@ -34,3 +34,5 @@ thiserror.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+# A paused clock, for the time the venue is given to answer.
+tokio = { workspace = true, features = ["test-util"] }
