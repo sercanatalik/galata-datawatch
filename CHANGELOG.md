@@ -730,7 +730,8 @@ glibc kept about 1 GB resident between them, even with `MALLOC_ARENA_MAX=2`.
 jemalloc with background purging and a one-second decay returned to about 40 MB
 (`measure-markets-allocator`).
 - `tikv-jemallocator` is the global allocator of the `galata-markets` binary
-  alone, on Linux alone. galata-risk, galata-paper, galata-exec and
+  alone, on Linux alone. It is pinned to 0.6.1 (jemalloc 5.3.0): 0.8.0
+  (jemalloc 5.4.0) peaked about 450 MB higher inside each burst. galata-risk, galata-paper, galata-exec and
   galata-exec-guard, built into the same image, are unchanged, and so is a
   macOS build.
 - Its settings, `background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0`,

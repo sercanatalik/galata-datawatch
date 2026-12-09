@@ -925,11 +925,13 @@ GET    /v1/algos/{name}/chains  -> {chains: [{venue, underlying, max_days, read_
 ## Memory: jemalloc, and what it gives back
 
 On Linux, galata-markets allocates with **jemalloc**, linked into this binary
-alone (`adopt-markets-jemalloc`). The other services in the markets image keep
-the system allocator. Under bursts of large history answers (a day of an
-account's `positions` is tens of thousands of rows), glibc kept about 1 GB
-resident between bursts, even with `MALLOC_ARENA_MAX=2`. jemalloc with the
-settings below returned to about 40 MB within seconds of answering
+alone (`adopt-markets-jemalloc`). It is jemalloc 5.3.0, from
+`tikv-jemallocator` 0.6.1, pinned: 5.4.0 (from 0.8) gave memory back as well,
+but peaked about 450 MB higher inside each burst. The other services in the
+markets image keep the system allocator. Under bursts of large history answers
+(a day of an account's `positions` is tens of thousands of rows), glibc kept
+about 1 GB resident between bursts, even with `MALLOC_ARENA_MAX=2`. jemalloc
+with the settings below returned to about 40 MB within seconds of answering
 (`measure-markets-allocator`, measured on a copy, never on production).
 
 **Its settings are compiled in**, from the workspace's `.cargo/config.toml`:
@@ -943,7 +945,7 @@ muzzy_decay_ms:0         and are not held in between
 **It says what it runs with at start**, one line in its log:
 
 ```text
-INFO galata_markets: allocator allocator=jemalloc 5.4.0-…, background_thread true, compiled with background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0
+INFO galata_markets: allocator allocator=jemalloc 5.3.0-…, background_thread true, compiled with background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0
 ```
 
 `background_thread true` is read back from jemalloc and is the proof the
