@@ -357,6 +357,670 @@ async fn place_and_cancel(
     Ok(())
 }
 
+// ---- the remaining venue facts (task 6.1) -----------------------------------
+
+static NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// ETH-PERP as the venue states it now, and the subaccount probed.
+struct Market {
+    subaccount_id: u64,
+    asset: derive_sign::Address,
+    sub_id: u128,
+    tick: Decimal,
+    amount: Decimal,
+    index: Decimal,
+    lowest: Decimal,
+    highest: Decimal,
+    bid: Decimal,
+    ask: Decimal,
+}
+
+async fn market(http: &reqwest::Client, subaccount_id: u64) -> Result<Market, String> {
+    let instrument = public(
+        http,
+        "public/get_instrument",
+        json!({ "instrument_name": INSTRUMENT }),
+    )
+    .await?;
+    let ticker = public(
+        http,
+        "public/get_ticker",
+        json!({ "instrument_name": INSTRUMENT }),
+    )
+    .await?;
+    let num = |v: &Value| Decimal::from_str(v.as_str().unwrap_or("0")).unwrap_or_default();
+    Ok(Market {
+        subaccount_id,
+        asset: parse_address(instrument["base_asset_address"].as_str().unwrap_or(""))
+            .ok_or("no base asset address")?,
+        sub_id: u128::from_str(instrument["base_asset_sub_id"].as_str().unwrap_or("0"))
+            .map_err(|e| e.to_string())?,
+        tick: num(&instrument["tick_size"]),
+        amount: num(&instrument["minimum_amount"]),
+        index: num(&ticker["I"]),
+        lowest: num(&ticker["minp"]),
+        highest: num(&ticker["maxp"]),
+        bid: num(&ticker["b"]),
+        ask: num(&ticker["a"]),
+    })
+}
+
+impl Market {
+    /// The lowest price the venue takes, on the tick: a buy there cannot fill.
+    fn far_bid(&self) -> Decimal {
+        (self.lowest / self.tick).ceil() * self.tick
+    }
+}
+
+/// **A signed order's body**, by the key in `key_var`.
+#[allow(clippy::too_many_arguments)]
+fn order_body(
+    wallet: &str,
+    key_var: &str,
+    m: &Market,
+    is_bid: bool,
+    price: Decimal,
+    tif: &str,
+    mmp: bool,
+    lifetime_secs: u64,
+    label: &str,
+) -> Result<Value, String> {
+    let key = OrderKey::from_hex(&env(key_var)?).map_err(|e| e.to_string())?;
+    let max_fee = Decimal::from(100);
+    let data = derive_sign::trade_data(&TradeOrder {
+        asset: m.asset,
+        sub_id: m.sub_id,
+        limit_price: price,
+        amount: m.amount,
+        max_fee,
+        recipient_id: m.subaccount_id,
+        is_bid,
+    })
+    .map_err(|e| e.to_string())?;
+    let ms = now_ms() as u64;
+    let n = NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let action = Action {
+        subaccount_id: m.subaccount_id,
+        nonce: ms * 1_000_000 + (n % 1_000_000),
+        module: TRADE_MODULE,
+        data,
+        expiry: ms / 1000 + lifetime_secs,
+        owner: parse_address(wallet).ok_or("the wallet is not an address")?,
+        signer: key.address(),
+    };
+    let signature = key.sign(&derive_sign::digest(Chain::Mainnet, &action));
+    Ok(json!({
+        "subaccount_id": m.subaccount_id,
+        "instrument_name": INSTRUMENT,
+        "direction": if is_bid { "buy" } else { "sell" },
+        "limit_price": price.to_string(),
+        "amount": m.amount.normalize().to_string(),
+        "max_fee": max_fee.to_string(),
+        "nonce": action.nonce.to_string(),
+        "signature_expiry_sec": action.expiry,
+        "signer": to_hex(&action.signer),
+        "signature": to_hex(&signature),
+        "order_type": "limit",
+        "time_in_force": tif,
+        "mmp": mmp,
+        "label": label,
+    }))
+}
+
+async fn open_labels(
+    http: &reqwest::Client,
+    wallet: &str,
+    key: &SessionKey,
+    subaccount_id: u64,
+) -> Result<Vec<String>, String> {
+    let open = private(
+        http,
+        "private/get_open_orders",
+        wallet,
+        key,
+        json!({ "subaccount_id": subaccount_id }),
+    )
+    .await?;
+    Ok(open["orders"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|o| o["label"].as_str().unwrap_or("").to_string())
+        .collect())
+}
+
+async fn cancel_all(
+    http: &reqwest::Client,
+    wallet: &str,
+    key: &SessionKey,
+    subaccount_id: u64,
+) -> Result<(), String> {
+    private(
+        http,
+        "private/cancel_all",
+        wallet,
+        key,
+        json!({ "subaccount_id": subaccount_id }),
+    )
+    .await?;
+    Ok(())
+}
+
+/// 2. `private/replace` keeps the label.
+async fn replace(http: &reqwest::Client, wallet: &str, m: &Market) -> Result<(), String> {
+    let exec = session("EXEC_KEY")?;
+    let first = private(
+        http,
+        "private/order",
+        wallet,
+        &exec,
+        order_body(
+            wallet,
+            "EXEC_KEY",
+            m,
+            true,
+            m.far_bid(),
+            "post_only",
+            true,
+            600,
+            "probe-replace",
+        )?,
+    )
+    .await?;
+    let id = first["order"]["order_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    println!(
+        "  placed               status {}, label {}",
+        first["order"]["order_status"], first["order"]["label"]
+    );
+    let mut body = order_body(
+        wallet,
+        "EXEC_KEY",
+        m,
+        true,
+        m.far_bid() + m.tick,
+        "post_only",
+        true,
+        600,
+        "probe-replace",
+    )?;
+    body["order_id_to_cancel"] = json!(id);
+    match private(http, "private/replace", wallet, &exec, body).await {
+        Ok(r) => println!(
+            "  replaced             new status {}, new label {}, price {}; the old one {}",
+            r["order"]["order_status"],
+            r["order"]["label"],
+            r["order"]["limit_price"],
+            r["cancelled_order"]["order_status"]
+        ),
+        Err(why) => println!("  replaced             REFUSED: {why}"),
+    }
+    cancel_all(http, wallet, &exec, m.subaccount_id).await?;
+    println!(
+        "  open after           {:?}",
+        open_labels(http, wallet, &exec, m.subaccount_id).await?
+    );
+    Ok(())
+}
+
+/// 3. An MMP order is gone once its signature lapses.
+async fn expiry(http: &reqwest::Client, wallet: &str, m: &Market) -> Result<(), String> {
+    let exec = session("EXEC_KEY")?;
+    let lifetime = 30;
+    let placed = private(
+        http,
+        "private/order",
+        wallet,
+        &exec,
+        order_body(
+            wallet,
+            "EXEC_KEY",
+            m,
+            true,
+            m.far_bid(),
+            "post_only",
+            true,
+            lifetime,
+            "probe-expiry",
+        )?,
+    )
+    .await?;
+    let id = placed["order"]["order_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    println!(
+        "  placed               status {}, signature lapses in {lifetime} s",
+        placed["order"]["order_status"]
+    );
+    let start = std::time::Instant::now();
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        let open = open_labels(http, wallet, &exec, m.subaccount_id).await?;
+        let waited = start.elapsed().as_secs();
+        if !open.iter().any(|l| l == "probe-expiry") {
+            let order = private(
+                http,
+                "private/get_order",
+                wallet,
+                &exec,
+                json!({ "subaccount_id": m.subaccount_id, "order_id": id }),
+            )
+            .await;
+            let status = order
+                .map(|o| o["order_status"].to_string())
+                .unwrap_or_else(|e| e);
+            println!("  gone after           {waited} s, status {status}");
+            return Ok(());
+        }
+        if waited > 180 {
+            println!("  STILL OPEN after     {waited} s: cancelling it");
+            cancel_all(http, wallet, &exec, m.subaccount_id).await?;
+            return Ok(());
+        }
+    }
+}
+
+/// 6. The guard's `cancel_all` cancels exec's orders.
+async fn guard(http: &reqwest::Client, wallet: &str, m: &Market) -> Result<(), String> {
+    let exec = session("EXEC_KEY")?;
+    private(
+        http,
+        "private/order",
+        wallet,
+        &exec,
+        order_body(
+            wallet,
+            "EXEC_KEY",
+            m,
+            true,
+            m.far_bid(),
+            "post_only",
+            true,
+            600,
+            "probe-guard",
+        )?,
+    )
+    .await?;
+    println!(
+        "  placed by exec       open {:?}",
+        open_labels(http, wallet, &exec, m.subaccount_id).await?
+    );
+    cancel_all(http, wallet, &session("GUARD_KEY")?, m.subaccount_id).await?;
+    let open = open_labels(http, wallet, &exec, m.subaccount_id).await?;
+    println!("  after guard's cancel_all  open {open:?}");
+    if !open.is_empty() {
+        cancel_all(http, wallet, &exec, m.subaccount_id).await?;
+    }
+    Ok(())
+}
+
+/// 7. A key limited to two subaccounts is refused on a third.
+async fn scope(
+    http: &reqwest::Client,
+    wallet: &str,
+    other_id: u64,
+    m: &Market,
+) -> Result<(), String> {
+    let exec = session("EXEC_KEY")?;
+    let other = Market {
+        subaccount_id: other_id,
+        ..market(http, other_id).await?
+    };
+    let _ = m;
+    match private(
+        http,
+        "private/order",
+        wallet,
+        &exec,
+        order_body(
+            wallet,
+            "EXEC_KEY",
+            &other,
+            true,
+            other.far_bid(),
+            "post_only",
+            true,
+            600,
+            "probe-scope",
+        )?,
+    )
+    .await
+    {
+        Ok(r) => {
+            println!(
+                "  ACCEPTED on the other subaccount, status {}: cancelling",
+                r["order"]["order_status"]
+            );
+            cancel_all(http, wallet, &exec, other_id).await?;
+        }
+        Err(why) => println!("  refused              {why}"),
+    }
+    Ok(())
+}
+
+/// Check 4, cancel-on-disconnect: on, then an MMP and a plain order over a
+/// socket that is dropped.
+async fn cod(http: &reqwest::Client, wallet: &str, m: &Market) -> Result<(), String> {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    // On, over a socket logged in with the probe key: the setting is the
+    // wallet's, and taken over the socket.
+    {
+        let probe = session("PROBE_KEY")?;
+        let (mut ws, _) = tokio_tungstenite::connect_async("wss://api.derive.xyz/v3/ws")
+            .await
+            .map_err(|e| format!("the socket: {e}"))?;
+        let time = now_ms().to_string();
+        let msg = |id: u64, method: &str, params: Value| {
+            Message::Text(
+                json!({ "id": id, "method": method, "params": params })
+                    .to_string()
+                    .into(),
+            )
+        };
+        ws.send(msg(
+            1,
+            "public/login",
+            json!({ "wallet": wallet, "timestamp": time, "signature": probe.sign(&time) }),
+        ))
+        .await
+        .map_err(|e| e.to_string())?;
+        ws.send(msg(
+            2,
+            "private/set_cancel_on_disconnect",
+            json!({ "wallet": wallet, "enabled": true }),
+        ))
+        .await
+        .map_err(|e| e.to_string())?;
+        let mut answered = 0;
+        while answered < 2 {
+            let Some(Ok(Message::Text(text))) = ws.next().await else {
+                break;
+            };
+            let v: Value = serde_json::from_str(&text).unwrap_or_default();
+            if let Some(id) = v["id"].as_u64() {
+                answered += 1;
+                let what = match v.get("error") {
+                    Some(e) => format!("REFUSED {e}"),
+                    None => format!("ok {}", v["result"]),
+                };
+                println!("  probe socket #{id}      {what}");
+            }
+        }
+        drop(ws);
+    }
+    let (mut ws, _) = tokio_tungstenite::connect_async("wss://api.derive.xyz/v3/ws")
+        .await
+        .map_err(|e| format!("the socket: {e}"))?;
+    let exec = session("EXEC_KEY")?;
+    let time = now_ms().to_string();
+    let send = |id: u64, method: &str, params: Value| {
+        Message::Text(
+            json!({ "id": id, "method": method, "params": params })
+                .to_string()
+                .into(),
+        )
+    };
+    ws.send(send(
+        1,
+        "public/login",
+        json!({ "wallet": wallet, "timestamp": time, "signature": exec.sign(&time) }),
+    ))
+    .await
+    .map_err(|e| e.to_string())?;
+    ws.send(send(
+        2,
+        "private/order",
+        order_body(
+            wallet,
+            "EXEC_KEY",
+            m,
+            true,
+            m.far_bid(),
+            "post_only",
+            true,
+            600,
+            "probe-cod-mmp",
+        )?,
+    ))
+    .await
+    .map_err(|e| e.to_string())?;
+    ws.send(send(
+        3,
+        "private/order",
+        order_body(
+            wallet,
+            "EXEC_KEY",
+            m,
+            true,
+            m.far_bid(),
+            "post_only",
+            false,
+            600,
+            "probe-cod-plain",
+        )?,
+    ))
+    .await
+    .map_err(|e| e.to_string())?;
+    let mut answered = 0;
+    while answered < 3 {
+        let Some(Ok(Message::Text(text))) = ws.next().await else {
+            break;
+        };
+        let v: Value = serde_json::from_str(&text).unwrap_or_default();
+        if let Some(id) = v["id"].as_u64() {
+            answered += 1;
+            let what = if v.get("error").is_some() {
+                format!("REFUSED {}", v["error"])
+            } else {
+                "ok".into()
+            };
+            println!("  over the socket #{id}   {what}");
+        }
+    }
+    println!(
+        "  open before the drop {:?}",
+        open_labels(http, wallet, &exec, m.subaccount_id).await?
+    );
+    drop(ws);
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    println!(
+        "  open after the drop  {:?}",
+        open_labels(http, wallet, &exec, m.subaccount_id).await?
+    );
+    cancel_all(http, wallet, &exec, m.subaccount_id).await?;
+    println!(
+        "  open after cleanup   {:?}",
+        open_labels(http, wallet, &exec, m.subaccount_id).await?
+    );
+    Ok(())
+}
+
+fn without_ids(v: &Value) -> Value {
+    match v {
+        Value::Object(o) => Value::Object(
+            o.iter()
+                .filter(|(k, _)| !k.contains("subaccount") && *k != "wallet")
+                .map(|(k, v)| (k.clone(), without_ids(v)))
+                .collect(),
+        ),
+        Value::Array(a) => Value::Array(a.iter().map(without_ids).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Check 5, an MMP amount-limit trip freezes ETH: one minimum-size buy, then
+/// the position closed.
+async fn mmp(http: &reqwest::Client, wallet: &str, m: &Market) -> Result<(), String> {
+    let probe = session("PROBE_KEY")?;
+    let exec = session("EXEC_KEY")?;
+    let set = |amount: &str, delta: &str| {
+        json!({
+            "subaccount_id": m.subaccount_id, "currency": "ETH",
+            "mmp_frozen_time": 0, "mmp_interval": 10_000,
+            "mmp_amount_limit": amount, "mmp_delta_limit": delta,
+        })
+    };
+    private(
+        http,
+        "private/set_mmp_config",
+        wallet,
+        &probe,
+        set("0.05", "0"),
+    )
+    .await?;
+    let config = private(
+        http,
+        "private/get_mmp_config",
+        wallet,
+        &probe,
+        json!({ "subaccount_id": m.subaccount_id, "currency": "ETH" }),
+    )
+    .await?;
+    println!("  mmp set              {}", without_ids(&config));
+    // A taker buy at a little over the ask: it fills, and trips the limit.
+    let price = ((m.ask * Decimal::new(1005, 3)) / m.tick).ceil() * m.tick;
+    let price = price.min(m.highest);
+    let bought = private(
+        http,
+        "private/order",
+        wallet,
+        &exec,
+        order_body(
+            wallet,
+            "EXEC_KEY",
+            m,
+            true,
+            price,
+            "ioc",
+            true,
+            600,
+            "probe-mmp-buy",
+        )?,
+    )
+    .await;
+    match &bought {
+        Ok(r) => println!(
+            "  bought               status {}, filled {} at {}",
+            r["order"]["order_status"], r["order"]["filled_amount"], r["order"]["average_price"]
+        ),
+        Err(e) => println!("  buy REFUSED          {e}"),
+    }
+    let after = private(
+        http,
+        "private/get_mmp_config",
+        wallet,
+        &probe,
+        json!({ "subaccount_id": m.subaccount_id, "currency": "ETH" }),
+    )
+    .await?;
+    println!("  mmp after the fill   {}", without_ids(&after));
+    // A further MMP order: refused while frozen.
+    match private(
+        http,
+        "private/order",
+        wallet,
+        &exec,
+        order_body(
+            wallet,
+            "EXEC_KEY",
+            m,
+            true,
+            m.far_bid(),
+            "post_only",
+            true,
+            600,
+            "probe-mmp-frozen",
+        )?,
+    )
+    .await
+    {
+        Ok(r) => {
+            println!(
+                "  an MMP order while frozen: ACCEPTED, status {}",
+                r["order"]["order_status"]
+            );
+            cancel_all(http, wallet, &exec, m.subaccount_id).await?;
+        }
+        Err(e) => println!("  an MMP order while frozen: refused {e}"),
+    }
+    let reset = private(
+        http,
+        "private/reset_mmp",
+        wallet,
+        &probe,
+        json!({ "subaccount_id": m.subaccount_id, "currency": "ETH" }),
+    )
+    .await;
+    println!(
+        "  reset                {}",
+        match &reset {
+            Ok(r) => r.to_string(),
+            Err(e) => e.clone(),
+        }
+    );
+    // Close: a plain taker sell of what was bought.
+    if bought.as_ref().is_ok_and(|r| {
+        r["order"]["filled_amount"]
+            .as_str()
+            .is_some_and(|f| f != "0")
+    }) {
+        let fresh = market(http, m.subaccount_id).await?;
+        let price =
+            (((fresh.bid * Decimal::new(995, 3)) / m.tick).floor() * m.tick).max(fresh.lowest);
+        let sold = private(
+            http,
+            "private/order",
+            wallet,
+            &exec,
+            order_body(
+                wallet,
+                "EXEC_KEY",
+                &fresh,
+                false,
+                price,
+                "ioc",
+                false,
+                600,
+                "probe-mmp-close",
+            )?,
+        )
+        .await;
+        match sold {
+            Ok(r) => println!(
+                "  closed               status {}, filled {} at {}",
+                r["order"]["order_status"],
+                r["order"]["filled_amount"],
+                r["order"]["average_price"]
+            ),
+            Err(e) => println!("  close REFUSED        {e}  -- the 0.1 ETH-PERP long stands"),
+        }
+    }
+    // Operating limits, for the owner to change: 1 ETH traded or 1 ETH of
+    // net delta within ten seconds freezes ETH until reset.
+    private(
+        http,
+        "private/set_mmp_config",
+        wallet,
+        &probe,
+        set("1", "1"),
+    )
+    .await?;
+    let last = private(
+        http,
+        "private/get_mmp_config",
+        wallet,
+        &probe,
+        json!({ "subaccount_id": m.subaccount_id, "currency": "ETH" }),
+    )
+    .await?;
+    println!("  mmp left at          {}", without_ids(&last));
+    Ok(())
+}
+
 fn sha3_keccak(bytes: &[u8]) -> [u8; 32] {
     use sha3::Digest;
     sha3::Keccak256::digest(bytes).into()
@@ -395,7 +1059,61 @@ async fn main() -> std::process::ExitCode {
             "keys" => keys(&http, &wallet, &by_alias).await,
             "debug" => debug(&http, &wallet, &by_alias, alias, false).await,
             "place" => debug(&http, &wallet, &by_alias, alias, true).await,
-            other => Err(format!("{other} is no step: keys, debug or place")),
+            step @ ("replace" | "expiry" | "guard" | "cod" | "mmp") => {
+                let id = *by_alias
+                    .get(alias)
+                    .ok_or_else(|| format!("the ledger binds no {alias}"))?;
+                let m = market(&http, id).await?;
+                println!(
+                    "{step} on {alias}, {INSTRUMENT} index {} band {}..{}:",
+                    m.index, m.lowest, m.highest
+                );
+                match step {
+                    "replace" => replace(&http, &wallet, &m).await,
+                    "expiry" => expiry(&http, &wallet, &m).await,
+                    "guard" => guard(&http, &wallet, &m).await,
+                    "cod" => cod(&http, &wallet, &m).await,
+                    _ => mmp(&http, &wallet, &m).await,
+                }
+            }
+            "positions" => {
+                let id = *by_alias
+                    .get(alias)
+                    .ok_or_else(|| format!("the ledger binds no {alias}"))?;
+                let exec = session("EXEC_KEY")?;
+                let p = private(
+                    &http,
+                    "private/get_positions",
+                    &wallet,
+                    &exec,
+                    json!({ "subaccount_id": id }),
+                )
+                .await?;
+                for row in p["positions"].as_array().into_iter().flatten() {
+                    println!("  {} {}", row["instrument_name"], row["amount"]);
+                }
+                println!(
+                    "  open orders {:?}",
+                    open_labels(&http, &wallet, &exec, id).await?
+                );
+                Ok(())
+            }
+            "scope" => {
+                // The other subaccount's id, read with the ledger's key, which
+                // spans the wallet; the order is the exec key's.
+                let ledger = session("LEDGER_KEY")?;
+                let every = aliases(&http, master, &wallet, &ledger, &fp, &bindings).await?;
+                let other = *every
+                    .get(alias)
+                    .ok_or_else(|| format!("the ledger binds no {alias}"))?;
+                let own = *by_alias
+                    .values()
+                    .next()
+                    .ok_or("the exec key reaches no subaccount")?;
+                println!("scope: the exec key on {alias}, which it is not limited to:");
+                scope(&http, &wallet, other, &market(&http, own).await?).await
+            }
+            other => Err(format!("{other} is no step")),
         }
     };
     match run.await {
