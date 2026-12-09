@@ -8,10 +8,24 @@
 //!
 //!   keys    each key's scopes, subaccounts (by alias) and expiry, as the venue
 //!           states them                                      places nothing
-//!   debug   an ETH-PERP buy at half the index, signed here, and the hashes the
-//!           venue computes for it (private/order_debug)       places nothing
-//!   place   the same order, placed post-only as an MMP order, then cancelled at
-//!           once; what rests after is counted          one order, owner's go-ahead
+//!   debug    an ETH-PERP buy at the lowest price the venue takes, signed
+//!            here, and the hashes the venue computes for it
+//!            (private/order_debug)                            places nothing
+//!   place    the same order, post-only as an MMP order, then cancelled at
+//!            once; what rests after is counted        one order, owner's go-ahead
+//!   replace  one such order, replaced once, then cancelled          go-ahead
+//!   expiry   one such order signed for 30 s, watched until it is gone go-ahead
+//!   guard    one such order from the exec key, cancel_all from the guard's
+//!                                                                    go-ahead
+//!   scope    one such order on a subaccount the exec key is not limited to
+//!            (LEDGER_KEY reads that subaccount's id)                 go-ahead
+//!   cod      cancel-on-disconnect on with the probe key, an MMP and a plain
+//!            order over a socket that then drops                     go-ahead
+//!   mmp      a small ETH MMP amount limit, one taker buy at minimum size,
+//!            the position closed after                    TRADES, go-ahead
+//!   positions  what the subaccount holds and has open        places nothing
+//!   history  the probe's orders and trades on the subaccount, saved to
+//!            `$PROBE_OUT` with only allowlisted fields       places nothing
 //! ```
 //!
 //! **Nothing private is printed**: no wallet, no subaccount id, no key and no
@@ -1021,6 +1035,105 @@ async fn mmp(http: &reqwest::Client, wallet: &str, m: &Market) -> Result<(), Str
     Ok(())
 }
 
+/// The fields a saved answer keeps: what the venue did with each order, and
+/// when. No id, address, signature, nonce, price, size or fee.
+const KEPT: [&str; 14] = [
+    "instrument_name",
+    "direction",
+    "order_type",
+    "time_in_force",
+    "mmp",
+    "label",
+    "order_status",
+    "cancel_reason",
+    "creation_timestamp",
+    "last_update_timestamp",
+    "signature_expiry_sec",
+    "liquidity_role",
+    "timestamp",
+    "trade_status",
+];
+
+fn kept(row: &Value) -> Value {
+    Value::Object(
+        KEPT.iter()
+            .filter_map(|k| row.get(*k).map(|v| (k.to_string(), v.clone())))
+            .collect(),
+    )
+}
+
+/// The probe's orders and trades on the subaccount, as the venue states
+/// them, kept to [`KEPT`] and written under `$PROBE_OUT`.
+async fn history(http: &reqwest::Client, wallet: &str, subaccount_id: u64) -> Result<(), String> {
+    let exec = session("EXEC_KEY")?;
+    let out = std::path::PathBuf::from(env("PROBE_OUT")?);
+    let to = now_ms() as u64;
+    let from = to - 24 * 3600 * 1000;
+    let window = json!({ "subaccount_id": subaccount_id, "from_timestamp": from, "to_timestamp": to, "page_size": 1000 });
+    let orders = private(
+        http,
+        "private/get_order_history",
+        wallet,
+        &exec,
+        window.clone(),
+    )
+    .await?;
+    let mut by_status = BTreeMap::<String, usize>::new();
+    for o in orders["orders"].as_array().into_iter().flatten() {
+        *by_status
+            .entry(format!("{} mmp {}", o["order_status"], o["mmp"]))
+            .or_default() += 1;
+    }
+    println!(
+        "  history answer: {by_status:?}, pagination {}",
+        orders["pagination"]
+    );
+    let probe = |row: &&Value| {
+        row["label"]
+            .as_str()
+            .is_some_and(|l| l.starts_with("probe-"))
+    };
+    let mut rows: Vec<Value> = orders["orders"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(probe)
+        .map(kept)
+        .collect();
+    rows.sort_by_key(|r| r["creation_timestamp"].as_u64().unwrap_or(0));
+    let trades = private(http, "private/get_trade_history", wallet, &exec, window).await?;
+    let mut fills: Vec<Value> = trades["trades"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(probe)
+        .map(kept)
+        .collect();
+    fills.sort_by_key(|r| r["timestamp"].as_u64().unwrap_or(0));
+    for (name, rows) in [("probe_orders.json", &rows), ("probe_trades.json", &fills)] {
+        let text = serde_json::to_string_pretty(rows).map_err(|e| e.to_string())? + "\n";
+        std::fs::write(out.join(name), text).map_err(|e| format!("{name}: {e}"))?;
+    }
+    for r in &rows {
+        let lived = r["last_update_timestamp"].as_u64().unwrap_or(0) as i64
+            - r["creation_timestamp"].as_u64().unwrap_or(0) as i64;
+        let signed_for = r["signature_expiry_sec"].as_i64().unwrap_or(0) * 1000
+            - r["creation_timestamp"].as_u64().unwrap_or(0) as i64;
+        println!(
+            "  {:<18} {:<10} {:<10} mmp {:<5} {} lived {:.1} s of {:.0} s signed",
+            r["label"].as_str().unwrap_or(""),
+            r["order_status"].as_str().unwrap_or(""),
+            r["time_in_force"].as_str().unwrap_or(""),
+            r["mmp"],
+            r["cancel_reason"].as_str().unwrap_or("-"),
+            lived as f64 / 1000.0,
+            signed_for as f64 / 1000.0,
+        );
+    }
+    println!("  {} orders, {} trades kept", rows.len(), fills.len());
+    Ok(())
+}
+
 fn sha3_keccak(bytes: &[u8]) -> [u8; 32] {
     use sha3::Digest;
     sha3::Keccak256::digest(bytes).into()
@@ -1075,6 +1188,12 @@ async fn main() -> std::process::ExitCode {
                     "cod" => cod(&http, &wallet, &m).await,
                     _ => mmp(&http, &wallet, &m).await,
                 }
+            }
+            "history" => {
+                let id = *by_alias
+                    .get(alias)
+                    .ok_or_else(|| format!("the ledger binds no {alias}"))?;
+                history(&http, &wallet, id).await
             }
             "positions" => {
                 let id = *by_alias
