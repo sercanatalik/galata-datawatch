@@ -6,6 +6,7 @@
 //! galata-markets answers the second as a repeat of the first: an order is
 //! placed once however often it is sent.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use reqwest::StatusCode;
@@ -80,6 +81,58 @@ impl Markets {
         self.http
             .request(method, format!("{}{path}", self.base))
             .bearer_auth(&self.token)
+    }
+
+    /// **Ask galata-markets to follow an option for the algo `name`**
+    /// (`add-derive-algo-execution`): `Ok` once it is on the watchlist,
+    /// added now or already; else galata-markets' reason.
+    pub async fn follow(&self, name: &str, venue: &str, ticker: &str) -> Result<(), String> {
+        let answer = self
+            .request(reqwest::Method::POST, &format!("/v1/algos/{name}/follow"))
+            .json(&serde_json::json!({ "venue": venue, "ticker": ticker }))
+            .send()
+            .await
+            .map_err(|e| format!("galata-markets did not answer the follow: {e}"))?;
+        let status = answer.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let body: Value = answer.json().await.unwrap_or_default();
+        Err(body["error"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("galata-markets answered {status} to the follow")))
+    }
+
+    /// **The options each of the algo's chains admits now**, by chain
+    /// `(venue, underlying)`, as galata-markets reads the venues' listings.
+    pub async fn chains(
+        &self,
+        name: &str,
+    ) -> Result<BTreeMap<(String, String), Vec<crate::algo::ListedOption>>, String> {
+        let answer = self
+            .request(reqwest::Method::GET, &format!("/v1/algos/{name}/chains"))
+            .send()
+            .await
+            .map_err(|e| format!("galata-markets did not answer for the chains: {e}"))?;
+        let status = answer.status();
+        if !status.is_success() {
+            return Err(format!("galata-markets answered {status} for the chains"));
+        }
+        let body: Value = answer.json().await.map_err(|e| e.to_string())?;
+        let mut out = BTreeMap::new();
+        for chain in body["chains"].as_array().into_iter().flatten() {
+            let (Some(venue), Some(underlying)) =
+                (chain["venue"].as_str(), chain["underlying"].as_str())
+            else {
+                continue;
+            };
+            let options: Vec<crate::algo::ListedOption> =
+                serde_json::from_value(chain["options"].clone())
+                    .map_err(|e| format!("the chains could not be read: {e}"))?;
+            out.insert((venue.to_string(), underlying.to_string()), options);
+        }
+        Ok(out)
     }
 
     /// **Whether galata-markets takes this token**: refused by name where it

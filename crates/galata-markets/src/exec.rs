@@ -193,7 +193,13 @@ pub(crate) fn status_report(markets: &crate::Markets, name: &str) -> Option<Valu
 /// and every strategy's open orders on the account from the strategy window,
 /// the coins galata-exec states mismatched and whether its window is
 /// rebuilt, and whether the ledger's history and galata-exec can be trusted.
-async fn view(markets: &Shared, venue: &str, alias: &str, strategy: &str) -> View {
+async fn view(
+    markets: &Shared,
+    venue: &str,
+    alias: &str,
+    strategy: &str,
+    coin: Option<&str>,
+) -> View {
     let positions = newest::<Positions>(
         markets,
         &strategy_subject(venue, alias, strategy, "positions"),
@@ -227,7 +233,12 @@ async fn view(markets: &Shared, venue: &str, alias: &str, strategy: &str) -> Vie
             "galata-exec {venue} is not running: its heartbeat is stale"
         ));
     }
-    View {
+    let coins: Vec<String> = positions
+        .iter()
+        .map(|p| p.coin.clone())
+        .chain(coin.map(str::to_string))
+        .collect();
+    let mut v = View {
         positions,
         open_orders,
         mismatched: account
@@ -239,6 +250,85 @@ async fn view(markets: &Shared, venue: &str, alias: &str, strategy: &str) -> Vie
             .collect(),
         rebuilt: account.is_some_and(|a| a["window_rebuilt"] == true),
         untrusted,
+        ..View::default()
+    };
+    priced(markets, venue, &coins, &mut v).await;
+    v
+}
+
+/// **The venue's pricing of each option among `coins`, and each underlying's
+/// mark** (`add-derive-algo-execution`, design D7), from the market window
+/// as `/v1/prices` reads it, into `view`, with the moment it was gathered.
+///
+/// An underlying's mark is the index its perpetual's marks state, else the
+/// perpetual's own mark, else the newest index an option of it states. A coin
+/// outside any option chain asks for nothing, so a venue without options
+/// reads the window not at all. Whatever cannot be read is left out, and the
+/// checks refuse an option order for want of it.
+async fn priced(markets: &Shared, venue: &str, coins: &[String], view: &mut View) {
+    view.now_micros = crate::now_micros();
+    let mut underlyings = std::collections::BTreeSet::new();
+    let mut tickers = std::collections::BTreeSet::new();
+    for c in coins {
+        let Some(u) = checks::underlying(c) else {
+            continue;
+        };
+        underlyings.insert(u.to_string());
+        if checks::option_underlying(c).is_some() {
+            tickers.insert(c.clone());
+        }
+    }
+    if underlyings.is_empty() {
+        return;
+    }
+    for u in &underlyings {
+        tickers.insert(format!("{u}-PERP"));
+    }
+    let Some(bus) = markets.bus.clone() else {
+        return;
+    };
+    let query = crate::prices::PricesQuery {
+        venue: venue.to_string(),
+        tickers: tickers.iter().cloned().collect::<Vec<_>>().join(","),
+        since: None,
+    };
+    let held = match crate::prices::prices(&jetstream::new(bus), &query).await {
+        Ok((held, _)) => held,
+        Err(why) => {
+            tracing::warn!(venue, %why, "option pricing not read for a real algo order's checks");
+            return;
+        }
+    };
+    for (ticker, h) in &held {
+        if let Some((p, at)) = &h.pricing
+            && let (Some(delta), Some(gamma), Some(vega)) = (p.delta, p.gamma, p.vega)
+        {
+            view.pricing.insert(
+                ticker.clone(),
+                checks::Greeks {
+                    delta,
+                    gamma,
+                    vega,
+                    at_micros: *at,
+                },
+            );
+        }
+    }
+    let index = |h: &crate::prices::Held| h.marked.and_then(|(i, _, at)| i.map(|i| (i, at)));
+    for u in &underlyings {
+        let perp = held.get(&format!("{u}-PERP"));
+        let mark = perp
+            .and_then(index)
+            .or_else(|| perp.and_then(|h| h.mark.map(|s| (s.value, s.at_micros))))
+            .or_else(|| {
+                held.iter()
+                    .filter(|(t, _)| checks::option_underlying(t) == Some(u.as_str()))
+                    .filter_map(|(_, h)| index(h))
+                    .max_by_key(|(_, at)| *at)
+            });
+        if let Some(mark) = mark {
+            view.marks.insert(u.clone(), mark);
+        }
     }
 }
 
@@ -407,7 +497,7 @@ pub async fn place_route(
         let (name, record) = admitted(&markets, &who, &venue, &alias)?;
         crate::exec_client::limit_only(body.order_type.as_deref())?;
         let strategy = algos::strategy_of(&record, body.strategy.as_deref())?;
-        algos::in_scope(&record, &name, &venue, &body.ticker)?;
+        algos::in_scope(&markets, &record, &name, &venue, &body.ticker)?;
         let ticker = Ticker::new(body.ticker.clone())
             .map_err(|_| invalid(format!("{:?} is not a ticker galata takes", body.ticker)))?;
         let side = match body.side.as_str() {
@@ -451,7 +541,8 @@ pub async fn place_route(
             // An algo's reduce-only is its strategy's, never the venue's.
             venue_reduce_only: false,
         });
-        let v = view(&markets, &venue, &alias, &strategy).await;
+        let coin = checks::command_coin(&command);
+        let v = view(&markets, &venue, &alias, &strategy, coin.as_deref()).await;
         paused(&name, &record, &command, &v)?;
         checks::check_algo(&command, &strategy, limits(&record).as_ref(), &v).map_err(refused)?;
         if let Command::Place(p) = &command {
@@ -569,7 +660,7 @@ pub async fn amend_route(
             .to_cloid();
         let order = open_order(&markets, &venue, &alias, &record.strategy, &cloid).await?;
         let (ticker, dex) = ticker_of(&order.coin)?;
-        algos::in_scope(&record, &name, &venue, ticker.as_str())?;
+        algos::in_scope(&markets, &record, &name, &venue, ticker.as_str())?;
         algos::within_rate(&markets, &who)?;
         let command = Command::Amend {
             cloid,
@@ -590,7 +681,8 @@ pub async fn amend_route(
             },
             venue_reduce_only: false,
         };
-        let v = view(&markets, &venue, &alias, &record.strategy).await;
+        let coin = checks::command_coin(&command);
+        let v = view(&markets, &venue, &alias, &record.strategy, coin.as_deref()).await;
         paused(&name, &record, &command, &v)?;
         checks::check_algo(&command, &record.strategy, limits(&record).as_ref(), &v)
             .map_err(refused)?;
@@ -812,7 +904,7 @@ pub async fn cancel_over_limits(
         .await
         .map(|set| set.orders)
         .unwrap_or_default();
-    let view = View {
+    let mut view = View {
         positions: newest::<Positions>(markets, &subject("positions"))
             .await
             .map(|p| p.positions)
@@ -821,6 +913,14 @@ pub async fn cancel_over_limits(
         rebuilt: true,
         ..View::default()
     };
+    // An option order is judged at its pricing now, as admission would.
+    let coins: Vec<String> = view
+        .positions
+        .iter()
+        .map(|p| p.coin.clone())
+        .chain(orders.iter().map(|o| o.coin.clone()))
+        .collect();
+    priced(markets, &record.venue, &coins, &mut view).await;
     let mut cancelled = 0;
     let mut unacknowledged = Vec::new();
     for order in orders {

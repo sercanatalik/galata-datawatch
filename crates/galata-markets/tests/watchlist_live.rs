@@ -613,3 +613,102 @@ async fn with_no_bus_the_list_is_unavailable_and_not_the_pinned_alone() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
+
+/// Derive's perpetuals are a listing under `main` (`add-derive-algo-execution`):
+/// one is added as any perpetual is, and its candidates are offered beside the
+/// underlyings, never as one.
+#[tokio::test]
+async fn a_derive_perpetual_is_added_from_its_main_listing() {
+    let h = Harness::start().await;
+    let derive = connect_with(
+        &h._broker,
+        "datawatch-derive-xyz",
+        async_nats::ConnectOptions::new().custom_inbox_prefix(capture_inbox("derive-xyz")),
+    )
+    .await;
+    let js = async_nats::jetstream::new(derive);
+    let option = Listed {
+        name: "BTC-20261225-60000-P".into(),
+        ticker: "BTC-20261225-60000-P".into(),
+        contract: Contract::Option(OptionTerms {
+            underlying: "BTC".into(),
+            strike: "60000".into(),
+            expiry_micros: 1_798_185_600_000_000,
+            right: Right::Put,
+        }),
+        active: true,
+    };
+    for listing in [
+        Listing {
+            venue: "derive-xyz".into(),
+            part: "BTC".into(),
+            dex: None,
+            read_at_micros: now(),
+            refresh_secs: 1_800,
+            instruments: vec![option],
+        },
+        Listing {
+            venue: "derive-xyz".into(),
+            part: "main".into(),
+            dex: None,
+            read_at_micros: now(),
+            refresh_secs: 1_800,
+            instruments: vec![perp("BTC-PERP", true), perp("OLD-PERP", false)],
+        },
+    ] {
+        js.publish(
+            format!("listings.derive-xyz.{}", listing.part),
+            serde_json::to_vec(&listing).unwrap().into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    }
+    for _ in 0..100 {
+        if h.markets.listings.of("derive-xyz").len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let (status, added) = h
+        .send(
+            "controlboard",
+            "POST",
+            "/v1/watchlist",
+            Some(json!({"venue": "derive-xyz", "ticker": "BTC-PERP"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{added}");
+    assert_eq!(added["entry"]["key"], "derive-xyz.main.BTC-PERP");
+    assert_eq!(added["entry"]["kind"], "perpetual");
+    let (status, refused) = h
+        .send(
+            "controlboard",
+            "POST",
+            "/v1/watchlist",
+            Some(json!({"venue": "derive-xyz", "ticker": "OLD-PERP"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+
+    let (_, candidates) = h
+        .send(
+            "watcher",
+            "GET",
+            "/v1/watchlist/candidates/derive-xyz",
+            None,
+        )
+        .await;
+    let underlyings: Vec<&str> = candidates["underlyings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| u["underlying"].as_str().unwrap())
+        .collect();
+    assert_eq!(underlyings, ["BTC"], "{candidates}");
+    let perpetuals = candidates["perpetuals"].as_array().unwrap();
+    assert_eq!(perpetuals[0]["ticker"], "BTC-PERP", "{candidates}");
+    assert_eq!(perpetuals[0]["watched"], true, "{candidates}");
+}

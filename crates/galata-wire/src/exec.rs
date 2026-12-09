@@ -348,6 +348,182 @@ pub mod checks {
         /// Why the account's history cannot be trusted, where it cannot:
         /// its stream down, its fills lost.
         pub untrusted: Option<String>,
+        /// **The venue's newest pricing of each option** the command or the
+        /// strategy's positions name, by coin (`add-derive-algo-execution`,
+        /// design D7). An option left out has none.
+        pub pricing: BTreeMap<String, Greeks>,
+        /// **Each underlying's newest mark** `S`, by underlying, with when:
+        /// what an option's or a perpetual's dollar figures are measured at.
+        pub marks: BTreeMap<String, (Num, i64)>,
+        /// The moment the view was gathered, micros: what pricing's age is
+        /// measured from.
+        pub now_micros: i64,
+    }
+
+    /// **The most pricing may age** before a new option order is refused
+    /// (`algo-pretrade-checks`, "An option order needs fresh pricing"): two
+    /// minutes, the bound `option-risk` holds a measurement to.
+    pub const PRICING_FRESH_MICROS: i64 = 120_000_000;
+
+    /// **One option's greeks**, as the venue priced it, and when.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Greeks {
+        /// Per contract.
+        pub delta: Num,
+        /// Per contract, per unit of the underlying.
+        pub gamma: Num,
+        /// Per contract, per volatility point.
+        pub vega: Num,
+        /// When the venue priced it, micros.
+        pub at_micros: i64,
+    }
+
+    /// **The underlying of an option's name**, `<CCY>-<YYYYMMDD>-<STRIKE>-<C|P>`
+    /// with an optional risk-universe part: the currency. `None` for any
+    /// other name.
+    pub fn option_underlying(coin: &str) -> Option<&str> {
+        let parts: Vec<&str> = coin.split('-').collect();
+        let well_formed = matches!(parts.len(), 4 | 5)
+            && !parts[0].is_empty()
+            && parts[0]
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+            && parts[1].len() == 8
+            && parts[1].chars().all(|c| c.is_ascii_digit())
+            && matches!(parts[3], "C" | "P");
+        well_formed.then_some(parts[0])
+    }
+
+    /// **The underlying an instrument's greeks count toward**: an option's
+    /// currency, or a `<CCY>-PERP` perpetual's. `None` for an instrument
+    /// outside any option chain, whose limits are its dollar figures alone.
+    pub fn underlying(coin: &str) -> Option<&str> {
+        option_underlying(coin).or_else(|| coin.strip_suffix("-PERP"))
+    }
+
+    /// **An algo's greek limits for one underlying**, in US dollars: net
+    /// delta, gamma per 1% move and vega per volatility point.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct GreekLimits {
+        /// The most its net delta may be, either way.
+        pub delta_usd: Num,
+        /// The most its gamma per 1% move may be, either way.
+        pub gamma_usd: Num,
+        /// The most its vega per volatility point may be, either way.
+        pub vega_usd: Num,
+    }
+
+    /// **The pricing gate**: an option's pricing, and its underlying's mark,
+    /// no older than [`PRICING_FRESH_MICROS`]. Names the option and what is
+    /// stale or missing.
+    fn fresh(coin: &str, view: &View) -> Result<(Greeks, Num), String> {
+        let underlying = option_underlying(coin).unwrap_or(coin);
+        let stale = |at: i64| view.now_micros.saturating_sub(at) > PRICING_FRESH_MICROS;
+        let greeks = view
+            .pricing
+            .get(coin)
+            .ok_or_else(|| format!("{coin} has no venue pricing to measure it by"))?;
+        if stale(greeks.at_micros) {
+            return Err(format!(
+                "{coin}'s venue pricing is {} s old, older than {} s",
+                view.now_micros.saturating_sub(greeks.at_micros) / 1_000_000,
+                PRICING_FRESH_MICROS / 1_000_000
+            ));
+        }
+        let (mark, at) = view
+            .marks
+            .get(underlying)
+            .ok_or_else(|| format!("{coin}'s underlying {underlying} has no mark"))?;
+        if stale(*at) {
+            return Err(format!(
+                "{underlying}'s mark is {} s old, older than {} s, so {coin} cannot be measured",
+                view.now_micros.saturating_sub(*at) / 1_000_000,
+                PRICING_FRESH_MICROS / 1_000_000
+            ));
+        }
+        Ok((*greeks, *mark))
+    }
+
+    /// **What one unit of an instrument is worth**, in US dollars, for the
+    /// dollar limits: an option's delta-notional `|delta·S|` at fresh
+    /// pricing, anything else its price.
+    fn unit_worth(coin: &str, price: Num, view: &View) -> Result<Num, String> {
+        if option_underlying(coin).is_none() {
+            return Ok(price);
+        }
+        let (greeks, mark) = fresh(coin, view)?;
+        Ok((greeks.delta * mark).abs())
+    }
+
+    /// **An amount's net delta, gamma per 1% and vega in US dollars**: an
+    /// option's from its pricing, a perpetual's delta at the underlying's
+    /// mark (`option-risk`'s figures).
+    fn greek_dollars(coin: &str, amount: Num, view: &View) -> Result<[Num; 3], String> {
+        if option_underlying(coin).is_some() {
+            let (g, s) = fresh(coin, view)?;
+            let percent = Num::new(1, 2);
+            return Ok([
+                amount * g.delta * s,
+                amount * g.gamma * s * s * percent,
+                amount * g.vega,
+            ]);
+        }
+        let u = underlying(coin).unwrap_or(coin);
+        let (s, at) = view
+            .marks
+            .get(u)
+            .ok_or_else(|| format!("{u} has no mark to measure {coin}'s delta by"))?;
+        if view.now_micros.saturating_sub(*at) > PRICING_FRESH_MICROS {
+            return Err(format!(
+                "{u}'s mark is too old to measure {coin}'s delta by"
+            ));
+        }
+        Ok([amount * s, Num::ZERO, Num::ZERO])
+    }
+
+    /// **The greek check for one underlying** (`algo-pretrade-checks`, "An
+    /// algo's option greeks stay within its limits per underlying"): the
+    /// strategy's options and perpetual of the underlying, plus the order. A
+    /// figure past its limit is refused only where the order takes it
+    /// further from zero.
+    fn check_greeks(
+        coin: &str,
+        side: Side,
+        size: Num,
+        strategy: &str,
+        limits: &GreekLimits,
+        view: &View,
+    ) -> Result<(), String> {
+        let u = underlying(coin).unwrap_or(coin);
+        let mut before = [Num::ZERO; 3];
+        for p in view
+            .positions
+            .iter()
+            .filter(|p| underlying(&p.coin) == Some(u))
+        {
+            let held = greek_dollars(&p.coin, p.size, view)?;
+            for i in 0..3 {
+                before[i] += held[i];
+            }
+        }
+        let added = greek_dollars(coin, signed(side, size), view)?;
+        for (i, (name, limit)) in [
+            ("delta_usd", limits.delta_usd),
+            ("gamma_usd", limits.gamma_usd),
+            ("vega_usd", limits.vega_usd),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let after = before[i] + added[i];
+            if after.abs() > limit && after.abs() > before[i].abs() {
+                return Err(format!(
+                    "{strategy}'s {u} {name} would reach {}, above the {u} {name} limit of {limit}",
+                    after.round_dp(2)
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// **Whether the ledger's account can be trusted**, judged from the
@@ -426,6 +602,13 @@ pub mod checks {
         pub classes: BTreeMap<String, ClassFigures>,
         /// Each coin's class, by the venue's coin name.
         pub class_of: BTreeMap<String, String>,
+        /// **Each chain's class, by underlying** (`add-derive-algo-execution`):
+        /// the class of every option the chain admits, where no entry names
+        /// the option itself.
+        pub chain_class: BTreeMap<String, String>,
+        /// **Each underlying's greek limits** (`add-derive-algo-execution`),
+        /// where all three are stated.
+        pub greeks: BTreeMap<String, GreekLimits>,
     }
 
     impl AlgoLimits {
@@ -435,13 +618,21 @@ pub mod checks {
                 defaults,
                 classes: BTreeMap::new(),
                 class_of: BTreeMap::new(),
+                chain_class: BTreeMap::new(),
+                greeks: BTreeMap::new(),
             }
+        }
+
+        /// `coin`'s class: its own entry's, else its chain's.
+        fn class_for(&self, coin: &str) -> Option<&String> {
+            self.class_of
+                .get(coin)
+                .or_else(|| option_underlying(coin).and_then(|u| self.chain_class.get(u)))
         }
 
         /// The class whose own figures limit `coin`, where one does.
         pub fn figured_class(&self, coin: &str) -> Option<&str> {
-            self.class_of
-                .get(coin)
+            self.class_for(coin)
                 .filter(|c| self.classes.contains_key(c.as_str()))
                 .map(String::as_str)
         }
@@ -450,8 +641,7 @@ pub mod checks {
         /// stated, else the defaults; gross always the algo's.
         pub fn for_coin(&self, coin: &str) -> Limits {
             let own = self
-                .class_of
-                .get(coin)
+                .class_for(coin)
                 .and_then(|c| self.classes.get(c))
                 .copied()
                 .unwrap_or_default();
@@ -496,10 +686,40 @@ pub mod checks {
                     .collect()
             })
             .unwrap_or_default();
+        let chain_class = record["scope"]
+            .as_array()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|e| {
+                        let chain = e["chain"].as_str()?;
+                        let class = e["class"].as_str()?;
+                        Some((chain.to_string(), class.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let greeks = record["limits"]["greeks"]
+            .as_object()
+            .map(|all| {
+                all.iter()
+                    .filter_map(|(u, f)| {
+                        let figures = GreekLimits {
+                            delta_usd: n(&f["delta_usd"])?,
+                            gamma_usd: n(&f["gamma_usd"])?,
+                            vega_usd: n(&f["vega_usd"])?,
+                        };
+                        Some((u.clone(), figures))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         Some(AlgoLimits {
             defaults,
             classes,
             class_of,
+            chain_class,
+            greeks,
         })
     }
 
@@ -534,7 +754,28 @@ pub mod checks {
                 }
                 _ => why,
             }
-        })
+        })?;
+        let (Some(limits), Some(coin)) = (limits, coin) else {
+            return Ok(());
+        };
+        let (side, size) = match command {
+            Command::Place(p) => (p.side, p.size),
+            Command::Amend { side, size, .. } => (*side, *size),
+            _ => return Ok(()),
+        };
+        let Some(u) = underlying(&coin) else {
+            return Ok(());
+        };
+        match limits.greeks.get(u) {
+            Some(greeks) => check_greeks(&coin, side, size, strategy, greeks, view),
+            // An option is never traded without its underlying's greek
+            // limits; a perpetual of an underlying with none is limited by
+            // its dollar figures alone.
+            None if option_underlying(&coin).is_some() => Err(format!(
+                "the algo states no greek limits for {u}: an option is traded only within them"
+            )),
+            None => Ok(()),
+        }
     }
 
     /// The venue's coin name for galata's ticker on a dex.
@@ -575,6 +816,9 @@ pub mod checks {
             return Err(format!(
                 "{c} is mismatched: its strategies do not sum to the venue's position"
             ));
+        }
+        if option_underlying(&c).is_some() {
+            fresh(&c, view)?;
         }
         Ok(())
     }
@@ -651,7 +895,9 @@ pub mod checks {
             }
         }
 
-        let worth = size * price;
+        // A unit's worth: an option's delta-notional, else its price.
+        let unit = unit_worth(&c, price, view)?;
+        let worth = size * unit;
         if worth > limits.order_usd {
             return Err(format!(
                 "the order is worth {} USD, above the order_usd limit of {}",
@@ -670,7 +916,7 @@ pub mod checks {
             .map(|o| o.remaining.unwrap_or_default())
             .sum();
         let worst = (held + signed(side, resting + size)).abs();
-        let exposure = worst * price;
+        let exposure = worst * unit;
         if exposure > limits.instrument_usd && worst > held.abs() {
             return Err(format!(
                 "{strategy}'s {c} could reach {} USD, above the instrument_usd limit of {}",
@@ -678,12 +924,10 @@ pub mod checks {
                 limits.instrument_usd
             ));
         }
-        let others: Num = view
-            .positions
-            .iter()
-            .filter(|p| p.coin != c)
-            .map(|p| p.size.abs() * p.entry_price)
-            .sum();
+        let mut others = Num::ZERO;
+        for p in view.positions.iter().filter(|p| p.coin != c) {
+            others += p.size.abs() * unit_worth(&p.coin, p.entry_price, view)?;
+        }
         let gross = others + exposure;
         if gross > limits.gross_usd && worst > held.abs() {
             return Err(format!(
@@ -1133,6 +1377,245 @@ mod tests {
                     "s1",
                     Some(&flat),
                     &view("38")
+                )
+                .is_ok()
+            );
+        }
+
+        // ---- options: worth, greeks and pricing (add-derive-algo-execution) ----
+
+        const NOW: i64 = 1_800_000_000_000_000;
+        const CALL: &str = "BTC-20261225-60000-C";
+
+        fn option_order(ticker: &str, side: Side, size: &str, price: &str) -> Command {
+            Command::Place(Place {
+                cloid: "0xb".into(),
+                ticker: Ticker::new(ticker).unwrap(),
+                dex: None,
+                side,
+                size: n(size),
+                price: n(price),
+                time_in_force: TimeInForce::Gtc,
+                reduce_only: false,
+                venue_reduce_only: false,
+            })
+        }
+
+        /// An algo with roomy dollar limits and the BTC greek limits given.
+        fn option_limits(order: &str, delta: &str, vega: &str) -> super::super::checks::AlgoLimits {
+            super::super::checks::algo_limits_of(&serde_json::json!({
+                "limits": {
+                    "order_usd": order, "instrument_usd": "1000000", "gross_usd": "1000000",
+                    "greeks": {"BTC": {"delta_usd": delta, "gamma_usd": "1000000", "vega_usd": vega}}
+                }
+            }))
+            .unwrap()
+        }
+
+        /// A view pricing `CALL` at `delta` and `vega`, BTC marked at `mark`, both
+        /// `age` seconds old, holding `held` of the call.
+        fn priced(delta: &str, vega: &str, mark: &str, age: i64, held: &str) -> View {
+            let at = NOW - age * 1_000_000;
+            View {
+                positions: vec![StrategyPosition {
+                    coin: CALL.into(),
+                    size: n(held),
+                    entry_price: n("2000"),
+                }],
+                rebuilt: true,
+                pricing: BTreeMap::from([(
+                    CALL.to_string(),
+                    super::super::checks::Greeks {
+                        delta: n(delta),
+                        gamma: n("0"),
+                        vega: n(vega),
+                        at_micros: at,
+                    },
+                )]),
+                marks: BTreeMap::from([("BTC".to_string(), (n(mark), at))]),
+                now_micros: NOW,
+                ..View::default()
+            }
+        }
+
+        #[test]
+        fn names_tell_an_option_and_a_perpetual_by_their_underlying() {
+            use super::super::checks::{option_underlying, underlying};
+            assert_eq!(option_underlying("BTC-20261225-60000-P"), Some("BTC"));
+            assert_eq!(option_underlying("WTI-20261218-82_75-C"), Some("WTI"));
+            assert_eq!(option_underlying("NVDA-20261218-132-C-4"), Some("NVDA"));
+            assert_eq!(option_underlying("BTC-PERP"), None);
+            assert_eq!(underlying("BTC-PERP"), Some("BTC"));
+            assert_eq!(underlying("ETH-20261218-1500-P"), Some("ETH"));
+            // Hyperliquid's coins belong to no option chain.
+            assert_eq!(underlying("BTC"), None);
+            assert_eq!(underlying("xyz:GOLD"), None);
+            assert_eq!(option_underlying("BTC-2026122-60000-C"), None);
+            assert_eq!(option_underlying("BTC-20261225-60000-X"), None);
+        }
+
+        #[test]
+        fn an_option_orders_worth_is_its_delta_notional() {
+            use super::super::checks::check_algo;
+            // Delta 0.25 at 60,000: 0.2 of the call is worth 3,000 USD, not its premium.
+            let e = check_algo(
+                &option_order(CALL, Side::Bid, "0.2", "2000"),
+                "s1",
+                Some(&option_limits("2000", "100000", "100000")),
+                &priced("0.25", "10", "60000", 1, "0"),
+            )
+            .unwrap_err();
+            assert!(e.contains("worth 3000") && e.contains("order_usd"), "{e}");
+            // At 0.1 it is worth 1,500, within 2,000.
+            assert!(
+                check_algo(
+                    &option_order(CALL, Side::Bid, "0.1", "2000"),
+                    "s1",
+                    Some(&option_limits("2000", "100000", "100000")),
+                    &priced("0.25", "10", "60000", 1, "0"),
+                )
+                .is_ok()
+            );
+        }
+
+        #[test]
+        fn an_option_over_its_underlyings_vega_limit_is_refused() {
+            use super::super::checks::check_algo;
+            // Holding 9 at vega 20: 180 a point, limit 200. Two more add 40.
+            let e = check_algo(
+                &option_order(CALL, Side::Bid, "2", "2000"),
+                "s1",
+                Some(&option_limits("1000000", "100000000", "200")),
+                &priced("0.25", "20", "60000", 1, "9"),
+            )
+            .unwrap_err();
+            assert!(e.contains("BTC vega_usd limit of 200"), "{e}");
+            // Selling one brings vega toward zero, and is taken.
+            assert!(
+                check_algo(
+                    &option_order(CALL, Side::Ask, "1", "2000"),
+                    "s1",
+                    Some(&option_limits("1000000", "100000000", "200")),
+                    &priced("0.25", "20", "60000", 1, "9"),
+                )
+                .is_ok()
+            );
+        }
+
+        #[test]
+        fn a_hedge_that_brings_delta_toward_zero_is_taken_over_the_limit() {
+            use super::super::checks::check_algo;
+            // 2 calls at delta 0.7, BTC at 1,000: +1,400 USD of delta, limit 1,000.
+            let v = priced("0.7", "0", "1000", 1, "2");
+            let limits = option_limits("1000000", "1000", "1000000");
+            assert!(
+                check_algo(
+                    &option_order("BTC-PERP", Side::Ask, "1", "1000"),
+                    "s1",
+                    Some(&limits),
+                    &v
+                )
+                .is_ok(),
+                "selling 1,000 USD of the perpetual takes delta to +400"
+            );
+            let e = check_algo(
+                &option_order("BTC-PERP", Side::Bid, "1", "1000"),
+                "s1",
+                Some(&limits),
+                &v,
+            )
+            .unwrap_err();
+            assert!(e.contains("BTC delta_usd limit of 1000"), "{e}");
+        }
+
+        #[test]
+        fn stale_option_pricing_refuses_a_new_order_and_never_a_cancel() {
+            use super::super::checks::check_algo;
+            let limits = option_limits("1000000", "1000000", "1000000");
+            let e = check_algo(
+                &option_order(CALL, Side::Bid, "0.1", "2000"),
+                "s1",
+                Some(&limits),
+                &priced("0.25", "10", "60000", 180, "0"),
+            )
+            .unwrap_err();
+            assert!(e.contains(CALL) && e.contains("180 s old"), "{e}");
+            let cancel = Command::Cancel {
+                cloid: "0xb".into(),
+                ticker: Ticker::new(CALL).unwrap(),
+                dex: None,
+            };
+            assert!(
+                check_algo(
+                    &cancel,
+                    "s1",
+                    Some(&limits),
+                    &priced("0.25", "10", "60000", 180, "0")
+                )
+                .is_ok()
+            );
+            // No pricing at all is refused the same way.
+            let mut v = priced("0.25", "10", "60000", 1, "0");
+            v.pricing.clear();
+            let e = check_algo(
+                &option_order(CALL, Side::Bid, "0.1", "2000"),
+                "s1",
+                Some(&limits),
+                &v,
+            )
+            .unwrap_err();
+            assert!(e.contains("no venue pricing"), "{e}");
+        }
+
+        #[test]
+        fn a_chains_class_limits_each_option_it_admits() {
+            use super::super::checks::{algo_limits_of, check_algo};
+            let limits = algo_limits_of(&serde_json::json!({
+                "limits": {
+                    "order_usd": "1000000", "instrument_usd": "1000000", "gross_usd": "1000000",
+                    "classes": {"crypto": {"order_usd": "1000"}},
+                    "greeks": {"BTC": {"delta_usd": "1000000", "gamma_usd": "1000000",
+                                       "vega_usd": "1000000"}}
+                },
+                "scope": [{"venue": "derive-xyz", "chain": "BTC", "max_days": 30, "class": "crypto"}]
+            }))
+            .unwrap();
+            assert_eq!(limits.figured_class(CALL), Some("crypto"));
+            // 0.1 at delta 0.25 and 60,000 is 1,500 USD, over crypto's 1,000.
+            let e = check_algo(
+                &option_order(CALL, Side::Bid, "0.1", "2000"),
+                "s1",
+                Some(&limits),
+                &priced("0.25", "10", "60000", 1, "0"),
+            )
+            .unwrap_err();
+            assert!(e.contains("order_usd") && e.contains("crypto"), "{e}");
+            // The perpetual is no option of the chain: the default.
+            assert_eq!(limits.figured_class("BTC-PERP"), None);
+        }
+
+        #[test]
+        fn an_option_is_refused_without_its_underlyings_greek_limits() {
+            use super::super::checks::{algo_limits_of, check_algo};
+            let dollars_only = algo_limits_of(&serde_json::json!({
+                "limits": {"order_usd": "1000000", "instrument_usd": "1000000", "gross_usd": "1000000"}
+            }))
+            .unwrap();
+            let e = check_algo(
+                &option_order(CALL, Side::Bid, "0.1", "2000"),
+                "s1",
+                Some(&dollars_only),
+                &priced("0.25", "10", "60000", 1, "0"),
+            )
+            .unwrap_err();
+            assert!(e.contains("no greek limits for BTC"), "{e}");
+            // A Hyperliquid coin is no option's, and needs none.
+            assert!(
+                check_algo(
+                    &order(Side::Bid, "1", "100", TimeInForce::Gtc, false),
+                    "s1",
+                    Some(&dollars_only),
+                    &view("0")
                 )
                 .is_ok()
             );

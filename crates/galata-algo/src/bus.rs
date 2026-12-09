@@ -284,25 +284,51 @@ fn messages_of(window: Window) -> impl futures_util::Stream<Item = jetstream::Me
 /// wildcard per instrument, followed for good from the newest message.
 pub async fn market(
     js: jetstream::Context,
-    filters: Vec<String>,
+    mut filters: tokio::sync::watch::Receiver<Vec<String>>,
     tx: Sender<Input>,
 ) -> Result<(), String> {
-    if filters.is_empty() {
-        return Ok(());
-    }
-    let mut window = Window::new(
-        js,
-        MARKET_STREAM,
-        filters,
-        "the market window",
-        Resume::Latest,
-    );
+    // **Its filters may widen while it runs** (`add-derive-algo-execution`):
+    // an option the algo follows joins them, and the window is opened again
+    // on the new set from the newest message, as a lost one is.
+    let mut current = filters.borrow_and_update().clone();
+    let mut watching = true;
     loop {
-        let message = window.next().await;
-        if let Ok(envelope) = galata_broker::decode(&message.payload)
-            && tx.send(Input::Market(envelope)).await.is_err()
-        {
-            return Ok(());
+        while current.is_empty() {
+            if !watching || filters.changed().await.is_err() {
+                return Ok(());
+            }
+            current = filters.borrow_and_update().clone();
+        }
+        let mut window = Window::new(
+            js.clone(),
+            MARKET_STREAM,
+            current.clone(),
+            "the market window",
+            Resume::Latest,
+        );
+        loop {
+            tokio::select! {
+                biased;
+                changed = filters.changed(), if watching => {
+                    if changed.is_err() {
+                        // Nobody widens it any more: the set stands.
+                        watching = false;
+                        continue;
+                    }
+                    let next = filters.borrow_and_update().clone();
+                    if next != current {
+                        current = next;
+                        break;
+                    }
+                }
+                message = window.next() => {
+                    if let Ok(envelope) = galata_broker::decode(&message.payload)
+                        && tx.send(Input::Market(envelope)).await.is_err()
+                    {
+                        return Ok(());
+                    }
+                }
+            }
         }
     }
 }

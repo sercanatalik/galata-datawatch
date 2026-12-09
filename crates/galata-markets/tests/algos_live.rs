@@ -220,6 +220,12 @@ async fn rig_with(rate: u32) -> Rig {
         .entry("hyperliquid".into())
         .or_default()
         .insert("acct_s2".into());
+    // And one on a venue with options, for the greek limits.
+    markets
+        .exec_accounts
+        .entry("derive-xyz".into())
+        .or_default()
+        .insert("purse_s4".into());
     // The status folder galata-exec's and the ledger's reports are read from.
     let status = dir.path().join("status");
     std::fs::create_dir_all(&status).unwrap();
@@ -2604,4 +2610,461 @@ async fn a_class_figure_limits_its_instruments_lowered_while_enabled_raised_whil
         kept[0]["after"]["limits"]["classes"]["majors"]["instrument_usd"],
         "4600"
     );
+}
+
+// ---- greek limits on a venue with options (add-derive-algo-execution) ----
+
+const CALL: &str = "BTC-20261225-60000-C";
+/// Listed beside `CALL`, expiring 100 days from now: past a 30-day chain.
+const FAR: &str = "BTC-20270326-60000-C";
+
+/// As Derive's capture: `CALL` priced at delta 0.25 and vega 20 a contract,
+/// and BTC's perpetual and the call each marked against an index of 60,000.
+async fn derive_prices(broker: &Broker) {
+    let client = connect_with(
+        broker,
+        "datawatch-derive-xyz",
+        async_nats::ConnectOptions::new()
+            .custom_inbox_prefix(galata_broker::capture_inbox("derive-xyz")),
+    )
+    .await;
+    // Its listing of BTC's options, which the watchlist checks a scope by.
+    let listing = Listing {
+        venue: "derive-xyz".into(),
+        part: "BTC".into(),
+        dex: None,
+        read_at_micros: galata_markets::now_micros(),
+        refresh_secs: 1_800,
+        // Expiring 10 and 100 days from now, so a 30-day chain admits one
+        // whatever the day the test runs: the names' dates are only names.
+        instruments: [(CALL, 10), (FAR, 100)]
+            .map(|(name, days): (&str, i64)| {
+                (name, galata_markets::now_micros() + days * 86_400_000_000)
+            })
+            .into_iter()
+            .map(|(name, expiry_micros)| Listed {
+                name: name.into(),
+                ticker: name.into(),
+                contract: Contract::Option(galata_wire::watchlist::OptionTerms {
+                    underlying: "BTC".into(),
+                    strike: "60000".into(),
+                    expiry_micros,
+                    right: galata_wire::watchlist::Right::Call,
+                }),
+                active: true,
+            })
+            .collect(),
+    };
+    // And its perpetuals, under `main`.
+    let perpetuals = Listing {
+        venue: "derive-xyz".into(),
+        part: "main".into(),
+        dex: None,
+        read_at_micros: galata_markets::now_micros(),
+        refresh_secs: 1_800,
+        instruments: vec![perp("BTC-PERP")],
+    };
+    for (subject, listing) in [
+        ("listings.derive-xyz.BTC", &listing),
+        ("listings.derive-xyz.main", &perpetuals),
+    ] {
+        async_nats::jetstream::new(client.clone())
+            .publish(subject, serde_json::to_vec(listing).unwrap().into())
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+    }
+    let at = galata_markets::now_micros();
+    let on = |ticker: &str, event: Event| {
+        Envelope::new(
+            Venue::new("derive-xyz").unwrap(),
+            Ticker::new(ticker).unwrap(),
+            Some(at),
+            at,
+            event,
+        )
+    };
+    let mark = |m: &str| {
+        Event::Mark(galata_wire::Mark {
+            mark: Some(n(m)),
+            index: Some(n("60000")),
+            ..Default::default()
+        })
+    };
+    for e in [
+        on(
+            CALL,
+            Event::OptionPricing(galata_wire::OptionPricing {
+                delta: Some(n("0.25")),
+                gamma: Some(n("0")),
+                vega: Some(n("20")),
+                ..Default::default()
+            }),
+        ),
+        on(CALL, mark("2000")),
+        on("BTC-PERP", mark("60000")),
+    ] {
+        let subject = Subject::of(&e).unwrap();
+        client
+            .publish(
+                subject.as_str().to_string(),
+                galata_broker::encode(&e).unwrap().into(),
+            )
+            .await
+            .unwrap();
+    }
+    client.flush().await.unwrap();
+}
+
+/// galata-exec's and the ledger's reports for the Derive account.
+fn derive_reports(rig: &Rig) {
+    let status = rig._dir.path().join("status");
+    std::fs::write(
+        status.join("exec-derive-xyz.json"),
+        serde_json::to_vec(&json!({
+            "heartbeat_ms": now_ms(),
+            "accounts": {"purse_s4": {"window_rebuilt": true, "mismatched": []}},
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        status.join("ledger-derive-xyz.json"),
+        serde_json::to_vec(&json!({"accounts": {"purse_s4": {
+            "stream_connected": true, "events": {"fills": {"reach": "unknown"}}}}}))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+/// As galata-exec: one message on the Derive account's strategy window.
+async fn derive_window(rig: &Rig, strategy: &str, kind: &str, value: Value) {
+    let exec = connect_with(
+        &rig._broker,
+        galata_broker::GALATA_EXEC,
+        async_nats::ConnectOptions::new().custom_inbox_prefix(galata_broker::GALATA_EXEC_INBOX),
+    )
+    .await;
+    async_nats::jetstream::new(exec)
+        .publish(
+            streams::strategy_subject("derive-xyz", "purse_s4", strategy, kind),
+            serde_json::to_vec(&value).unwrap().into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn greek_limits_are_needed_to_enable_options_and_lowered_while_enabled() {
+    let rig = rig().await;
+    derive_prices(&rig._broker).await;
+    for _ in 0..100 {
+        if rig.markets.listings.of("derive-xyz").len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    derive_reports(&rig);
+    let cb = Who::Client("controlboard");
+    let dollars =
+        json!({"order_usd": "1000000", "instrument_usd": "1000000", "gross_usd": "1000000"});
+    let with = |delta: &str, gamma: Option<&str>, vega: Option<&str>| {
+        let mut l = dollars.clone();
+        let mut g = json!({"delta_usd": delta});
+        if let Some(gamma) = gamma {
+            g["gamma_usd"] = json!(gamma);
+        }
+        if let Some(vega) = vega {
+            g["vega_usd"] = json!(vega);
+        }
+        l["greeks"] = json!({"BTC": g});
+        l
+    };
+    let (status, body) = rig
+        .op(
+            "PUT",
+            "/v1/algos/a1",
+            Some(json!({
+                "strategy": "s1", "venue": "derive-xyz", "alias": "purse_s4",
+                "token_sha256": digest(A1.as_bytes()),
+                "scope": [{"venue": "derive-xyz", "ticker": CALL},
+                          {"venue": "derive-xyz", "ticker": "BTC-PERP"}],
+                "limits": with("1000000", Some("100000"), None),
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // Enabling without a BTC vega limit is refused, naming both.
+    let (status, body) = rig.ask("POST", "/v1/algos/a1/enable", cb, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let why = body["error"].as_str().unwrap();
+    assert!(why.contains("BTC") && why.contains("vega_usd"), "{body}");
+
+    // A greek limit on an underlying the scope does not trade is refused.
+    let mut eth = with("1000000", Some("100000"), Some("200"));
+    eth["greeks"]["ETH"] = json!({"delta_usd": "1", "gamma_usd": "1", "vega_usd": "1"});
+    let (status, body) = rig.ask("PUT", "/v1/algos/a1/limits", cb, Some(eth)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("ETH"), "{body}");
+
+    // With all three it is enabled.
+    let (status, body) = rig
+        .ask(
+            "PUT",
+            "/v1/algos/a1/limits",
+            cb,
+            Some(with("1000000", Some("100000"), Some("200"))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    rig.switch("a1", true, cb).await;
+
+    // Raising a greek figure while enabled waits for a disable.
+    let (status, body) = rig
+        .ask(
+            "PUT",
+            "/v1/algos/a1/limits",
+            cb,
+            Some(with("1500000", Some("100000"), Some("200"))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("disable"),
+        "{body}"
+    );
+
+    // Holding 9 calls, 180 a point of vega, with a buy of 1 resting: 200.
+    derive_window(
+        &rig,
+        "s1",
+        "positions",
+        json!({"as_of_ms": 1, "positions": [{"coin": CALL, "size": "9", "entry_price": "2000"}]}),
+    )
+    .await;
+    derive_window(
+        &rig,
+        "s1",
+        "open_orders",
+        json!({"as_of_ms": 1, "orders": [{"coin": CALL, "side": "bid", "order_id": "1",
+               "cloid": "0x67610001000000010000000000000001", "remaining": "1", "price": "2000"}]}),
+    )
+    .await;
+
+    // Lowering vega to 190 is taken, and the resting buy that would make 200
+    // is cancelled.
+    let (status, body) = rig
+        .ask(
+            "PUT",
+            "/v1/algos/a1/limits",
+            cb,
+            Some(with("1000000", Some("100000"), Some("190"))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["cancelled"], 1, "{body}");
+
+    // Admission measures an option by its greeks: a buy past 190 is refused,
+    // a sell that brings vega down is placed.
+    let path = "/v1/exec/derive-xyz/purse_s4/orders";
+    let call = |id: &str, side: &str| {
+        let mut o = real_order(id, side, "1", "2000", json!({}));
+        o["ticker"] = json!(CALL);
+        o
+    };
+    let (status, body) = rig
+        .ask("POST", path, Who::Token(A1), Some(call("a1-r1-1", "buy")))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("BTC vega_usd limit of 190"),
+        "{body}"
+    );
+    let (status, body) = rig
+        .ask("POST", path, Who::Token(A1), Some(call("a1-r1-2", "sell")))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    // The perpetual is in scope, and a hedge on it is placed.
+    let mut hedge = real_order("a1-r1-3", "sell", "1", "60000", json!({}));
+    hedge["ticker"] = json!("BTC-PERP");
+    let (status, body) = rig.ask("POST", path, Who::Token(A1), Some(hedge)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    // The lowering is kept with the figures before and after.
+    let (_, changes) = rig.op("GET", "/v1/algos/a1/changes", None).await;
+    let lowered = changes["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|c| c["action"] == "limits")
+        .unwrap();
+    assert_eq!(
+        lowered["before"]["limits"]["greeks"]["BTC"]["vega_usd"],
+        "200"
+    );
+    assert_eq!(
+        lowered["after"]["limits"]["greeks"]["BTC"]["vega_usd"],
+        "190"
+    );
+    assert_eq!(lowered["cancelled"], 1, "{lowered}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chain_admits_its_options_within_its_horizon_and_adds_nothing_to_the_watchlist() {
+    let rig = rig().await;
+    derive_prices(&rig._broker).await;
+    derive_reports(&rig);
+    for _ in 0..100 {
+        if rig.markets.listings.of("derive-xyz").len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let record = |scope: Value| {
+        json!({
+            "strategy": "s1", "venue": "derive-xyz", "alias": "purse_s4",
+            "token_sha256": digest(A1.as_bytes()),
+            "scope": scope,
+            "limits": {"order_usd": "1000000", "instrument_usd": "1000000",
+                       "gross_usd": "1000000",
+                       "greeks": {"BTC": {"delta_usd": "1000000", "gamma_usd": "1000000",
+                                          "vega_usd": "1000000"}}},
+        })
+    };
+    // A chain on an underlying Derive lists no options on is refused.
+    let (status, body) = rig
+        .op(
+            "PUT",
+            "/v1/algos/a1",
+            Some(record(
+                json!([{"venue": "derive-xyz", "chain": "DOGE", "max_days": 30}]),
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("DOGE"), "{body}");
+
+    let (status, body) = rig
+        .op(
+            "PUT",
+            "/v1/algos/a1",
+            Some(record(json!([
+                {"venue": "derive-xyz", "chain": "BTC", "max_days": 30},
+                {"venue": "derive-xyz", "ticker": "BTC-PERP"},
+            ]))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["scope"][0]["chain"], "BTC", "{body}");
+    assert_eq!(body["scope"][0]["max_days"], 30, "{body}");
+
+    // The chain added no option to the watchlist; the perpetual is on it.
+    let (_, watchlist) = rig.op("GET", "/v1/watchlist", None).await;
+    let keys: Vec<&str> = watchlist["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["key"].as_str().unwrap())
+        .filter(|k| k.starts_with("derive-xyz"))
+        .collect();
+    assert_eq!(keys, ["derive-xyz.main.BTC-PERP"], "{watchlist}");
+
+    // Enabled, an option within 30 days is in scope; one in March is not.
+    rig.switch("a1", true, Who::Client("controlboard")).await;
+    let path = "/v1/exec/derive-xyz/purse_s4/orders";
+    let on = |id: &str, ticker: &str| {
+        let mut o = real_order(id, "buy", "0.1", "2000", json!({}));
+        o["ticker"] = json!(ticker);
+        o
+    };
+    let (status, body) = rig
+        .ask("POST", path, Who::Token(A1), Some(on("a1-r1-1", CALL)))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let (status, body) = rig
+        .ask("POST", path, Who::Token(A1), Some(on("a1-r1-2", FAR)))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("out_of_scope"),
+        "{body}"
+    );
+
+    // The algo follows an option its chain admits: on the watchlist, by it.
+    let follow = |ticker: &str| json!({"venue": "derive-xyz", "ticker": ticker});
+    let (status, body) = rig
+        .ask(
+            "POST",
+            "/v1/algos/a1/follow",
+            Who::Token(A1),
+            Some(follow(CALL)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["added"], true, "{body}");
+    let (_, watchlist) = rig.op("GET", "/v1/watchlist", None).await;
+    let entry = watchlist["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["ticker"] == CALL)
+        .cloned()
+        .expect("followed");
+    assert_eq!(entry["added_by"], "algo:a1", "{entry}");
+    // Again: already followed.
+    let (_, again) = rig
+        .ask(
+            "POST",
+            "/v1/algos/a1/follow",
+            Who::Token(A1),
+            Some(follow(CALL)),
+        )
+        .await;
+    assert_eq!(again["added"], false, "{again}");
+    // One its chain does not admit, and another client, are refused.
+    let (status, body) = rig
+        .ask(
+            "POST",
+            "/v1/algos/a1/follow",
+            Who::Token(A1),
+            Some(follow(FAR)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, _) = rig
+        .ask(
+            "POST",
+            "/v1/algos/a1/follow",
+            Who::Client("controlboard"),
+            Some(follow(CALL)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Its chains: what each admits now, from the listing.
+    let (status, chains) = rig
+        .ask("GET", "/v1/algos/a1/chains", Who::Token(A1), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{chains}");
+    let chain = &chains["chains"][0];
+    assert_eq!(chain["underlying"], "BTC", "{chains}");
+    let options: Vec<&str> = chain["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["ticker"].as_str().unwrap())
+        .collect();
+    assert_eq!(options, [CALL], "{chains}");
+    let (status, _) = rig
+        .ask("GET", "/v1/algos/a1/chains", Who::Client("watcher"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "the account grant reads it too");
 }

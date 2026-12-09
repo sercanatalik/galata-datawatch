@@ -41,7 +41,7 @@ granted (`crates/galata-markets/src/access.rs`):
 | `/v1/watchlist/live` | the same as `event: snapshot`, then each `add` and `remove` | server-sent events |
 | `POST /v1/watchlist` | add a perpetual (`venue`, `dex`, `ticker`) or an option (`venue`, `underlying`, `expiry`, `strike` as a string, `right`); to the clients granted watchlist writes | JSON |
 | `DELETE /v1/watchlist/{venue}/{dex}/{name}` | remove an added entry; `main` is the main dex; to the clients granted watchlist writes | JSON |
-| `/v1/watchlist/candidates/{venue}[?q]` | what can be added: a perpetual venue's perpetuals by dex, an options venue's underlyings | JSON |
+| `/v1/watchlist/candidates/{venue}[?q]` | what can be added: a perpetual venue's perpetuals by dex, an options venue's underlyings and its perpetuals | JSON |
 | `/v1/watchlist/candidates/{venue}/{underlying}[/{expiry}]` | an underlying's expiries, then one expiry's strikes with the call and put listed at each | JSON |
 | `/v1/health` | every service's state and findings, judged when asked; no token | JSON |
 | `/health` | that it answers; no token | text |
@@ -89,6 +89,9 @@ curl -sH "$T" -H 'content-type: application/json' -X POST "$M/v1/watchlist" \
   -d '{"venue":"hyperliquid","dex":"xyz","ticker":"TSLA"}'
 curl -sH "$T" -H 'content-type: application/json' -X POST "$M/v1/watchlist" \
   -d '{"venue":"derive-xyz","underlying":"BTC","expiry":"2026-12-25","strike":"60000","right":"put"}'
+# A Derive perpetual is added as any perpetual is, from Derive's `main` listing.
+curl -sH "$T" -H 'content-type: application/json' -X POST "$M/v1/watchlist" \
+  -d '{"venue":"derive-xyz","ticker":"BTC-PERP"}'
 curl -sH "$T" -X DELETE "$M/v1/watchlist/hyperliquid/xyz/TSLA"
 # What BTC's options can be added, by expiry and then strike.
 curl -sH "$T" "$M/v1/watchlist/candidates/derive-xyz/BTC"
@@ -670,8 +673,11 @@ POST   /v1/algos/{name}/disable   -> {cancelled, unacknowledged}              co
 POST   /v1/algos/{name}/pause     -> {changed, cancelled, unacknowledged}     controlboard, operator
 POST   /v1/algos/{name}/resume    -> {changed}                                controlboard, operator
 PUT    /v1/algos/{name}/params  {set?, clear?} -> {params, changed}           controlboard, operator
-PUT    /v1/algos/{name}/limits  {order_usd, instrument_usd, gross_usd, classes?}
+PUT    /v1/algos/{name}/limits  {order_usd, instrument_usd, gross_usd, classes?, greeks?}
                                   -> {limits, changed, cancelled}             controlboard, operator
+POST   /v1/algos/{name}/follow  {venue, ticker} -> {followed, added}          the algo itself
+GET    /v1/algos/{name}/chains  -> {chains: [{venue, underlying, max_days, read_at_micros, options}]}
+                                                                              the algo, account grant
 ```
 
 - **A record starts disabled.** A strategy, a paper account and a token's
@@ -717,6 +723,31 @@ PUT    /v1/algos/{name}/limits  {order_usd, instrument_usd, gross_usd, classes?}
   would refuse, as admission would judge it, and answers how many
   (`cancelled`); no position is closed, and an order that reduces one is
   still placed. Each change is kept on `ALGO_CHANGES` as `limits`.
+- **An option is limited by its greeks** (`add-derive-algo-execution`). For
+  the dollar limits, an option's worth is its delta-notional, |size × delta ×
+  S|, at the venue's own delta and the underlying's index `S`, not its
+  premium; a perpetual's is still its size at its price. `limits.greeks`
+  states, per underlying, `delta_usd` (net delta), `gamma_usd` (gamma per 1%
+  move) and `vega_usd` (vega per volatility point), each a positive decimal
+  string of US dollars:
+
+  ```sh
+  curl -X PUT -H "$T" -H 'Content-Type: application/json' "$M/v1/algos/a1/limits" \
+    -d '{"order_usd": "2000", "instrument_usd": "5000", "gross_usd": "20000",
+         "greeks": {"BTC": {"delta_usd": "1000", "gamma_usd": "200", "vega_usd": "150"}}}'
+  ```
+
+  An underlying the scope's options and `<CCY>-PERP` perpetuals do not name
+  is refused (422). An algo on a real account whose scope holds an option is
+  enabled only with all three figures for each underlying it has options on
+  (409, naming the underlying and the figure). Admission sums the strategy's
+  options and perpetual of the underlying with the order, and refuses a
+  figure past its limit unless the order takes it toward zero, so a hedge is
+  always placed. A new option order needs the venue's pricing of it and the
+  underlying's index no older than two minutes, else it is refused naming
+  which; cancels always pass. Greek figures follow the same rules as the
+  others while enabled: only a lowering is taken, and it cancels each resting
+  order the new figure would refuse.
 - **An algo's scope is the instruments it may trade** (`add-algo-scope`):
   `"scope": [{"venue": "hyperliquid", "ticker": "HYPE"}, ...]`, each a venue
   that takes paper orders and galata's ticker, with `"dex"` where the venue
@@ -727,6 +758,18 @@ PUT    /v1/algos/{name}/limits  {order_usd, instrument_usd, gross_usd, classes?}
   watchlist refuses refuses the change. A narrowed scope removes nothing from
   the watchlist. The runner hands the scope to the algo, which reads its
   market data and may read others besides, and trades only within it.
+- **A scope entry may name an option chain** (`add-derive-algo-execution`):
+  `{"venue": "derive-xyz", "chain": "BTC", "max_days": 30, "class": "crypto"}`
+  admits every option of the underlying the venue's latest listing shows
+  active and expiring within `max_days` at the time of an order. A chain on a
+  venue with no options, without a horizon of a day or more, or on an
+  underlying the venue lists no options on, is refused (422). It adds nothing
+  to the watchlist: the algo follows each option it wants through `POST
+  /v1/algos/{name}/follow`, by its own token, which adds an option the chain
+  admits now to the watchlist as added by `algo:<name>` and refuses any other
+  (422). `GET /v1/algos/{name}/chains` gives each chain's admitted options,
+  for the algo and the account grant's clients. A chain's class is each
+  option's it admits, and its underlying is one the greek limits name.
 - **An algo's token is known by its digest alone.** `scripts/algo-token.sh
   <name>` puts a new token in the vault as `GALATA_MARKETS_TOKEN_ALGO_<NAME>`
   and prints only its SHA-256, which the record is given. The token is

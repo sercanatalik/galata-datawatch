@@ -179,7 +179,13 @@ pub fn subscription_limit(venue: &str) -> Option<u32> {
 pub fn instrument_problem(venue: &str, ticker: &str) -> Option<String> {
     match venue {
         #[cfg(feature = "derive-xyz")]
-        derive_xyz::VENUE => derive_xyz::OptionName::parse(ticker).err(),
+        // An option's name, or a perpetual's (`add-derive-algo-execution`).
+        derive_xyz::VENUE => match derive_xyz::perpetual_currency(ticker) {
+            Some(_) => None,
+            None => derive_xyz::OptionName::parse(ticker)
+                .err()
+                .map(|e| format!("{e}, or a perpetual's name, <CCY>-PERP")),
+        },
         _ => None,
     }
 }
@@ -457,8 +463,11 @@ impl AdapterConfig {
             #[cfg(feature = "derive-xyz")]
             AdapterConfig::DeriveXyz(config) => {
                 for name in seen {
+                    // A perpetual too: one followed with no option of its
+                    // underlying is captured as itself, not implied.
                     if !config.instruments.contains(name)
-                        && derive_xyz::OptionName::parse(name).is_ok()
+                        && (derive_xyz::OptionName::parse(name).is_ok()
+                            || derive_xyz::perpetual_currency(name).is_some())
                     {
                         config.instruments.push(name.clone());
                     }
@@ -1473,10 +1482,12 @@ mod derive_xyz_tests {
             instrument_problem(derive_xyz::VENUE, "BTC-20261225-60000-P"),
             None
         );
-        let problem = instrument_problem(derive_xyz::VENUE, "BTC-PERP").unwrap();
-        assert!(problem.contains("BTC-PERP"), "{problem}");
+        // A perpetual's name is one the set may hold (`add-derive-algo-execution`).
+        assert_eq!(instrument_problem(derive_xyz::VENUE, "BTC-PERP"), None);
+        let problem = instrument_problem(derive_xyz::VENUE, "BTC").unwrap();
+        assert!(problem.contains("BTC"), "{problem}");
         assert!(
-            problem.contains("<CCY>-<YYYYMMDD>-<STRIKE>-<C|P>"),
+            problem.contains("<CCY>-<YYYYMMDD>-<STRIKE>-<C|P>") && problem.contains("<CCY>-PERP"),
             "{problem}"
         );
     }
@@ -1655,5 +1666,31 @@ async fn derive_listing(
         }
         groups.push(pages);
     }
+    // **Then the perpetuals**, every underlying's at once, as the part `main`
+    // (`add-derive-algo-execution`): what lets the watchlist follow a
+    // perpetual as it follows an option.
+    let mut pages = Vec::new();
+    let mut page = 1;
+    loop {
+        tokio::time::sleep(pace).await;
+        match client.perp_page(page, now()).await {
+            Ok(answer) => {
+                let of = serde_json::from_slice::<derive_xyz::wire::ListingAnswer>(&answer.payload)
+                    .ok()
+                    .and_then(|a| a.result)
+                    .map_or(1, |r| r.pagination.num_pages);
+                pages.push(Ok(answer));
+                if page >= of {
+                    break;
+                }
+                page += 1;
+            }
+            Err(e) => {
+                pages.push(Err(failure(e)));
+                break;
+            }
+        }
+    }
+    groups.push(pages);
     groups
 }

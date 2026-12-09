@@ -115,6 +115,11 @@ pub enum Input {
         /// galata-markets' reason.
         reason: String,
     },
+    /// **An option it asked to follow is followed** (`add-derive-algo-
+    /// execution`): its market data and terms are handed from now on.
+    Followed(Instrument),
+    /// **What changed in one of its chains' listings**.
+    Listing(crate::algo::ChainListing),
 }
 
 /// What the core asks of the runner.
@@ -139,6 +144,15 @@ pub enum Out {
         /// What to send.
         intent: Intent,
     },
+    /// **Ask galata-markets to follow this option** for the algo, which one
+    /// of its chains admits; hand back [`Input::Followed`], or a refusal
+    /// under `follow:<venue>:<ticker>`.
+    Follow(Instrument),
+}
+
+/// The id a follow's refusal is handed back under.
+pub fn follow_id(instrument: &Instrument) -> String {
+    format!("follow:{}:{}", instrument.venue, instrument.ticker)
 }
 
 /// How the algo stands.
@@ -180,6 +194,8 @@ pub struct Core {
     /// Each instrument's newest touch, (bid, ask), from its quotes: the
     /// worst price a market order on a real account is sent at.
     touch: BTreeMap<Instrument, (galata_wire::Num, galata_wire::Num)>,
+    /// **Each chain's options as last listed**, by `(venue, underlying)`.
+    chain_options: BTreeMap<(String, String), Vec<crate::algo::ListedOption>>,
     placed_order: VecDeque<String>,
     ids: Ids,
     record: Option<Record>,
@@ -217,6 +233,7 @@ impl Core {
             placed: HashMap::new(),
             terms: BTreeMap::new(),
             touch: BTreeMap::new(),
+            chain_options: BTreeMap::new(),
             placed_order: VecDeque::new(),
             ids,
             record: None,
@@ -300,6 +317,19 @@ impl Core {
             }
         }
         match input {
+            // Kept in every phase, handed while running: a chain listed while
+            // the algo is disabled is there for it to read once it starts.
+            Input::Listing(listing) if self.phase != Phase::Running => {
+                self.apply_listing(&listing);
+                Ok(Vec::new())
+            }
+            // In every phase: what it follows stays followed across a disable.
+            Input::Followed(instrument) => {
+                if !self.declared.instruments.contains(&instrument) {
+                    self.declared.instruments.push(instrument);
+                }
+                Ok(Vec::new())
+            }
             Input::Terms(instrument, terms) => {
                 if self.declared.instruments.contains(&instrument) {
                     self.terms.insert(instrument, terms);
@@ -375,6 +405,12 @@ impl Core {
                 })
             }
             Input::Timer => self.call("on_timer", now_micros, |algo, ctx| algo.on_timer(ctx)),
+            Input::Listing(listing) => {
+                self.apply_listing(&listing);
+                self.call("on_listing", now_micros, |algo, ctx| {
+                    algo.on_listing(ctx, &listing)
+                })
+            }
             Input::Refused {
                 client_order_id,
                 reason,
@@ -396,6 +432,8 @@ impl Core {
             now_micros,
             ids: &mut self.ids,
             intents: Vec::new(),
+            follows: Vec::new(),
+            chain_options: &self.chain_options,
             terms: &self.terms,
             limits: self.record.as_ref().and_then(|r| r.limits.as_ref()),
             paused: self.record.as_ref().is_some_and(|r| r.paused),
@@ -420,11 +458,29 @@ impl Core {
             return Ok(Vec::new());
         };
         let mut outs = Vec::new();
+        for instrument in ctx.follows {
+            let admitted = self
+                .scope
+                .chains()
+                .iter()
+                .any(|c| c.admits(&instrument.venue, &instrument.ticker, now_micros));
+            if admitted {
+                outs.push(Out::Follow(instrument));
+            } else {
+                outs.push(Out::Refuse {
+                    client_order_id: follow_id(&instrument),
+                    reason: format!(
+                        "out_of_scope: {}:{} is no option the algo's chains admit",
+                        instrument.venue, instrument.ticker
+                    ),
+                });
+            }
+        }
         for mut intent in ctx.intents {
             if record.venue != galata_broker::PAPER_VENUE {
                 self.priced_for_the_venue(&mut intent);
             }
-            if let Some(reason) = self.out_of_scope(&intent) {
+            if let Some(reason) = self.out_of_scope(&intent, now_micros) {
                 let client_order_id = match &intent {
                     Intent::Place {
                         client_order_id, ..
@@ -495,25 +551,40 @@ impl Core {
         }
     }
 
+    /// A chain's listing applied to what the core holds of it.
+    fn apply_listing(&mut self, listing: &crate::algo::ChainListing) {
+        let held = self
+            .chain_options
+            .entry((listing.venue.clone(), listing.underlying.clone()))
+            .or_default();
+        held.retain(|o| !listing.delisted.contains(&o.ticker));
+        for option in &listing.listed {
+            if !held.iter().any(|o| o.ticker == option.ticker) {
+                held.push(option.clone());
+            }
+        }
+        held.sort_by(|a, b| a.ticker.cmp(&b.ticker));
+    }
+
     /// **Why an intent is outside the scope**, where it is (design D6): a
     /// placement by venue and ticker; an amendment by its order's, where the
     /// core knows it (by ticker alone for a resting row that states no
     /// venue), and left to galata-markets for one it never saw. A cancel
     /// never is.
-    fn out_of_scope(&self, intent: &Intent) -> Option<String> {
+    fn out_of_scope(&self, intent: &Intent, now_micros: i64) -> Option<String> {
         let refusal =
             |what: String| Some(format!("out_of_scope: {what} is not in the algo's scope"));
         match intent {
             Intent::Place { order, .. } => {
                 let i = &order.instrument;
-                (!self.scope.contains(&i.venue, &i.ticker))
+                (!self.scope.admits(&i.venue, &i.ticker, now_micros))
                     .then(|| format!("{}:{}", i.venue, i.ticker))
                     .and_then(refusal)
             }
             Intent::Amend {
                 client_order_id, ..
             } => match self.placed.get(client_order_id) {
-                Some((Some(venue), ticker)) if !self.scope.contains(venue, ticker) => {
+                Some((Some(venue), ticker)) if !self.scope.admits(venue, ticker, now_micros) => {
                     refusal(format!("{venue}:{ticker}"))
                 }
                 Some((None, ticker)) if !self.scope.has_ticker(ticker) => refusal(ticker.clone()),
@@ -918,6 +989,199 @@ mod tests {
     }
 
     #[test]
+    fn a_chain_in_a_record_admits_its_options_by_their_expiry_day() {
+        // 2026-12-09 12:00 UTC.
+        let now = 1_796_817_600_000_000;
+        let record: Record = serde_json::from_value(serde_json::json!({
+            "strategy": "s1", "venue": "derive-xyz", "alias": "purse_s4", "enabled": true,
+            "scope": [
+                {"venue": "derive-xyz", "chain": "BTC", "max_days": 30, "class": "crypto"},
+                {"venue": "derive-xyz", "ticker": "BTC-PERP"}
+            ]
+        }))
+        .unwrap();
+        let scope = &record.scope;
+        assert_eq!(scope.chains().len(), 1);
+        assert_eq!(
+            scope.instruments(),
+            [Instrument::new("derive-xyz", "BTC-PERP")]
+        );
+        assert!(scope.admits("derive-xyz", "BTC-PERP", now));
+        assert!(
+            scope.admits("derive-xyz", "BTC-20261225-60000-P", now),
+            "16 days out"
+        );
+        assert!(
+            scope.admits("derive-xyz", "BTC-20261209-90000-C", now),
+            "today's"
+        );
+        assert!(
+            !scope.admits("derive-xyz", "BTC-20261208-90000-C", now),
+            "yesterday's"
+        );
+        assert!(
+            !scope.admits("derive-xyz", "BTC-20270326-60000-C", now),
+            "past 30 days"
+        );
+        assert!(
+            !scope.admits("derive-xyz", "ETH-20261225-1500-C", now),
+            "another underlying"
+        );
+        assert!(
+            !scope.admits("hyperliquid", "BTC-20261225-60000-P", now),
+            "another venue"
+        );
+        assert_eq!(
+            scope.class("derive-xyz", "BTC-20261225-60000-P"),
+            Some("crypto")
+        );
+        assert_eq!(scope.class("derive-xyz", "BTC-PERP"), None);
+        assert!(scope.has_ticker("BTC-20261225-60000-P"));
+        assert!(!scope.is_empty());
+    }
+
+    /// What a [`Follower`] was handed: market tickers, refusals, and how many
+    /// options its chain held when it started.
+    type Handed = Arc<Mutex<(Vec<String>, Vec<String>, usize)>>;
+
+    /// Follows the options it is told to on start, and says what it is handed.
+    struct Follower {
+        follow: Vec<&'static str>,
+        seen: Handed,
+    }
+    impl crate::algo::Algo for Follower {
+        fn declare(&self, scope: &Scope) -> Declared {
+            Declared::market(scope.instruments(), [Kind::Quotes])
+        }
+        fn on_start(&mut self, ctx: &mut Ctx, _book: &Book) {
+            // What its chain listed while it was disabled, readable now.
+            self.seen.lock().unwrap().2 = ctx.chain_options("derive-xyz", "BTC").len();
+            for t in &self.follow {
+                ctx.follow(Instrument::new("derive-xyz", t));
+            }
+        }
+        fn on_market(&mut self, _ctx: &mut Ctx, e: &Envelope) {
+            let t = e
+                .ticker()
+                .map(|t| t.as_str().to_string())
+                .unwrap_or_default();
+            self.seen.lock().unwrap().0.push(t);
+        }
+        fn on_refused(&mut self, _ctx: &mut Ctx, id: &str, _why: &str) {
+            self.seen.lock().unwrap().1.push(id.to_string());
+        }
+    }
+
+    #[test]
+    fn a_chain_option_is_followed_then_handed_and_another_refused() {
+        use std::sync::{Arc, Mutex};
+        // 2026-12-09 12:00 UTC.
+        let now = 1_796_817_600_000_000;
+        let scope = Scope::new([Instrument::new("derive-xyz", "BTC-PERP")]).with_chain(
+            crate::algo::Chain {
+                venue: "derive-xyz".into(),
+                underlying: "BTC".into(),
+                max_days: 30,
+                class: None,
+            },
+        );
+        let seen = Arc::new(Mutex::new((Vec::new(), Vec::new(), 0)));
+        let mut core = Core::new(
+            Box::new(Follower {
+                follow: vec!["BTC-20261225-60000-P", "BTC-20270326-60000-C"],
+                seen: seen.clone(),
+            }),
+            Ids::new("f1", 1).unwrap(),
+            scope.clone(),
+        );
+        // Listed while disabled: kept, not handed.
+        let listed = crate::algo::ChainListing {
+            venue: "derive-xyz".into(),
+            underlying: "BTC".into(),
+            listed: vec![crate::algo::ListedOption {
+                ticker: "BTC-20261225-60000-P".into(),
+                strike: "60000".into(),
+                expiry_micros: 1_798_185_600_000_000,
+                right: "put".into(),
+            }],
+            delisted: Vec::new(),
+        };
+        assert!(core.handle(Input::Listing(listed), now).unwrap().is_empty());
+        let mut record = record(true);
+        record.venue = "derive-xyz".into();
+        record.scope = scope;
+        assert_eq!(
+            core.handle(Input::Record(Some(record)), now).unwrap(),
+            vec![Out::ReadBook]
+        );
+        let outs = core.handle(Input::Book(Book::default()), now).unwrap();
+        assert_eq!(
+            seen.lock().unwrap().2,
+            1,
+            "the chain's listing, read on start"
+        );
+        assert_eq!(
+            outs[0],
+            Out::Follow(Instrument::new("derive-xyz", "BTC-20261225-60000-P"))
+        );
+        assert!(
+            matches!(&outs[1], Out::Refuse { client_order_id, reason }
+                if client_order_id == "follow:derive-xyz:BTC-20270326-60000-C"
+                    && reason.contains("out_of_scope")),
+            "{outs:?}"
+        );
+        // Not handed before it is followed; handed after.
+        let put = quote("derive-xyz", "BTC-20261225-60000-P");
+        core.handle(Input::Market(put.clone()), now).unwrap();
+        assert!(seen.lock().unwrap().0.is_empty());
+        core.handle(
+            Input::Followed(Instrument::new("derive-xyz", "BTC-20261225-60000-P")),
+            now,
+        )
+        .unwrap();
+        core.handle(Input::Market(put), now).unwrap();
+        assert_eq!(seen.lock().unwrap().0, ["BTC-20261225-60000-P"]);
+    }
+
+    #[test]
+    fn a_chains_changes_are_what_it_lists_and_no_longer_lists() {
+        use crate::algo::ListedOption;
+        let option = |t: &str| ListedOption {
+            ticker: t.into(),
+            strike: "1".into(),
+            expiry_micros: 1,
+            right: "call".into(),
+        };
+        let key = ("derive-xyz".to_string(), "BTC".to_string());
+        let empty = BTreeMap::new();
+        let first = BTreeMap::from([(key.clone(), vec![option("A"), option("B")])]);
+        let changes = crate::run::listing_changes(&empty, &first);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].listed.len(), 2, "a first reading lists all");
+        assert!(crate::run::listing_changes(&first, &first).is_empty());
+        let next = BTreeMap::from([(key, vec![option("B"), option("C")])]);
+        let changes = crate::run::listing_changes(&first, &next);
+        assert_eq!(changes[0].listed, [option("C")]);
+        assert_eq!(changes[0].delisted, ["A"]);
+    }
+
+    #[test]
+    fn an_option_names_its_expiry_day() {
+        use crate::algo::option_expiry_day;
+        // 2026-12-25 00:00 UTC; Derive's BTC options expire at 08:00.
+        assert_eq!(
+            option_expiry_day("BTC-20261225-60000-P"),
+            Some(("BTC", 1_798_156_800_000_000))
+        );
+        assert_eq!(
+            option_expiry_day("WTI-20240229-82_75-C"),
+            Some(("WTI", 1_709_164_800_000_000)),
+            "a leap day"
+        );
+        assert_eq!(option_expiry_day("BTC-PERP"), None);
+    }
+
+    #[test]
     fn a_scope_states_each_entrys_class_and_one_from_before_states_none() {
         use crate::algo::Algo;
         use std::sync::{Arc, Mutex};
@@ -1291,25 +1555,28 @@ mod tests {
             price: Some(n("1")),
             size: None,
         };
-        assert!(core.out_of_scope(&amend("placed-btc")).is_some());
-        assert!(core.out_of_scope(&amend("placed-hype")).is_none());
-        assert!(core.out_of_scope(&amend("resting-hype")).is_none());
+        assert!(core.out_of_scope(&amend("placed-btc"), 0).is_some());
+        assert!(core.out_of_scope(&amend("placed-hype"), 0).is_none());
+        assert!(core.out_of_scope(&amend("resting-hype"), 0).is_none());
         assert!(
-            core.out_of_scope(&amend("resting-elsewhere")).is_some(),
+            core.out_of_scope(&amend("resting-elsewhere"), 0).is_some(),
             "its ticker in scope on another venue only"
         );
         assert!(
-            core.out_of_scope(&amend("older-hype")).is_none(),
+            core.out_of_scope(&amend("older-hype"), 0).is_none(),
             "an older row, by ticker alone"
         );
         assert!(
-            core.out_of_scope(&amend("never-seen")).is_none(),
+            core.out_of_scope(&amend("never-seen"), 0).is_none(),
             "galata-markets decides"
         );
         assert!(
-            core.out_of_scope(&Intent::Cancel {
-                client_order_id: "placed-btc".into()
-            })
+            core.out_of_scope(
+                &Intent::Cancel {
+                    client_order_id: "placed-btc".into()
+                },
+                0
+            )
             .is_none()
         );
     }

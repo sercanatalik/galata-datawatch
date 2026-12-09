@@ -484,6 +484,10 @@ impl<V: Venue> Exec<V> {
             mismatched: account.map(|a| a.mismatched.clone()).unwrap_or_default(),
             rebuilt: account.is_some_and(|a| a.window_rebuilt),
             untrusted: book.and_then(|b| b.untrusted.clone()),
+            // No venue galata-exec trades lists options yet, so it holds no
+            // option pricing: an option command would be refused for want of
+            // it, the safe way, until a venue with options fills it in.
+            ..checks::View::default()
         }
     }
 

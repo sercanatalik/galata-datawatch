@@ -94,11 +94,12 @@ const MINUTE_MICROS: i64 = 60_000_000;
 /// venue and galata's ticker a paper order names, and the dex where the venue
 /// has more than one. The dex only tells the watchlist where to list it; an
 /// order is matched on venue and ticker, as paper trading names instruments.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ScopeEntry {
     /// The venue.
     pub venue: String,
-    /// galata's ticker.
+    /// galata's ticker. Empty for a chain, which names no one instrument.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ticker: String,
     /// The dex, where the venue has more than one and it is not the main.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -108,12 +109,123 @@ pub struct ScopeEntry {
     /// entry kept before classes existed states none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub class: Option<String>,
+    /// **An option chain** (`add-derive-algo-execution`, design D8): the
+    /// underlying whose listed options the entry admits, in place of a
+    /// ticker. Its class, where stated, is each admitted option's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain: Option<String>,
+    /// A chain's horizon in whole days: it admits an option expiring within
+    /// it at the time of an order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_days: Option<u32>,
 }
 
+/// A day, in micros.
+const DAY_MICROS: i64 = 86_400_000_000;
+
 impl ScopeEntry {
-    /// `<venue>:<ticker>`, as a refusal names it.
+    /// `<venue>:<ticker>`, or `<venue>:<underlying> options within <n> days`
+    /// for a chain, as a refusal names it.
     pub fn label(&self) -> String {
-        format!("{}:{}", self.venue, self.ticker)
+        match &self.chain {
+            Some(chain) => format!(
+                "{}:{chain} options within {} days",
+                self.venue,
+                self.max_days.unwrap_or_default()
+            ),
+            None => format!("{}:{}", self.venue, self.ticker),
+        }
+    }
+
+    /// **Whether this entry admits `venue:ticker` at `now_micros`**: its own
+    /// instrument, or, for a chain, an option of its underlying the venue's
+    /// listing shows active and expiring after now and within the horizon.
+    /// A chain whose underlying's listing is not held admits nothing.
+    pub fn admits(
+        &self,
+        venue: &str,
+        ticker: &str,
+        listings: &BTreeMap<String, galata_wire::watchlist::Listing>,
+        now_micros: i64,
+    ) -> bool {
+        if self.venue != venue {
+            return false;
+        }
+        let Some(chain) = &self.chain else {
+            return self.ticker == ticker;
+        };
+        if galata_wire::exec::checks::option_underlying(ticker) != Some(chain.as_str()) {
+            return false;
+        }
+        let horizon = i64::from(self.max_days.unwrap_or_default()) * DAY_MICROS;
+        listings.get(chain).is_some_and(|listing| {
+            listing.instruments.iter().any(|i| {
+                i.ticker == ticker
+                    && i.active
+                    && matches!(
+                        &i.contract,
+                        galata_wire::watchlist::Contract::Option(terms)
+                            if terms.expiry_micros > now_micros
+                                && terms.expiry_micros <= now_micros.saturating_add(horizon)
+                    )
+            })
+        })
+    }
+
+    /// The entry's own checks, apart from what only the venue's listing can
+    /// say: a chain names an underlying and a horizon of a day or more on a
+    /// venue that lists options, and no ticker; any other entry a ticker and
+    /// no horizon.
+    fn check(&self, ticker_taken: &str) -> Result<(), Response> {
+        match &self.chain {
+            Some(chain) => {
+                if self.venue != crate::watchlist::OPTIONS_VENUE {
+                    return Err(invalid(format!(
+                        "the scope's {} is a chain on a venue that lists no options; chains are \
+                         taken on {}",
+                        self.label(),
+                        crate::watchlist::OPTIONS_VENUE
+                    )));
+                }
+                let named = !chain.is_empty()
+                    && chain
+                        .chars()
+                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+                if !named || !self.ticker.is_empty() {
+                    return Err(invalid(format!(
+                        "the scope's chain {chain:?} names an underlying, upper-case letters and \
+                         digits, and no ticker"
+                    )));
+                }
+                if self.max_days.is_none_or(|d| d < 1) {
+                    return Err(invalid(format!(
+                        "the scope's {} needs a horizon, max_days, of one day or more",
+                        self.label()
+                    )));
+                }
+            }
+            None => {
+                if self.max_days.is_some() {
+                    return Err(invalid(format!(
+                        "the scope's {} states max_days, which only a chain takes",
+                        self.label()
+                    )));
+                }
+                if galata_wire::Ticker::new(self.ticker.clone()).is_err() {
+                    return Err(invalid(format!(
+                        "the scope's {} names a ticker {ticker_taken} does not take",
+                        self.label()
+                    )));
+                }
+            }
+        }
+        if let Some(class) = &self.class {
+            token(&format!("the scope's {} class", self.label()), class)?;
+        }
+        if let Some(dex) = &self.dex {
+            token("the scope's dex", dex)?;
+        }
+        Ok(())
     }
 }
 
@@ -122,7 +234,9 @@ impl ScopeEntry {
 pub fn normalised(mut scope: Vec<ScopeEntry>) -> Vec<ScopeEntry> {
     scope.sort();
     // An instrument given twice is kept once, the first class it was given.
-    scope.dedup_by(|b, a| a.venue == b.venue && a.ticker == b.ticker && a.dex == b.dex);
+    scope.dedup_by(|b, a| {
+        a.venue == b.venue && a.ticker == b.ticker && a.dex == b.dex && a.chain == b.chain
+    });
     scope
 }
 
@@ -139,6 +253,7 @@ pub fn classes(scope: &[ScopeEntry]) -> Vec<String> {
 pub fn instrument_keys(scope: &[ScopeEntry]) -> Vec<String> {
     scope
         .iter()
+        .filter(|e| e.chain.is_none())
         .map(|e| galata_wire::params::instrument_key(&e.venue, &e.ticker))
         .collect()
 }
@@ -169,6 +284,120 @@ pub struct Limits {
     /// instruments whose scope entry states that class. Gross has none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub classes: BTreeMap<String, ClassLimits>,
+    /// **Each underlying's greek limits** (`add-derive-algo-execution`,
+    /// `algo-limits`), by the underlying's name: required, all three, for
+    /// each underlying the scope may trade options on.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub greeks: BTreeMap<String, GreekFigures>,
+}
+
+/// **An underlying's greek limits**, each in US dollars as a decimal string:
+/// net delta, gamma per 1% move, and vega per volatility point, either way.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GreekFigures {
+    /// The most the strategy's net delta in the underlying may be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_usd: Option<String>,
+    /// The most its gamma per 1% move may be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gamma_usd: Option<String>,
+    /// The most its vega per volatility point may be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vega_usd: Option<String>,
+}
+
+impl GreekFigures {
+    /// Each figure by its name.
+    fn named(&self) -> [(&'static str, &Option<String>); 3] {
+        [
+            ("delta_usd", &self.delta_usd),
+            ("gamma_usd", &self.gamma_usd),
+            ("vega_usd", &self.vega_usd),
+        ]
+    }
+}
+
+/// **The underlyings a scope may trade options on**: each option entry's
+/// underlying, each once.
+pub fn option_underlyings(scope: &[ScopeEntry]) -> Vec<String> {
+    let mut out: Vec<String> = scope
+        .iter()
+        .filter_map(|e| {
+            e.chain
+                .as_deref()
+                .or_else(|| galata_wire::exec::checks::option_underlying(&e.ticker))
+        })
+        .map(str::to_string)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// **The underlyings a scope's greek limits may name**: those of its options
+/// and of its `<CCY>-PERP` perpetuals, each once.
+pub fn greek_underlyings(scope: &[ScopeEntry]) -> Vec<String> {
+    let mut out: Vec<String> = scope
+        .iter()
+        .filter_map(|e| {
+            e.chain
+                .as_deref()
+                .or_else(|| galata_wire::exec::checks::underlying(&e.ticker))
+        })
+        .map(str::to_string)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// **The first greek figure a scope's options need and `limits` does not
+/// state**: `(underlying, figure)`.
+pub fn greeks_missing(
+    limits: Option<&Limits>,
+    scope: &[ScopeEntry],
+) -> Option<(String, &'static str)> {
+    let none = Limits::default();
+    let limits = limits.unwrap_or(&none);
+    for u in option_underlyings(scope) {
+        let figures = limits.greeks.get(&u).cloned().unwrap_or_default();
+        if let Some((name, _)) = figures.named().into_iter().find(|(_, v)| v.is_none()) {
+            return Some((u, name));
+        }
+    }
+    None
+}
+
+/// **The first greek figure a change raises**: higher than before, or
+/// stated before and no longer. `None` where every figure stays or falls.
+pub fn greeks_raised(before: Option<&Limits>, after: &Limits) -> Option<String> {
+    let n = |v: &Option<String>| v.as_deref().and_then(|s| s.parse::<Num>().ok());
+    let none = GreekFigures::default();
+    let before = before.map(|l| &l.greeks);
+    let underlyings: std::collections::BTreeSet<&String> = before
+        .into_iter()
+        .flat_map(|g| g.keys())
+        .chain(after.greeks.keys())
+        .collect();
+    for u in underlyings {
+        let was = before.and_then(|g| g.get(u)).unwrap_or(&none);
+        let now = after.greeks.get(u).unwrap_or(&none);
+        for ((name, w), (_, v)) in was.named().into_iter().zip(now.named()) {
+            let raised = match (n(w), n(v)) {
+                (Some(w), Some(v)) => v > w,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if raised {
+                return Some(format!(
+                    "{name} for {u} to {}",
+                    v.as_deref().unwrap_or("none")
+                ));
+            }
+        }
+    }
+    None
 }
 
 /// **A class's own figures**, each in US dollars as a decimal string.
@@ -226,6 +455,26 @@ impl Limits {
                 if !positive(value) {
                     return Err(invalid(format!(
                         "the limit {name} for {class} {value:?} is not a positive decimal \
+                         number of US dollars"
+                    )));
+                }
+            }
+        }
+        for (underlying, figures) in &self.greeks {
+            let named = !underlying.is_empty()
+                && underlying
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+            if !named {
+                return Err(invalid(format!(
+                    "{underlying:?} is not an underlying's name: upper-case letters and digits"
+                )));
+            }
+            for (name, value) in figures.named() {
+                let Some(value) = value else { continue };
+                if !positive(value) {
+                    return Err(invalid(format!(
+                        "the limit {name} for {underlying} {value:?} is not a positive decimal \
                          number of US dollars"
                     )));
                 }
@@ -544,6 +793,8 @@ pub fn routes(markets: Shared, grant: AccountGrant) -> Router {
         .route("/v1/algos/{name}/resume", post(resume_route))
         .route("/v1/algos/{name}/params", axum::routing::put(params_route))
         .route("/v1/algos/{name}/limits", axum::routing::put(limits_route))
+        .route("/v1/algos/{name}/follow", post(follow_route))
+        .route("/v1/algos/{name}/chains", get(chains_route))
         .with_state(markets);
     reads.merge(one).layer(Extension(grant))
 }
@@ -594,18 +845,7 @@ pub fn scope_ok(scope: Vec<ScopeEntry>) -> Result<Vec<ScopeEntry>, Response> {
                 crate::paper::VENUES.join(", ")
             )));
         }
-        if galata_wire::Ticker::new(entry.ticker.clone()).is_err() {
-            return Err(invalid(format!(
-                "the scope's {} names a ticker paper trading does not take",
-                entry.label()
-            )));
-        }
-        if let Some(class) = &entry.class {
-            token(&format!("the scope's {} class", entry.label()), class)?;
-        }
-        if let Some(dex) = &entry.dex {
-            token("the scope's dex", dex)?;
-        }
+        entry.check("paper trading")?;
     }
     Ok(normalised(scope))
 }
@@ -1065,18 +1305,7 @@ pub fn real_scope_ok(venue: &str, scope: Vec<ScopeEntry>) -> Result<Vec<ScopeEnt
                 entry.label()
             )));
         }
-        if galata_wire::Ticker::new(entry.ticker.clone()).is_err() {
-            return Err(invalid(format!(
-                "the scope's {} names a ticker galata does not take",
-                entry.label()
-            )));
-        }
-        if let Some(class) = &entry.class {
-            token(&format!("the scope's {} class", entry.label()), class)?;
-        }
-        if let Some(dex) = &entry.dex {
-            token("the scope's dex", dex)?;
-        }
+        entry.check("galata")?;
     }
     Ok(normalised(scope))
 }
@@ -1209,9 +1438,39 @@ async fn put(
         Some(n) => n,
         None => next_number(markets).await?,
     };
+    // A chain's underlying must be one its venue lists options on
+    // (`add-derive-algo-execution`); a chain adds nothing to the watchlist.
+    for entry in &scope {
+        let Some(chain) = &entry.chain else { continue };
+        let listings = markets.listings.of(&entry.venue);
+        if listings.is_empty() {
+            return Err(refuse(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "{}'s listing has not been read from its capture, so the scope's {} cannot \
+                     be checked",
+                    entry.venue,
+                    entry.label()
+                ),
+            ));
+        }
+        let lists_options = chain != galata_wire::watchlist::MAIN_DEX
+            && listings.get(chain).is_some_and(|l| {
+                l.instruments
+                    .iter()
+                    .any(|i| matches!(i.contract, galata_wire::watchlist::Contract::Option(_)))
+            });
+        if !lists_options {
+            return Err(invalid(format!(
+                "the scope's {} names an underlying {} lists no options on",
+                entry.label(),
+                entry.venue
+            )));
+        }
+    }
     // Each instrument of its scope followed before the record is kept
     // (design D3): one the watchlist refuses refuses the change.
-    for entry in &scope {
+    for entry in scope.iter().filter(|e| e.chain.is_none()) {
         if crate::paper::follow(
             markets,
             &entry.venue,
@@ -1367,6 +1626,15 @@ async fn switch(
                     "{name} trades {}/{} and states no {limit} limit: an algo on a real \
                      account is enabled only with all three limits",
                     before.venue, before.alias
+                ),
+            ));
+        }
+        if let Some((u, figure)) = greeks_missing(before.limits.as_ref(), &before.scope) {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                format!(
+                    "{name} may trade options on {u} and states no {u} {figure} limit: an \
+                     algo with options in scope is enabled only with its greek limits"
                 ),
             ));
         }
@@ -1772,7 +2040,7 @@ pub fn limits_raised(
             });
         }
     }
-    None
+    greeks_raised(before, after)
 }
 
 async fn set_limits(
@@ -1803,6 +2071,13 @@ async fn set_limits(
             )));
         }
     }
+    let underlyings = greek_underlyings(&before.scope);
+    if let Some(u) = limits.greeks.keys().find(|u| !underlyings.contains(u)) {
+        return Err(invalid(format!(
+            "{u} is no underlying of {name}'s scope: greek limits are stated for the \
+             underlyings of its options and perpetuals"
+        )));
+    }
     if before.limits.as_ref() == Some(&limits) {
         return Ok(Json(json!({
             "name": name,
@@ -1820,6 +2095,18 @@ async fn set_limits(
                 StatusCode::CONFLICT,
                 format!(
                     "{name} is enabled on {}/{} and would state no {missing} limit",
+                    before.venue, before.alias
+                ),
+            ));
+        }
+        if !before.on_paper()
+            && let Some((u, figure)) = greeks_missing(Some(&limits), &before.scope)
+        {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                format!(
+                    "{name} is enabled on {}/{} with options on {u} and would state no {u} \
+                     {figure} limit",
                     before.venue, before.alias
                 ),
             ));
@@ -1871,6 +2158,112 @@ async fn set_limits(
         "unacknowledged": unacknowledged,
     }))
     .into_response())
+}
+
+// ---- an algo's chains (add-derive-algo-execution) ---------------------------
+
+/// What an algo asks to follow.
+#[derive(Debug, Deserialize)]
+pub struct FollowBody {
+    /// The venue.
+    pub venue: String,
+    /// The option, by galata's ticker: the venue's name for it.
+    pub ticker: String,
+}
+
+/// `POST /v1/algos/{name}/follow` (`algo-runner`, "The algo may ask to
+/// follow an option of its chain"): by the algo itself, an option one of its
+/// chains admits now, added to the shared watchlist as added by the algo.
+/// Answers whether it was added or already followed; a refusal of the
+/// watchlist's is answered as it gave it.
+pub async fn follow_route(
+    State(markets): State<Shared>,
+    Extension(client): Extension<Client>,
+    Path(name): Path<String>,
+    body: Result<Json<FollowBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let body = match body {
+        Ok(Json(body)) => body,
+        Err(rejection) => return invalid(format!("the follow cannot be read: {rejection}")),
+    };
+    if algo_of(&client) != Some(name.as_str()) {
+        return forbidden("an algo's follows");
+    }
+    let Some(record) = markets.algos.record(&name) else {
+        return not_recorded(&name);
+    };
+    let listings = markets.listings.of(&body.venue);
+    let now = crate::now_micros();
+    let admitted = record
+        .scope
+        .iter()
+        .any(|e| e.chain.is_some() && e.admits(&body.venue, &body.ticker, &listings, now));
+    if !admitted {
+        return invalid(format!(
+            "{}:{} is no option {name}'s chains admit now",
+            body.venue, body.ticker
+        ));
+    }
+    match crate::paper::follow(&markets, &body.venue, &body.ticker, None, client.name()).await {
+        Ok(added) => Json(json!({
+            "venue": body.venue,
+            "ticker": body.ticker,
+            "followed": true,
+            "added": added,
+        }))
+        .into_response(),
+        Err(refused) => refused,
+    }
+}
+
+/// `GET /v1/algos/{name}/chains` (`algo-runner`, "A chain's listings reach
+/// the algo without a restart"): for each chain of the algo's scope, the
+/// options it admits now, from the venue's latest listing, and when that
+/// listing was read. For the algo itself and the account grant's clients.
+pub async fn chains_route(
+    State(markets): State<Shared>,
+    Extension(grant): Extension<AccountGrant>,
+    Extension(client): Extension<Client>,
+    Path(name): Path<String>,
+) -> Response {
+    if algo_of(&client) != Some(name.as_str()) && !granted(grant.0, &client) {
+        return crate::access::not_granted();
+    }
+    let Some(record) = markets.algos.record(&name) else {
+        return not_recorded(&name);
+    };
+    let now = crate::now_micros();
+    let chains: Vec<Value> = record
+        .scope
+        .iter()
+        .filter_map(|e| Some((e, e.chain.as_ref()?)))
+        .map(|(entry, underlying)| {
+            let listings = markets.listings.of(&entry.venue);
+            let listing = listings.get(underlying);
+            let options: Vec<Value> = listing
+                .into_iter()
+                .flat_map(|l| l.instruments.iter())
+                .filter(|i| entry.admits(&entry.venue, &i.ticker, &listings, now))
+                .filter_map(|i| match &i.contract {
+                    galata_wire::watchlist::Contract::Option(terms) => Some(json!({
+                        "ticker": i.ticker,
+                        "strike": terms.strike,
+                        "expiry_micros": terms.expiry_micros,
+                        "right": terms.right,
+                    })),
+                    galata_wire::watchlist::Contract::Perpetual => None,
+                })
+                .collect();
+            json!({
+                "venue": entry.venue,
+                "underlying": underlying,
+                "max_days": entry.max_days,
+                "read_at_micros": listing.map(|l| l.read_at_micros),
+                "options": options,
+            })
+        })
+        .collect();
+    Json(json!({ "name": name, "chains": chains })).into_response()
 }
 
 // ---- an algo's activity -------------------------------------------------------
@@ -2163,11 +2556,19 @@ pub fn strategy_of(record: &Record, named: Option<&str>) -> Result<String, Respo
 /// **An algo's placement on an instrument of its scope**, or the refusal
 /// `out_of_scope` naming it (`add-algo-scope`, design D4). An empty scope
 /// refuses every one.
-pub fn in_scope(record: &Record, name: &str, venue: &str, ticker: &str) -> Result<(), Response> {
+pub fn in_scope(
+    markets: &crate::Markets,
+    record: &Record,
+    name: &str,
+    venue: &str,
+    ticker: &str,
+) -> Result<(), Response> {
+    let listings = markets.listings.of(venue);
+    let now = crate::now_micros();
     if record
         .scope
         .iter()
-        .any(|e| e.venue == venue && e.ticker == ticker)
+        .any(|e| e.admits(venue, ticker, &listings, now))
     {
         return Ok(());
     }
@@ -2181,7 +2582,12 @@ pub fn in_scope(record: &Record, name: &str, venue: &str, ticker: &str) -> Resul
 /// one placed before paper rows named their instrument's venue (design D9).
 /// Every newer order is checked by [`in_scope`], venue and ticker.
 pub fn ticker_in_scope(record: &Record, name: &str, ticker: &str) -> Result<(), Response> {
-    if record.scope.iter().any(|e| e.ticker == ticker) {
+    let option_of = galata_wire::exec::checks::option_underlying(ticker);
+    if record
+        .scope
+        .iter()
+        .any(|e| e.ticker == ticker || (e.chain.is_some() && e.chain.as_deref() == option_of))
+    {
         return Ok(());
     }
     Err(refuse(
@@ -2368,18 +2774,21 @@ mod tests {
                 ticker: "HYPE".into(),
                 dex: None,
                 class: None,
+                ..ScopeEntry::default()
             },
             ScopeEntry {
                 venue: "derive-xyz".into(),
                 ticker: "HYPE-20261225-40-C".into(),
                 dex: None,
                 class: None,
+                ..ScopeEntry::default()
             },
             ScopeEntry {
                 venue: "hyperliquid".into(),
                 ticker: "HYPE".into(),
                 dex: None,
                 class: None,
+                ..ScopeEntry::default()
             },
         ]);
         assert_eq!(scoped.scope.len(), 2, "a repeated entry is kept once");
@@ -2398,6 +2807,7 @@ mod tests {
             ticker: ticker.into(),
             dex: None,
             class: None,
+            ..ScopeEntry::default()
         }
     }
 
@@ -2422,21 +2832,130 @@ mod tests {
     }
 
     #[test]
-    fn an_order_is_in_scope_by_venue_and_ticker_and_an_empty_scope_takes_none() {
-        let mut r = record("s1", "p1", "t");
-        assert_eq!(
-            in_scope(&r, "a1", "hyperliquid", "HYPE")
-                .unwrap_err()
-                .status(),
-            StatusCode::FORBIDDEN
-        );
-        r.scope = vec![entry("hyperliquid", "HYPE")];
-        assert!(in_scope(&r, "a1", "hyperliquid", "HYPE").is_ok());
-        assert!(in_scope(&r, "a1", "hyperliquid", "BTC").is_err());
+    fn an_entry_admits_its_own_instrument_by_venue_and_ticker() {
+        let none = BTreeMap::new();
+        let e = entry("hyperliquid", "HYPE");
+        assert!(e.admits("hyperliquid", "HYPE", &none, 0));
+        assert!(!e.admits("hyperliquid", "BTC", &none, 0));
         assert!(
-            in_scope(&r, "a1", "derive-xyz", "HYPE").is_err(),
+            !e.admits("derive-xyz", "HYPE", &none, 0),
             "the venue counts"
         );
+    }
+
+    /// A chain of BTC options within `days`, and BTC's listing: a put expiring
+    /// on day 10, a call on day 45, and an inactive put on day 5.
+    fn chain_and_listing(
+        days: u32,
+    ) -> (
+        ScopeEntry,
+        BTreeMap<String, galata_wire::watchlist::Listing>,
+    ) {
+        use galata_wire::watchlist::{Contract, Listed, Listing, OptionTerms, Right};
+        let day = |d: i64| d * DAY_MICROS;
+        let option = |name: &str, expiry: i64, active: bool| Listed {
+            name: name.into(),
+            ticker: name.into(),
+            contract: Contract::Option(OptionTerms {
+                underlying: "BTC".into(),
+                strike: "60000".into(),
+                expiry_micros: expiry,
+                right: Right::Put,
+            }),
+            active,
+        };
+        let listing = Listing {
+            venue: "derive-xyz".into(),
+            part: "BTC".into(),
+            dex: None,
+            read_at_micros: 0,
+            refresh_secs: 1_800,
+            instruments: vec![
+                option("BTC-19700111-60000-P", day(10), true),
+                option("BTC-19700215-60000-C", day(45), true),
+                option("BTC-19700106-60000-P", day(5), false),
+            ],
+        };
+        let chain = ScopeEntry {
+            venue: "derive-xyz".into(),
+            chain: Some("BTC".into()),
+            max_days: Some(days),
+            ..ScopeEntry::default()
+        };
+        (chain, BTreeMap::from([("BTC".to_string(), listing)]))
+    }
+
+    #[test]
+    fn a_chain_admits_its_listed_active_options_within_its_horizon() {
+        let (chain, listings) = chain_and_listing(30);
+        assert!(chain.admits("derive-xyz", "BTC-19700111-60000-P", &listings, 0));
+        assert!(
+            !chain.admits("derive-xyz", "BTC-19700215-60000-C", &listings, 0),
+            "past the horizon"
+        );
+        assert!(
+            !chain.admits("derive-xyz", "BTC-19700106-60000-P", &listings, 0),
+            "inactive"
+        );
+        assert!(
+            !chain.admits(
+                "derive-xyz",
+                "BTC-19700111-60000-P",
+                &listings,
+                11 * DAY_MICROS
+            ),
+            "expired by then"
+        );
+        assert!(
+            !chain.admits("derive-xyz", "BTC-PERP", &listings, 0),
+            "no option"
+        );
+        assert!(
+            !chain.admits("derive-xyz", "BTC-19700111-60000-P", &BTreeMap::new(), 0),
+            "nothing without the listing"
+        );
+        // Wider, the later expiry is in.
+        let (wide, listings) = chain_and_listing(60);
+        assert!(wide.admits("derive-xyz", "BTC-19700215-60000-C", &listings, 0));
+    }
+
+    #[test]
+    fn a_chain_entry_names_an_underlying_and_a_horizon_on_an_options_venue() {
+        let chain = |venue: &str, u: &str, days: Option<u32>, ticker: &str| ScopeEntry {
+            venue: venue.into(),
+            ticker: ticker.into(),
+            chain: Some(u.into()),
+            max_days: days,
+            ..ScopeEntry::default()
+        };
+        let kept = scope_ok(vec![chain("derive-xyz", "BTC", Some(30), "")]).unwrap();
+        assert_eq!(kept[0].label(), "derive-xyz:BTC options within 30 days");
+        // On a venue with no options, no horizon, a zero one, a name that is
+        // not an underlying's, a ticker beside the chain.
+        for bad in [
+            chain("hyperliquid", "BTC", Some(30), ""),
+            chain("derive-xyz", "BTC", None, ""),
+            chain("derive-xyz", "BTC", Some(0), ""),
+            chain("derive-xyz", "btc", Some(30), ""),
+            chain("derive-xyz", "BTC", Some(30), "BTC-PERP"),
+        ] {
+            let refused = scope_ok(vec![bad]).unwrap_err();
+            assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        let mut horizon_on_ticker = entry("derive-xyz", "BTC-PERP");
+        horizon_on_ticker.max_days = Some(3);
+        assert!(scope_ok(vec![horizon_on_ticker]).is_err());
+        // Two chains are two entries; the same chain twice is one.
+        let two = scope_ok(vec![
+            chain("derive-xyz", "BTC", Some(30), ""),
+            chain("derive-xyz", "ETH", Some(30), ""),
+            chain("derive-xyz", "BTC", Some(7), ""),
+        ])
+        .unwrap();
+        assert_eq!(two.len(), 2);
+        // A chain's underlying is one its greek limits may name.
+        assert_eq!(option_underlyings(&two), ["BTC", "ETH"]);
+        assert!(instrument_keys(&two).is_empty(), "a chain is no instrument");
     }
 
     #[test]
@@ -2642,6 +3161,7 @@ mod tests {
             instrument_usd: None,
             gross_usd: Some("1000.50".into()),
             classes: BTreeMap::new(),
+            greeks: BTreeMap::new(),
         };
         assert_eq!(two.missing(), Some("instrument_usd"));
         assert!(two.check().is_ok());
@@ -2707,6 +3227,7 @@ mod tests {
             instrument_usd: Some("50".into()),
             gross_usd: Some("300".into()),
             classes: BTreeMap::new(),
+            greeks: BTreeMap::new(),
         };
         let majors = |figure: &str| Limits {
             classes: [(

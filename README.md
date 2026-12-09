@@ -239,7 +239,7 @@ cargo add galata-datawatch --features rh-chain
 | Feature | Venue | Source | Credential |
 |---|---|---|---|
 | `hyperliquid` | Hyperliquid perps, including HIP-3 dexes | WebSocket stream | none |
-| `derive-xyz` | Derive (derive.xyz) options, with each underlying's index and perpetual | WebSocket stream, reference data by REST | none |
+| `derive-xyz` | Derive (derive.xyz) options, with each underlying's index and perpetual, and perpetuals watched on their own | WebSocket stream, reference data by REST | none |
 | `rh-chain` | Robinhood Chain (Arbitrum Orbit L2) tokenized equities | block cursor over `eth_getLogs`, bounded at finalized | provider RPC key |
 | `rh-crypto` | Robinhood Crypto Trading API | signed REST poll (Ed25519) | API key + private key |
 

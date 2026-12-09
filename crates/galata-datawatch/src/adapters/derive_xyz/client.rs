@@ -132,6 +132,30 @@ impl Client {
         ))
     }
 
+    /// **One page of the venue's live perpetuals**, every underlying's at
+    /// once (`add-derive-algo-execution`): asked without a currency, the venue
+    /// answers each of them (21 on one page, measured 2026-12-09). Classified
+    /// under the part `main`, which the listing publishes them as.
+    pub async fn perp_page(&self, page: u32, now_micros: i64) -> Result<Payload, FetchError> {
+        let bytes = self
+            .post(
+                GET_ALL_INSTRUMENTS,
+                serde_json::json!({
+                    "instrument_type": "perp",
+                    "expired": false,
+                    "page": page,
+                    "page_size": super::wire::LISTING_PAGE_SIZE,
+                }),
+            )
+            .await?;
+        Ok(super::listing_page(
+            super::wire::LISTING,
+            Some(galata_wire::watchlist::MAIN_DEX),
+            bytes,
+            now_micros,
+        ))
+    }
+
     /// One instrument's reference data, as the venue sent it.
     ///
     /// **A name the venue does not know is not an error here.** The venue

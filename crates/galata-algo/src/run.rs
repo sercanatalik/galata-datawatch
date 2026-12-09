@@ -39,6 +39,11 @@ pub const TERMS_RETRY_FIRST: Duration = Duration::from_secs(15);
 /// The longest wait between two reads of an instrument's terms.
 pub const TERMS_RETRY_MAX: Duration = Duration::from_secs(300);
 
+/// How often the chains' listings are read (`add-derive-algo-execution`):
+/// often beside a listing's half-hour refresh, so an option past its horizon
+/// is told within a minute.
+pub const CHAINS_EVERY: Duration = Duration::from_secs(60);
+
 type Make = Box<dyn Fn() -> Box<dyn Algo> + Send + Sync>;
 
 /// **The algos a binary can run**, by name: the private repository's own.
@@ -322,11 +327,42 @@ pub async fn run(
         name.clone(),
         tx.clone(),
     ));
+    // What it reads, widened by each option it follows
+    // (`add-derive-algo-execution`): the market window's filters follow it.
+    let mut reading = declared.clone();
+    let (filters_tx, filters_rx) = tokio::sync::watch::channel(reading.market_filters());
     {
-        let (js, tx, filters) = (js.clone(), tx.clone(), declared.market_filters());
+        let (js, tx) = (js.clone(), tx.clone());
         tasks.spawn(async move {
-            if let Err(error) = crate::bus::market(js, filters, tx).await {
+            if let Err(error) = crate::bus::market(js, filters_rx, tx).await {
                 tracing::error!(%error, "the market window is not being read");
+            }
+        });
+    }
+    // Its chains' listings, read from galata-markets and handed as what
+    // changed (`algo-runner`, "A chain's listings reach the algo without a
+    // restart").
+    if !scope.chains().is_empty() {
+        let (markets, tx, name) = (markets.clone(), tx.clone(), name.clone());
+        tasks.spawn(async move {
+            let mut held: BTreeMap<(String, String), Vec<crate::algo::ListedOption>> =
+                BTreeMap::new();
+            let mut tick = tokio::time::interval(CHAINS_EVERY);
+            loop {
+                tick.tick().await;
+                let now = match markets.chains(&name).await {
+                    Ok(now) => now,
+                    Err(error) => {
+                        tracing::warn!(%error, "the chains' listings were not read");
+                        continue;
+                    }
+                };
+                for listing in listing_changes(&held, &now) {
+                    if tx.send(Input::Listing(listing)).await.is_err() {
+                        return;
+                    }
+                }
+                held = now;
             }
         });
     }
@@ -381,51 +417,10 @@ pub async fn run(
     }
     // Each declared instrument's terms, as galata-markets states them now
     // (`add-algo-instrument-terms`, design D2): the market window only carries the
-    // ones capture publishes from here on. Read in the background, one at a
-    // time (galata-markets answers this slowly, and reads at once time out
-    // together), and those not read are read again until they are
-    // (`retry-algo-terms`): a slow answer never holds the start up.
-    {
-        let (markets, tx) = (markets.clone(), tx.clone());
-        let mut left = declared.instruments.clone();
-        tasks.spawn(async move {
-            let mut wait = TERMS_RETRY_FIRST;
-            while !left.is_empty() {
-                let mut missed = Vec::new();
-                for instrument in left {
-                    let why = match markets.terms(&instrument.venue, &instrument.ticker).await {
-                        Ok(Some(terms)) => {
-                            tracing::info!(
-                                venue = instrument.venue,
-                                ticker = instrument.ticker,
-                                step = %terms.lot_size,
-                                "terms read"
-                            );
-                            if tx.send(Input::Terms(instrument, terms)).await.is_err() {
-                                return;
-                            }
-                            continue;
-                        }
-                        Ok(None) => "galata-markets states no terms".to_string(),
-                        Err(error) => error,
-                    };
-                    tracing::warn!(
-                        venue = instrument.venue,
-                        ticker = instrument.ticker,
-                        error = why,
-                        retry_in_s = wait.as_secs(),
-                        "terms not read; read again, or they come with capture's next"
-                    );
-                    missed.push(instrument);
-                }
-                left = missed;
-                if !left.is_empty() {
-                    tokio::time::sleep(wait).await;
-                    wait = (wait * 2).min(TERMS_RETRY_MAX);
-                }
-            }
-        });
-    }
+    // ones capture publishes from here on.
+    spawn_terms(&mut tasks, &markets, &tx, declared.instruments.clone());
+    // Kept for what starts later: a followed option's terms.
+    let later = tx.clone();
     drop(tx);
 
     let mut queue: VecDeque<Input> = VecDeque::new();
@@ -489,6 +484,38 @@ pub async fn run(
                     Ok(book) => queue.push_back(Input::Book(book)),
                     Err(error) => break_book(&mut report, now, &error),
                 },
+                Out::Follow(instrument) => {
+                    match markets
+                        .follow(&name, &instrument.venue, &instrument.ticker)
+                        .await
+                    {
+                        Ok(()) => {
+                            tracing::info!(
+                                venue = instrument.venue,
+                                ticker = instrument.ticker,
+                                "followed"
+                            );
+                            if !reading.instruments.contains(&instrument) {
+                                reading.instruments.push(instrument.clone());
+                                let _ = filters_tx.send(reading.market_filters());
+                                spawn_terms(&mut tasks, &markets, &later, vec![instrument.clone()]);
+                            }
+                            queue.push_back(Input::Followed(instrument));
+                        }
+                        Err(reason) => {
+                            tracing::info!(
+                                venue = instrument.venue,
+                                ticker = instrument.ticker,
+                                %reason,
+                                "not followed"
+                            );
+                            queue.push_back(Input::Refused {
+                                client_order_id: crate::core::follow_id(&instrument),
+                                reason,
+                            });
+                        }
+                    }
+                }
                 Out::Refuse {
                     client_order_id,
                     reason,
@@ -554,6 +581,94 @@ pub async fn run(
     let failed = outcome.is_err();
     let _ = report.flush(now_micros(), failed);
     outcome
+}
+
+/// **Read instruments' terms in the background**, one at a time (galata-markets
+/// answers this slowly, and reads at once time out together), each not read
+/// read again until it is (`retry-algo-terms`): a slow answer never holds the
+/// runner up.
+fn spawn_terms(
+    tasks: &mut tokio::task::JoinSet<()>,
+    markets: &Markets,
+    tx: &mpsc::Sender<Input>,
+    instruments: Vec<crate::Instrument>,
+) {
+    let (markets, tx) = (markets.clone(), tx.clone());
+    let mut left = instruments;
+    tasks.spawn(async move {
+        let mut wait = TERMS_RETRY_FIRST;
+        while !left.is_empty() {
+            let mut missed = Vec::new();
+            for instrument in left {
+                let why = match markets.terms(&instrument.venue, &instrument.ticker).await {
+                    Ok(Some(terms)) => {
+                        tracing::info!(
+                            venue = instrument.venue,
+                            ticker = instrument.ticker,
+                            step = %terms.lot_size,
+                            "terms read"
+                        );
+                        if tx.send(Input::Terms(instrument, terms)).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    Ok(None) => "galata-markets states no terms".to_string(),
+                    Err(error) => error,
+                };
+                tracing::warn!(
+                    venue = instrument.venue,
+                    ticker = instrument.ticker,
+                    error = why,
+                    retry_in_s = wait.as_secs(),
+                    "terms not read; read again, or they come with capture's next"
+                );
+                missed.push(instrument);
+            }
+            left = missed;
+            if !left.is_empty() {
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(TERMS_RETRY_MAX);
+            }
+        }
+    });
+}
+
+/// **What changed in each chain** between two readings: the options each now
+/// admits that it did not, and those it no longer does. A chain read for the
+/// first time lists every option; one with no change gives nothing.
+pub fn listing_changes(
+    before: &BTreeMap<(String, String), Vec<crate::algo::ListedOption>>,
+    now: &BTreeMap<(String, String), Vec<crate::algo::ListedOption>>,
+) -> Vec<crate::algo::ChainListing> {
+    let none = Vec::new();
+    let mut out = Vec::new();
+    let keys: std::collections::BTreeSet<&(String, String)> =
+        before.keys().chain(now.keys()).collect();
+    for key in keys {
+        let was = before.get(key).unwrap_or(&none);
+        let is = now.get(key).unwrap_or(&none);
+        let listed: Vec<crate::algo::ListedOption> = is
+            .iter()
+            .filter(|o| !was.iter().any(|w| w.ticker == o.ticker))
+            .cloned()
+            .collect();
+        let delisted: Vec<String> = was
+            .iter()
+            .filter(|w| !is.iter().any(|o| o.ticker == w.ticker))
+            .map(|w| w.ticker.clone())
+            .collect();
+        if listed.is_empty() && delisted.is_empty() && before.contains_key(key) {
+            continue;
+        }
+        out.push(crate::algo::ChainListing {
+            venue: key.0.clone(),
+            underlying: key.1.clone(),
+            listed,
+            delisted,
+        });
+    }
+    out
 }
 
 fn break_book(report: &mut Writer, now: i64, error: &str) {
