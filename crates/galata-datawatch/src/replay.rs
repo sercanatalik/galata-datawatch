@@ -34,7 +34,8 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
-use std::path::{Path, PathBuf};
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
 
 use arrow::array::{Array, BinaryArray, Int64Array, StringArray, UInt64Array};
 use galata_wire::Origin;
@@ -100,6 +101,13 @@ pub fn read_all(root: &Path) -> Result<Vec<Replayed>, ReplayError> {
 /// `venue=h` is not a prefix of `venue=hyperliquid`. `None` reads every scope;
 /// an **empty slice reads none**, because a caller that declared nothing asked
 /// for nothing.
+///
+/// **A scoped read lists only its scopes' subtrees** and the folders on the
+/// way down to them: another venue, account or kind beside a scope is never
+/// listed, let alone opened. A scope that is not a plain path below the root
+/// (empty, absolute, beginning with `.`, or holding `..`) reads nothing and
+/// lists nothing; the other scopes of the same read are read as usual. A
+/// partition inside two scopes is read once.
 pub fn read_range(
     root: &Path,
     scopes: Option<&[&str]>,
@@ -126,20 +134,38 @@ pub fn read_range(
 /// day of one account's order-history answers, 829 MB, on 2026-12-04.
 ///
 /// The listing is made up front, so a segment written while this runs is not
-/// read. An error ends the iteration after it is yielded.
+/// read, and it covers the scopes' subtrees alone, as [`read_range`] states.
+/// An error ends the iteration after it is yielded.
 pub fn stream_range(
     root: &Path,
     scopes: Option<&[&str]>,
     from_micros: i64,
     to_micros: i64,
 ) -> Replay {
+    let partitions = partitions_in_range(root, scopes, from_micros, to_micros);
+    replay_of(root, partitions, scopes, from_micros, to_micros)
+}
+
+/// The replay of `partitions`, those found for `scopes` and the range.
+///
+/// Apart from the walk that finds them, so the walk can be checked against
+/// the one it replaced on the same reading.
+fn replay_of(
+    root: &Path,
+    partitions: Vec<PathBuf>,
+    scopes: Option<&[&str]>,
+    from_micros: i64,
+    to_micros: i64,
+) -> Replay {
     let mut pending = Vec::new();
-    for partition in partitions_in_range(root, from_micros, to_micros) {
+    for partition in partitions {
         // The failure rows NAME payloads; they are not payloads. Replaying them
         // would ingest an error message as though it were a venue frame.
         if partition.ends_with("failures") {
             continue;
         }
+        // The walk enters only the scopes' subtrees; this is the last word on
+        // what a scope holds, so a walk that strayed could not widen a read.
         if !in_scope(root, &partition, scopes) {
             continue;
         }
@@ -605,14 +631,23 @@ impl Iterator for Replay {
 /// midnight each starts at, oldest first.
 ///
 /// For a reader that goes **a day at a time**: stepping through the range
-/// instead would visit every empty day of an open-ended one.
+/// instead would visit every empty day of an open-ended one. Scopes are
+/// followed as [`read_range`] follows them: only their subtrees are listed,
+/// and a scope that is not a plain path below the root finds no day.
 pub fn receipt_days(
     root: &Path,
     scopes: Option<&[&str]>,
     from_micros: i64,
     to_micros: i64,
 ) -> Vec<i64> {
-    let mut days: Vec<i64> = partitions_in_range(root, from_micros, to_micros)
+    let partitions = partitions_in_range(root, scopes, from_micros, to_micros);
+    days_of(root, partitions, scopes)
+}
+
+/// The receipt days of `partitions`, those found for `scopes`. Apart from the
+/// walk for the reason [`replay_of`] is.
+fn days_of(root: &Path, partitions: Vec<PathBuf>, scopes: Option<&[&str]>) -> Vec<i64> {
+    let mut days: Vec<i64> = partitions
         .into_iter()
         .filter(|p| !p.ends_with("failures") && in_scope(root, p, scopes))
         .filter_map(|p| {
@@ -727,17 +762,95 @@ fn strings<'a>(
 /// knowledge lives here rather than in `galata-segments` because it is a fact
 /// about **this store's layout**, and a segment store that knew one caller's
 /// partitioning scheme would be wrong for the next.
-fn partitions_in_range(root: &Path, from_micros: i64, to_micros: i64) -> Vec<PathBuf> {
+///
+/// **A scoped walk lists only its scopes' subtrees** (`scope-replay-to-its-
+/// subtree`): a folder is entered only where it lies on the way down to a
+/// scope or inside one. It used to list the whole root and let the scope drop
+/// what it found afterwards, and over a shared folder every entry listed is a
+/// file the host holds open: the derive-xyz ledger, publishing every second,
+/// held 80,233 of Hyperliquid's on 2026-12-09, 78,446 of them already removed.
+/// A scope is a path of components and nothing more, so the walk still knows
+/// no layout. Scopes that are not plain paths below the root are dropped
+/// ([`scope_paths`]); where scopes were given and none is left, nothing is
+/// listed at all.
+fn partitions_in_range(
+    root: &Path,
+    scopes: Option<&[&str]>,
+    from_micros: i64,
+    to_micros: i64,
+) -> Vec<PathBuf> {
+    let scopes = scope_paths(scopes);
+    if scopes.as_ref().is_some_and(Vec::is_empty) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
-    walk(root, from_micros, to_micros, &mut out);
+    let mut below = Vec::new();
+    walk(
+        root,
+        &mut below,
+        scopes.as_deref(),
+        from_micros,
+        to_micros,
+        &mut out,
+    );
     out.sort();
     out
 }
 
-fn walk(dir: &Path, from_micros: i64, to_micros: i64, out: &mut Vec<PathBuf>) {
+/// Each scope's components, or `None` where no scope was given.
+///
+/// **A scope is a plain path below the root or it is nothing.** One that is
+/// empty, absolute, or holds `.` or `..` as a component (a `.` inside a path
+/// is dropped by the reading itself) names no subtree: it never matched one,
+/// and it is dropped here rather than followed. Two scopes alike are one.
+fn scope_paths(scopes: Option<&[&str]>) -> Option<Vec<Vec<OsString>>> {
+    let mut paths: Vec<Vec<OsString>> = scopes?
+        .iter()
+        .filter_map(|scope| {
+            let parts = Path::new(scope)
+                .components()
+                .map(|c| match c {
+                    Component::Normal(name) => Some(name.to_os_string()),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?;
+            (!parts.is_empty()).then_some(parts)
+        })
+        .collect();
+    paths.sort();
+    paths.dedup();
+    Some(paths)
+}
+
+/// Whether a folder `below` the root is to be entered: it lies on the way down
+/// to a scope, or inside one. Every folder is, where no scope was given.
+fn enters(below: &[OsString], scopes: Option<&[Vec<OsString>]>) -> bool {
+    scopes.is_none_or(|scopes| {
+        scopes
+            .iter()
+            .any(|scope| scope.starts_with(below) || below.starts_with(scope))
+    })
+}
+
+/// Whether a folder `below` the root lies inside a scope.
+fn inside(below: &[OsString], scopes: Option<&[Vec<OsString>]>) -> bool {
+    scopes.is_none_or(|scopes| scopes.iter().any(|scope| below.starts_with(scope)))
+}
+
+/// `dir` is `below` the root by those components.
+fn walk(
+    dir: &Path,
+    below: &mut Vec<OsString>,
+    scopes: Option<&[Vec<OsString>]>,
+    from_micros: i64,
+    to_micros: i64,
+    out: &mut Vec<PathBuf>,
+) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    #[cfg(test)]
+    listing::record(dir);
     let mut has_segments = false;
     for entry in entries.filter_map(|e| e.ok()) {
         let is_dir = entry
@@ -745,10 +858,12 @@ fn walk(dir: &Path, from_micros: i64, to_micros: i64, out: &mut Vec<PathBuf>) {
             .map(|t| t.is_dir() || (t.is_symlink() && entry.path().is_dir()))
             .unwrap_or(false);
         if is_dir {
+            below.push(entry.file_name());
             let path = entry.path();
-            if covers(&path, from_micros, to_micros) {
-                walk(&path, from_micros, to_micros, out);
+            if enters(below, scopes) && covers(&path, from_micros, to_micros) {
+                walk(&path, below, scopes, from_micros, to_micros, out);
             }
+            below.pop();
         } else if !has_segments
             && entry
                 .file_name()
@@ -761,8 +876,38 @@ fn walk(dir: &Path, from_micros: i64, to_micros: i64, out: &mut Vec<PathBuf>) {
             has_segments = true;
         }
     }
-    if has_segments {
+    if has_segments && inside(below, scopes) {
         out.push(dir.to_path_buf());
+    }
+}
+
+/// Every folder the walk lists, **in test builds only**: what a scoped read
+/// touched is the behaviour under test, and a folder it could not read would
+/// pass a test that only looked for a failure. Each test reads the folders
+/// under its own root, so tests running together do not see each other's.
+#[cfg(test)]
+pub(crate) mod listing {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static LISTED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    pub(super) fn record(dir: &Path) {
+        LISTED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(dir.to_path_buf());
+    }
+
+    /// The folders listed under `root`, the root included, in listing order.
+    pub(crate) fn under(root: &Path) -> Vec<PathBuf> {
+        LISTED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|p| p.starts_with(root))
+            .cloned()
+            .collect()
     }
 }
 
@@ -1373,10 +1518,10 @@ mod tests {
             written(dir.path(), vec![payload(seq, recv, "quotes", "BTC")]);
         }
 
-        let all = partitions_in_range(dir.path(), i64::MIN, i64::MAX);
+        let all = partitions_in_range(dir.path(), None, i64::MIN, i64::MAX);
         assert_eq!(all.len(), 2, "both days are partitions");
 
-        let one = partitions_in_range(dir.path(), 20 * DAY, 21 * DAY);
+        let one = partitions_in_range(dir.path(), None, 20 * DAY, 21 * DAY);
         assert_eq!(one.len(), 1);
         assert!(
             one[0]
@@ -1384,7 +1529,7 @@ mod tests {
                 .contains(&crate::calendar::date_of(20 * DAY))
         );
 
-        assert!(partitions_in_range(dir.path(), 500 * DAY, 501 * DAY).is_empty());
+        assert!(partitions_in_range(dir.path(), None, 500 * DAY, 501 * DAY).is_empty());
     }
 
     #[test]
@@ -1394,10 +1539,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         written(dir.path(), vec![payload(1, 20 * DAY + 5, "quotes", "BTC")]);
         assert_eq!(
-            partitions_in_range(dir.path(), 19 * DAY, 20 * DAY + 1).len(),
+            partitions_in_range(dir.path(), None, 19 * DAY, 20 * DAY + 1).len(),
             1
         );
-        assert_eq!(partitions_in_range(dir.path(), 19 * DAY, 20 * DAY).len(), 0);
+        assert_eq!(
+            partitions_in_range(dir.path(), None, 19 * DAY, 20 * DAY).len(),
+            0
+        );
     }
 
     #[test]
@@ -1405,9 +1553,407 @@ mod tests {
         // A pruning that guessed would skip data.
         let dir = tempfile::tempdir().unwrap();
         written(dir.path(), vec![payload(1, 20 * DAY, "quotes", "BTC")]);
-        let found = partitions_in_range(dir.path(), 20 * DAY, 21 * DAY);
+        let found = partitions_in_range(dir.path(), None, 20 * DAY, 21 * DAY);
         assert_eq!(found.len(), 1);
         assert!(found[0].to_string_lossy().contains("venue=hyperliquid"));
         assert!(found[0].to_string_lossy().contains("kind=quotes"));
+    }
+
+    // ---- scope-replay-to-its-subtree -------------------------------------
+
+    /// **The walk this change replaced**, kept as the reference: every folder
+    /// under the root entered, `date=` folders outside the range skipped, and
+    /// the scope applied to what was found, by [`replay_of`] and [`days_of`].
+    fn reference_partitions(root: &Path, from: i64, to: i64) -> Vec<PathBuf> {
+        fn walk(dir: &Path, from: i64, to: i64, out: &mut Vec<PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            let mut has_segments = false;
+            for entry in entries.filter_map(|e| e.ok()) {
+                let is_dir = entry
+                    .file_type()
+                    .map(|t| t.is_dir() || (t.is_symlink() && entry.path().is_dir()))
+                    .unwrap_or(false);
+                if is_dir {
+                    let path = entry.path();
+                    if covers(&path, from, to) {
+                        walk(&path, from, to, out);
+                    }
+                } else if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| galata_segments::Cursor::parse(n).is_some())
+                {
+                    has_segments = true;
+                }
+            }
+            if has_segments {
+                out.push(dir.to_path_buf());
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, from, to, &mut out);
+        out.sort();
+        out
+    }
+
+    fn reference_read(root: &Path, scopes: Option<&[&str]>, from: i64, to: i64) -> Vec<Replayed> {
+        replay_of(root, reference_partitions(root, from, to), scopes, from, to)
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    fn reference_days(root: &Path, scopes: Option<&[&str]>, from: i64, to: i64) -> Vec<i64> {
+        days_of(root, reference_partitions(root, from, to), scopes)
+    }
+
+    fn read(root: &Path, scopes: Option<&[&str]>, from: i64, to: i64) -> Vec<Replayed> {
+        stream_range(root, scopes, from, to)
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    const VENUES: &[&str] = &["derive-xyz", "hyperliquid"];
+    const ACCOUNTS: &[&str] = &["a", "b"];
+    const ACCOUNT_KINDS: &[&str] = &["accounts", "fills", "positions"];
+    const VENUE_KINDS: &[&str] = &["quotes", "trades"];
+    const TREE_DAYS: &[i64] = &[20, 21, 22];
+
+    /// **Two venues on one root**, as the ledgers record: two accounts each
+    /// with three kinds, and two kinds of the venue's own, over three days,
+    /// two segments a partition. Every payload's sequence is its own. Returns
+    /// how many it wrote.
+    fn tree(root: &Path) -> usize {
+        let mut archive = Archive::open(root);
+        let mut seq = 0;
+        for &day in TREE_DAYS {
+            for flush in 0..2 {
+                for &venue in VENUES {
+                    for &account in ACCOUNTS {
+                        for &kind in ACCOUNT_KINDS {
+                            seq += 1;
+                            archive
+                                .append(Payload {
+                                    address: PayloadAddress::Account(AccountAddress {
+                                        venue: venue.into(),
+                                        account: account.into(),
+                                        fingerprint: "0123456789abcdef".into(),
+                                    }),
+                                    origin: Origin::Fetched,
+                                    ..payload(
+                                        seq,
+                                        day * DAY + 1_000 * flush + seq as i64,
+                                        kind,
+                                        "BTC",
+                                    )
+                                })
+                                .unwrap();
+                        }
+                    }
+                    for &kind in VENUE_KINDS {
+                        seq += 1;
+                        archive
+                            .append(Payload {
+                                address: PayloadAddress::Venue(venue.into()),
+                                ..payload(seq, day * DAY + 1_000 * flush + seq as i64, kind, "BTC")
+                            })
+                            .unwrap();
+                    }
+                }
+                archive.flush().unwrap();
+            }
+        }
+        seq as usize
+    }
+
+    /// Every folder under `root`, the root included, sorted.
+    fn every_folder(root: &Path) -> Vec<PathBuf> {
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            out.push(dir.to_path_buf());
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                if entry.file_type().unwrap().is_dir() {
+                    walk(&entry.path(), out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, &mut out);
+        out.sort();
+        out
+    }
+
+    fn listed(root: &Path) -> Vec<PathBuf> {
+        let mut out = listing::under(root);
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    fn replayed_seqs(read: &[Replayed]) -> Vec<u64> {
+        read.iter().map(Replayed::seq).collect()
+    }
+
+    /// Each payload once: no sequence twice.
+    fn once_each(read: &[Replayed]) -> bool {
+        let mut all = replayed_seqs(read);
+        all.sort_unstable();
+        all.windows(2).all(|w| w[0] != w[1])
+    }
+
+    #[test]
+    fn the_tree_holds_every_payload_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let written = tree(dir.path());
+        let back = read_all(dir.path()).unwrap();
+        assert_eq!(back.len(), written);
+        assert!(once_each(&back));
+    }
+
+    #[test]
+    fn the_reference_reads_what_the_walk_reads_with_no_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        tree(dir.path());
+        assert_eq!(
+            reference_read(dir.path(), None, i64::MIN, i64::MAX),
+            read(dir.path(), None, i64::MIN, i64::MAX)
+        );
+        assert_eq!(
+            reference_partitions(dir.path(), i64::MIN, i64::MAX),
+            partitions_in_range(dir.path(), None, i64::MIN, i64::MAX)
+        );
+    }
+
+    #[test]
+    fn the_listing_log_sees_the_root_it_walked() {
+        let dir = tempfile::tempdir().unwrap();
+        written(dir.path(), vec![payload(1, DAY, "quotes", "BTC")]);
+        assert!(listed(dir.path()).is_empty());
+        read(dir.path(), None, i64::MIN, i64::MAX);
+        assert!(listed(dir.path()).contains(&dir.path().to_path_buf()));
+    }
+
+    #[test]
+    fn with_no_scope_the_walk_lists_every_folder_as_it_did() {
+        let dir = tempfile::tempdir().unwrap();
+        tree(dir.path());
+        read(dir.path(), None, i64::MIN, i64::MAX);
+        assert_eq!(listed(dir.path()), every_folder(dir.path()));
+    }
+
+    #[test]
+    fn a_scope_that_is_not_a_plain_path_reads_nothing() {
+        for scope in [
+            "/etc",
+            "venue=x/../../outside",
+            "..",
+            ".",
+            "./venue=hyperliquid",
+            "",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            tree(dir.path());
+            let got = read(dir.path(), Some(&[scope]), i64::MIN, i64::MAX);
+            assert!(got.is_empty(), "{scope:?} read {} payloads", got.len());
+            assert!(
+                listed(dir.path()).is_empty(),
+                "{scope:?} listed {:?}",
+                listed(dir.path())
+            );
+            assert!(
+                receipt_days(dir.path(), Some(&[scope]), i64::MIN, i64::MAX).is_empty(),
+                "{scope:?} found days"
+            );
+        }
+        assert!(
+            listing::under(Path::new("/etc")).is_empty(),
+            "an absolute scope is never followed"
+        );
+    }
+
+    #[test]
+    fn scopes_given_and_none_left_list_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        tree(dir.path());
+        assert!(read(dir.path(), Some(&[]), i64::MIN, i64::MAX).is_empty());
+        assert!(read(dir.path(), Some(&["..", "/"]), i64::MIN, i64::MAX).is_empty());
+        assert!(listed(dir.path()).is_empty(), "not even the root");
+    }
+
+    #[test]
+    fn a_refused_scope_beside_a_good_one_reads_the_good_one() {
+        let dir = tempfile::tempdir().unwrap();
+        tree(dir.path());
+        let good = read(dir.path(), Some(&["venue=hyperliquid"]), i64::MIN, i64::MAX);
+        let both = read(
+            dir.path(),
+            Some(&["..", "venue=hyperliquid"]),
+            i64::MIN,
+            i64::MAX,
+        );
+        assert!(!good.is_empty());
+        assert_eq!(both, good);
+        assert!(once_each(&both));
+    }
+
+    /// Whether every folder listed lies on the way down to `scope` or inside it.
+    fn only_toward(root: &Path, scope: &str) -> Result<(), Vec<PathBuf>> {
+        let target = root.join(scope);
+        let strays: Vec<PathBuf> = listed(root)
+            .into_iter()
+            .filter(|p| !(target.starts_with(p) || p.starts_with(&target)))
+            .collect();
+        if strays.is_empty() {
+            Ok(())
+        } else {
+            Err(strays)
+        }
+    }
+
+    #[test]
+    fn a_venue_scope_lists_nothing_of_another_venue() {
+        let dir = tempfile::tempdir().unwrap();
+        tree(dir.path());
+        let got = read(dir.path(), Some(&["venue=derive-xyz"]), i64::MIN, i64::MAX);
+        assert!(!got.is_empty());
+        let listed = listed(dir.path());
+        assert!(
+            listed
+                .iter()
+                .all(|p| !p.starts_with(dir.path().join("venue=hyperliquid"))),
+            "listed under venue=hyperliquid: {listed:?}"
+        );
+        assert_eq!(only_toward(dir.path(), "venue=derive-xyz"), Ok(()));
+    }
+
+    #[test]
+    fn an_account_kind_scope_lists_nothing_of_another_account_or_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        tree(dir.path());
+        let scope = "venue=derive-xyz/account=a/kind=fills";
+        let got = read(dir.path(), Some(&[scope]), i64::MIN, i64::MAX);
+        assert_eq!(got.len(), TREE_DAYS.len() * 2);
+        assert_eq!(only_toward(dir.path(), scope), Ok(()));
+    }
+
+    #[test]
+    fn a_scope_whose_folder_does_not_exist_lists_only_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        tree(dir.path());
+        let got = stream_range(dir.path(), Some(&["venue=paper"]), i64::MIN, i64::MAX)
+            .collect::<Result<Vec<_>, _>>();
+        assert!(got.unwrap().is_empty());
+        assert_eq!(listed(dir.path()), vec![dir.path().to_path_buf()]);
+    }
+
+    #[test]
+    fn overlapping_scopes_read_each_partition_once() {
+        let dir = tempfile::tempdir().unwrap();
+        tree(dir.path());
+        let venue = read(dir.path(), Some(&["venue=hyperliquid"]), i64::MIN, i64::MAX);
+        for scopes in [
+            &["venue=hyperliquid", "venue=hyperliquid/kind=quotes"][..],
+            &["venue=hyperliquid/kind=quotes", "venue=hyperliquid"][..],
+            &["venue=hyperliquid", "venue=hyperliquid"][..],
+        ] {
+            let got = read(dir.path(), Some(scopes), i64::MIN, i64::MAX);
+            assert_eq!(got, venue, "{scopes:?}");
+            assert!(once_each(&got), "{scopes:?}");
+        }
+    }
+
+    #[test]
+    fn receipt_days_are_found_within_the_scopes_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        written(
+            dir.path(),
+            vec![
+                Payload {
+                    address: PayloadAddress::Venue("a".into()),
+                    ..payload(1, DAY, "quotes", "BTC")
+                },
+                Payload {
+                    address: PayloadAddress::Venue("a".into()),
+                    ..payload(2, 2 * DAY, "quotes", "BTC")
+                },
+                Payload {
+                    address: PayloadAddress::Venue("b".into()),
+                    ..payload(3, 3 * DAY, "quotes", "BTC")
+                },
+            ],
+        );
+        assert_eq!(
+            receipt_days(dir.path(), Some(&["venue=a"]), i64::MIN, i64::MAX),
+            vec![DAY, 2 * DAY]
+        );
+        assert!(
+            listed(dir.path())
+                .iter()
+                .all(|p| !p.starts_with(dir.path().join("venue=b")))
+        );
+    }
+
+    #[test]
+    fn every_scope_the_callers_use_reads_what_the_reference_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        tree(dir.path());
+        let scope_sets: &[&[&str]] = &[
+            // The publisher, `fill::reaches`.
+            &["venue=hyperliquid"],
+            &["venue=derive-xyz"],
+            // The events pass: one scope a kind.
+            &[
+                "venue=derive-xyz/account=a/kind=fills",
+                "venue=derive-xyz/account=a/kind=positions",
+            ],
+            // `Bindings::read`: each account's `accounts`.
+            &[
+                "venue=hyperliquid/account=a/kind=accounts",
+                "venue=hyperliquid/account=b/kind=accounts",
+            ],
+            // The tape rebuild's `venue/kind`.
+            &["venue=hyperliquid/kind=quotes"],
+            // Overlapping, repeated and refused.
+            &["venue=hyperliquid", "venue=hyperliquid/account=a"],
+            &["venue=derive-xyz", "venue=derive-xyz"],
+            &["..", "/etc", "venue=derive-xyz/kind=trades"],
+            &["venue=h"],
+            &[],
+        ];
+        let ranges = [
+            (i64::MIN, i64::MAX),
+            (21 * DAY, i64::MAX),
+            (21 * DAY, 22 * DAY),
+            (21 * DAY + 500, 22 * DAY + 500),
+        ];
+        for &scopes in scope_sets {
+            for &(from, to) in &ranges {
+                assert_eq!(
+                    replayed_seqs(&read(dir.path(), Some(scopes), from, to)),
+                    replayed_seqs(&reference_read(dir.path(), Some(scopes), from, to)),
+                    "{scopes:?} [{from}, {to})"
+                );
+                assert_eq!(
+                    read(dir.path(), Some(scopes), from, to),
+                    reference_read(dir.path(), Some(scopes), from, to),
+                    "{scopes:?} [{from}, {to})"
+                );
+                assert_eq!(
+                    receipt_days(dir.path(), Some(scopes), from, to),
+                    reference_days(dir.path(), Some(scopes), from, to),
+                    "{scopes:?} [{from}, {to})"
+                );
+            }
+        }
+        for &(from, to) in &ranges {
+            assert_eq!(
+                read(dir.path(), None, from, to),
+                reference_read(dir.path(), None, from, to)
+            );
+            assert_eq!(
+                receipt_days(dir.path(), None, from, to),
+                reference_days(dir.path(), None, from, to)
+            );
+        }
     }
 }
