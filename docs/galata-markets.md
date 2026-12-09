@@ -949,8 +949,13 @@ INFO galata_markets: allocator allocator=jemalloc 5.4.0-…, background_thread t
 `background_thread true` is read back from jemalloc and is the proof the
 compiled-in settings applied (jemalloc's default is off). A line saying
 `compiled with no configuration`, or `background_thread false`, means a build
-without `.cargo/config.toml`: do not deploy it. A test in
-`crates/galata-markets/src/allocator.rs` fails in that case.
+without `.cargo/config.toml`: do not deploy it. Two things fail in that case:
+a test in `crates/galata-markets/src/allocator.rs`, and the image build itself.
+`deploy/container/Containerfile.markets` copies `.cargo/` into its build stage
+and runs the new binary once, refusing the image unless its first line reads
+`background_thread true`. (The first build of this change left `.cargo/` out
+of the image and ran jemalloc untuned. Its start-up line showed it before
+anything was deployed.)
 
 **To try other settings without a rebuild**, set `_RJEM_MALLOC_CONF` on its
 container. jemalloc's symbols are prefixed `_rjem_`, so a plain `MALLOC_CONF`

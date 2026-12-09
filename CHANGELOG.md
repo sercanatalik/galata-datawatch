@@ -741,6 +741,9 @@ jemalloc with background purging and a one-second decay returned to about 40 MB
   background purging is on as jemalloc reports it, and the configuration
   compiled in (`galata_markets::allocator`). A test fails when the
   configuration did not reach the build.
+- `deploy/container/Containerfile.markets` copies `.cargo/` into its build
+  stage, and refuses the image unless the new binary's start-up line reads
+  `background_thread true`.
 - The launcher keeps `MALLOC_ARENA_MAX=2` on its line, so a rollback to an
   earlier image needs no other change.
 
