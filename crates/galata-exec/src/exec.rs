@@ -255,6 +255,11 @@ pub struct AccountReport {
     /// stated, taken as the hand's, and when.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub adoptions: Vec<Adopted>,
+    /// **Each resync since the start** (`resync-algo-to-venue`): an algo's
+    /// position in a coin it alone trades, brought to the venue's by a fill
+    /// no algo placed or by an adoption, and when. Never a size or a price.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resyncs: Vec<Resynced>,
     /// Coins holding a fill whose owner the venue has not stated yet, each
     /// with its oldest such fill's time, in ms
     /// (`reattribute-unanswered-algo-fills`). Never a size. Left out while
@@ -270,6 +275,19 @@ pub struct Adopted {
     pub coin: String,
     /// When, in ms.
     pub at_ms: u64,
+}
+
+/// One resync, as the report states it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Resynced {
+    /// The algo, by its record's name; its strategy where no record names it.
+    pub algo: String,
+    /// The coin.
+    pub coin: String,
+    /// When, in ms.
+    pub at_ms: u64,
+    /// What made it: `fill` or `adoption`.
+    pub by: String,
 }
 
 /// **galata-exec's report**, rewritten at each change and each heartbeat.
@@ -324,6 +342,8 @@ pub struct Exec<V: Venue> {
     halted: BTreeSet<String>,
     /// Each strategy's algo number, from the algo records.
     numbers: BTreeMap<String, u16>,
+    /// Each strategy's algo name, for the report.
+    names: BTreeMap<String, String>,
     /// Each strategy's limits with its classes' figures, from the algo
     /// records (`add-algo-params`).
     limits: BTreeMap<String, checks::AlgoLimits>,
@@ -372,6 +392,7 @@ impl<V: Venue> Exec<V> {
             executed: HashSet::new(),
             halted: BTreeSet::new(),
             numbers: BTreeMap::new(),
+            names: BTreeMap::new(),
             limits: BTreeMap::new(),
             books: BTreeMap::new(),
             cap_share,
@@ -462,6 +483,11 @@ impl<V: Venue> Exec<V> {
         self.numbers = numbers;
     }
 
+    /// Each strategy's algo name, as the records now state them.
+    pub fn set_names(&mut self, names: BTreeMap<String, String>) {
+        self.names = names;
+    }
+
     /// Each strategy's limits, as the records now state them.
     pub fn set_limits(&mut self, limits: BTreeMap<String, checks::AlgoLimits>) {
         self.limits = limits;
@@ -521,6 +547,21 @@ impl<V: Venue> Exec<V> {
                 at_ms: x.at_ms,
             })
             .collect();
+        let resyncs = window
+            .resyncs
+            .iter()
+            .map(|x| Resynced {
+                algo: self
+                    .names
+                    .get(&x.strategy)
+                    .cloned()
+                    .unwrap_or_else(|| x.strategy.clone()),
+                coin: x.coin.clone(),
+                at_ms: x.at_ms,
+                by: x.by.to_string(),
+            })
+            .collect();
+        self.account(alias).resyncs = resyncs;
     }
 
     /// The sub-account of `alias`, for the window's reads.
@@ -1282,6 +1323,45 @@ mod tests {
         assert!(
             !text.contains("hand") && !text.contains("adoptions"),
             "{text}"
+        );
+    }
+
+    // --- A coin one algo owns (`resync-algo-to-venue`).
+
+    #[tokio::test]
+    async fn the_report_states_a_resync_by_its_algo_coin_and_time_and_sends_nothing() {
+        let v = Standin::default();
+        let mut e = exec(&v).await;
+        e.set_names(BTreeMap::from([("s1".to_string(), "a1".to_string())]));
+        let mut w = hand_held();
+        w.set_owners(BTreeMap::from([("BTC".to_string(), "s1".to_string())]), 0);
+        // The difference stands for the grace: it is s1's, not the hand's.
+        w.reconcile(61_000);
+        e.set_window("acct_s1", &w, None);
+        assert_eq!(v.with(|s| s.sent.len()), 0, "no order and no cancel");
+        let report = serde_json::to_value(&e.report).unwrap();
+        let account = &report["accounts"]["acct_s1"];
+        assert_eq!(
+            account["resyncs"],
+            serde_json::json!([{"algo": "a1", "coin": "BTC", "at_ms": 61_000, "by": "adoption"}])
+        );
+        assert!(account.get("hand").is_none(), "the hand holds no BTC");
+        assert!(account.get("adoptions").is_none());
+        assert_eq!(account["mismatched"], serde_json::json!([]));
+        assert!(!report.to_string().contains("3.14159"), "{report}");
+        // Its own order is taken against the position it now holds.
+        let order = message("acct_s1", "s1", place(&cloid(7, 1), "BTC", None));
+        assert_eq!(
+            e.handle(&order, false).await,
+            Outcome::Sent("resting".into())
+        );
+        // An account with none states no resync.
+        let mut plain = exec(&v).await;
+        plain.set_window("acct_s1", &crate::window::Window::default(), None);
+        assert!(
+            !serde_json::to_string(&plain.report)
+                .unwrap()
+                .contains("resyncs")
         );
     }
 

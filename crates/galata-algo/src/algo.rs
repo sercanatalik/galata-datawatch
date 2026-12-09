@@ -77,6 +77,19 @@ pub trait Algo: Send {
     /// after, each option newly admitted and each no longer admitted, listed
     /// or delisted, expired or past the horizon. Never restarts the runner.
     fn on_listing(&mut self, _ctx: &mut Ctx, _listing: &ChainListing) {}
+
+    /// **Its position in `instrument` was resynced to the venue's**
+    /// (`resync-algo-to-venue`): on a real account, a trade it did not place
+    /// in an instrument it alone trades, or a difference no fill explained,
+    /// was taken as its own. The position set that says so was handed
+    /// through [`Algo::on_account`] just before, and `book` is its account
+    /// as it then stands: its positions and open orders as their newest
+    /// sets gave them. This says that whatever else it keeps for the
+    /// instrument (a level, an entry, orders sized for the old position) no
+    /// longer follows from its own trading. Handed once per resync, only
+    /// while it runs: a resync from before a start is in the positions the
+    /// start gave. An algo that keeps nothing of the kind ignores it.
+    fn on_resync(&mut self, _ctx: &mut Ctx, _instrument: &Instrument, _book: &Book) {}
 }
 
 /// **What changed in one chain's listing**, for [`Algo::on_listing`].
@@ -845,6 +858,11 @@ impl Ctx<'_> {
 pub struct Book {
     /// Each kind's rows: positions, orders, balances, margin.
     pub sets: BTreeMap<Kind, Vec<Event>>,
+    /// **Each instrument resynced to the venue's, and when it last was**,
+    /// in ms, as its positions stated when the book was read
+    /// (`resync-algo-to-venue`): only a resync later than these is handed
+    /// to [`Algo::on_resync`]. Empty on a paper account.
+    pub resynced: BTreeMap<Instrument, u64>,
 }
 
 impl Book {

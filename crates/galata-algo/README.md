@@ -48,6 +48,16 @@ public; the algos are not, and this repository names none of them.
   sends nothing; enabled, it is started with its account as it stands.
   Disabling, from the desk or the operator, cancels its resting orders in
   galata-markets and keeps its positions.
+- **A position resynced to the venue's is a reset** (`resync-algo-to-venue`):
+  on a real account, galata-exec takes a trade the algo did not place, in an
+  instrument it alone trades, as the algo's own, and sets its position to the
+  venue's where a difference stands that no fill explained (see
+  [execution](../../docs/execution.md)). The runner hands the position set
+  through `on_account`, then calls `on_resync(ctx, instrument, book)` once for each
+  resync newer than the algo's last start, only while it is enabled. The
+  default does nothing; an algo that keeps a level, an entry or orders sized
+  for the old position rebuilds them there. The runner itself sends and
+  cancels nothing.
 - **A failure stops it alone**, in its report, and the runner exits for its
   service manager to start again. It keeps nothing on disk: a restart starts
   from the bus and galata-markets.
@@ -119,7 +129,8 @@ repository and named only in the deployment's `var/` configuration
 
 `algo-<name>.json` in the status folder: whether it is enabled and running,
 when it last heard the market, its last order's client id and answer, and its
-last failure. No size, price or cash.
+last failure, and the last reset it was handed (`last_reset`: the instrument
+and the time). No size, price or cash.
 
 It also carries the counters the algo declared, with their counts since the
 run began, and the algo's **params**: what it declared and the value of each

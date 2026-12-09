@@ -172,6 +172,8 @@ impl Message {
 /// (`strategy-window`), published by galata-exec under
 /// `strategies.<venue>.<alias>.<strategy>.<kind>`.
 pub mod window {
+    use std::collections::BTreeMap;
+
     use serde::{Deserialize, Serialize};
 
     use crate::{Num, Side};
@@ -237,6 +239,14 @@ pub mod window {
         pub as_of_ms: u64,
         /// Every position, none where flat.
         pub positions: Vec<StrategyPosition>,
+        /// **Each coin whose position was resynced to the venue's**, with
+        /// when it last was, in ms (`resync-algo-to-venue`, design D5): a
+        /// trade no algo placed, or a difference no fill explained, taken as
+        /// this strategy's. Every set carries them all, so a reader hands
+        /// each resync on once, however many sets it missed. Absent where
+        /// none, and on a set written before resyncs existed.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        pub resynced: BTreeMap<String, u64>,
     }
 
     /// `open_orders`: the strategy's complete set.
@@ -2064,5 +2074,22 @@ mod tests {
         };
         assert!(!cancel.adds());
         assert!(!Command::CancelStrategy.adds());
+    }
+
+    #[test]
+    fn a_position_set_states_its_resyncs_and_reads_one_written_before_them() {
+        use super::window::Positions;
+        // Written before resyncs existed: none.
+        let old: Positions = serde_json::from_str(r#"{"as_of_ms":1,"positions":[]}"#).unwrap();
+        assert!(old.resynced.is_empty());
+        // None is not written, so an older reader's bytes are unchanged.
+        assert_eq!(
+            serde_json::to_string(&old).unwrap(),
+            r#"{"as_of_ms":1,"positions":[]}"#
+        );
+        let mut set = old;
+        set.resynced.insert("xyz:GOLD".into(), 7);
+        let text = serde_json::to_string(&set).unwrap();
+        assert_eq!(serde_json::from_str::<Positions>(&text).unwrap(), set);
     }
 }

@@ -120,6 +120,15 @@ pub enum Input {
     Followed(Instrument),
     /// **What changed in one of its chains' listings**.
     Listing(crate::algo::ChainListing),
+    /// **Its position set names `instrument` as resynced at `at_ms`**
+    /// (`resync-algo-to-venue`). Every set names every resync, so this
+    /// comes again with each: the core hands the algo each one once.
+    Resynced {
+        /// The instrument.
+        instrument: Instrument,
+        /// When it was last resynced, in ms.
+        at_ms: u64,
+    },
 }
 
 /// What the core asks of the runner.
@@ -208,6 +217,15 @@ pub struct Core {
     /// The record's param values at the algo's last start: what a param
     /// taken at start reads until the next.
     params_at_start: galata_wire::params::Values,
+    /// Each instrument's last resync the algo has had: as its book stated
+    /// at its last start, then each one handed since, in ms.
+    resynced: BTreeMap<Instrument, u64>,
+    /// The last reset handed to the algo: its instrument and the resync's
+    /// time, in ms.
+    last_reset: Option<(Instrument, u64)>,
+    /// Its account as it stands: the book it started from, with each
+    /// complete set handed since in its place. What a reset is handed.
+    book: Book,
 }
 
 impl std::fmt::Debug for Core {
@@ -241,7 +259,16 @@ impl Core {
             handed: BTreeMap::new(),
             counts,
             params_at_start: galata_wire::params::Values::new(),
+            resynced: BTreeMap::new(),
+            last_reset: None,
+            book: Book::default(),
         }
+    }
+
+    /// The last reset handed to the algo: its instrument and the resync's
+    /// time, in ms.
+    pub fn last_reset(&self) -> Option<&(Instrument, u64)> {
+        self.last_reset.as_ref()
     }
 
     /// Each counter the algo declared, with its count since the run began.
@@ -367,6 +394,9 @@ impl Core {
                         self.remember(id, order.instrument_venue.clone(), &order.market);
                     }
                 }
+                // What was resynced before this start is in these positions.
+                self.resynced = book.resynced.clone();
+                self.book = book.clone();
                 self.call("on_start", now_micros, |algo, ctx| {
                     algo.on_start(ctx, &book)
                 })
@@ -380,9 +410,14 @@ impl Core {
                     algo.on_market(ctx, &envelope)
                 })
             }
-            Input::Account(envelope) => self.call("on_account", now_micros, |algo, ctx| {
-                algo.on_account(ctx, &envelope)
-            }),
+            Input::Account(envelope) => {
+                if let galata_wire::Event::StateSet(set) = &envelope.event {
+                    self.book.sets.insert(set.kind, set.rows.clone());
+                }
+                self.call("on_account", now_micros, |algo, ctx| {
+                    algo.on_account(ctx, &envelope)
+                })
+            }
             Input::Signal(row) => {
                 let key = (
                     row.signal.clone(),
@@ -402,6 +437,21 @@ impl Core {
                 self.handed.insert(key, row.asof_micros);
                 self.call("on_signal", now_micros, |algo, ctx| {
                     algo.on_signal(ctx, &row)
+                })
+            }
+            Input::Resynced { instrument, at_ms } => {
+                if self
+                    .resynced
+                    .get(&instrument)
+                    .is_some_and(|last| at_ms <= *last)
+                {
+                    return Ok(Vec::new());
+                }
+                self.resynced.insert(instrument.clone(), at_ms);
+                self.last_reset = Some((instrument.clone(), at_ms));
+                let book = self.book.clone();
+                self.call("on_resync", now_micros, |algo, ctx| {
+                    algo.on_resync(ctx, &instrument, &book)
                 })
             }
             Input::Timer => self.call("on_timer", now_micros, |algo, ctx| algo.on_timer(ctx)),
@@ -627,6 +677,8 @@ mod tests {
         market: Vec<String>,
         signals: Vec<i64>,
         refused: Vec<String>,
+        /// Each account event and each reset, in the order handed.
+        account: Vec<String>,
     }
 
     /// Places a limit on every quote, under whatever strategy it is told.
@@ -669,6 +721,16 @@ mod tests {
                 .unwrap()
                 .refused
                 .push(format!("{id}: {reason}"));
+        }
+        fn on_account(&mut self, _ctx: &mut Ctx, envelope: &Envelope) {
+            if let Event::StateSet(set) = &envelope.event {
+                let seen = format!("positions:{}", set.rows.len());
+                self.seen.lock().unwrap().account.push(seen);
+            }
+        }
+        fn on_resync(&mut self, _ctx: &mut Ctx, instrument: &Instrument, book: &Book) {
+            let seen = format!("reset:{}:{}", instrument.ticker, book.positions().len());
+            self.seen.lock().unwrap().account.push(seen);
         }
     }
 
@@ -1698,5 +1760,116 @@ mod tests {
             .unwrap_err();
         assert_eq!(failure.callback, "on_market");
         assert!(failure.message.contains("a bug in the algo"), "{failure}");
+    }
+
+    // --- A resynced instrument (`resync-algo-to-venue`).
+
+    fn gold() -> Instrument {
+        Instrument::new("hyperliquid", "GOLD")
+    }
+
+    /// Its strategy's position set on a real account, flat.
+    fn flat_positions() -> Envelope {
+        let set = galata_wire::exec::window::Positions {
+            as_of_ms: 1,
+            positions: Vec::new(),
+            resynced: Default::default(),
+        };
+        crate::real::positions("hyperliquid", "acct_s1", &set).unwrap()
+    }
+
+    /// A core started from a book whose positions state `resynced`.
+    fn running_from(resynced: &[(Instrument, u64)]) -> (Core, Arc<Mutex<Seen>>) {
+        let (mut core, seen) = core(None, false);
+        core.handle(Input::Record(Some(record(true))), 0).unwrap();
+        let book = Book {
+            resynced: resynced.iter().cloned().collect(),
+            ..Book::default()
+        };
+        core.handle(Input::Book(book), 0).unwrap();
+        (core, seen)
+    }
+
+    fn resynced(at_ms: u64) -> Input {
+        Input::Resynced {
+            instrument: gold(),
+            at_ms,
+        }
+    }
+
+    #[test]
+    fn a_resync_while_running_is_handed_after_its_position_set_and_once() {
+        let (mut core, seen) = running_from(&[]);
+        core.handle(Input::Account(flat_positions()), 5).unwrap();
+        let out = core.handle(resynced(700), 5).unwrap();
+        assert!(
+            out.is_empty(),
+            "the runner sends and cancels nothing of its own"
+        );
+        assert_eq!(
+            seen.lock().unwrap().account,
+            ["positions:0", "reset:GOLD:0"]
+        );
+        assert_eq!(core.last_reset(), Some(&(gold(), 700)));
+        // Every later set names the same resync: it is handed no more.
+        core.handle(Input::Account(flat_positions()), 6).unwrap();
+        core.handle(resynced(700), 6).unwrap();
+        assert_eq!(
+            seen.lock().unwrap().account,
+            ["positions:0", "reset:GOLD:0", "positions:0"]
+        );
+        // A newer one is.
+        core.handle(resynced(701), 7).unwrap();
+        assert_eq!(seen.lock().unwrap().account.last().unwrap(), "reset:GOLD:0");
+        assert_eq!(core.last_reset(), Some(&(gold(), 701)));
+    }
+
+    #[test]
+    fn a_resync_from_before_the_start_is_in_the_books_positions_and_hands_no_reset() {
+        let (mut core, seen) = running_from(&[(gold(), 700)]);
+        core.handle(resynced(700), 5).unwrap();
+        assert!(seen.lock().unwrap().account.is_empty());
+        assert_eq!(core.last_reset(), None);
+        core.handle(resynced(900), 6).unwrap();
+        assert_eq!(seen.lock().unwrap().account, ["reset:GOLD:0"]);
+    }
+
+    #[test]
+    fn a_disabled_algo_is_handed_no_reset_and_starts_from_its_book() {
+        let (mut core, seen) = core(None, false);
+        core.handle(Input::Record(Some(record(false))), 0).unwrap();
+        core.handle(resynced(700), 1).unwrap();
+        assert!(seen.lock().unwrap().account.is_empty());
+        // Enabled: the book it starts from holds that resync already.
+        core.handle(Input::Record(Some(record(true))), 2).unwrap();
+        let book = Book {
+            resynced: [(gold(), 700)].into_iter().collect(),
+            ..Book::default()
+        };
+        core.handle(Input::Book(book), 2).unwrap();
+        core.handle(resynced(700), 3).unwrap();
+        assert!(seen.lock().unwrap().account.is_empty());
+        // Disabled again and enabled later: what was handed before does not
+        // outlive the start.
+        core.handle(resynced(800), 4).unwrap();
+        core.handle(Input::Record(Some(record(false))), 5).unwrap();
+        core.handle(Input::Record(Some(record(true))), 6).unwrap();
+        core.handle(Input::Book(Book::default()), 6).unwrap();
+        core.handle(resynced(800), 7).unwrap();
+        assert_eq!(
+            seen.lock().unwrap().account,
+            ["reset:GOLD:0", "reset:GOLD:0"]
+        );
+    }
+
+    #[test]
+    fn an_algo_that_handles_no_reset_runs_on_with_no_failure() {
+        let ids = Ids::new("a1", 1_795_900_000_000_000).unwrap();
+        let mut core = Core::new(Box::new(Closer), ids, btc());
+        core.handle(Input::Record(Some(record(true))), 0).unwrap();
+        core.handle(Input::Book(Book::default()), 0).unwrap();
+        let out = core.handle(resynced(700), 1).expect("no failure");
+        assert!(out.is_empty());
+        assert_eq!(core.phase(), Phase::Running);
     }
 }

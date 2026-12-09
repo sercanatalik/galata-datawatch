@@ -27,7 +27,7 @@ use crate::algo::{Algo, Intent};
 use crate::core::{Core, Input, Out, Phase, Record};
 use crate::ids::Ids;
 use crate::markets::{Answer, Markets};
-use crate::report::{LastFailure, LastOrder, Writer};
+use crate::report::{LastFailure, LastOrder, LastReset, Writer};
 
 /// How often signals are asked for when the algo does not say.
 pub const SIGNAL_EVERY: Duration = Duration::from_secs(60);
@@ -473,6 +473,15 @@ pub async fn run(
             let in_use = core.params_in_use();
             if r.params.in_use != in_use {
                 r.params.in_use = in_use;
+            }
+            let reset = core.last_reset().map(|(instrument, at_ms)| LastReset {
+                instrument: format!("{}:{}", instrument.venue, instrument.ticker),
+                at_micros: i64::try_from(*at_ms)
+                    .unwrap_or(i64::MAX)
+                    .saturating_mul(1_000),
+            });
+            if r.last_reset != reset {
+                r.last_reset = reset;
             }
         });
         for out in outs {

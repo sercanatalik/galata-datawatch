@@ -92,6 +92,7 @@ async fn publish_positions(
     let set = Positions {
         as_of_ms: now_ms(),
         positions: window.positions(strategy),
+        resynced: window.resynced(strategy),
     };
     send(
         js,
@@ -99,6 +100,26 @@ async fn publish_positions(
         &set,
     )
     .await;
+}
+
+/// **Publish again what changed by other than a fill just published**: each
+/// strategy the window resynced or moved a fill out of
+/// (`resync-algo-to-venue`), and `also`, each once: its complete positions,
+/// naming what was resynced, and the view its commands are checked against.
+async fn publish_changed<V: Venue>(
+    js: &jetstream::Context,
+    exec: &mut Exec<V>,
+    venue: &str,
+    alias: &str,
+    window: &mut Window,
+    also: Option<&str>,
+) {
+    let mut changed = window.take_changed();
+    changed.extend(also.map(str::to_string));
+    for strategy in changed {
+        publish_positions(js, venue, alias, &strategy, window).await;
+        keep_positions(exec, alias, &strategy, window);
+    }
 }
 
 /// How long the venue is given to say whose an order is: the account loop
@@ -402,6 +423,24 @@ fn numbers_of(records: &BTreeMap<String, Value>) -> BTreeMap<String, u16> {
         .collect()
 }
 
+/// Each strategy's algo, by the name its record is kept under.
+fn names_of(records: &BTreeMap<String, Value>) -> BTreeMap<String, String> {
+    records
+        .iter()
+        .filter_map(|(name, r)| Some((r["strategy"].as_str()?.to_string(), name.clone())))
+        .collect()
+}
+
+/// **Each ticker one algo owns on `alias`**, from the records as they stand
+/// (`resync-algo-to-venue`): what the account's window gives that algo.
+fn owners_of(
+    records: &BTreeMap<String, Value>,
+    venue: &str,
+    alias: &str,
+) -> BTreeMap<String, String> {
+    galata_wire::ownership::owned_of_records(records.values(), venue, alias)
+}
+
 /// Each strategy's limits with its classes' figures, from the records as
 /// they stand (`add-algo-params`).
 fn limits_of(records: &BTreeMap<String, Value>) -> BTreeMap<String, checks::AlgoLimits> {
@@ -550,6 +589,7 @@ pub async fn serve<V: Venue>(
     // The records as they stand, before any fill is attributed.
     let mut held = records_of(&algos).await;
     exec.set_numbers(numbers_of(&held));
+    exec.set_names(names_of(&held));
     exec.set_limits(limits_of(&held));
 
     // Each strategy's window, rebuilt from the venue's own history before
@@ -577,6 +617,9 @@ pub async fn serve<V: Venue>(
             continue;
         }
         let mut window = Window::adopting(adopt_after_ms);
+        // Who owns what, before any fill is folded: a hand fill in the
+        // history is its coin's owner's, as one read live is.
+        window.set_owners(owners_of(&held, venue_name, alias), now_ms());
         let unbuilt = match rebuild(
             venue,
             sub,
@@ -729,6 +772,7 @@ pub async fn serve<V: Venue>(
                                     }
                                 }
                                 publish_moved(&js, &mut exec, venue_name, command.alias.as_str(), window, moved).await;
+                                publish_changed(&js, &mut exec, venue_name, command.alias.as_str(), window, None).await;
                             }
                             if command.client.is_some()
                                 && let Some(mut update) = exec_update(&command.command, &outcome)
@@ -829,8 +873,7 @@ pub async fn serve<V: Venue>(
                             {
                                 send(&js, strategy_subject(venue_name, &alias, &strategy, "fills"), &published)
                                     .await;
-                                publish_positions(&js, venue_name, &alias, &strategy, window).await;
-                                keep_positions(&mut exec, &alias, &strategy, window);
+                                publish_changed(&js, &mut exec, venue_name, &alias, window, Some(&strategy)).await;
                             }
                             // The fill may be the one the venue's position
                             // was waiting for, or the position is on its way.
@@ -913,12 +956,28 @@ pub async fn serve<V: Venue>(
                                     _ => None,
                                 })
                                 .collect();
+                            // Its entry prices: what an owned coin's
+                            // position takes when it is made the venue's.
+                            window.venue_entries(
+                                set.rows
+                                    .iter()
+                                    .filter_map(|row| match row {
+                                        Event::Position(p) => Some((
+                                            Assets::coin(p.ticker.as_str(), p.dex.as_deref()),
+                                            p.entry_price?,
+                                        )),
+                                        _ => None,
+                                    })
+                                    .collect(),
+                            );
                             if window.venue_holds(venue_held, now_ms()) {
                                 tracing::warn!(alias, mismatched = ?window.mismatched, "strategies against the venue");
                             }
                         }
                         _ => {}
                     }
+                    // What a resync changed is published with its mark.
+                    publish_changed(&js, &mut exec, venue_name, &alias, window, None).await;
                     let unbuilt = exec.report.accounts.get(&alias).and_then(|a| a.window_unbuilt.clone());
                     exec.set_window(&alias, window, unbuilt);
                 }
@@ -933,7 +992,16 @@ pub async fn serve<V: Venue>(
                         _ => { held.remove(&entry.key); }
                     }
                     exec.set_numbers(numbers_of(&held));
+                    exec.set_names(names_of(&held));
         exec.set_limits(limits_of(&held));
+                    // A scope that changed changes who owns what: what the
+                    // hand held in a coin now owned is its owner's.
+                    for (alias, window) in windows.iter_mut() {
+                        window.set_owners(owners_of(&held, venue_name, alias), now_ms());
+                        publish_changed(&js, &mut exec, venue_name, alias, window, None).await;
+                        let unbuilt = exec.report.accounts.get(alias).and_then(|a| a.window_unbuilt.clone());
+                        exec.set_window(alias, window, unbuilt);
+                    }
                 }
                 Some(entry) = halt_changes.next() => {
                     let entry = entry.map_err(|e| format!("the halts' watch ended: {e}"))?;
@@ -949,9 +1017,12 @@ pub async fn serve<V: Venue>(
                     for (alias, window) in windows.iter_mut() {
                         if window.reconcile(now_ms()) {
                             tracing::warn!(alias, mismatched = ?window.mismatched, "strategies against the venue");
-                            let unbuilt = exec.report.accounts.get(alias).and_then(|a| a.window_unbuilt.clone());
-                            exec.set_window(alias, window, unbuilt);
                         }
+                        // An owned coin that differed for the grace was
+                        // resynced just now: its strategy is told.
+                        publish_changed(&js, &mut exec, venue_name, alias, window, None).await;
+                        let unbuilt = exec.report.accounts.get(alias).and_then(|a| a.window_unbuilt.clone());
+                        exec.set_window(alias, window, unbuilt);
                     }
                     read_trust(&mut exec, &status, venue_name, aliases);
                     exec.beat();
@@ -972,6 +1043,7 @@ pub async fn serve<V: Venue>(
                         let (moved, asked) = ask_again(venue, sub, alias, window, of, now, left).await;
                         left = left.saturating_sub(asked);
                         publish_moved(&js, &mut exec, venue_name, alias, window, moved).await;
+                        publish_changed(&js, &mut exec, venue_name, alias, window, None).await;
                         let unbuilt = exec.report.accounts.get(alias).and_then(|a| a.window_unbuilt.clone());
                         exec.set_window(alias, window, unbuilt);
                     }
@@ -1152,6 +1224,50 @@ mod tests {
         take_account_fill(&v, sub(), &mut w, fill("1", oid, 1_000), of()).await;
         assert!(w.undetermined().is_empty());
         assert_eq!(w.no_algo["BTC"], 1_000);
+    }
+
+    #[tokio::test]
+    async fn a_hand_orders_fill_in_an_owned_coin_is_its_algos_and_sends_nothing() {
+        // `resync-algo-to-venue`: the venue says a hand order, BTC is s1's.
+        let v = Standin::default();
+        let oid = v.rest(SUB, None);
+        let before = v.with(|s| s.sent.len());
+        let mut w = Window::adopting(60_000);
+        w.set_owners(BTreeMap::from([("BTC".to_string(), "s1".to_string())]), 0);
+        w.rebuilt = true;
+        let (strategy, published) =
+            take_account_fill(&v, sub(), &mut w, fill("1", oid, 1_000), of())
+                .await
+                .expect("taken");
+        assert_eq!(strategy.as_deref(), Some("s1"), "published to s1");
+        assert_eq!(published.cloid, "");
+        assert_eq!(w.positions("s1")[0].size, Decimal::from_str("-2").unwrap());
+        assert!(w.hand().is_empty() && w.no_algo.is_empty() && w.undetermined().is_empty());
+        assert_eq!(w.resynced("s1")["BTC"], 1_000);
+        assert_eq!(v.with(|s| s.sent.len()), before, "no order and no cancel");
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_fill_in_an_owned_coin_is_a_resync_only_when_asked_again_says_a_hand() {
+        let v = Standin::default();
+        let oid = v.rest(SUB, None);
+        v.with(|s| s.silent.push("orderStatus".into()));
+        let mut w = Window::adopting(60_000);
+        w.set_owners(BTreeMap::from([("BTC".to_string(), "s1".to_string())]), 0);
+        w.rebuilt = true;
+        take_account_fill(&v, sub(), &mut w, fill("1", oid, 10_000), of()).await;
+        assert_eq!(w.positions("s1")[0].size, Decimal::from_str("-2").unwrap());
+        assert!(w.resyncs.is_empty() && w.is_undetermined(&oid.to_string()));
+        v.with(|s| s.silent.clear());
+        let (moved, asked) = ask_again(&v, sub(), "acct_s1", &mut w, of(), 12_000, 4).await;
+        assert!(moved.is_empty() && asked == 1);
+        assert_eq!(w.resyncs.len(), 1);
+        assert_eq!(w.positions("s1")[0].size, Decimal::from_str("-2").unwrap());
+        assert_eq!(
+            w.take_changed().len(),
+            1,
+            "s1's set is published again, marked"
+        );
     }
 
     #[tokio::test]
