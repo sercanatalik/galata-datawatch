@@ -287,6 +287,7 @@ mod tests {
             declared: Vec::new(),
             clipped: galata_wire::Clipped::Continuous,
             config_hash: "test".into(),
+            staging: None,
         });
         Fixture {
             capture,
@@ -520,6 +521,7 @@ mod tests {
             declared: Vec::new(),
             clipped: galata_wire::Clipped::Continuous,
             config_hash: "test".into(),
+            staging: None,
         });
         let error = capture
             .run_poll(tokio_util::sync::CancellationToken::new(), &[], |_| async {

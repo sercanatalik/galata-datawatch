@@ -351,6 +351,47 @@ if [[ "${1:-}" == --status ]]; then
         "$stated_cpus" "$(( stated_bytes / 1024 / 1024 ))" \
         "$(/usr/sbin/sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo '?')" "$(( host_bytes / 1024 / 1024 ))"
 
+    # Capture's staging volumes (stage-capture-segments-in-its-volume). Each
+    # holds payloads nowhere else holds until they are promoted into the
+    # archive, so what it holds is shown beside it, from that capture's own
+    # status file: a volume holding payloads is not one to delete.
+    echo
+    printf '%-38s %-8s %s\n' VOLUME SIZE STAGED
+    volumes=""
+    if ctool="$(container_tool 2>/dev/null)"; then
+        volumes="$("$ctool" volume list --format json 2>/dev/null | python3 -c '
+import json, sys
+for v in json.load(sys.stdin):
+    c = v.get("configuration", v)
+    name, size = c.get("name", ""), c.get("sizeInBytes", 0)
+    if name.startswith("galata-capture-") and name.endswith("-staging"):
+        print(f"{name}\t{size}")
+' 2>/dev/null)"
+    fi
+    if [[ -z "$volumes" ]]; then
+        echo "(none — no capture stages)"
+    else
+        status_dir="$(python3 "$ROOT/scripts/lib/config_roots.py" "$ROOT/config/datawatch.toml" "$ROOT" paths.status 2>/dev/null | cut -f1)"
+        while IFS=$'\t' read -r vol size; do
+            venue="${vol#galata-capture-}"
+            venue="${venue%-staging}"
+            staged="$(python3 -c '
+import json, sys
+try:
+    s = json.load(open(sys.argv[1])).get("staging")
+except Exception:
+    print("no status file"); sys.exit()
+if not s:
+    print("not staging, by its status")
+else:
+    rows, size, failing = s.get("staged_payloads"), s.get("staged_bytes"), s.get("promote_error")
+    err = ", PROMOTION FAILING: " + failing if failing else ""
+    print(str(rows) + " payloads, " + str(size) + " bytes" + err)
+' "$status_dir/datawatch-$venue.json" 2>/dev/null)"
+            printf '%-38s %-8s %s\n' "$vol" "$(( size / 1024 / 1024 ))M" "${staged:-unknown}"
+        done <<< "$volumes"
+    fi
+
     # The service tokens: a lapsed one is a service that cannot restart, and
     # nothing else says so before the day (warn-before-the-tokens-lapse). The
     # verdict — ok, WARN inside 30 days, EXPIRED — is galata-token-expiry's, so

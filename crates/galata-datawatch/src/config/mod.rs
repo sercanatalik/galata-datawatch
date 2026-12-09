@@ -292,12 +292,28 @@ pub struct Paths {
 // Not `Eq`: `walk_share` is a share of a budget, and a float has no total
 // equality. Nothing compares two of these for identity — `Config::hash` is what
 // answers "is this the same configuration".
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Capture {
     /// Seconds between commits. **A crash converts this window into a gap**,
     /// which is why it is declared rather than defaulted.
     pub flush_secs: u64,
+    /// Where each commit is made durable first, or none
+    /// (`stage-capture-segments-in-its-volume`): a volume of capture's own,
+    /// never a folder on the host. With it, the archive receives one merged
+    /// segment per partition each [`Capture::promote_secs`] rather than one
+    /// each flush, and the crash window stays `flush_secs`.
+    ///
+    /// Why: on a host where each container is a VM, every archive file capture
+    /// has seen holds one of the host's vnodes until its VM stops, once another
+    /// VM's compaction has removed it. At a two-second flush that was about
+    /// 5,700 an hour (measured 2026-12-09), and the host ran out.
+    #[serde(default)]
+    pub staging: Option<PathBuf>,
+    /// Seconds between promotions of what is staged into the archive. Stated
+    /// with [`Capture::staging`] and only with it, never defaulted.
+    #[serde(default)]
+    pub promote_secs: Option<u64>,
     /// Seconds between status snapshots.
     pub status_secs: u64,
     /// How far back a cold start of the walk goes.
@@ -939,6 +955,37 @@ impl Config {
                 value: self.capture.flush_secs.to_string(),
                 bound: "1..=60 — a crash converts this window into a gap",
             });
+        }
+        match (&self.capture.staging, self.capture.promote_secs) {
+            (None, None) => {}
+            (Some(_), None) => {
+                return Err(ConfigError::OutOfBounds {
+                    origin: origin.clone(),
+                    field: "capture.promote_secs",
+                    value: "absent".into(),
+                    bound: "stated wherever capture.staging is: how long the archive may lag \
+                            what is durable is the operator's to say",
+                });
+            }
+            (None, Some(secs)) => {
+                return Err(ConfigError::OutOfBounds {
+                    origin: origin.clone(),
+                    field: "capture.staging",
+                    value: format!("absent, with capture.promote_secs = {secs}"),
+                    bound: "stated wherever capture.promote_secs is: nothing is promoted \
+                            without a staging root",
+                });
+            }
+            (Some(_), Some(secs)) => {
+                if secs < self.capture.flush_secs || secs > 3_600 {
+                    return Err(ConfigError::OutOfBounds {
+                        origin: origin.clone(),
+                        field: "capture.promote_secs",
+                        value: secs.to_string(),
+                        bound: "capture.flush_secs..=3600 — never shorter than a flush",
+                    });
+                }
+            }
         }
         if !(1..=300).contains(&self.capture.status_secs) {
             return Err(ConfigError::OutOfBounds {
@@ -2219,6 +2266,39 @@ market = "mainnet"
         .unwrap();
         let err = check(&path, &Fake).unwrap_err().to_string();
         assert!(err.contains("from_the_future"), "{err}");
+    }
+
+    #[test]
+    fn staging_is_stated_with_its_promotion_interval() {
+        // Neither: today's behaviour, unchanged.
+        let c = load(GOOD).unwrap();
+        assert_eq!((c.capture.staging, c.capture.promote_secs), (None, None));
+
+        let both = GOOD.replace(
+            "flush_secs = 2",
+            "flush_secs = 2\nstaging = \"/staging\"\npromote_secs = 300",
+        );
+        let c = load(&both).unwrap();
+        assert_eq!(c.capture.staging, Some(PathBuf::from("/staging")));
+        assert_eq!(c.capture.promote_secs, Some(300));
+
+        let no_interval = GOOD.replace("flush_secs = 2", "flush_secs = 2\nstaging = \"/staging\"");
+        let err = load(&no_interval).unwrap_err().to_string();
+        assert!(err.contains("capture.promote_secs"), "{err}");
+
+        let no_root = GOOD.replace("flush_secs = 2", "flush_secs = 2\npromote_secs = 300");
+        let err = load(&no_root).unwrap_err().to_string();
+        assert!(err.contains("capture.staging"), "{err}");
+
+        let shorter = GOOD.replace(
+            "flush_secs = 2",
+            "flush_secs = 2\nstaging = \"/staging\"\npromote_secs = 1",
+        );
+        let err = load(&shorter).unwrap_err().to_string();
+        assert!(
+            err.contains("capture.promote_secs") && err.contains("never shorter"),
+            "{err}"
+        );
     }
 
     #[test]

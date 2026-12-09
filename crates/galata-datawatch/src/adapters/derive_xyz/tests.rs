@@ -793,6 +793,7 @@ mod leaving {
             declared,
             clipped: Clipped::Continuous,
             config_hash: "test".into(),
+            staging: None,
         });
         Fixture {
             capture,

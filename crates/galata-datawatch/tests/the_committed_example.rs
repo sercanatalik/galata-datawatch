@@ -48,23 +48,41 @@ fn documented_key(line: &str) -> Option<&str> {
         .then_some(key)
 }
 
+/// **Consecutive documented keys are one setting**, uncommented together: a
+/// pair that is only valid stated together (`staging` with `promote_secs`,
+/// `stage-capture-segments-in-its-volume`) is documented as adjacent lines,
+/// and a key standing alone is still checked alone.
 #[test]
 fn every_documented_key_loads_uncommented() {
     let (path, text) = example();
     let lines: Vec<&str> = text.lines().collect();
     let mut found = Vec::new();
-    for (i, line) in lines.iter().enumerate() {
-        let Some(key) = documented_key(line) else {
+    let mut i = 0;
+    while i < lines.len() {
+        if documented_key(lines[i]).is_none() {
+            i += 1;
             continue;
-        };
-        found.push(key.to_string());
-        let mut enabled = lines.clone();
-        let uncommented = line.strip_prefix("# ").unwrap().to_string();
-        enabled[i] = &uncommented;
+        }
+        let start = i;
+        while i < lines.len() && documented_key(lines[i]).is_some() {
+            found.push(documented_key(lines[i]).unwrap().to_string());
+            i += 1;
+        }
+        let uncommented: Vec<String> = lines[start..i]
+            .iter()
+            .map(|l| l.strip_prefix("# ").unwrap().to_string())
+            .collect();
+        let mut enabled: Vec<&str> = lines.clone();
+        for (offset, line) in uncommented.iter().enumerate() {
+            enabled[start + offset] = line;
+        }
         let candidate = enabled.join("\n");
         if let Err(error) = Config::load_from_str(&candidate, Origin::File(path.clone()), &Resolver)
         {
-            panic!("the example documents `{line}`, and uncommented it is refused: {error}");
+            panic!(
+                "the example documents `{}`, and uncommented it is refused: {error}",
+                lines[start..i].join("` with `")
+            );
         }
     }
     assert!(

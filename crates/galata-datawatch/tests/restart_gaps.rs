@@ -290,6 +290,7 @@ async fn one_run(
         declared: Vec::new(),
         clipped: Clipped::Continuous,
         config_hash: "test".into(),
+        staging: None,
     });
     let declared_gaps = capture.report_restart_gap();
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();

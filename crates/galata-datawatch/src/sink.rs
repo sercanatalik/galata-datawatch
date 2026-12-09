@@ -230,6 +230,13 @@ impl Unpublished {
             .and_then(|span| *span)
             .is_some_and(|(_, to)| to < recv_micros)
     }
+    /// The span pending, left pending: for capture, which promotes what it
+    /// stages at every flush while the broker is missing events
+    /// (`stage-capture-segments-in-its-volume`), and never declares.
+    pub fn peek(&self) -> Option<(i64, i64)> {
+        self.0.lock().ok().and_then(|span| *span)
+    }
+
     /// The span to declare, leaving nothing pending.
     pub fn take(&self) -> Option<(i64, i64)> {
         self.0.lock().ok().and_then(|mut span| span.take())

@@ -293,6 +293,35 @@ line="$(would_start || true)"
 [[ -d "$scratch/var/archive" ]] && say "the launcher created the missing archive folder"
 mkdir -p "$scratch/var/archive"
 
+# Capture's staging volume (stage-capture-segments-in-its-volume): attached
+# where the configuration stages, named for its venue and attached to no
+# other container; never a folder on the host. The committed configuration
+# states [capture], which an overlay may not, so the scratch copy is edited.
+line="$(would_start || true)"
+[[ "$line" == *"-staging"* ]] && say "capture is given a staging volume though the configuration stages nothing: $line"
+committed="$scratch/config/datawatch.toml"
+cp "$committed" "$committed.orig"
+sed -i.bak -e 's#^flush_secs = 2$#flush_secs = 2\
+staging = "/staging"\
+promote_secs = 300#' "$committed"
+line="$(would_start || true)"
+if [[ "$line" != ready:* ]]; then
+    say "capture with staging stated does not check as ready: $line"
+else
+    [[ "$line" == *" -v galata-capture-hyperliquid-staging:/staging "* ]] \
+        || say "capture's container line lacks its own staging volume at /staging: $line"
+    [[ "$line" =~ -v\ /[^\ ]*staging[^\ ]*: ]] && say "capture's staging is a folder on the host: $line"
+fi
+sed -i.bak -e 's#^staging = "/staging"$#staging = "var/staging"#' "$committed"
+line="$(would_start || true)"
+[[ "$line" == *"REFUSED"*"not a folder on the host"* ]] \
+    || say "capture is not refused for staging in a folder on the host: $line"
+mv "$committed.orig" "$committed"
+rm -f "$committed.bak"
+# And only capture's case attaches one: no other service's line can name it.
+outside="$(awk '/^    capture\)/{inside=1} inside && /^        ;;/{inside=0; next} !inside && /staging_mount|-staging/' "$ROOT/scripts/run-service.sh")"
+[[ -z "$outside" ]] || say "a staging volume is attached outside capture's case in run-service.sh: $outside"
+
 # No line: refused, naming the service and the missing limit. There is no
 # native start to fall back to, so nothing but the refusal may come out.
 : > "$scratch/containers.conf"

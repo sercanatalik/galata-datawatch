@@ -495,6 +495,12 @@ is chosen so a crash converts at most two seconds into a gap, and it costs
 the durability window stays at two seconds, and the file count is paid down
 afterwards, on closed partitions, where nothing is racing.
 
+*Revisited 2026-12-09:* paid down afterwards was not free once each service
+ran in a VM of its own. Every file capture wrote stayed held by the host
+after flows' compaction removed it, until the host's vnodes ran out (see
+"Files the host holds for capture"). The two seconds are kept; the files are
+now made in a staging volume of capture's own and promoted merged.
+
 ### Retention expires nothing, and that is the shipped behaviour
 
 Run against the real tree with no `[retention]` block:
@@ -7272,3 +7278,38 @@ each time):
   keeps the newest `FILLS_HELD` (8). Whether fills were what the
   deployment held is not established: it was not measurable from outside the
   process.
+
+## Files the host holds for capture, and what staging costs — 2026-12-09
+
+**The host's vnode table, not the file limits, is what ran out.** On this
+Mac each container is a VM (Apple `container` 1.7.1), and the host holds one
+open file, so one vnode, for every shared-folder file a VM has written, read
+or listed. A file deleted by the same VM is released; one deleted by another
+VM stays held until the holding VM stops. Measured across one compaction:
+
+```
+  flows' compact-the-archive, 12:20 UTC
+    capture-hyperliquid, held and deleted     5,697  ->  11,381    (+5,684)
+    flows, held in all                        27,962  ->  22,693   (deleted: 3)
+  kern.maxvnodes 263,168, kern.num_vnodes 263,168: full
+  "Too many open files in system" in capture, the ledger, paper and a
+  host-side script within the same minutes
+```
+
+`flush_secs = 2` is the source: about 7,000 archive files an hour per venue
+(see the flush note above), each held in capture's VM once flows' hourly
+compaction removed it. Moving compaction into capture would move the held
+files to flows, which reads the same files for the tape.
+
+**Staging** (`stage-capture-segments-in-its-volume`) keeps the two-second
+crash window in a volume of capture's own and sends the archive one merged
+segment per partition per `promote_secs`. One promotion of 300 s of a
+Hyperliquid-shaped load, release build, this Mac:
+
+```
+  8 partitions x 150 flushes x 10 rows of 100 bytes
+  12,000 rows, 1,736,255 staged bytes, 1,200 staged segments
+  -> 8 archive segments in 283 ms
+```
+
+Well under a flush interval, so promotion runs on capture's loop.

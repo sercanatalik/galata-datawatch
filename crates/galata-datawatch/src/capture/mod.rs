@@ -35,10 +35,11 @@ pub use import::{ImportError, ImportedPage, verified_pages};
 #[cfg(feature = "capture")]
 pub use poll::{Polls, Refusal};
 pub use run::{
-    Capture, CaptureError, Fetch, FetchFailure, FetchResult, Rebuild, WalkRequest, Wiring,
+    Capture, CaptureError, Fetch, FetchFailure, FetchResult, PROMPT_AFTER_MICROS, Rebuild, Staging,
+    WalkRequest, Wiring,
 };
 pub use session::{Act, Session};
-pub use status::{Connection, PairState, PairStatus, Status, StatusFile};
+pub use status::{Connection, PairState, PairStatus, StagingStatus, Status, StatusFile};
 pub use subscriptions::{Held, Outcome, Retirement};
 pub use walk::{
     Ask, FailedFetch, Step, Walk, WalkInterval, WalkOutcome, WalkWidthError, walk_items,

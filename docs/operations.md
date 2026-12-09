@@ -335,7 +335,7 @@ scripts/install-services.sh --status                     # CONTAINER: state, ima
 
 | Service | Image | Is given | Reached at |
 |---|---|---|---|
-| `capture:<venue>` | `galata-datawatch` | the archive and the status folder | nowhere |
+| `capture:<venue>` | `galata-datawatch` | the archive and the status folder; where `[capture] staging` is stated, its staging volume `galata-capture-<venue>-staging` too | nowhere |
 | `ledger:<venue>` | `galata-datawatch` | its record, its projection and the status folder | nowhere |
 | `nats` | `galata-nats` | its server configuration, the generated authorization file and a volume of its own | this Mac's tailnet name, port 4222 |
 | `flows` | `galata-flows` | the archive, the tape, the status folder (the record judge's report), galata-research's reference store and the signals' state (`var/signals-state`), and a volume of its own; the operator's bls.gov contact beside its copied configuration | nowhere |
@@ -392,6 +392,37 @@ scripts/install-services.sh --status                     # CONTAINER: state, ima
   cap must exceed the streams' byte caps together. The container runs
   `galata-bus`, which applies the stream table once the server answers and is
   the server meanwhile.
+- **Capture stages its flushes on a volume of its own**, where `[capture]`
+  states `staging` (an absolute path inside the container, `/staging`) and
+  `promote_secs` (`stage-capture-segments-in-its-volume`). Each flush is
+  durable there, so a crash still costs `flush_secs`. Every `promote_secs`,
+  and at every flush while the broker is missing events, capture merges each
+  staged partition and copies one segment into the archive. A start promotes
+  what a previous process left before anything reads the archive; a clean
+  stop promotes everything. Why: each container is a VM, and the host holds
+  a vnode for every archive file a VM has seen once another VM's compaction
+  removes it. At a two-second flush the host ran out on 2026-12-09, and every
+  process got "Too many open files in system" (`design/measured.md`, "Files
+  the host holds for capture").
+  - **The volume is not a cache.** `galata-capture-<venue>-staging` (1G,
+    made at the first start that stages) holds payloads nothing else holds
+    until they are promoted. `install-services.sh --status` shows what each
+    holds (VOLUME). Stop the capture cleanly first, which empties it; removing
+    it otherwise loses up to `promote_secs` and whatever a failing promotion
+    kept, which the next start reports as `crash_unflushed`.
+  - **The archive lags by up to `promote_secs`.** The tape rebuild, backups
+    and compaction are hourly or daily and do not notice. Markets' fills read
+    the archive within 10 seconds of a declared hole, which the promotion at
+    every flush covers. If `galata-watch` is given `max_record_age_secs`, it
+    must exceed `promote_secs + flush_secs`.
+  - **Turning it on or off is a configuration change at a restart.** The
+    keys live in the committed `config/datawatch.toml` (`[capture]`, which an
+    overlay may not change), and an image that predates them refuses them. So:
+    build and deploy the image first, then state the keys and restart each
+    capture. **To turn it off or roll back**: stop the capture cleanly, check
+    VOLUME shows `0 payloads`, remove the keys, then start it on the older
+    image. A capture killed while staging must first be started once on an
+    image that stages, which promotes what it left.
 - **The broker's memory limit follows what it keeps.** 256M was measured
   serving capture and the status subjects, before it kept a window. With two
   hours of nine instruments kept it uses 329 MiB, most of it the guest's

@@ -339,14 +339,23 @@ config_mount() {
 # (py/flows/__init__.py, the first invariant), and the broker's streams are a
 # cache of what the archive and the ledger hold.
 #
-#   own_volume <volume> <image>
+# **Capture's staging volume is NOT deletable** (`stage-capture-segments-in-
+# its-volume`): it holds each flush until it is promoted into the archive, so
+# while its status shows payloads staged it holds the only copy. Stop capture
+# cleanly first, which promotes everything; deleting it otherwise loses up to
+# a promotion interval, which the next start reports as `crash_unflushed`.
+# Sized when made, so it is not Apple's sparse default of 512 GiB.
+#
+#   own_volume <volume> <image> [size]
 FLOWS_STATE="${GALATA_FLOWS_STATE:-galata-flows-state}"
 NATS_STORE="${GALATA_NATS_STORE:-galata-nats-store}"
 own_volume() {
-    local volume="$1" image="$2" tool
+    local volume="$1" image="$2" size="${3:-}" tool
+    local sized=()
+    [[ -n "$size" ]] && sized=(-s "$size")
     tool="$(container_tool 2>&1)" || refuse "$tool"
     container_volume "$tool" "$volume" && return 0
-    "$tool" volume create "$volume" >/dev/null \
+    "$tool" volume create "${sized[@]+"${sized[@]}"}" "$volume" >/dev/null \
         || refuse "could not create the volume $volume"
     "$tool" run --rm --name "$volume-init" --cpus 1 --memory 256M -u 0 \
             -v "$volume:/data" "$image" chown galata /data >/dev/null \
@@ -408,9 +417,33 @@ case "$service" in
         secret="$(password_var "datawatch-$venue")"
         root_mounts paths.archive paths.status
         config_mount "$(container_name "capture:$venue")"
+        # **Its staging volume**, where the configuration stages
+        # (`stage-capture-segments-in-its-volume`): each flush durable in a
+        # volume of this container's own, the archive receiving one merged
+        # segment per partition each promotion. A volume and never a host
+        # folder: a host folder is the cost this exists to avoid.
+        staging_mount=()
+        staging_volume=""
+        if staging="$(python3 "$ROOT/scripts/lib/config_roots.py" "$GALATA_CONFIG" "$ROOT" capture.staging 2>/dev/null)"; then
+            staging_host="${staging%%$'\t'*}"
+            staging_inside="${staging#*$'\t'}"
+            [[ "$staging_host" == "$staging_inside" && "$staging_inside" == /* ]] \
+                || refuse "capture.staging must be an absolute path inside the container, where its own volume is attached — not a folder on the host"
+            staging_volume="galata-capture-$venue-staging"
+            staging_mount=(-v "$staging_volume:$staging_inside")
+        fi
         # -i: the secret arrives on standard input (lib/hand-secrets.sh), never
         # with -e, which Apple's container writes to its own state.
-        in_container "capture:$venue" "$DATAWATCH_IMAGE" -i "${ROOT_MOUNTS[@]}" "${CONFIG_MOUNT[@]}"
+        in_container "capture:$venue" "$DATAWATCH_IMAGE" -i "${ROOT_MOUNTS[@]}" "${CONFIG_MOUNT[@]}" \
+            "${staging_mount[@]+"${staging_mount[@]}"}"
+        if [[ -n "$staging_volume" ]]; then
+            if (( CHECK )); then
+                container_volume "$(container_tool)" "$staging_volume" \
+                    || echo "would make $staging_volume, capture's staging volume, 1G"
+            else
+                own_volume "$staging_volume" "$DATAWATCH_IMAGE" 1G
+            fi
+        fi
         from_vault "capture-$venue" --only "$secret" -- \
             /bin/bash "$ROOT/scripts/lib/hand-secrets.sh" "$secret" -- \
             "${CONTAINER_RUN[@]}" with-secrets "$secret" -- galata-datawatch "$venue"

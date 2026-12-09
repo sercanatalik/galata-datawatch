@@ -17,7 +17,7 @@ use galata_broker::{BrokerIdentity, NatsPublisher, Publisher, Subject};
 use galata_wire::{Clipped, Series, Ticker};
 
 use crate::adapters::{self, AdapterConfig, History};
-use crate::capture::{Capture, Clock, SystemClock, WalkInterval, WalkRequest, Wiring};
+use crate::capture::{Capture, Clock, Staging, SystemClock, WalkInterval, WalkRequest, Wiring};
 use crate::config::{Adapters, Config, ConfigSource, SecretSource};
 use crate::sink::{NatsSink, NullSink, Outbound, Sink};
 use crate::venue::Subscription;
@@ -210,6 +210,9 @@ pub fn boot(
         // status surface that would report it is a publish too, so running on
         // would mean archiving everything, publishing nothing, and being
         // unable to say so.
+        // The span the broker missed, for capture's staging to promote promptly
+        // (`stage-capture-segments-in-its-volume`). Shared with the declarer.
+        let mut unpublished: Option<crate::sink::Unpublished> = None;
         let sink: Arc<dyn Sink> = match &config.broker {
             None => {
                 tracing::info!(
@@ -239,6 +242,7 @@ pub fn boot(
                         let sink = NatsSink::new(tx);
                         let declarer =
                             Declarer::for_capture(adapter.venue(), &declared, sink.unpublished());
+                        unpublished = Some(sink.unpublished());
                         tokio::spawn(publish_loop(publisher, rx, declarer));
                         tracing::info!(url = broker.url, user, "publishing");
                         Arc::new(sink)
@@ -257,6 +261,7 @@ pub fn boot(
                         let sink = NatsSink::new(tx);
                         let declarer =
                             Declarer::for_capture(adapter.venue(), &declared, sink.unpublished());
+                        unpublished = Some(sink.unpublished());
                         let url = broker.url.clone();
                         let connect_url = url.clone();
                         tokio::spawn(reach_broker(
@@ -295,6 +300,16 @@ pub fn boot(
             // erasing it.
             clipped: Clipped::Continuous,
             config_hash,
+            staging: config.capture.staging.clone().map(|root| Staging {
+                root,
+                // Refused at load without it: staging and its interval are
+                // stated together.
+                promote_secs: config
+                    .capture
+                    .promote_secs
+                    .unwrap_or(config.capture.flush_secs),
+                unpublished: unpublished.clone(),
+            }),
         });
 
         // What was not covered while this process was not running, published
