@@ -23,6 +23,9 @@
 //!            order over a socket that then drops                     go-ahead
 //!   mmp      a small ETH MMP amount limit, one taker buy at minimum size,
 //!            the position closed after                    TRADES, go-ahead
+//!   check    galata-exec's start check (`galata_exec::derive`) with the exec
+//!            and guard keys; `<alias>` is the declared aliases, comma-separated
+//!                                                             places nothing
 //!   positions  what the subaccount holds and has open        places nothing
 //!   history  the probe's orders and trades on the subaccount, saved to
 //!            `$PROBE_OUT` with only allowlisted fields       places nothing
@@ -1170,6 +1173,35 @@ async fn main() -> std::process::ExitCode {
         );
         match step.as_str() {
             "keys" => keys(&http, &wallet, &by_alias).await,
+            "check" => {
+                // galata-exec's own start check (task 7.3), with each key it
+                // holds: `<alias>` lists the declared aliases, comma-separated.
+                let declared: Vec<String> = alias.split(',').map(str::to_string).collect();
+                let master = Account::new(master.clone()).map_err(|e| e.to_string())?;
+                for var in ["EXEC_KEY", "GUARD_KEY"] {
+                    let venue = galata_exec::derive::Http::new(
+                        REST,
+                        Secret::new(wallet.clone()),
+                        session(var)?,
+                    );
+                    let outcome = async {
+                        let subs = galata_exec::derive::resolve(
+                            &venue, &master, &fp, &bindings, &declared,
+                        )
+                        .await?;
+                        galata_exec::derive::check_key(&venue, &subs, now_ms() as u64, 14).await
+                    }
+                    .await;
+                    match outcome {
+                        Ok(standing) => println!(
+                            "{var}: passes, {:?} days left, warn {}",
+                            standing.days_left, standing.warn
+                        ),
+                        Err(refusal) => println!("{var}: refused: {refusal}"),
+                    }
+                }
+                Ok(())
+            }
             "debug" => debug(&http, &wallet, &by_alias, alias, false).await,
             "place" => debug(&http, &wallet, &by_alias, alias, true).await,
             step @ ("replace" | "expiry" | "guard" | "cod" | "mmp") => {

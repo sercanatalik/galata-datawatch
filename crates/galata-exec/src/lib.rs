@@ -22,7 +22,9 @@
 pub mod accounts;
 pub mod bus;
 pub mod config;
+pub mod derive;
 pub mod derive_sign;
+pub mod derive_standin;
 pub mod exec;
 pub mod guard;
 pub mod run;

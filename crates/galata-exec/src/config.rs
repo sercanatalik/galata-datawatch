@@ -28,6 +28,7 @@
 //! exec_share = 0.5               # of the wallet's non-matching budget, with the ledger's at most 1
 //! matching_share = 0.5           # of the wallet's matching budget, leaving the owner the rest
 //! order_lifetime_secs = 120      # an order's signature lives at most this: 60..=300
+//! key_check_secs = 300           # the session key is checked again this often: 60..=3600
 //!
 //! [exec.hyperliquid.clients.mcp] # optional: a client granted real orders
 //! accounts = ["acct"]            # shared accounts alone
@@ -131,6 +132,11 @@ pub struct ExecVenue {
     /// alone; [`MATCHING_SHARE`] where not set, leaving the owner the rest.
     #[serde(default)]
     pub matching_share: Option<f64>,
+    /// **How often galata-exec checks its Derive session key again**, in
+    /// seconds: its scopes, its subaccounts and its expiry. Derive's alone;
+    /// [`KEY_CHECK_SECS`] where not set.
+    #[serde(default)]
+    pub key_check_secs: Option<u64>,
 }
 
 /// Derive's risk universes, by the venue's names (`design/measured.md`,
@@ -140,6 +146,10 @@ pub const UNIVERSES: [&str; 4] = ["PRIME", "MIDCAP", "ALT", "RWA"];
 /// A Derive order's signature lifetime where the configuration does not
 /// say: two minutes.
 pub const ORDER_LIFETIME_SECS: u64 = 120;
+
+/// How often the Derive session key is checked again where the
+/// configuration does not say: five minutes.
+pub const KEY_CHECK_SECS: u64 = 300;
 
 /// galata-exec's share of Derive's matching budget where not said.
 pub const MATCHING_SHARE: f64 = 0.5;
@@ -416,6 +426,7 @@ impl ExecVenue {
             ("universes", !self.universes.is_empty()),
             ("order_lifetime_secs", self.order_lifetime_secs.is_some()),
             ("matching_share", self.matching_share.is_some()),
+            ("key_check_secs", self.key_check_secs.is_some()),
         ] {
             if set {
                 return Err(ExecConfigError::Shape {
@@ -483,6 +494,15 @@ impl ExecVenue {
                 bounds: "60..=300",
             });
         }
+        let every = self.key_check_secs();
+        if !(60..=3600).contains(&every) {
+            return Err(ExecConfigError::Bounds {
+                venue: v(),
+                field: "key_check_secs",
+                value: every.to_string(),
+                bounds: "60..=3600",
+            });
+        }
         let matching = self.matching_share();
         if !(0.01..=1.0).contains(&matching) {
             return Err(ExecConfigError::Bounds {
@@ -517,6 +537,11 @@ impl ExecVenue {
     /// How long an order's signature lives, in seconds.
     pub fn order_lifetime_secs(&self) -> u64 {
         self.order_lifetime_secs.unwrap_or(ORDER_LIFETIME_SECS)
+    }
+
+    /// How often the session key is checked again, in seconds.
+    pub fn key_check_secs(&self) -> u64 {
+        self.key_check_secs.unwrap_or(KEY_CHECK_SECS)
     }
 
     /// galata-exec's share of the wallet's matching budget.
@@ -833,6 +858,7 @@ guard_key_var = "GUARD_KEY"
         assert_eq!(e.universe_of("purse_s4"), Some("PRIME"));
         assert_eq!(e.universe_of("purse_s5"), Some("RWA"));
         assert_eq!(e.order_lifetime_secs(), 120);
+        assert_eq!(e.key_check_secs(), 300);
         assert_eq!(e.matching_share(), 0.5);
         let e = derive(&format!(
             "{DERIVE_GOOD}order_lifetime_secs = 300\nmatching_share = 0.3\n"
@@ -860,6 +886,7 @@ guard_key_var = "GUARD_KEY"
         assert!(refused(&format!("{DERIVE_GOOD}order_lifetime_secs = 600\n")).contains("300"));
         assert!(refused(&format!("{DERIVE_GOOD}order_lifetime_secs = 30\n")).contains("60..=300"));
         assert!(refused(&format!("{DERIVE_GOOD}matching_share = 0\n")).contains("matching_share"));
+        assert!(refused(&format!("{DERIVE_GOOD}key_check_secs = 10\n")).contains("key_check_secs"));
         // The wallet's budget: the ledger's 0.25 and 0.8 is more than the whole.
         let greedy = DERIVE_GOOD.replace("exec_share = 0.5", "exec_share = 0.8");
         let why = refused(&greedy);
@@ -881,6 +908,7 @@ guard_key_var = "GUARD_KEY"
             "universes = { acct_s1 = \"PRIME\" }",
             "order_lifetime_secs = 120",
             "matching_share = 0.5",
+            "key_check_secs = 300",
         ] {
             let why = exec(&format!("{GOOD}{field}\n")).unwrap_err().to_string();
             assert!(why.contains("Derive's alone"), "{field}: {why}");
