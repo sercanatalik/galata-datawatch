@@ -1,0 +1,142 @@
+{
+ "method": "public/get_all_currencies",
+ "read": "2026-12-09",
+ "note": "trimmed to currency, market_type and managers for ten currencies",
+ "result": [
+  {
+   "currency": "ANT",
+   "market_type": "ALL",
+   "managers": [
+    {
+     "risk_universe_id": 4,
+     "risk_universe_name": "RWA",
+     "sm": 4,
+     "pm": 8
+    }
+   ]
+  },
+  {
+   "currency": "BTC",
+   "market_type": "ALL",
+   "managers": [
+    {
+     "risk_universe_id": 1,
+     "risk_universe_name": "PRIME",
+     "sm": 1,
+     "pm": 5
+    }
+   ]
+  },
+  {
+   "currency": "ETH",
+   "market_type": "ALL",
+   "managers": [
+    {
+     "risk_universe_id": 1,
+     "risk_universe_name": "PRIME",
+     "sm": 1,
+     "pm": 5
+    },
+    {
+     "risk_universe_id": 2,
+     "risk_universe_name": "MIDCAP",
+     "sm": 2
+    },
+    {
+     "risk_universe_id": 3,
+     "risk_universe_name": "ALT",
+     "sm": 3
+    },
+    {
+     "risk_universe_id": 4,
+     "risk_universe_name": "RWA",
+     "sm": 4
+    }
+   ]
+  },
+  {
+   "currency": "SOL",
+   "market_type": "ALL",
+   "managers": [
+    {
+     "risk_universe_id": 3,
+     "risk_universe_name": "ALT",
+     "sm": 3,
+     "pm": 7
+    }
+   ]
+  },
+  {
+   "currency": "WTI",
+   "market_type": "ALL",
+   "managers": [
+    {
+     "risk_universe_id": 4,
+     "risk_universe_name": "RWA",
+     "sm": 4,
+     "pm": 8
+    }
+   ]
+  },
+  {
+   "currency": "HYPE",
+   "market_type": "ALL",
+   "managers": [
+    {
+     "risk_universe_id": 2,
+     "risk_universe_name": "MIDCAP",
+     "sm": 2,
+     "pm": 6
+    }
+   ]
+  },
+  {
+   "currency": "NVDA",
+   "market_type": "ALL",
+   "managers": [
+    {
+     "risk_universe_id": 4,
+     "risk_universe_name": "RWA",
+     "sm": 4,
+     "pm": 8
+    }
+   ]
+  },
+  {
+   "currency": "XAUT",
+   "market_type": "ALL",
+   "managers": [
+    {
+     "risk_universe_id": 4,
+     "risk_universe_name": "RWA",
+     "sm": 4,
+     "pm": 8
+    }
+   ]
+  },
+  {
+   "currency": "US100",
+   "market_type": "ALL",
+   "managers": [
+    {
+     "risk_universe_id": 4,
+     "risk_universe_name": "RWA",
+     "sm": 4,
+     "pm": 8
+    }
+   ]
+  },
+  {
+   "currency": "US500",
+   "market_type": "ALL",
+   "managers": [
+    {
+     "risk_universe_id": 4,
+     "risk_universe_name": "RWA",
+     "sm": 4,
+     "pm": 8
+    }
+   ]
+  }
+ ]
+}
