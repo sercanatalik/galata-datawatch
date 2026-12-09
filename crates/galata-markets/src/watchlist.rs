@@ -868,10 +868,13 @@ pub async fn candidates_route(
             .into_response();
     }
     let q = search.q.unwrap_or_default().to_uppercase();
+    let watched = watched_keys(&markets).await;
     if venue == OPTIONS_VENUE {
+        // Its perpetuals' listing, under `main`, is no underlying
+        // (`add-derive-algo-execution`): they are offered beside them.
         let underlyings: Vec<serde_json::Value> = listings
             .values()
-            .filter(|l| l.part.to_uppercase().contains(&q))
+            .filter(|l| l.part != MAIN_DEX && l.part.to_uppercase().contains(&q))
             .map(|l| {
                 serde_json::json!({
                     "underlying": l.part,
@@ -880,15 +883,35 @@ pub async fn candidates_route(
                 })
             })
             .collect();
-        return Json(serde_json::json!({ "underlyings": underlyings })).into_response();
+        let perpetuals = perpetuals_of(
+            &venue,
+            listings.values().filter(|l| l.part == MAIN_DEX),
+            &q,
+            &watched,
+        );
+        return Json(serde_json::json!({
+            "underlyings": underlyings,
+            "perpetuals": perpetuals,
+        }))
+        .into_response();
     }
-    let watched = watched_keys(&markets).await;
-    let perpetuals: Vec<serde_json::Value> = listings
-        .values()
+    let perpetuals = perpetuals_of(&venue, listings.values(), &q, &watched);
+    Json(serde_json::json!({ "perpetuals": perpetuals })).into_response()
+}
+
+/// **The perpetuals of `listings` a search finds**, each with its dex and
+/// whether it is watched.
+fn perpetuals_of<'a>(
+    venue: &str,
+    listings: impl Iterator<Item = &'a Listing>,
+    q: &str,
+    watched: &std::collections::BTreeSet<String>,
+) -> Vec<serde_json::Value> {
+    listings
         .flat_map(|l| l.instruments.iter().map(move |i| (l, i)))
-        .filter(|(_, i)| i.ticker.to_uppercase().contains(&q))
+        .filter(|(_, i)| i.ticker.to_uppercase().contains(q))
         .map(|(l, i)| {
-            let key = galata_wire::watchlist::key(&venue, l.dex.as_deref(), &i.ticker);
+            let key = galata_wire::watchlist::key(venue, l.dex.as_deref(), &i.ticker);
             serde_json::json!({
                 "dex": l.dex,
                 "ticker": i.ticker,
@@ -897,8 +920,7 @@ pub async fn candidates_route(
                 "watched": watched.contains(&key),
             })
         })
-        .collect();
-    Json(serde_json::json!({ "perpetuals": perpetuals })).into_response()
+        .collect()
 }
 
 /// `GET /v1/watchlist/candidates/{venue}/{underlying}`: its expiries.

@@ -2645,15 +2645,26 @@ async fn derive_prices(broker: &Broker) {
             active: true,
         }],
     };
-    async_nats::jetstream::new(client.clone())
-        .publish(
-            "listings.derive-xyz.BTC",
-            serde_json::to_vec(&listing).unwrap().into(),
-        )
-        .await
-        .unwrap()
-        .await
-        .unwrap();
+    // And its perpetuals, under `main`.
+    let perpetuals = Listing {
+        venue: "derive-xyz".into(),
+        part: "main".into(),
+        dex: None,
+        read_at_micros: galata_markets::now_micros(),
+        refresh_secs: 1_800,
+        instruments: vec![perp("BTC-PERP")],
+    };
+    for (subject, listing) in [
+        ("listings.derive-xyz.BTC", &listing),
+        ("listings.derive-xyz.main", &perpetuals),
+    ] {
+        async_nats::jetstream::new(client.clone())
+            .publish(subject, serde_json::to_vec(listing).unwrap().into())
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+    }
     let at = galata_markets::now_micros();
     let on = |ticker: &str, event: Event| {
         Envelope::new(
@@ -2741,7 +2752,7 @@ async fn greek_limits_are_needed_to_enable_options_and_lowered_while_enabled() {
     let rig = rig().await;
     derive_prices(&rig._broker).await;
     for _ in 0..100 {
-        if !rig.markets.listings.of("derive-xyz").is_empty() {
+        if rig.markets.listings.of("derive-xyz").len() == 2 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2769,7 +2780,8 @@ async fn greek_limits_are_needed_to_enable_options_and_lowered_while_enabled() {
             Some(json!({
                 "strategy": "s1", "venue": "derive-xyz", "alias": "purse_s4",
                 "token_sha256": digest(A1.as_bytes()),
-                "scope": [{"venue": "derive-xyz", "ticker": CALL}],
+                "scope": [{"venue": "derive-xyz", "ticker": CALL},
+                          {"venue": "derive-xyz", "ticker": "BTC-PERP"}],
                 "limits": with("1000000", Some("100000"), None),
             })),
         )
@@ -2868,6 +2880,11 @@ async fn greek_limits_are_needed_to_enable_options_and_lowered_while_enabled() {
     let (status, body) = rig
         .ask("POST", path, Who::Token(A1), Some(call("a1-r1-2", "sell")))
         .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    // The perpetual is in scope, and a hedge on it is placed.
+    let mut hedge = real_order("a1-r1-3", "sell", "1", "60000", json!({}));
+    hedge["ticker"] = json!("BTC-PERP");
+    let (status, body) = rig.ask("POST", path, Who::Token(A1), Some(hedge)).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
 
     // The lowering is kept with the figures before and after.

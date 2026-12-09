@@ -26,6 +26,16 @@ break.
 
 ### Added
 
+**A Derive perpetual can be watched on its own** (`add-derive-algo-execution`,
+phase 2). Derive's capture publishes the venue's perpetuals as a listing under
+the part `main`, a Derive set may hold `<CCY>-PERP` (declared or followed from
+the watchlist), captured once with its underlying's index whether or not an
+option of it is, and the watchlist adds `{"venue": "derive-xyz", "ticker":
+"BTC-PERP"}` as any perpetual. Derive's watchlist candidates list its
+perpetuals beside its underlyings, and an algo on a Derive account may hold
+its hedge's perpetual in scope. A declared `BTC-PERP`, refused until now,
+loads.
+
 **Options are limited by their greeks** (`add-derive-algo-execution`, phase
 2). A real algo order on an option is worth its delta-notional at the venue's
 own delta, an algo record's `limits.greeks` states per-underlying net delta,

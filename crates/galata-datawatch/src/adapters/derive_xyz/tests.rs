@@ -2,10 +2,11 @@
 //!
 //! Every fixture under `tests/fixtures/derive_xyz` is verbatim: one frame off
 //! the socket or one answer to a request, with nothing edited — **except the
-//! two listing answers** (`get_all_currencies.json`,
-//! `get_all_instruments_ada.json`, recorded 2026-11-29), which are cut to a
+//! listing answers** (`get_all_currencies.json`,
+//! `get_all_instruments_ada.json`, recorded 2026-11-29, and
+//! `get_all_instruments_perp.json`, recorded 2026-12-09), which are cut to a
 //! few entries each, every entry kept whole and the pagination counted to
-//! match: the whole answers are 45 KB and 590 KB.
+//! match: the whole answers are 45 KB, 590 KB and 21 perpetuals.
 
 use std::path::Path;
 use std::str::FromStr;
@@ -1323,20 +1324,76 @@ fn derives_reference_data_names_itself_and_states_no_more_than_the_venue_does() 
 }
 
 #[test]
-fn a_perpetual_is_not_a_name_an_operator_may_declare() {
-    // It follows from the set. Declared, it is refused as any name that is
-    // not an option is, at load and at construction.
+fn a_perpetual_in_the_set_is_captured_with_its_index_and_subscribed_once() {
+    // It is no option, and it is a name the set may hold
+    // (`add-derive-algo-execution`): its underlying's index comes with it.
     assert!(OptionName::parse("BTC-PERP").is_err());
-    assert!(
-        DeriveXyz::new(
-            Config {
-                market: Market::Mainnet,
-                instruments: vec!["BTC-PERP".into()],
-            },
-            None,
-        )
-        .is_err()
+    let implied = |a: &DeriveXyz| -> Vec<String> {
+        a.implied_subscriptions()
+            .into_iter()
+            .map(|s| s.ticker.as_str().to_string())
+            .collect()
+    };
+    let alone = adapter(&["NVDA-PERP"]);
+    assert!(alone.options().is_empty());
+    assert_eq!(alone.currencies(), ["NVDA"]);
+    assert_eq!(
+        implied(&alone),
+        ["NVDA-USD"],
+        "the set subscribes the perpetual"
     );
+    // Beside an option of its underlying: still once, as the set's.
+    let beside = adapter(&["BTC-PERP", BTC_PUT]);
+    assert_eq!(beside.options(), [BTC_PUT]);
+    assert_eq!(implied(&beside), ["BTC-USD"]);
+    // An option alone implies its perpetual, as before.
+    assert_eq!(implied(&adapter(&[BTC_PUT])), ["BTC-USD", "BTC-PERP"]);
+    // A name that is neither is refused, naming both forms.
+    let refused = DeriveXyz::new(
+        Config {
+            market: Market::Mainnet,
+            instruments: vec!["BTC".into()],
+        },
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(refused.contains("<CCY>-PERP"), "{refused}");
+}
+
+#[test]
+fn the_perpetuals_are_one_listing_under_main() {
+    let page = listing_page(
+        wire::LISTING,
+        Some(galata_wire::watchlist::MAIN_DEX),
+        fixture("get_all_instruments_perp.json"),
+        7,
+    );
+    let listing = shipped().listing(&page).unwrap();
+    assert_eq!(listing.part, "main");
+    let listed: Vec<(&str, bool)> = listing
+        .instruments
+        .iter()
+        .map(|i| (i.ticker.as_str(), i.active))
+        .collect();
+    assert_eq!(
+        listed,
+        [("NVDA-PERP", true), ("ETH-PERP", true), ("BTC-PERP", true)]
+    );
+    assert!(
+        listing
+            .instruments
+            .iter()
+            .all(|i| i.contract == galata_wire::watchlist::Contract::Perpetual)
+    );
+    // The same answer read as an underlying's options lists nothing.
+    let as_btc = listing_page(
+        wire::LISTING,
+        Some("BTC"),
+        fixture("get_all_instruments_perp.json"),
+        7,
+    );
+    assert!(shipped().listing(&as_btc).unwrap().instruments.is_empty());
 }
 
 #[test]
@@ -1701,7 +1758,7 @@ fn a_replay_knows_the_options_the_record_holds_beside_those_declared() {
     };
     assert_eq!(
         config.instruments,
-        [ETH_CALL, BTC_PUT],
-        "each seen option once; a perpetual or a stray name is not an option"
+        [ETH_CALL, BTC_PUT, "ETH-PERP"],
+        "each seen option and perpetual once; a stray name is neither"
     );
 }

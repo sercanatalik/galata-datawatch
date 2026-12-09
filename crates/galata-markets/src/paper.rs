@@ -395,14 +395,25 @@ async fn instrument(markets: &Shared, venue: &str, ticker: &str) -> Option<Instr
 
 /// What the watchlist must be asked for, to follow an instrument by its bus
 /// name: a perpetual by ticker, a Derive option by its terms
-/// (`BTC-20261225-60000-P`).
+/// (`BTC-20261225-60000-P`). A Derive perpetual (`BTC-PERP`) is a perpetual
+/// on Derive's `main` listing (`add-derive-algo-execution`).
 pub fn ask_for(venue: &str, ticker: &str, dex: Option<String>) -> Result<Ask, String> {
+    if venue == "derive-xyz"
+        && galata_wire::exec::checks::underlying(ticker).is_some()
+        && galata_wire::exec::checks::option_underlying(ticker).is_none()
+    {
+        return Ok(Ask::Perpetual {
+            venue: venue.into(),
+            dex: None,
+            ticker: ticker.into(),
+        });
+    }
     if venue == "derive-xyz" {
         let parts: Vec<&str> = ticker.split('-').collect();
         let [underlying, date, strike, right] = parts[..] else {
             return Err(format!(
-                "{ticker} is not a Derive option's name; a Derive perpetual follows its options \
-                 into the watchlist, so watch one of them"
+                "{ticker} is neither a Derive option's name (BTC-20261225-60000-P) nor a \
+                 perpetual's (BTC-PERP)"
             ));
         };
         let right = match right {
@@ -1033,8 +1044,16 @@ mod tests {
                 right: Right::Call,
             }
         );
-        let perp = ask_for("derive-xyz", "BTC-PERP", None).unwrap_err();
-        assert!(perp.contains("follows its options"), "{perp}");
+        assert_eq!(
+            ask_for("derive-xyz", "BTC-PERP", None).unwrap(),
+            Ask::Perpetual {
+                venue: "derive-xyz".into(),
+                dex: None,
+                ticker: "BTC-PERP".into(),
+            }
+        );
+        let neither = ask_for("derive-xyz", "BTC", None).unwrap_err();
+        assert!(neither.contains("neither"), "{neither}");
         assert!(matches!(
             ask_for("hyperliquid", "SOL", None).unwrap(),
             Ask::Perpetual { .. }

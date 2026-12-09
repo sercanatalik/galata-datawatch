@@ -249,6 +249,17 @@ pub fn perpetual_of(currency: &str) -> String {
     format!("{currency}-PERP")
 }
 
+/// **The currency of a perpetual's name**, `<CCY>-PERP`, the currency upper-case
+/// letters and digits; `None` for any other name.
+pub fn perpetual_currency(name: &str) -> Option<&str> {
+    let currency = name.strip_suffix("-PERP")?;
+    (!currency.is_empty()
+        && currency
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()))
+    .then_some(currency)
+}
+
 /// How the adapter is configured. Nothing here could hold a secret.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -267,8 +278,12 @@ pub struct DeriveXyz {
     symbols: Symbols,
     /// The declared options, in declaration order.
     options: Vec<String>,
-    /// The underlyings they are on, sorted, each once.
+    /// The underlyings they and the set's perpetuals are on, sorted, each
+    /// once.
     currencies: Vec<String>,
+    /// **The perpetuals in the set itself**, declared or watched: subscribed
+    /// as the set is, so left out of the implied subscriptions.
+    set_perpetuals: BTreeSet<String>,
 }
 
 impl Construct for DeriveXyz {
@@ -290,20 +305,31 @@ impl Construct for DeriveXyz {
         let mut symbols = Symbols::new();
         let mut seen = BTreeSet::new();
         let mut currencies = BTreeSet::new();
+        let mut options = Vec::new();
+        let mut set_perpetuals = BTreeSet::new();
         for name in &config.instruments {
-            let parsed = OptionName::parse(name).map_err(|detail| ConstructError::Rejected {
-                venue: VENUE.into(),
-                detail,
-            })?;
             if !seen.insert(name.as_str()) {
                 return Err(ConstructError::Rejected {
                     venue: VENUE.into(),
                     detail: format!("{name} is declared twice"),
                 });
             }
+            // **A perpetual in the set** (`add-derive-algo-execution`): its
+            // underlying joins the currencies, so it and the index are
+            // captured as for an option of it; it is no option.
+            if let Some(currency) = perpetual_currency(name) {
+                currencies.insert(currency.to_string());
+                set_perpetuals.insert(name.clone());
+                continue;
+            }
+            let parsed = OptionName::parse(name).map_err(|detail| ConstructError::Rejected {
+                venue: VENUE.into(),
+                detail: format!("{detail}, or a perpetual's name, <CCY>-PERP"),
+            })?;
             // The venue's name is already a legal ticker, so it is the ticker.
             symbols.everywhere(name, name)?;
             currencies.insert(parsed.currency);
+            options.push(name.clone());
         }
         for currency in &currencies {
             // On its own channel only: the index is addressed by a currency,
@@ -353,8 +379,9 @@ impl Construct for DeriveXyz {
             market: config.market,
             declaration,
             symbols,
-            options: config.instruments,
+            options,
             currencies: currencies.into_iter().collect(),
+            set_perpetuals,
         })
     }
 }
@@ -506,7 +533,12 @@ impl Adapter for DeriveXyz {
         self.currencies
             .iter()
             .map(|currency| index_ticker_of(currency))
-            .chain(self.perpetuals())
+            // A perpetual the set names is subscribed as the set is: once.
+            .chain(
+                self.perpetuals()
+                    .into_iter()
+                    .filter(|p| !self.set_perpetuals.contains(p)),
+            )
             .filter_map(|ticker| Ticker::new(ticker).ok())
             .map(|ticker| Subscription {
                 ticker,
@@ -734,6 +766,20 @@ pub fn listing_of_pages(pages: &[Payload]) -> Option<galata_wire::watchlist::Lis
         let result = answer.result?;
         expected = Some(result.pagination.num_pages);
         for spec in result.instruments {
+            // **The perpetuals' listing** (`add-derive-algo-execution`): read
+            // under the part `main`, each the venue's own name, as a
+            // perpetual venue's main dex lists its perpetuals.
+            if spec.instrument_type == "perp" {
+                if currency == galata_wire::watchlist::MAIN_DEX {
+                    instruments.push(Listed {
+                        ticker: spec.instrument_name.clone(),
+                        name: spec.instrument_name,
+                        contract: Contract::Perpetual,
+                        active: spec.is_active,
+                    });
+                }
+                continue;
+            }
             let Some(details) = spec.option_details else {
                 continue;
             };

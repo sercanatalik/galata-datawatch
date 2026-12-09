@@ -41,7 +41,7 @@ granted (`crates/galata-markets/src/access.rs`):
 | `/v1/watchlist/live` | the same as `event: snapshot`, then each `add` and `remove` | server-sent events |
 | `POST /v1/watchlist` | add a perpetual (`venue`, `dex`, `ticker`) or an option (`venue`, `underlying`, `expiry`, `strike` as a string, `right`); to the clients granted watchlist writes | JSON |
 | `DELETE /v1/watchlist/{venue}/{dex}/{name}` | remove an added entry; `main` is the main dex; to the clients granted watchlist writes | JSON |
-| `/v1/watchlist/candidates/{venue}[?q]` | what can be added: a perpetual venue's perpetuals by dex, an options venue's underlyings | JSON |
+| `/v1/watchlist/candidates/{venue}[?q]` | what can be added: a perpetual venue's perpetuals by dex, an options venue's underlyings and its perpetuals | JSON |
 | `/v1/watchlist/candidates/{venue}/{underlying}[/{expiry}]` | an underlying's expiries, then one expiry's strikes with the call and put listed at each | JSON |
 | `/v1/health` | every service's state and findings, judged when asked; no token | JSON |
 | `/health` | that it answers; no token | text |
@@ -89,6 +89,9 @@ curl -sH "$T" -H 'content-type: application/json' -X POST "$M/v1/watchlist" \
   -d '{"venue":"hyperliquid","dex":"xyz","ticker":"TSLA"}'
 curl -sH "$T" -H 'content-type: application/json' -X POST "$M/v1/watchlist" \
   -d '{"venue":"derive-xyz","underlying":"BTC","expiry":"2026-12-25","strike":"60000","right":"put"}'
+# A Derive perpetual is added as any perpetual is, from Derive's `main` listing.
+curl -sH "$T" -H 'content-type: application/json' -X POST "$M/v1/watchlist" \
+  -d '{"venue":"derive-xyz","ticker":"BTC-PERP"}'
 curl -sH "$T" -X DELETE "$M/v1/watchlist/hyperliquid/xyz/TSLA"
 # What BTC's options can be added, by expiry and then strike.
 curl -sH "$T" "$M/v1/watchlist/candidates/derive-xyz/BTC"
