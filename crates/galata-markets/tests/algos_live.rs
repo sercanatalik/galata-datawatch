@@ -2615,6 +2615,8 @@ async fn a_class_figure_limits_its_instruments_lowered_while_enabled_raised_whil
 // ---- greek limits on a venue with options (add-derive-algo-execution) ----
 
 const CALL: &str = "BTC-20261225-60000-C";
+/// Listed beside `CALL`, expiring 100 days from now: past a 30-day chain.
+const FAR: &str = "BTC-20270326-60000-C";
 
 /// As Derive's capture: `CALL` priced at delta 0.25 and vega 20 a contract,
 /// and BTC's perpetual and the call each marked against an index of 60,000.
@@ -2633,17 +2635,25 @@ async fn derive_prices(broker: &Broker) {
         dex: None,
         read_at_micros: galata_markets::now_micros(),
         refresh_secs: 1_800,
-        instruments: vec![Listed {
-            name: CALL.into(),
-            ticker: CALL.into(),
-            contract: Contract::Option(galata_wire::watchlist::OptionTerms {
-                underlying: "BTC".into(),
-                strike: "60000".into(),
-                expiry_micros: 1_798_185_600_000_000,
-                right: galata_wire::watchlist::Right::Call,
-            }),
-            active: true,
-        }],
+        // Expiring 10 and 100 days from now, so a 30-day chain admits one
+        // whatever the day the test runs: the names' dates are only names.
+        instruments: [(CALL, 10), (FAR, 100)]
+            .map(|(name, days): (&str, i64)| {
+                (name, galata_markets::now_micros() + days * 86_400_000_000)
+            })
+            .into_iter()
+            .map(|(name, expiry_micros)| Listed {
+                name: name.into(),
+                ticker: name.into(),
+                contract: Contract::Option(galata_wire::watchlist::OptionTerms {
+                    underlying: "BTC".into(),
+                    strike: "60000".into(),
+                    expiry_micros,
+                    right: galata_wire::watchlist::Right::Call,
+                }),
+                active: true,
+            })
+            .collect(),
     };
     // And its perpetuals, under `main`.
     let perpetuals = Listing {
@@ -2905,4 +2915,86 @@ async fn greek_limits_are_needed_to_enable_options_and_lowered_while_enabled() {
         "190"
     );
     assert_eq!(lowered["cancelled"], 1, "{lowered}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chain_admits_its_options_within_its_horizon_and_adds_nothing_to_the_watchlist() {
+    let rig = rig().await;
+    derive_prices(&rig._broker).await;
+    derive_reports(&rig);
+    for _ in 0..100 {
+        if rig.markets.listings.of("derive-xyz").len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let record = |scope: Value| {
+        json!({
+            "strategy": "s1", "venue": "derive-xyz", "alias": "purse_s4",
+            "token_sha256": digest(A1.as_bytes()),
+            "scope": scope,
+            "limits": {"order_usd": "1000000", "instrument_usd": "1000000",
+                       "gross_usd": "1000000",
+                       "greeks": {"BTC": {"delta_usd": "1000000", "gamma_usd": "1000000",
+                                          "vega_usd": "1000000"}}},
+        })
+    };
+    // A chain on an underlying Derive lists no options on is refused.
+    let (status, body) = rig
+        .op(
+            "PUT",
+            "/v1/algos/a1",
+            Some(record(
+                json!([{"venue": "derive-xyz", "chain": "DOGE", "max_days": 30}]),
+            )),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("DOGE"), "{body}");
+
+    let (status, body) = rig
+        .op(
+            "PUT",
+            "/v1/algos/a1",
+            Some(record(json!([
+                {"venue": "derive-xyz", "chain": "BTC", "max_days": 30},
+                {"venue": "derive-xyz", "ticker": "BTC-PERP"},
+            ]))),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["scope"][0]["chain"], "BTC", "{body}");
+    assert_eq!(body["scope"][0]["max_days"], 30, "{body}");
+
+    // The chain added no option to the watchlist; the perpetual is on it.
+    let (_, watchlist) = rig.op("GET", "/v1/watchlist", None).await;
+    let keys: Vec<&str> = watchlist["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["key"].as_str().unwrap())
+        .filter(|k| k.starts_with("derive-xyz"))
+        .collect();
+    assert_eq!(keys, ["derive-xyz.main.BTC-PERP"], "{watchlist}");
+
+    // Enabled, an option within 30 days is in scope; one in March is not.
+    rig.switch("a1", true, Who::Client("controlboard")).await;
+    let path = "/v1/exec/derive-xyz/purse_s4/orders";
+    let on = |id: &str, ticker: &str| {
+        let mut o = real_order(id, "buy", "0.1", "2000", json!({}));
+        o["ticker"] = json!(ticker);
+        o
+    };
+    let (status, body) = rig
+        .ask("POST", path, Who::Token(A1), Some(on("a1-r1-1", CALL)))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let (status, body) = rig
+        .ask("POST", path, Who::Token(A1), Some(on("a1-r1-2", FAR)))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("out_of_scope"),
+        "{body}"
+    );
 }

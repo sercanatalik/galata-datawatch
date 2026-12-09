@@ -602,6 +602,10 @@ pub mod checks {
         pub classes: BTreeMap<String, ClassFigures>,
         /// Each coin's class, by the venue's coin name.
         pub class_of: BTreeMap<String, String>,
+        /// **Each chain's class, by underlying** (`add-derive-algo-execution`):
+        /// the class of every option the chain admits, where no entry names
+        /// the option itself.
+        pub chain_class: BTreeMap<String, String>,
         /// **Each underlying's greek limits** (`add-derive-algo-execution`),
         /// where all three are stated.
         pub greeks: BTreeMap<String, GreekLimits>,
@@ -614,14 +618,21 @@ pub mod checks {
                 defaults,
                 classes: BTreeMap::new(),
                 class_of: BTreeMap::new(),
+                chain_class: BTreeMap::new(),
                 greeks: BTreeMap::new(),
             }
         }
 
-        /// The class whose own figures limit `coin`, where one does.
-        pub fn figured_class(&self, coin: &str) -> Option<&str> {
+        /// `coin`'s class: its own entry's, else its chain's.
+        fn class_for(&self, coin: &str) -> Option<&String> {
             self.class_of
                 .get(coin)
+                .or_else(|| option_underlying(coin).and_then(|u| self.chain_class.get(u)))
+        }
+
+        /// The class whose own figures limit `coin`, where one does.
+        pub fn figured_class(&self, coin: &str) -> Option<&str> {
+            self.class_for(coin)
                 .filter(|c| self.classes.contains_key(c.as_str()))
                 .map(String::as_str)
         }
@@ -630,8 +641,7 @@ pub mod checks {
         /// stated, else the defaults; gross always the algo's.
         pub fn for_coin(&self, coin: &str) -> Limits {
             let own = self
-                .class_of
-                .get(coin)
+                .class_for(coin)
                 .and_then(|c| self.classes.get(c))
                 .copied()
                 .unwrap_or_default();
@@ -676,6 +686,19 @@ pub mod checks {
                     .collect()
             })
             .unwrap_or_default();
+        let chain_class = record["scope"]
+            .as_array()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|e| {
+                        let chain = e["chain"].as_str()?;
+                        let class = e["class"].as_str()?;
+                        Some((chain.to_string(), class.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let greeks = record["limits"]["greeks"]
             .as_object()
             .map(|all| {
@@ -695,6 +718,7 @@ pub mod checks {
             defaults,
             classes,
             class_of,
+            chain_class,
             greeks,
         })
     }
@@ -1541,6 +1565,33 @@ mod tests {
             )
             .unwrap_err();
             assert!(e.contains("no venue pricing"), "{e}");
+        }
+
+        #[test]
+        fn a_chains_class_limits_each_option_it_admits() {
+            use super::super::checks::{algo_limits_of, check_algo};
+            let limits = algo_limits_of(&serde_json::json!({
+                "limits": {
+                    "order_usd": "1000000", "instrument_usd": "1000000", "gross_usd": "1000000",
+                    "classes": {"crypto": {"order_usd": "1000"}},
+                    "greeks": {"BTC": {"delta_usd": "1000000", "gamma_usd": "1000000",
+                                       "vega_usd": "1000000"}}
+                },
+                "scope": [{"venue": "derive-xyz", "chain": "BTC", "max_days": 30, "class": "crypto"}]
+            }))
+            .unwrap();
+            assert_eq!(limits.figured_class(CALL), Some("crypto"));
+            // 0.1 at delta 0.25 and 60,000 is 1,500 USD, over crypto's 1,000.
+            let e = check_algo(
+                &option_order(CALL, Side::Bid, "0.1", "2000"),
+                "s1",
+                Some(&limits),
+                &priced("0.25", "10", "60000", 1, "0"),
+            )
+            .unwrap_err();
+            assert!(e.contains("order_usd") && e.contains("crypto"), "{e}");
+            // The perpetual is no option of the chain: the default.
+            assert_eq!(limits.figured_class("BTC-PERP"), None);
         }
 
         #[test]

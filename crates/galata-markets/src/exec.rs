@@ -497,7 +497,7 @@ pub async fn place_route(
         let (name, record) = admitted(&markets, &who, &venue, &alias)?;
         crate::exec_client::limit_only(body.order_type.as_deref())?;
         let strategy = algos::strategy_of(&record, body.strategy.as_deref())?;
-        algos::in_scope(&record, &name, &venue, &body.ticker)?;
+        algos::in_scope(&markets, &record, &name, &venue, &body.ticker)?;
         let ticker = Ticker::new(body.ticker.clone())
             .map_err(|_| invalid(format!("{:?} is not a ticker galata takes", body.ticker)))?;
         let side = match body.side.as_str() {
@@ -660,7 +660,7 @@ pub async fn amend_route(
             .to_cloid();
         let order = open_order(&markets, &venue, &alias, &record.strategy, &cloid).await?;
         let (ticker, dex) = ticker_of(&order.coin)?;
-        algos::in_scope(&record, &name, &venue, ticker.as_str())?;
+        algos::in_scope(&markets, &record, &name, &venue, ticker.as_str())?;
         algos::within_rate(&markets, &who)?;
         let command = Command::Amend {
             cloid,

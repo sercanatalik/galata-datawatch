@@ -105,19 +105,82 @@ impl Instrument {
 pub struct Scope {
     instruments: Vec<Instrument>,
     classes: BTreeMap<Instrument, String>,
+    chains: Vec<Chain>,
+}
+
+/// **An option chain in a scope** (`add-derive-algo-execution`, design D8):
+/// a venue's listed options on one underlying, expiring within a horizon of
+/// whole days at the time of an order. A listing or an expiry within it
+/// changes no scope.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Chain {
+    /// The venue that lists the options: `derive-xyz`.
+    pub venue: String,
+    /// Their underlying: `BTC`.
+    pub underlying: String,
+    /// The horizon, in whole days.
+    pub max_days: u32,
+    /// The class of every option it admits, where its entry states one.
+    pub class: Option<String>,
+}
+
+const DAY_MICROS: i64 = 86_400_000_000;
+
+/// **Midnight UTC of an option name's expiry day**, in micros, with its
+/// underlying: `BTC-20261225-60000-P` is BTC and 2026-12-25. `None` for a
+/// name that is no option's.
+pub fn option_expiry_day(ticker: &str) -> Option<(&str, i64)> {
+    let underlying = galata_wire::exec::checks::option_underlying(ticker)?;
+    let date = ticker.split('-').nth(1)?;
+    let (y, m, d) = (
+        date[..4].parse::<i64>().ok()?,
+        date[4..6].parse::<i64>().ok()?,
+        date[6..].parse::<i64>().ok()?,
+    );
+    // Days from 1970-01-01 to a civil date (H. Hinnant's days_from_civil).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some((underlying, days * DAY_MICROS))
+}
+
+impl Chain {
+    /// **Whether it admits `venue:ticker` at `now_micros`**: an option of its
+    /// underlying whose expiry day, as the name states it, has not ended and
+    /// starts within the horizon. galata-markets judges again by the venue's
+    /// own expiry time and listing.
+    pub fn admits(&self, venue: &str, ticker: &str, now_micros: i64) -> bool {
+        let Some((underlying, day)) = option_expiry_day(ticker) else {
+            return false;
+        };
+        venue == self.venue
+            && underlying == self.underlying
+            && day + DAY_MICROS > now_micros
+            && day <= now_micros.saturating_add(i64::from(self.max_days) * DAY_MICROS)
+    }
 }
 
 /// A scope entry as the record holds it; the dex is galata-markets' alone.
 #[derive(Deserialize)]
 struct ScopeEntry {
     venue: String,
+    #[serde(default)]
     ticker: String,
     #[serde(default)]
     class: Option<String>,
+    #[serde(default)]
+    chain: Option<String>,
+    #[serde(default)]
+    max_days: Option<u32>,
 }
 
 impl From<Vec<ScopeEntry>> for Scope {
     fn from(entries: Vec<ScopeEntry>) -> Scope {
+        let (chains, entries): (Vec<ScopeEntry>, Vec<ScopeEntry>) =
+            entries.into_iter().partition(|e| e.chain.is_some());
         let mut scope = Scope::new(entries.iter().map(|e| Instrument::new(&e.venue, &e.ticker)));
         for entry in entries {
             if let Some(class) = entry.class {
@@ -126,6 +189,16 @@ impl From<Vec<ScopeEntry>> for Scope {
                     .insert(Instrument::new(&entry.venue, &entry.ticker), class);
             }
         }
+        for entry in chains {
+            scope.chains.push(Chain {
+                venue: entry.venue,
+                underlying: entry.chain.unwrap_or_default(),
+                max_days: entry.max_days.unwrap_or_default(),
+                class: entry.class,
+            });
+        }
+        scope.chains.sort();
+        scope.chains.dedup();
         scope
     }
 }
@@ -139,7 +212,31 @@ impl Scope {
         Scope {
             instruments,
             classes: BTreeMap::new(),
+            chains: Vec::new(),
         }
+    }
+
+    /// The same scope, with a chain.
+    pub fn with_chain(mut self, chain: Chain) -> Scope {
+        self.chains.push(chain);
+        self.chains.sort();
+        self.chains.dedup();
+        self
+    }
+
+    /// Its chains.
+    pub fn chains(&self) -> &[Chain] {
+        &self.chains
+    }
+
+    /// **Whether it lets the algo trade `venue:ticker` at `now_micros`**: an
+    /// instrument it names, or an option one of its chains admits.
+    pub fn admits(&self, venue: &str, ticker: &str, now_micros: i64) -> bool {
+        self.contains(venue, ticker)
+            || self
+                .chains
+                .iter()
+                .any(|c| c.admits(venue, ticker, now_micros))
     }
 
     /// The same scope, stating `instrument`'s asset class.
@@ -148,11 +245,19 @@ impl Scope {
         self
     }
 
-    /// **An instrument's asset class**, where its entry states one.
+    /// **An instrument's asset class**, where its entry states one; for an
+    /// option no entry names, its chain's.
     pub fn class(&self, venue: &str, ticker: &str) -> Option<&str> {
         self.classes
             .get(&Instrument::new(venue, ticker))
             .map(String::as_str)
+            .or_else(|| {
+                let (underlying, _) = option_expiry_day(ticker)?;
+                self.chains
+                    .iter()
+                    .find(|c| c.venue == venue && c.underlying == underlying)
+                    .and_then(|c| c.class.as_deref())
+            })
     }
 
     /// Its instruments.
@@ -167,14 +272,17 @@ impl Scope {
             .any(|i| i.venue == venue && i.ticker == ticker)
     }
 
-    /// Whether it holds this ticker on any venue.
+    /// Whether it holds this ticker on any venue, or a chain of its
+    /// option's underlying.
     pub fn has_ticker(&self, ticker: &str) -> bool {
         self.instruments.iter().any(|i| i.ticker == ticker)
+            || option_expiry_day(ticker)
+                .is_some_and(|(u, _)| self.chains.iter().any(|c| c.underlying == u))
     }
 
     /// Whether it is empty: the algo may trade nothing.
     pub fn is_empty(&self) -> bool {
-        self.instruments.is_empty()
+        self.instruments.is_empty() && self.chains.is_empty()
     }
 }
 
@@ -470,8 +578,12 @@ impl Params<'_> {
             let value = match spec.per {
                 Per::Algo => as_json(self.resolve(&spec.name, None, None)),
                 Per::Class => {
-                    let classes: std::collections::BTreeSet<&str> =
-                        scope.classes.values().map(String::as_str).collect();
+                    let classes: std::collections::BTreeSet<&str> = scope
+                        .classes
+                        .values()
+                        .chain(scope.chains.iter().filter_map(|c| c.class.as_ref()))
+                        .map(String::as_str)
+                        .collect();
                     serde_json::Value::Object(
                         classes
                             .into_iter()

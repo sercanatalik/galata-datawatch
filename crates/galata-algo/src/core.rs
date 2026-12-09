@@ -424,7 +424,7 @@ impl Core {
             if record.venue != galata_broker::PAPER_VENUE {
                 self.priced_for_the_venue(&mut intent);
             }
-            if let Some(reason) = self.out_of_scope(&intent) {
+            if let Some(reason) = self.out_of_scope(&intent, now_micros) {
                 let client_order_id = match &intent {
                     Intent::Place {
                         client_order_id, ..
@@ -500,20 +500,20 @@ impl Core {
     /// core knows it (by ticker alone for a resting row that states no
     /// venue), and left to galata-markets for one it never saw. A cancel
     /// never is.
-    fn out_of_scope(&self, intent: &Intent) -> Option<String> {
+    fn out_of_scope(&self, intent: &Intent, now_micros: i64) -> Option<String> {
         let refusal =
             |what: String| Some(format!("out_of_scope: {what} is not in the algo's scope"));
         match intent {
             Intent::Place { order, .. } => {
                 let i = &order.instrument;
-                (!self.scope.contains(&i.venue, &i.ticker))
+                (!self.scope.admits(&i.venue, &i.ticker, now_micros))
                     .then(|| format!("{}:{}", i.venue, i.ticker))
                     .and_then(refusal)
             }
             Intent::Amend {
                 client_order_id, ..
             } => match self.placed.get(client_order_id) {
-                Some((Some(venue), ticker)) if !self.scope.contains(venue, ticker) => {
+                Some((Some(venue), ticker)) if !self.scope.admits(venue, ticker, now_micros) => {
                     refusal(format!("{venue}:{ticker}"))
                 }
                 Some((None, ticker)) if !self.scope.has_ticker(ticker) => refusal(ticker.clone()),
@@ -918,6 +918,74 @@ mod tests {
     }
 
     #[test]
+    fn a_chain_in_a_record_admits_its_options_by_their_expiry_day() {
+        // 2026-12-09 12:00 UTC.
+        let now = 1_796_817_600_000_000;
+        let record: Record = serde_json::from_value(serde_json::json!({
+            "strategy": "s1", "venue": "derive-xyz", "alias": "purse_s4", "enabled": true,
+            "scope": [
+                {"venue": "derive-xyz", "chain": "BTC", "max_days": 30, "class": "crypto"},
+                {"venue": "derive-xyz", "ticker": "BTC-PERP"}
+            ]
+        }))
+        .unwrap();
+        let scope = &record.scope;
+        assert_eq!(scope.chains().len(), 1);
+        assert_eq!(
+            scope.instruments(),
+            [Instrument::new("derive-xyz", "BTC-PERP")]
+        );
+        assert!(scope.admits("derive-xyz", "BTC-PERP", now));
+        assert!(
+            scope.admits("derive-xyz", "BTC-20261225-60000-P", now),
+            "16 days out"
+        );
+        assert!(
+            scope.admits("derive-xyz", "BTC-20261209-90000-C", now),
+            "today's"
+        );
+        assert!(
+            !scope.admits("derive-xyz", "BTC-20261208-90000-C", now),
+            "yesterday's"
+        );
+        assert!(
+            !scope.admits("derive-xyz", "BTC-20270326-60000-C", now),
+            "past 30 days"
+        );
+        assert!(
+            !scope.admits("derive-xyz", "ETH-20261225-1500-C", now),
+            "another underlying"
+        );
+        assert!(
+            !scope.admits("hyperliquid", "BTC-20261225-60000-P", now),
+            "another venue"
+        );
+        assert_eq!(
+            scope.class("derive-xyz", "BTC-20261225-60000-P"),
+            Some("crypto")
+        );
+        assert_eq!(scope.class("derive-xyz", "BTC-PERP"), None);
+        assert!(scope.has_ticker("BTC-20261225-60000-P"));
+        assert!(!scope.is_empty());
+    }
+
+    #[test]
+    fn an_option_names_its_expiry_day() {
+        use crate::algo::option_expiry_day;
+        // 2026-12-25 00:00 UTC; Derive's BTC options expire at 08:00.
+        assert_eq!(
+            option_expiry_day("BTC-20261225-60000-P"),
+            Some(("BTC", 1_798_156_800_000_000))
+        );
+        assert_eq!(
+            option_expiry_day("WTI-20240229-82_75-C"),
+            Some(("WTI", 1_709_164_800_000_000)),
+            "a leap day"
+        );
+        assert_eq!(option_expiry_day("BTC-PERP"), None);
+    }
+
+    #[test]
     fn a_scope_states_each_entrys_class_and_one_from_before_states_none() {
         use crate::algo::Algo;
         use std::sync::{Arc, Mutex};
@@ -1291,25 +1359,28 @@ mod tests {
             price: Some(n("1")),
             size: None,
         };
-        assert!(core.out_of_scope(&amend("placed-btc")).is_some());
-        assert!(core.out_of_scope(&amend("placed-hype")).is_none());
-        assert!(core.out_of_scope(&amend("resting-hype")).is_none());
+        assert!(core.out_of_scope(&amend("placed-btc"), 0).is_some());
+        assert!(core.out_of_scope(&amend("placed-hype"), 0).is_none());
+        assert!(core.out_of_scope(&amend("resting-hype"), 0).is_none());
         assert!(
-            core.out_of_scope(&amend("resting-elsewhere")).is_some(),
+            core.out_of_scope(&amend("resting-elsewhere"), 0).is_some(),
             "its ticker in scope on another venue only"
         );
         assert!(
-            core.out_of_scope(&amend("older-hype")).is_none(),
+            core.out_of_scope(&amend("older-hype"), 0).is_none(),
             "an older row, by ticker alone"
         );
         assert!(
-            core.out_of_scope(&amend("never-seen")).is_none(),
+            core.out_of_scope(&amend("never-seen"), 0).is_none(),
             "galata-markets decides"
         );
         assert!(
-            core.out_of_scope(&Intent::Cancel {
-                client_order_id: "placed-btc".into()
-            })
+            core.out_of_scope(
+                &Intent::Cancel {
+                    client_order_id: "placed-btc".into()
+                },
+                0
+            )
             .is_none()
         );
     }

@@ -633,7 +633,7 @@ async fn place(
     crate::strategies::not_a_clients_name(&strategy)?;
     let dex = text(body, "dex", false)?;
     if let (Some(record), Some(name)) = (&algo, algos::algo_of(who)) {
-        algos::in_scope(record, name, &venue_name, ticker.as_str())?;
+        algos::in_scope(markets, record, name, &venue_name, ticker.as_str())?;
         // A paused algo may only reduce its position (`add-controlroom-algos`).
         // Its position is read only while it is paused.
         if record.paused {
@@ -852,7 +852,7 @@ pub async fn amend_route(
         ) {
             let ticker = order["ticker"].as_str().unwrap_or_default();
             match order["instrument_venue"].as_str() {
-                Some(venue) => algos::in_scope(&record, name, venue, ticker)?,
+                Some(venue) => algos::in_scope(&markets, &record, name, venue, ticker)?,
                 // An order from before rows named their venue.
                 None => algos::ticker_in_scope(&record, name, ticker)?,
             }

@@ -12,7 +12,7 @@ pub mod report;
 pub mod run;
 
 pub use algo::{
-    Algo, Book, ClassLimits, Ctx, Declared, Instrument, Intent, Limits, Order, Pricing,
+    Algo, Book, Chain, ClassLimits, Ctx, Declared, Instrument, Intent, Limits, Order, Pricing,
     RecordLimits, Scope, SignalAsk, SignalRow, TimeInForce,
 };
 pub use galata_wire::params::{ParamSpec, Per, Riskier, Typed};
