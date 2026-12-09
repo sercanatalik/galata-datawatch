@@ -184,11 +184,14 @@ option of that underlying the venue lists as active and expiring within the
 horizon at the time of an order, so the options it may trade change every day
 without the scope changing or the runner restarting.
 
-```rust
-fn on_listing(&mut self, ctx: &mut Ctx, listing: &ChainListing) {
-    // Each option newly admitted, and each no longer (delisted, expired, or
-    // past the horizon). ctx.chain_options(venue, underlying) is the whole
-    // current set, readable in any callback.
+```no_run
+use galata_algo::{ChainListing, Ctx, Instrument};
+
+/// What an algo's `on_listing` might do: each option newly admitted, and each
+/// no longer (delisted, expired, or past the horizon), arrive here;
+/// `ctx.chain_options(venue, underlying)` is the whole current set, readable
+/// in any callback.
+fn on_listing(ctx: &mut Ctx, listing: &ChainListing) {
     if let Some(option) = listing.listed.iter().find(|o| o.right == "put") {
         ctx.follow(Instrument::new(&listing.venue, &option.ticker));
     }
