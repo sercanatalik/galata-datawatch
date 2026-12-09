@@ -175,3 +175,38 @@ fn size(ctx: &Ctx, venue: &str, ticker: &str) -> Option<galata_wire::Num> {
 - `ctx.limits()` gives the record's default limits; `ctx.limits_for(venue,
   ticker)` the limits in force for that instrument after its class's figures.
   Both follow the record as it changes, without a restart.
+
+## Option chains
+
+A scope entry may name an option chain instead of an instrument:
+`{"venue": "derive-xyz", "chain": "BTC", "max_days": 30}`. It admits every
+option of that underlying the venue lists as active and expiring within the
+horizon at the time of an order, so the options it may trade change every day
+without the scope changing or the runner restarting.
+
+```rust
+fn on_listing(&mut self, ctx: &mut Ctx, listing: &ChainListing) {
+    // Each option newly admitted, and each no longer (delisted, expired, or
+    // past the horizon). ctx.chain_options(venue, underlying) is the whole
+    // current set, readable in any callback.
+    if let Some(option) = listing.listed.iter().find(|o| o.right == "put") {
+        ctx.follow(Instrument::new(&listing.venue, &option.ticker));
+    }
+}
+```
+
+- **A chain's options are not followed until the algo asks.** `ctx.follow`
+  has galata-markets add the option to the shared watchlist; once capture
+  follows it, the algo is handed its market data of the kinds it declared,
+  and its terms. A follow of an option no chain admits, or one the watchlist
+  refuses (past the venue's limit, say), comes back to `on_refused` under the
+  id `follow:<venue>:<ticker>`.
+- **Listings come every minute** from galata-markets (`GET
+  /v1/algos/{name}/chains`), as what changed: the first reading lists every
+  option, later ones only the difference. Listings read while the algo is
+  disabled are kept for `ctx.chain_options`, and handed from the start on.
+- **The runner refuses an order past the horizon itself**, by the expiry day
+  the option's name states; galata-markets judges it again by the venue's own
+  expiry time and listing.
+- A chain may state a class, which every option it admits takes for its
+  limits and params.

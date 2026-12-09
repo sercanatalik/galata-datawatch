@@ -78,6 +78,7 @@ fn quote() -> Event {
 }
 
 struct Rig {
+    listings: galata_markets::watchlist::Listings,
     broker: Broker,
     markets: String,
     http: reqwest::Client,
@@ -134,6 +135,12 @@ async fn rig() -> Rig {
         bus.clone(),
         markets.algos.clone(),
     ));
+    // The venues' listings, which a chain's options are checked against.
+    tokio::spawn(galata_markets::watchlist::follow_listings(
+        bus.clone(),
+        markets.listings.clone(),
+    ));
+    let listings = markets.listings.clone();
     markets.bus = Some(bus);
     let app = service(Tokens::from_source(&Stand).unwrap(), Arc::new(markets));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -146,6 +153,7 @@ async fn rig() -> Rig {
         dir,
         status,
         stop: Some(stop),
+        listings,
     };
     rig.publish(&["BTC"], vec![terms(), quote()]).await;
     rig
@@ -971,6 +979,132 @@ async fn a_paused_algos_add_is_refused_to_it_as_paused_and_is_no_failure() {
     assert_eq!(paused.lock().unwrap().last(), Some(&false));
     assert!(!handle.is_finished(), "neither stopped the runner");
     assert_eq!(rig.report()["run"], run, "the same run: no restart");
+    stop.send(()).unwrap();
+    handle.await.unwrap().unwrap();
+}
+
+// ---- an option chain (add-derive-algo-execution) ----------------------------
+
+/// `YYYYMMDD` of the day `days` after today, UTC.
+fn day_after(days: i64) -> String {
+    let z = galata_markets::now_micros() / 86_400_000_000 + days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}{m:02}{d:02}")
+}
+
+/// Follows one option of its chain on start; says what it is handed.
+struct Chaser {
+    option: String,
+    seen: Arc<Mutex<Vec<String>>>,
+    listed: Arc<Mutex<Vec<String>>>,
+}
+
+impl Algo for Chaser {
+    fn declare(&self, _scope: &Scope) -> Declared {
+        Declared::market([], [Kind::Quotes])
+    }
+    fn on_start(&mut self, ctx: &mut Ctx, _book: &Book) {
+        ctx.follow(Instrument::new("derive-xyz", &self.option));
+    }
+    fn on_market(&mut self, _ctx: &mut Ctx, envelope: &Envelope) {
+        let ticker = envelope.ticker().unwrap().as_str().to_string();
+        self.seen.lock().unwrap().push(ticker);
+    }
+    fn on_listing(&mut self, _ctx: &mut Ctx, listing: &galata_algo::ChainListing) {
+        let mut listed = self.listed.lock().unwrap();
+        listed.extend(listing.listed.iter().map(|o| o.ticker.clone()));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_algo_follows_an_option_of_its_chain_and_is_handed_its_quotes() {
+    use galata_wire::watchlist::{Contract, Listed, Listing, OptionTerms, Right};
+    let rig = rig().await;
+    let option = format!("BTC-{}-60000-P", day_after(10));
+    // Derive's listing of BTC's options, as its capture publishes it.
+    let listing = Listing {
+        venue: "derive-xyz".into(),
+        part: "BTC".into(),
+        dex: None,
+        read_at_micros: galata_markets::now_micros(),
+        refresh_secs: 1_800,
+        instruments: vec![Listed {
+            name: option.clone(),
+            ticker: option.clone(),
+            contract: Contract::Option(OptionTerms {
+                underlying: "BTC".into(),
+                strike: "60000".into(),
+                expiry_micros: galata_markets::now_micros() + 10 * 86_400_000_000,
+                right: Right::Put,
+            }),
+            active: true,
+        }],
+    };
+    let derive = connect_with(
+        &rig.broker,
+        "datawatch-derive-xyz",
+        async_nats::ConnectOptions::new()
+            .custom_inbox_prefix(galata_broker::capture_inbox("derive-xyz")),
+    )
+    .await;
+    async_nats::jetstream::new(derive)
+        .publish(
+            "listings.derive-xyz.BTC",
+            serde_json::to_vec(&listing).unwrap().into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    until("the listing read", || async {
+        !rig.listings.of("derive-xyz").is_empty()
+    })
+    .await;
+    rig.setup_in(json!([{"venue": "derive-xyz", "chain": "BTC", "max_days": 30}]))
+        .await;
+    rig.switch(true).await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let listed = Arc::new(Mutex::new(Vec::new()));
+    let (s, l, o) = (seen.clone(), listed.clone(), option.clone());
+    let registry = Registry::new().register("a1", move || {
+        Box::new(Chaser {
+            option: o.clone(),
+            seen: s.clone(),
+            listed: l.clone(),
+        })
+    });
+    let (stop, handle) = start(registry, rig.settings());
+    until("running", || async { rig.report()["phase"] == "running" }).await;
+    // On the watchlist, added by the algo, with no restart.
+    until("followed", || async {
+        let (_, watchlist) = rig.op(reqwest::Method::GET, "/v1/watchlist", None).await;
+        watchlist["entries"].as_array().is_some_and(|e| {
+            e.iter()
+                .any(|e| e["ticker"] == option && e["added_by"] == "algo:a1")
+        })
+    })
+    .await;
+    // Its quotes reach the algo once its window is widened.
+    until("handed", || async {
+        rig.publish_on("derive-xyz", &[option.as_str()], vec![quote()])
+            .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        seen.lock().unwrap().contains(&option)
+    })
+    .await;
+    // And its chain's listing reached it.
+    until("listed", || async {
+        listed.lock().unwrap().contains(&option)
+    })
+    .await;
+    assert_eq!(rig.report()["phase"], "running", "no restart");
     stop.send(()).unwrap();
     handle.await.unwrap().unwrap();
 }

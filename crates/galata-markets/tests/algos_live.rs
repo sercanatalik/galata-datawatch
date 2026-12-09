@@ -2997,4 +2997,74 @@ async fn a_chain_admits_its_options_within_its_horizon_and_adds_nothing_to_the_w
         body["error"].as_str().unwrap().contains("out_of_scope"),
         "{body}"
     );
+
+    // The algo follows an option its chain admits: on the watchlist, by it.
+    let follow = |ticker: &str| json!({"venue": "derive-xyz", "ticker": ticker});
+    let (status, body) = rig
+        .ask(
+            "POST",
+            "/v1/algos/a1/follow",
+            Who::Token(A1),
+            Some(follow(CALL)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["added"], true, "{body}");
+    let (_, watchlist) = rig.op("GET", "/v1/watchlist", None).await;
+    let entry = watchlist["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["ticker"] == CALL)
+        .cloned()
+        .expect("followed");
+    assert_eq!(entry["added_by"], "algo:a1", "{entry}");
+    // Again: already followed.
+    let (_, again) = rig
+        .ask(
+            "POST",
+            "/v1/algos/a1/follow",
+            Who::Token(A1),
+            Some(follow(CALL)),
+        )
+        .await;
+    assert_eq!(again["added"], false, "{again}");
+    // One its chain does not admit, and another client, are refused.
+    let (status, body) = rig
+        .ask(
+            "POST",
+            "/v1/algos/a1/follow",
+            Who::Token(A1),
+            Some(follow(FAR)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let (status, _) = rig
+        .ask(
+            "POST",
+            "/v1/algos/a1/follow",
+            Who::Client("controlboard"),
+            Some(follow(CALL)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Its chains: what each admits now, from the listing.
+    let (status, chains) = rig
+        .ask("GET", "/v1/algos/a1/chains", Who::Token(A1), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{chains}");
+    let chain = &chains["chains"][0];
+    assert_eq!(chain["underlying"], "BTC", "{chains}");
+    let options: Vec<&str> = chain["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["ticker"].as_str().unwrap())
+        .collect();
+    assert_eq!(options, [CALL], "{chains}");
+    let (status, _) = rig
+        .ask("GET", "/v1/algos/a1/chains", Who::Client("watcher"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "the account grant reads it too");
 }

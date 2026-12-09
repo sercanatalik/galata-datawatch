@@ -71,6 +71,38 @@ pub trait Algo: Send {
     /// An order, amendment or cancellation it asked for was refused by
     /// galata-markets, with the reason it gave.
     fn on_refused(&mut self, _ctx: &mut Ctx, _client_order_id: &str, _reason: &str) {}
+
+    /// **Its chains' options as the venue lists them** (`add-derive-algo-
+    /// execution`, design D8): at the start, every option each chain admits;
+    /// after, each option newly admitted and each no longer admitted, listed
+    /// or delisted, expired or past the horizon. Never restarts the runner.
+    fn on_listing(&mut self, _ctx: &mut Ctx, _listing: &ChainListing) {}
+}
+
+/// **What changed in one chain's listing**, for [`Algo::on_listing`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainListing {
+    /// The venue.
+    pub venue: String,
+    /// The chain's underlying.
+    pub underlying: String,
+    /// Options it now admits that it did not.
+    pub listed: Vec<ListedOption>,
+    /// Options it admitted and no longer does, by ticker.
+    pub delisted: Vec<String>,
+}
+
+/// **One option a chain admits**, as the venue lists it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct ListedOption {
+    /// galata's ticker: the venue's name.
+    pub ticker: String,
+    /// The strike, as the venue printed it.
+    pub strike: String,
+    /// Its expiry, as the venue states it.
+    pub expiry_micros: i64,
+    /// `call` or `put`.
+    pub right: String,
 }
 
 /// One instrument, by venue and ticker as the bus names it.
@@ -526,6 +558,8 @@ pub struct Ctx<'a> {
     pub(crate) now_micros: i64,
     pub(crate) ids: &'a mut crate::ids::Ids,
     pub(crate) intents: Vec<Intent>,
+    pub(crate) follows: Vec<Instrument>,
+    pub(crate) chain_options: &'a BTreeMap<(String, String), Vec<ListedOption>>,
     pub(crate) terms: &'a BTreeMap<Instrument, galata_wire::Instrument>,
     pub(crate) limits: Option<&'a RecordLimits>,
     pub(crate) paused: bool,
@@ -782,6 +816,27 @@ impl Ctx<'_> {
     /// Ask for every open order it placed to be cancelled.
     pub fn cancel_all(&mut self) {
         self.intents.push(Intent::CancelAll);
+    }
+
+    /// **The options one of its chains admits**, as last listed: every
+    /// option, whatever the phase it was listed in. Empty for a chain not
+    /// yet listed, or none of its.
+    pub fn chain_options(&self, venue: &str, underlying: &str) -> &[ListedOption] {
+        self.chain_options
+            .get(&(venue.to_string(), underlying.to_string()))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// **Ask to follow an option one of its chains admits**
+    /// (`add-derive-algo-execution`): galata-markets adds it to the shared
+    /// watchlist, and once capture follows it, the algo is handed its market
+    /// data of the kinds it declared, and its terms. Refused, as
+    /// [`Algo::on_refused`] under the id `follow:<venue>:<ticker>`, where no
+    /// chain admits it or the watchlist does not take it.
+    pub fn follow(&mut self, instrument: Instrument) {
+        if !self.follows.contains(&instrument) {
+            self.follows.push(instrument);
+        }
     }
 }
 

@@ -675,6 +675,9 @@ POST   /v1/algos/{name}/resume    -> {changed}                                co
 PUT    /v1/algos/{name}/params  {set?, clear?} -> {params, changed}           controlboard, operator
 PUT    /v1/algos/{name}/limits  {order_usd, instrument_usd, gross_usd, classes?, greeks?}
                                   -> {limits, changed, cancelled}             controlboard, operator
+POST   /v1/algos/{name}/follow  {venue, ticker} -> {followed, added}          the algo itself
+GET    /v1/algos/{name}/chains  -> {chains: [{venue, underlying, max_days, read_at_micros, options}]}
+                                                                              the algo, account grant
 ```
 
 - **A record starts disabled.** A strategy, a paper account and a token's
@@ -755,6 +758,18 @@ PUT    /v1/algos/{name}/limits  {order_usd, instrument_usd, gross_usd, classes?,
   watchlist refuses refuses the change. A narrowed scope removes nothing from
   the watchlist. The runner hands the scope to the algo, which reads its
   market data and may read others besides, and trades only within it.
+- **A scope entry may name an option chain** (`add-derive-algo-execution`):
+  `{"venue": "derive-xyz", "chain": "BTC", "max_days": 30, "class": "crypto"}`
+  admits every option of the underlying the venue's latest listing shows
+  active and expiring within `max_days` at the time of an order. A chain on a
+  venue with no options, without a horizon of a day or more, or on an
+  underlying the venue lists no options on, is refused (422). It adds nothing
+  to the watchlist: the algo follows each option it wants through `POST
+  /v1/algos/{name}/follow`, by its own token, which adds an option the chain
+  admits now to the watchlist as added by `algo:<name>` and refuses any other
+  (422). `GET /v1/algos/{name}/chains` gives each chain's admitted options,
+  for the algo and the account grant's clients. A chain's class is each
+  option's it admits, and its underlying is one the greek limits name.
 - **An algo's token is known by its digest alone.** `scripts/algo-token.sh
   <name>` puts a new token in the vault as `GALATA_MARKETS_TOKEN_ALGO_<NAME>`
   and prints only its SHA-256, which the record is given. The token is

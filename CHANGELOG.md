@@ -26,6 +26,17 @@ break.
 
 ### Added
 
+**An algo's scope may name an option chain** (`add-derive-algo-execution`,
+phase 2). `{"venue": "derive-xyz", "chain": "BTC", "max_days": 30}` admits
+every listed, active option of the underlying expiring within the horizon at
+the time of an order, with no restart as options list and expire. The algo
+follows the options it wants with `Ctx::follow`, which galata-markets adds to
+the watchlist (`POST /v1/algos/{name}/follow`), and is handed its chains'
+listings by `Algo::on_listing` and `Ctx::chain_options` (`GET
+/v1/algos/{name}/chains`). The runner's market window widens as it follows.
+In `galata_algo::core`, `Input` gains `Followed` and `Listing`, and `Out`
+gains `Follow`, which breaks an exhaustive match on either.
+
 **A Derive perpetual can be watched on its own** (`add-derive-algo-execution`,
 phase 2). Derive's capture publishes the venue's perpetuals as a listing under
 the part `main`, a Derive set may hold `<CCY>-PERP` (declared or followed from

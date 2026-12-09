@@ -793,6 +793,8 @@ pub fn routes(markets: Shared, grant: AccountGrant) -> Router {
         .route("/v1/algos/{name}/resume", post(resume_route))
         .route("/v1/algos/{name}/params", axum::routing::put(params_route))
         .route("/v1/algos/{name}/limits", axum::routing::put(limits_route))
+        .route("/v1/algos/{name}/follow", post(follow_route))
+        .route("/v1/algos/{name}/chains", get(chains_route))
         .with_state(markets);
     reads.merge(one).layer(Extension(grant))
 }
@@ -2156,6 +2158,112 @@ async fn set_limits(
         "unacknowledged": unacknowledged,
     }))
     .into_response())
+}
+
+// ---- an algo's chains (add-derive-algo-execution) ---------------------------
+
+/// What an algo asks to follow.
+#[derive(Debug, Deserialize)]
+pub struct FollowBody {
+    /// The venue.
+    pub venue: String,
+    /// The option, by galata's ticker: the venue's name for it.
+    pub ticker: String,
+}
+
+/// `POST /v1/algos/{name}/follow` (`algo-runner`, "The algo may ask to
+/// follow an option of its chain"): by the algo itself, an option one of its
+/// chains admits now, added to the shared watchlist as added by the algo.
+/// Answers whether it was added or already followed; a refusal of the
+/// watchlist's is answered as it gave it.
+pub async fn follow_route(
+    State(markets): State<Shared>,
+    Extension(client): Extension<Client>,
+    Path(name): Path<String>,
+    body: Result<Json<FollowBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let body = match body {
+        Ok(Json(body)) => body,
+        Err(rejection) => return invalid(format!("the follow cannot be read: {rejection}")),
+    };
+    if algo_of(&client) != Some(name.as_str()) {
+        return forbidden("an algo's follows");
+    }
+    let Some(record) = markets.algos.record(&name) else {
+        return not_recorded(&name);
+    };
+    let listings = markets.listings.of(&body.venue);
+    let now = crate::now_micros();
+    let admitted = record
+        .scope
+        .iter()
+        .any(|e| e.chain.is_some() && e.admits(&body.venue, &body.ticker, &listings, now));
+    if !admitted {
+        return invalid(format!(
+            "{}:{} is no option {name}'s chains admit now",
+            body.venue, body.ticker
+        ));
+    }
+    match crate::paper::follow(&markets, &body.venue, &body.ticker, None, client.name()).await {
+        Ok(added) => Json(json!({
+            "venue": body.venue,
+            "ticker": body.ticker,
+            "followed": true,
+            "added": added,
+        }))
+        .into_response(),
+        Err(refused) => refused,
+    }
+}
+
+/// `GET /v1/algos/{name}/chains` (`algo-runner`, "A chain's listings reach
+/// the algo without a restart"): for each chain of the algo's scope, the
+/// options it admits now, from the venue's latest listing, and when that
+/// listing was read. For the algo itself and the account grant's clients.
+pub async fn chains_route(
+    State(markets): State<Shared>,
+    Extension(grant): Extension<AccountGrant>,
+    Extension(client): Extension<Client>,
+    Path(name): Path<String>,
+) -> Response {
+    if algo_of(&client) != Some(name.as_str()) && !granted(grant.0, &client) {
+        return crate::access::not_granted();
+    }
+    let Some(record) = markets.algos.record(&name) else {
+        return not_recorded(&name);
+    };
+    let now = crate::now_micros();
+    let chains: Vec<Value> = record
+        .scope
+        .iter()
+        .filter_map(|e| Some((e, e.chain.as_ref()?)))
+        .map(|(entry, underlying)| {
+            let listings = markets.listings.of(&entry.venue);
+            let listing = listings.get(underlying);
+            let options: Vec<Value> = listing
+                .into_iter()
+                .flat_map(|l| l.instruments.iter())
+                .filter(|i| entry.admits(&entry.venue, &i.ticker, &listings, now))
+                .filter_map(|i| match &i.contract {
+                    galata_wire::watchlist::Contract::Option(terms) => Some(json!({
+                        "ticker": i.ticker,
+                        "strike": terms.strike,
+                        "expiry_micros": terms.expiry_micros,
+                        "right": terms.right,
+                    })),
+                    galata_wire::watchlist::Contract::Perpetual => None,
+                })
+                .collect();
+            json!({
+                "venue": entry.venue,
+                "underlying": underlying,
+                "max_days": entry.max_days,
+                "read_at_micros": listing.map(|l| l.read_at_micros),
+                "options": options,
+            })
+        })
+        .collect();
+    Json(json!({ "name": name, "chains": chains })).into_response()
 }
 
 // ---- an algo's activity -------------------------------------------------------
