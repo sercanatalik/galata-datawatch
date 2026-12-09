@@ -724,6 +724,26 @@ trades by hand** (`galata-wire`, `galata-exec`, `galata-markets`,
 
 ### Changed
 
+**galata-markets allocates with jemalloc on Linux** (`crates/galata-markets`,
+`adopt-markets-jemalloc`). Under bursts of large account history answers,
+glibc kept about 1 GB resident between them, even with `MALLOC_ARENA_MAX=2`.
+jemalloc with background purging and a one-second decay returned to about 40 MB
+(`measure-markets-allocator`).
+- `tikv-jemallocator` is the global allocator of the `galata-markets` binary
+  alone, on Linux alone. galata-risk, galata-paper, galata-exec and
+  galata-exec-guard, built into the same image, are unchanged, and so is a
+  macOS build.
+- Its settings, `background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0`,
+  are compiled in from the workspace's new `.cargo/config.toml`
+  (`JEMALLOC_SYS_WITH_MALLOC_CONF`). `_RJEM_MALLOC_CONF` overrides them at
+  runtime; nothing sets it.
+- At start it logs one `allocator` line: jemalloc's version, whether
+  background purging is on as jemalloc reports it, and the configuration
+  compiled in (`galata_markets::allocator`). A test fails when the
+  configuration did not reach the build.
+- The launcher keeps `MALLOC_ARENA_MAX=2` on its line, so a rollback to an
+  earlier image needs no other change.
+
 **BREAKING (retention): the bus's account and risk streams keep seven days or
 a byte cap, whichever is less** (`galata_broker::streams`, `cap-bus-streams`).
 On 2026-12-05 `ACCOUNTS`, with no cap of its own, held 3.02 GB of the

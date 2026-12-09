@@ -18,6 +18,7 @@ pub mod algo_activity;
 pub mod algo_params;
 pub mod algo_status;
 pub mod algos;
+pub mod allocator;
 pub mod backup;
 pub mod exec;
 pub mod exec_client;

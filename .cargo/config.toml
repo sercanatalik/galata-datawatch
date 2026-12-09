@@ -1,0 +1,19 @@
+# Read by every cargo invocation in this workspace: the image builds, CI and a
+# local build alike, so each builds the same thing.
+
+[env]
+# **galata-markets' jemalloc settings, compiled in** (`adopt-markets-jemalloc`).
+# tikv-jemalloc-sys builds jemalloc with this as its default configuration
+# (`--with-malloc-conf`); only galata-markets links it, and only on Linux. The
+# effect, measured in `measure-markets-allocator`: after bursts of large
+# history answers, jemalloc with these settings returned to about 40 MB
+# resident, where its defaults kept about 470 MB and glibc with
+# MALLOC_ARENA_MAX=2 about 1 GB.
+#   background_thread:true  a thread of jemalloc's own returns freed pages,
+#                           so it happens while the service is idle
+#   dirty_decay_ms:1000     freed pages go back to the system after 1 s
+#   muzzy_decay_ms:0        and are not held in between
+# galata-markets logs what jemalloc runs with at start. To try other settings
+# without rebuilding, set _RJEM_MALLOC_CONF on its container (the symbols are
+# prefixed `_rjem_`, so plain MALLOC_CONF is not read). Nothing sets it today.
+JEMALLOC_SYS_WITH_MALLOC_CONF = "background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0"

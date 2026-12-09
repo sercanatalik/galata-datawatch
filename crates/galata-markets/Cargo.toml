@@ -66,3 +66,14 @@ galata-exec = { path = "../galata-exec" }
 http-body-util = "0.1"
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
+
+# **jemalloc as the allocator, on Linux** (`adopt-markets-jemalloc`). Under
+# bursts of large history answers, glibc kept about 1 GB resident between them
+# even with MALLOC_ARENA_MAX=2. jemalloc with background purging and a one-second
+# decay gave it back, down to about 40 MB (`measure-markets-allocator`). Its
+# settings are compiled in from .cargo/config.toml. Linux only: production and
+# CI are Linux, and a macOS build keeps the system allocator. The -ctl crate
+# reads back what jemalloc runs with, for the start-up line.
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemalloc-ctl = "0.8.0"
+tikv-jemallocator = "0.8.0"
