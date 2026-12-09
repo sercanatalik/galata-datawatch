@@ -27,7 +27,7 @@
 //! guard_key_var = "GALATA_EXEC_GUARD_DERIVE_SESSION_KEY"
 //! exec_share = 0.5               # of the wallet's non-matching budget, with the ledger's at most 1
 //! matching_share = 0.5           # of the wallet's matching budget, leaving the owner the rest
-//! order_lifetime_secs = 600      # an order's signature lives at most this: 60..=900
+//! order_lifetime_secs = 120      # an order's signature lives at most this: 60..=300
 //!
 //! [exec.hyperliquid.clients.mcp] # optional: a client granted real orders
 //! accounts = ["acct"]            # shared accounts alone
@@ -120,8 +120,10 @@ pub struct ExecVenue {
     /// subaccount trades only its declared risk universe").
     #[serde(default)]
     pub universes: BTreeMap<String, String>,
-    /// **How long a Derive order's signature lives**, in seconds: at most
-    /// 900, a market-maker-protection order's ceiling. Derive's alone;
+    /// **How long a Derive order's signature lives**, in seconds, 60 to 300:
+    /// the venue removes an order whose signature has lapsed, so this bounds
+    /// how long one outlives galata-exec and its guard together. galata-exec
+    /// renews an order the algo keeps before it lapses. Derive's alone;
     /// [`ORDER_LIFETIME_SECS`] where not set.
     #[serde(default)]
     pub order_lifetime_secs: Option<u64>,
@@ -136,8 +138,8 @@ pub struct ExecVenue {
 pub const UNIVERSES: [&str; 4] = ["PRIME", "MIDCAP", "ALT", "RWA"];
 
 /// A Derive order's signature lifetime where the configuration does not
-/// say: ten minutes.
-pub const ORDER_LIFETIME_SECS: u64 = 600;
+/// say: two minutes.
+pub const ORDER_LIFETIME_SECS: u64 = 120;
 
 /// galata-exec's share of Derive's matching budget where not said.
 pub const MATCHING_SHARE: f64 = 0.5;
@@ -473,12 +475,12 @@ impl ExecVenue {
             )));
         }
         let lifetime = self.order_lifetime_secs();
-        if !(60..=900).contains(&lifetime) {
+        if !(60..=300).contains(&lifetime) {
             return Err(ExecConfigError::Bounds {
                 venue: v(),
                 field: "order_lifetime_secs",
                 value: lifetime.to_string(),
-                bounds: "60..=900, a market-maker-protection order's ceiling",
+                bounds: "60..=300",
             });
         }
         let matching = self.matching_share();
@@ -830,13 +832,13 @@ guard_key_var = "GUARD_KEY"
         let e = derive(DERIVE_GOOD).unwrap();
         assert_eq!(e.universe_of("purse_s4"), Some("PRIME"));
         assert_eq!(e.universe_of("purse_s5"), Some("RWA"));
-        assert_eq!(e.order_lifetime_secs(), 600);
+        assert_eq!(e.order_lifetime_secs(), 120);
         assert_eq!(e.matching_share(), 0.5);
         let e = derive(&format!(
-            "{DERIVE_GOOD}order_lifetime_secs = 900\nmatching_share = 0.3\n"
+            "{DERIVE_GOOD}order_lifetime_secs = 300\nmatching_share = 0.3\n"
         ))
         .unwrap();
-        assert_eq!((e.order_lifetime_secs(), e.matching_share()), (900, 0.3));
+        assert_eq!((e.order_lifetime_secs(), e.matching_share()), (300, 0.3));
     }
 
     #[test]
@@ -855,7 +857,8 @@ guard_key_var = "GUARD_KEY"
             "purse_s5 = \"RWA\", purse_s9 = \"ALT\"",
         );
         assert!(refused(&stray).contains("purse_s9"));
-        assert!(refused(&format!("{DERIVE_GOOD}order_lifetime_secs = 1200\n")).contains("900"));
+        assert!(refused(&format!("{DERIVE_GOOD}order_lifetime_secs = 600\n")).contains("300"));
+        assert!(refused(&format!("{DERIVE_GOOD}order_lifetime_secs = 30\n")).contains("60..=300"));
         assert!(refused(&format!("{DERIVE_GOOD}matching_share = 0\n")).contains("matching_share"));
         // The wallet's budget: the ledger's 0.25 and 0.8 is more than the whole.
         let greedy = DERIVE_GOOD.replace("exec_share = 0.5", "exec_share = 0.8");
@@ -876,7 +879,7 @@ guard_key_var = "GUARD_KEY"
     fn derives_fields_are_refused_on_hyperliquid() {
         for field in [
             "universes = { acct_s1 = \"PRIME\" }",
-            "order_lifetime_secs = 600",
+            "order_lifetime_secs = 120",
             "matching_share = 0.5",
         ] {
             let why = exec(&format!("{GOOD}{field}\n")).unwrap_err().to_string();
