@@ -4827,6 +4827,70 @@ mod tests {
         }
     }
 
+    /// **A ledger reads only its own venue's record** (`scope-replay-to-its-
+    /// subtree`). Every ledger records under one root, and the derive-xyz
+    /// ledger, publishing every second, listed Hyperliquid's record each time:
+    /// over a shared folder the host held 80,233 of its files open on
+    /// 2026-12-09, 78,446 already removed. Here the other venue's record lies
+    /// beside this ledger's, and a start, a snapshot, an events pass and a
+    /// publication list nothing of it.
+    #[tokio::test]
+    async fn a_ledger_lists_nothing_of_another_venue_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut other = crate::record::Archive::open(dir.path());
+        let mut seq = 0;
+        for day in 0..3 {
+            for kind in ["accounts", "fills", "positions"] {
+                seq += 1;
+                other
+                    .append(crate::record::Payload {
+                        seq,
+                        recv_micros: 1_790_000_000_000_000 + day * 86_400_000_000 + seq as i64,
+                        address: crate::record::PayloadAddress::Account(
+                            crate::record::AccountAddress {
+                                venue: "derive-xyz".into(),
+                                account: "beside".into(),
+                                fingerprint: "0123456789abcdef".into(),
+                            },
+                        ),
+                        channel: "private/get_subaccount".into(),
+                        kind: kind.into(),
+                        symbol: None,
+                        origin: galata_wire::Origin::Fetched,
+                        payload: br#"{"result":{}}"#.to_vec(),
+                    })
+                    .unwrap();
+            }
+            other.flush().unwrap();
+        }
+        let beside = dir.path().join("venue=derive-xyz");
+        assert!(beside.is_dir());
+
+        let (mut run, bus) = publishing(dir.path(), 0).await;
+        run.boot().await.unwrap();
+        run.snapshot_all().await.unwrap();
+        run.venue.pages(MAIN, Kind::Fills, &[&fills_page(1)]);
+        run.events_all().await.unwrap();
+        let published = run.publish().await.unwrap();
+        assert_eq!(published.events, 1, "the one fill");
+
+        let listed = crate::replay::listing::under(dir.path());
+        let own = dir.path().join("venue=hyperliquid");
+        assert!(
+            listed.iter().any(|p| p.starts_with(&own)),
+            "its own record is read: {listed:?}"
+        );
+        assert!(
+            listed.iter().all(|p| !p.starts_with(&beside)),
+            "listed under venue=derive-xyz: {listed:?}"
+        );
+        assert!(
+            bus.ids().iter().all(|i| i.starts_with("hyperliquid:")),
+            "{:?}",
+            bus.ids()
+        );
+    }
+
     #[tokio::test]
     async fn nothing_is_lost_or_published_twice_across_an_outage_and_a_restart() {
         let dir = tempfile::tempdir().unwrap();
