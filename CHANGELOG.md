@@ -26,6 +26,16 @@ break.
 
 ### Added
 
+**Options are limited by their greeks** (`add-derive-algo-execution`, phase
+2). A real algo order on an option is worth its delta-notional at the venue's
+own delta, an algo record's `limits.greeks` states per-underlying net delta,
+gamma per 1% and vega per point in US dollars, and an algo with options in
+scope is enabled only with them. Admission refuses an option order whose
+venue pricing or underlying index is more than two minutes old. In
+`galata_wire::exec::checks`, `View` gains `pricing`, `marks` and
+`now_micros`, and `AlgoLimits` gains `greeks`, which breaks a struct literal
+written without `..Default::default()`.
+
 **A stopped Tailscale is started again** (`scripts/tailnet-up.sh`, the
 `tailnet` service)
 

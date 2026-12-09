@@ -169,6 +169,112 @@ pub struct Limits {
     /// instruments whose scope entry states that class. Gross has none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub classes: BTreeMap<String, ClassLimits>,
+    /// **Each underlying's greek limits** (`add-derive-algo-execution`,
+    /// `algo-limits`), by the underlying's name: required, all three, for
+    /// each underlying the scope may trade options on.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub greeks: BTreeMap<String, GreekFigures>,
+}
+
+/// **An underlying's greek limits**, each in US dollars as a decimal string:
+/// net delta, gamma per 1% move, and vega per volatility point, either way.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GreekFigures {
+    /// The most the strategy's net delta in the underlying may be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_usd: Option<String>,
+    /// The most its gamma per 1% move may be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gamma_usd: Option<String>,
+    /// The most its vega per volatility point may be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vega_usd: Option<String>,
+}
+
+impl GreekFigures {
+    /// Each figure by its name.
+    fn named(&self) -> [(&'static str, &Option<String>); 3] {
+        [
+            ("delta_usd", &self.delta_usd),
+            ("gamma_usd", &self.gamma_usd),
+            ("vega_usd", &self.vega_usd),
+        ]
+    }
+}
+
+/// **The underlyings a scope may trade options on**: each option entry's
+/// underlying, each once.
+pub fn option_underlyings(scope: &[ScopeEntry]) -> Vec<String> {
+    let mut out: Vec<String> = scope
+        .iter()
+        .filter_map(|e| galata_wire::exec::checks::option_underlying(&e.ticker))
+        .map(str::to_string)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// **The underlyings a scope's greek limits may name**: those of its options
+/// and of its `<CCY>-PERP` perpetuals, each once.
+pub fn greek_underlyings(scope: &[ScopeEntry]) -> Vec<String> {
+    let mut out: Vec<String> = scope
+        .iter()
+        .filter_map(|e| galata_wire::exec::checks::underlying(&e.ticker))
+        .map(str::to_string)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// **The first greek figure a scope's options need and `limits` does not
+/// state**: `(underlying, figure)`.
+pub fn greeks_missing(
+    limits: Option<&Limits>,
+    scope: &[ScopeEntry],
+) -> Option<(String, &'static str)> {
+    let none = Limits::default();
+    let limits = limits.unwrap_or(&none);
+    for u in option_underlyings(scope) {
+        let figures = limits.greeks.get(&u).cloned().unwrap_or_default();
+        if let Some((name, _)) = figures.named().into_iter().find(|(_, v)| v.is_none()) {
+            return Some((u, name));
+        }
+    }
+    None
+}
+
+/// **The first greek figure a change raises**: higher than before, or
+/// stated before and no longer. `None` where every figure stays or falls.
+pub fn greeks_raised(before: Option<&Limits>, after: &Limits) -> Option<String> {
+    let n = |v: &Option<String>| v.as_deref().and_then(|s| s.parse::<Num>().ok());
+    let none = GreekFigures::default();
+    let before = before.map(|l| &l.greeks);
+    let underlyings: std::collections::BTreeSet<&String> = before
+        .into_iter()
+        .flat_map(|g| g.keys())
+        .chain(after.greeks.keys())
+        .collect();
+    for u in underlyings {
+        let was = before.and_then(|g| g.get(u)).unwrap_or(&none);
+        let now = after.greeks.get(u).unwrap_or(&none);
+        for ((name, w), (_, v)) in was.named().into_iter().zip(now.named()) {
+            let raised = match (n(w), n(v)) {
+                (Some(w), Some(v)) => v > w,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if raised {
+                return Some(format!(
+                    "{name} for {u} to {}",
+                    v.as_deref().unwrap_or("none")
+                ));
+            }
+        }
+    }
+    None
 }
 
 /// **A class's own figures**, each in US dollars as a decimal string.
@@ -226,6 +332,26 @@ impl Limits {
                 if !positive(value) {
                     return Err(invalid(format!(
                         "the limit {name} for {class} {value:?} is not a positive decimal \
+                         number of US dollars"
+                    )));
+                }
+            }
+        }
+        for (underlying, figures) in &self.greeks {
+            let named = !underlying.is_empty()
+                && underlying
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+            if !named {
+                return Err(invalid(format!(
+                    "{underlying:?} is not an underlying's name: upper-case letters and digits"
+                )));
+            }
+            for (name, value) in figures.named() {
+                let Some(value) = value else { continue };
+                if !positive(value) {
+                    return Err(invalid(format!(
+                        "the limit {name} for {underlying} {value:?} is not a positive decimal \
                          number of US dollars"
                     )));
                 }
@@ -1370,6 +1496,15 @@ async fn switch(
                 ),
             ));
         }
+        if let Some((u, figure)) = greeks_missing(before.limits.as_ref(), &before.scope) {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                format!(
+                    "{name} may trade options on {u} and states no {u} {figure} limit: an \
+                     algo with options in scope is enabled only with its greek limits"
+                ),
+            ));
+        }
     }
     let at = crate::now_micros();
     let after = Record {
@@ -1772,7 +1907,7 @@ pub fn limits_raised(
             });
         }
     }
-    None
+    greeks_raised(before, after)
 }
 
 async fn set_limits(
@@ -1803,6 +1938,13 @@ async fn set_limits(
             )));
         }
     }
+    let underlyings = greek_underlyings(&before.scope);
+    if let Some(u) = limits.greeks.keys().find(|u| !underlyings.contains(u)) {
+        return Err(invalid(format!(
+            "{u} is no underlying of {name}'s scope: greek limits are stated for the \
+             underlyings of its options and perpetuals"
+        )));
+    }
     if before.limits.as_ref() == Some(&limits) {
         return Ok(Json(json!({
             "name": name,
@@ -1820,6 +1962,18 @@ async fn set_limits(
                 StatusCode::CONFLICT,
                 format!(
                     "{name} is enabled on {}/{} and would state no {missing} limit",
+                    before.venue, before.alias
+                ),
+            ));
+        }
+        if !before.on_paper()
+            && let Some((u, figure)) = greeks_missing(Some(&limits), &before.scope)
+        {
+            return Err(refuse(
+                StatusCode::CONFLICT,
+                format!(
+                    "{name} is enabled on {}/{} with options on {u} and would state no {u} \
+                     {figure} limit",
                     before.venue, before.alias
                 ),
             ));
@@ -2642,6 +2796,7 @@ mod tests {
             instrument_usd: None,
             gross_usd: Some("1000.50".into()),
             classes: BTreeMap::new(),
+            greeks: BTreeMap::new(),
         };
         assert_eq!(two.missing(), Some("instrument_usd"));
         assert!(two.check().is_ok());
@@ -2707,6 +2862,7 @@ mod tests {
             instrument_usd: Some("50".into()),
             gross_usd: Some("300".into()),
             classes: BTreeMap::new(),
+            greeks: BTreeMap::new(),
         };
         let majors = |figure: &str| Limits {
             classes: [(

@@ -670,7 +670,7 @@ POST   /v1/algos/{name}/disable   -> {cancelled, unacknowledged}              co
 POST   /v1/algos/{name}/pause     -> {changed, cancelled, unacknowledged}     controlboard, operator
 POST   /v1/algos/{name}/resume    -> {changed}                                controlboard, operator
 PUT    /v1/algos/{name}/params  {set?, clear?} -> {params, changed}           controlboard, operator
-PUT    /v1/algos/{name}/limits  {order_usd, instrument_usd, gross_usd, classes?}
+PUT    /v1/algos/{name}/limits  {order_usd, instrument_usd, gross_usd, classes?, greeks?}
                                   -> {limits, changed, cancelled}             controlboard, operator
 ```
 
@@ -717,6 +717,31 @@ PUT    /v1/algos/{name}/limits  {order_usd, instrument_usd, gross_usd, classes?}
   would refuse, as admission would judge it, and answers how many
   (`cancelled`); no position is closed, and an order that reduces one is
   still placed. Each change is kept on `ALGO_CHANGES` as `limits`.
+- **An option is limited by its greeks** (`add-derive-algo-execution`). For
+  the dollar limits, an option's worth is its delta-notional, |size × delta ×
+  S|, at the venue's own delta and the underlying's index `S`, not its
+  premium; a perpetual's is still its size at its price. `limits.greeks`
+  states, per underlying, `delta_usd` (net delta), `gamma_usd` (gamma per 1%
+  move) and `vega_usd` (vega per volatility point), each a positive decimal
+  string of US dollars:
+
+  ```sh
+  curl -X PUT -H "$T" -H 'Content-Type: application/json' "$M/v1/algos/a1/limits" \
+    -d '{"order_usd": "2000", "instrument_usd": "5000", "gross_usd": "20000",
+         "greeks": {"BTC": {"delta_usd": "1000", "gamma_usd": "200", "vega_usd": "150"}}}'
+  ```
+
+  An underlying the scope's options and `<CCY>-PERP` perpetuals do not name
+  is refused (422). An algo on a real account whose scope holds an option is
+  enabled only with all three figures for each underlying it has options on
+  (409, naming the underlying and the figure). Admission sums the strategy's
+  options and perpetual of the underlying with the order, and refuses a
+  figure past its limit unless the order takes it toward zero, so a hedge is
+  always placed. A new option order needs the venue's pricing of it and the
+  underlying's index no older than two minutes, else it is refused naming
+  which; cancels always pass. Greek figures follow the same rules as the
+  others while enabled: only a lowering is taken, and it cancels each resting
+  order the new figure would refuse.
 - **An algo's scope is the instruments it may trade** (`add-algo-scope`):
   `"scope": [{"venue": "hyperliquid", "ticker": "HYPE"}, ...]`, each a venue
   that takes paper orders and galata's ticker, with `"dex"` where the venue
