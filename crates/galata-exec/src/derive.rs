@@ -13,6 +13,14 @@
 //! `key_check_secs`, and a refusal then stops new orders and never cancels
 //! ([`KeyGate`]).
 //!
+//! Task 7.4: each subaccount trades its declared risk universe alone.
+//!
+//! ```text
+//!   get_all_currencies   the venue's universe names, by id
+//!   get_subaccount       each declared subaccount's universe     at start
+//!   get_instrument       an order's instrument's, asked once     per order
+//! ```
+//!
 //! **Nothing here names an address, a subaccount id or a key**: refusals name
 //! aliases and scopes, and the wallet is compared with the venue's list inside
 //! [`Http`] alone.
@@ -47,6 +55,12 @@ pub trait DeriveVenue: Send + Sync {
     fn key_on_wallet(&self) -> impl Future<Output = Result<bool, VenueError>> + Send;
     /// A request signed with the session key for the wallet: its `result`.
     fn private(
+        &self,
+        method: &'static str,
+        params: Value,
+    ) -> impl Future<Output = Result<Value, VenueError>> + Send;
+    /// An unsigned request: its `result`.
+    fn public(
         &self,
         method: &'static str,
         params: Value,
@@ -155,6 +169,14 @@ impl DeriveVenue for Http {
             .header("X-DeriveWallet", self.wallet.expose())
             .header("X-DeriveTimestamp", &time)
             .header("X-DeriveSignature", self.key.sign(&time))
+            .json(&params);
+        Ok(self.post(method, request).await?["result"].take())
+    }
+
+    async fn public(&self, method: &'static str, params: Value) -> Result<Value, VenueError> {
+        let request = self
+            .client
+            .post(format!("{}/{method}", self.root))
             .json(&params);
         Ok(self.post(method, request).await?["result"].take())
     }
@@ -459,6 +481,176 @@ pub async fn watch_key<V: DeriveVenue>(
     }
 }
 
+/// Why a subaccount or an order is outside its declared risk universe.
+/// **Never carries a subaccount id.**
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum UniverseRefusal {
+    /// The venue did not answer a question galata-exec must ask.
+    #[error("{0}; galata-exec does not trade what it could not check")]
+    Unasked(VenueError),
+    /// The venue's answer did not state what galata-exec must check.
+    #[error("the venue did not state {0}, so it could not be checked")]
+    Unstated(String),
+    /// The venue places a declared subaccount in another universe.
+    #[error("`{alias}` is declared `{declared}`, and the venue places it in `{stated}`")]
+    Subaccount {
+        /// The subaccount's alias.
+        alias: String,
+        /// The universe its configuration declares.
+        declared: String,
+        /// The universe the venue states.
+        stated: String,
+    },
+    /// An order for an instrument of another universe.
+    #[error(
+        "{instrument} is in the `{universe}` universe, and `{alias}` trades `{declared}` alone"
+    )]
+    Instrument {
+        /// The order's instrument.
+        instrument: String,
+        /// The instrument's universe, as the venue states it.
+        universe: String,
+        /// The subaccount's alias.
+        alias: String,
+        /// The subaccount's universe.
+        declared: String,
+    },
+}
+
+/// **Each declared subaccount's risk universe**, as the venue confirmed it at
+/// start, and each instrument's, as the venue states it: an order is sent
+/// only where the two are the same (D2).
+#[derive(Debug)]
+pub struct Universes {
+    /// The venue's universe names, by `risk_universe_id`.
+    names: BTreeMap<u64, String>,
+    /// Each alias's universe.
+    of: BTreeMap<String, String>,
+    /// Each instrument's `risk_universe_id`, once asked. A universe is the
+    /// currency's (`design/measured.md`), so an answer is kept.
+    instruments: Mutex<BTreeMap<String, u64>>,
+}
+
+impl Universes {
+    fn name(&self, id: u64) -> Result<&str, UniverseRefusal> {
+        self.names
+            .get(&id)
+            .map(String::as_str)
+            .ok_or_else(|| UniverseRefusal::Unstated(format!("the name of risk universe {id}")))
+    }
+
+    /// An alias's universe, for the status.
+    pub fn of(&self, alias: &str) -> Option<&str> {
+        self.of.get(alias).map(String::as_str)
+    }
+
+    /// **Whether an order for `instrument` may go on `alias`**: refused,
+    /// naming the instrument and both universes, where they differ. Asks the
+    /// venue once per instrument.
+    pub async fn admit<V: DeriveVenue>(
+        &self,
+        venue: &V,
+        alias: &str,
+        instrument: &str,
+    ) -> Result<(), UniverseRefusal> {
+        let declared = self
+            .of(alias)
+            .ok_or_else(|| UniverseRefusal::Unstated(format!("the universe of `{alias}`")))?;
+        let known = self
+            .instruments
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(instrument)
+            .copied();
+        let id = match known {
+            Some(id) => id,
+            None => {
+                let answer = venue
+                    .public(
+                        "public/get_instrument",
+                        json!({ "instrument_name": instrument }),
+                    )
+                    .await
+                    .map_err(UniverseRefusal::Unasked)?;
+                let id = answer["risk_universe_id"].as_u64().ok_or_else(|| {
+                    UniverseRefusal::Unstated(format!("the universe of {instrument}"))
+                })?;
+                self.instruments
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(instrument.to_string(), id);
+                id
+            }
+        };
+        let universe = self.name(id)?;
+        if universe == declared {
+            Ok(())
+        } else {
+            Err(UniverseRefusal::Instrument {
+                instrument: instrument.to_string(),
+                universe: universe.to_string(),
+                alias: alias.to_string(),
+                declared: declared.to_string(),
+            })
+        }
+    }
+}
+
+/// **Check each subaccount's universe** at start: the venue's
+/// `risk_universe_id` for it, by the venue's own names, against `declared`
+/// (alias to universe, as the configuration states it).
+pub async fn check_universes<V: DeriveVenue>(
+    venue: &V,
+    subaccounts: &Subaccounts,
+    declared: &BTreeMap<String, String>,
+) -> Result<Universes, UniverseRefusal> {
+    let currencies = venue
+        .public("public/get_all_currencies", json!({}))
+        .await
+        .map_err(UniverseRefusal::Unasked)?;
+    let mut names = BTreeMap::new();
+    for manager in currencies
+        .as_array()
+        .ok_or_else(|| UniverseRefusal::Unstated("its currencies".into()))?
+        .iter()
+        .flat_map(|c| c["managers"].as_array().into_iter().flatten())
+    {
+        if let (Some(id), Some(name)) = (
+            manager["risk_universe_id"].as_u64(),
+            manager["risk_universe_name"].as_str(),
+        ) {
+            names.insert(id, name.to_string());
+        }
+    }
+    let mut universes = Universes {
+        names,
+        of: BTreeMap::new(),
+        instruments: Mutex::default(),
+    };
+    for (alias, id) in &subaccounts.0 {
+        let wanted = declared
+            .get(alias)
+            .ok_or_else(|| UniverseRefusal::Unstated(format!("the universe of `{alias}`")))?;
+        let answer = venue
+            .private("private/get_subaccount", json!({ "subaccount_id": id }))
+            .await
+            .map_err(UniverseRefusal::Unasked)?;
+        let stated = answer["risk_universe_id"]
+            .as_u64()
+            .ok_or_else(|| UniverseRefusal::Unstated(format!("the universe of `{alias}`")))?;
+        let stated = universes.name(stated)?;
+        if stated != wanted {
+            return Err(UniverseRefusal::Subaccount {
+                alias: alias.clone(),
+                declared: wanted.clone(),
+                stated: stated.to_string(),
+            });
+        }
+        universes.of.insert(alias.clone(), wanted.clone());
+    }
+    Ok(universes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -659,6 +851,103 @@ mod tests {
         };
         let ((), refused) = tokio::join!(watch, added);
         assert_eq!(refused, KeyRefusal::Scopes(vec!["transfer".into()]));
+    }
+
+    const NVDA_CALL: &str = "NVDA-20261218-200-C";
+
+    fn declared_universes() -> BTreeMap<String, String> {
+        [("purse_s4", "PRIME"), ("purse_s5", "RWA")]
+            .map(|(a, u)| (a.to_string(), u.to_string()))
+            .into()
+    }
+
+    /// The stand-in with purse_s4 PRIME and purse_s5 RWA, as the venue
+    /// states them, and an instrument of three universes.
+    fn placed() -> DeriveStandin {
+        let v = standin();
+        v.with(|s| {
+            s.universes = [(S3, 1), (S4, 1), (S5, 4)].into();
+            s.instruments = [
+                ("ETH-PERP".to_string(), 1),
+                ("SOL-PERP".to_string(), 3),
+                (NVDA_CALL.to_string(), 4),
+            ]
+            .into();
+        });
+        v
+    }
+
+    /// derive-execution, "An RWA option on the PRIME subaccount".
+    #[tokio::test]
+    async fn an_order_outside_its_subaccounts_universe_is_refused_before_anything_is_sent() {
+        let v = placed();
+        let subs = declared(&v).await;
+        let u = check_universes(&v, &subs, &declared_universes())
+            .await
+            .unwrap();
+        assert_eq!(
+            (u.of("purse_s4"), u.of("purse_s5")),
+            (Some("PRIME"), Some("RWA"))
+        );
+        v.with(|s| s.asked.clear());
+
+        let e = u.admit(&v, "purse_s4", NVDA_CALL).await.unwrap_err();
+        let why = e.to_string();
+        assert!(
+            why.contains(NVDA_CALL) && why.contains("`RWA`") && why.contains("`PRIME`"),
+            "{why}"
+        );
+        // Crypto, and still not PRIME's: the venue's universe, not galata's.
+        assert!(matches!(
+            u.admit(&v, "purse_s4", "SOL-PERP").await,
+            Err(UniverseRefusal::Instrument { .. })
+        ));
+        u.admit(&v, "purse_s4", "ETH-PERP").await.unwrap();
+        u.admit(&v, "purse_s5", NVDA_CALL).await.unwrap();
+        // Nothing private was sent, and each instrument was asked once.
+        let asked = v.with(|s| s.asked.clone());
+        assert_eq!(asked, ["public/get_instrument"; 3], "{asked:?}");
+        // An instrument the venue does not list is not sent either.
+        assert!(matches!(
+            u.admit(&v, "purse_s4", "ETH-PERP-NOT").await,
+            Err(UniverseRefusal::Unasked(_))
+        ));
+    }
+
+    /// derive-execution, "A subaccount under another manager".
+    #[tokio::test]
+    async fn a_subaccount_the_venue_places_in_another_universe_stops_the_start() {
+        let v = placed();
+        let subs = declared(&v).await;
+        v.with(|s| s.universes.insert(S5, 1));
+        let e = check_universes(&v, &subs, &declared_universes())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            e,
+            UniverseRefusal::Subaccount {
+                alias: "purse_s5".into(),
+                declared: "RWA".into(),
+                stated: "PRIME".into(),
+            }
+        );
+        let why = e.to_string();
+        assert!(
+            why.contains("`purse_s5`") && why.contains("`RWA`") && why.contains("`PRIME`"),
+            "{why}"
+        );
+        assert!(!why.contains(&S5.to_string()), "{why}");
+        // A universe the venue does not name is not taken for any.
+        v.with(|s| s.universes.insert(S5, 9));
+        assert!(matches!(
+            check_universes(&v, &subs, &declared_universes()).await,
+            Err(UniverseRefusal::Unstated(_))
+        ));
+        v.with(|s| s.unanswered = true);
+        assert!(matches!(
+            check_universes(&v, &subs, &declared_universes()).await,
+            Err(UniverseRefusal::Unasked(_))
+        ));
     }
 
     #[test]

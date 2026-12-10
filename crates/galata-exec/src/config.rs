@@ -875,9 +875,15 @@ guard_key_var = "GUARD_KEY"
             "universes = { purse_s4 = \"PRIME\" }\n",
         );
         assert!(refused(&without_universes).contains("purse_s5"));
+        // derive-execution, "A universe the venue does not name".
         let crypto = DERIVE_GOOD.replace("\"RWA\"", "\"crypto\"");
         let why = refused(&crypto);
-        assert!(why.contains("crypto") && why.contains("PRIME"), "{why}");
+        assert!(
+            ["crypto", "purse_s5", "PRIME", "MIDCAP", "ALT", "RWA"]
+                .iter()
+                .all(|w| why.contains(w)),
+            "{why}"
+        );
         let stray = DERIVE_GOOD.replace(
             "purse_s5 = \"RWA\"",
             "purse_s5 = \"RWA\", purse_s9 = \"ALT\"",

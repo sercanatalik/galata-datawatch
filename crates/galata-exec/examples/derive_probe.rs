@@ -26,6 +26,8 @@
 //!   check    galata-exec's start check (`galata_exec::derive`) with the exec
 //!            and guard keys; `<alias>` is the declared aliases, comma-separated
 //!                                                             places nothing
+//!   subaccount  each declared subaccount's manager and universe, as the
+//!            venue states them; `<alias>` comma-separated     places nothing
 //!   positions  what the subaccount holds and has open        places nothing
 //!   history  the probe's orders and trades on the subaccount, saved to
 //!            `$PROBE_OUT` with only allowlisted fields       places nothing
@@ -1176,7 +1178,16 @@ async fn main() -> std::process::ExitCode {
             "check" => {
                 // galata-exec's own start check (task 7.3), with each key it
                 // holds: `<alias>` lists the declared aliases, comma-separated.
-                let declared: Vec<String> = alias.split(',').map(str::to_string).collect();
+                // `alias=UNIVERSE` also checks the universes (task 7.4).
+                let universes: BTreeMap<String, String> = alias
+                    .split(',')
+                    .filter_map(|a| a.split_once('='))
+                    .map(|(a, u)| (a.to_string(), u.to_string()))
+                    .collect();
+                let declared: Vec<String> = alias
+                    .split(',')
+                    .map(|a| a.split('=').next().unwrap_or(a).to_string())
+                    .collect();
                 let master = Account::new(master.clone()).map_err(|e| e.to_string())?;
                 for var in ["EXEC_KEY", "GUARD_KEY"] {
                     let venue = galata_exec::derive::Http::new(
@@ -1189,14 +1200,37 @@ async fn main() -> std::process::ExitCode {
                             &venue, &master, &fp, &bindings, &declared,
                         )
                         .await?;
-                        galata_exec::derive::check_key(&venue, &subs, now_ms() as u64, 14).await
+                        galata_exec::derive::check_key(&venue, &subs, now_ms() as u64, 14)
+                            .await
+                            .map(|s| (s, subs))
                     }
                     .await;
                     match outcome {
-                        Ok(standing) => println!(
-                            "{var}: passes, {:?} days left, warn {}",
-                            standing.days_left, standing.warn
-                        ),
+                        Ok((standing, subs)) => {
+                            println!(
+                                "{var}: passes, {:?} days left, warn {}",
+                                standing.days_left, standing.warn
+                            );
+                            if universes.is_empty() || var != "EXEC_KEY" {
+                                continue;
+                            }
+                            match galata_exec::derive::check_universes(&venue, &subs, &universes)
+                                .await
+                            {
+                                Err(refusal) => println!("  universes: refused: {refusal}"),
+                                Ok(u) => {
+                                    println!("  universes: pass");
+                                    for a in universes.keys() {
+                                        for i in ["ETH-PERP", "NVDA-PERP"] {
+                                            match u.admit(&venue, a, i).await {
+                                                Ok(()) => println!("  {i} on {a}: admitted"),
+                                                Err(r) => println!("  {i} on {a}: refused: {r}"),
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         Err(refusal) => println!("{var}: refused: {refusal}"),
                     }
                 }
@@ -1226,6 +1260,35 @@ async fn main() -> std::process::ExitCode {
                     .get(alias)
                     .ok_or_else(|| format!("the ledger binds no {alias}"))?;
                 history(&http, &wallet, id).await
+            }
+            "subaccount" => {
+                // What the venue states of each declared subaccount's manager
+                // and universe (task 7.4): field names, and those values alone.
+                let exec = session("EXEC_KEY")?;
+                for alias in alias.split(',') {
+                    let id = *by_alias
+                        .get(alias)
+                        .ok_or_else(|| format!("the ledger binds no {alias}"))?;
+                    let s = private(
+                        &http,
+                        "private/get_subaccount",
+                        &wallet,
+                        &exec,
+                        json!({ "subaccount_id": id }),
+                    )
+                    .await?;
+                    let fields: Vec<&String> = s
+                        .as_object()
+                        .map(|o| o.keys().collect())
+                        .unwrap_or_default();
+                    println!("{alias}: fields {fields:?}");
+                    for (k, v) in s.as_object().into_iter().flatten() {
+                        if k.contains("manager") || k.contains("universe") || k == "margin_type" {
+                            println!("  {k} = {v}");
+                        }
+                    }
+                }
+                Ok(())
             }
             "positions" => {
                 let id = *by_alias
