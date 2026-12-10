@@ -261,6 +261,32 @@ pub struct AccountReport {
     /// empty, as `hand` is.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub undetermined: BTreeMap<String, u64>,
+    /// **Derive's alone** (`add-derive-algo-execution`): the risk universe
+    /// the subaccount trades, by the venue's name. Left out elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub universe: Option<String>,
+    /// Derive's alone: each traded currency's MMP, `set`, `frozen` or
+    /// `unset`, as the venue last stated it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mmp: BTreeMap<String, String>,
+    /// Derive's alone: the last algo order on the subaccount that lapsed,
+    /// its renewal refused or late. Never its size or price.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_lapse: Option<Lapsed>,
+}
+
+/// **An algo order that lapsed**, as the report states it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Lapsed {
+    /// Its client id, the venue's label.
+    pub label: String,
+    /// Its instrument.
+    pub instrument: String,
+    /// When galata-exec learnt it was gone, ms.
+    pub at_ms: u64,
+    /// Why it was not renewed: the venue's refusal, or that it waited too
+    /// long. `None` where none was asked of it in time.
+    pub why: Option<String>,
 }
 
 /// One adoption, as the report states it.
@@ -291,6 +317,25 @@ pub struct Report {
     pub last_failure: Option<(u64, String)>,
     /// When galata-exec last said it was alive: what the guard reads.
     pub heartbeat_ms: u64,
+    /// **Derive's alone**: when the session key expires, ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_expiry_ms: Option<u64>,
+    /// Derive's alone: whole days before the key expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_days_left: Option<u64>,
+    /// Derive's alone: whether fewer than the declared days remain.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub key_warn: bool,
+    /// Derive's alone: why the key's last check failed; new orders are
+    /// refused while it stands. Names scopes or aliases, never a key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_refused: Option<String>,
+    /// Derive's alone: the declared order lifetime, seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_lifetime_secs: Option<u64>,
+    /// Why galata-exec refused to start, where it did: written as it stops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_refused: Option<String>,
 }
 
 /// What galata-exec holds of one account for the checks.

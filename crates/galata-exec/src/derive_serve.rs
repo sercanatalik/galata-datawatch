@@ -343,6 +343,7 @@ pub async fn serve<V: DeriveVenue>(
     // Then everything an earlier run left resting.
     exec.start_cancel().await?;
     exec.beat();
+    exec.refresh_report();
     write(&exec);
 
     let algos = js
@@ -390,6 +391,7 @@ pub async fn serve<V: DeriveVenue>(
         }
         windows.insert(alias.clone(), window);
     }
+    exec.refresh_report();
     write(&exec);
 
     let mut account_frames = js
@@ -496,6 +498,7 @@ pub async fn serve<V: DeriveVenue>(
                     Err(e) => tracing::warn!(error = %e, "a command that is not one was acknowledged and dropped"),
                 }
                 let _ = message.ack().await;
+                exec.refresh_report();
                 write(&exec);
             }
             _ = renewals.tick() => {
@@ -596,6 +599,7 @@ pub async fn serve<V: DeriveVenue>(
                 exec.set_halt(&alias, on).await;
                 let (by, at) = if on { who(&entry.value) } else { (None, None) };
                 exec.halted_by(&alias, by, at);
+                exec.refresh_report();
                 write(&exec);
             }
             _ = heartbeat.tick() => {
@@ -603,6 +607,7 @@ pub async fn serve<V: DeriveVenue>(
                     window.reconcile(now_ms());
                 }
                 exec.beat();
+                exec.refresh_report();
                 write(&exec);
             }
         }
@@ -669,6 +674,39 @@ pub async fn start(
     secrets: &dyn galata_datawatch::config::SecretSource,
     stop: impl std::future::Future<Output = ()>,
 ) -> Result<(), String> {
+    match checked(config, secrets).await {
+        Ok((exec, client, serving)) => serve(exec, client, serving, stop).await,
+        Err(why) => {
+            // Said where health reads it, so the refusal is a finding and
+            // not only a log line. Names no id, address or key.
+            let report = crate::exec::Report {
+                venue: crate::config::DERIVE.into(),
+                heartbeat_ms: now_ms(),
+                start_refused: Some(why.clone()),
+                ..crate::exec::Report::default()
+            };
+            let folder = &config.paths.status;
+            if let Err(e) = write_status(folder, &exec_status(crate::config::DERIVE), &report) {
+                tracing::warn!(error = %e, "the start refusal could not be written");
+            }
+            Err(why)
+        }
+    }
+}
+
+/// Every start check, in order: the executor, the bus and the serving's
+/// settings, or why galata-exec does not start.
+async fn checked(
+    config: &galata_datawatch::config::Config,
+    secrets: &dyn galata_datawatch::config::SecretSource,
+) -> Result<
+    (
+        DeriveExec<crate::derive::Http>,
+        async_nats::Client,
+        DeriveServing,
+    ),
+    String,
+> {
     use crate::config::{ExecVenue, Network};
     use crate::derive::{Http, check_universes, resolve, rest_root};
     use crate::derive_mmp::check_mmp;
@@ -755,7 +793,7 @@ pub async fn start(
         exec.order_lifetime_secs(),
     );
     tracing::info!(accounts = ?exec.accounts, "serving");
-    serve(
+    Ok((
         derive_exec,
         client,
         DeriveServing {
@@ -770,9 +808,7 @@ pub async fn start(
             exec_share: exec.exec_share,
             max_wait_secs: exec.max_wait_secs(),
         },
-        stop,
-    )
-    .await
+    ))
 }
 
 #[cfg(test)]

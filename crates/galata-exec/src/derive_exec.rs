@@ -177,8 +177,15 @@ impl<V: DeriveVenue> DeriveExec<V> {
             accounts: subaccounts
                 .0
                 .keys()
-                .map(|a| (a.clone(), AccountReport::default()))
+                .map(|a| {
+                    let account = AccountReport {
+                        universe: universes.of(a).map(str::to_string),
+                        ..AccountReport::default()
+                    };
+                    (a.clone(), account)
+                })
                 .collect(),
+            order_lifetime_secs: Some(lifetime_secs),
             ..Report::default()
         };
         DeriveExec {
@@ -258,6 +265,40 @@ impl<V: DeriveVenue> DeriveExec<V> {
     /// Say it is alive, as of now.
     pub fn beat(&mut self) {
         self.report.heartbeat_ms = self.now();
+    }
+
+    /// **Bring the report up to date** (`derive-execution`, "galata-exec on
+    /// Derive reports its state"): the key's standing and any refusal, each
+    /// traded currency's MMP, and the last lapsed order. Nothing it writes
+    /// holds a size, a price, an id or a key.
+    pub fn refresh_report(&mut self) {
+        let (standing, refusal, _) = self.key.report();
+        self.report.key_expiry_ms = standing.and_then(|s| s.expiry_ms);
+        self.report.key_days_left = standing.and_then(|s| s.days_left);
+        self.report.key_warn = standing.is_some_and(|s| s.warn);
+        self.report.key_refused = refusal.map(|r| r.to_string());
+        let (states, _) = self.mmp.report();
+        for (alias, of) in states {
+            self.account(&alias).mmp = of
+                .into_iter()
+                .map(|(currency, state)| {
+                    let word = match state {
+                        crate::derive_mmp::Mmp::Set => "set",
+                        crate::derive_mmp::Mmp::Frozen => "frozen",
+                        crate::derive_mmp::Mmp::Unset => "unset",
+                    };
+                    (currency, word.to_string())
+                })
+                .collect();
+        }
+        if let Some(gone) = self.lifetimes.last_lapse().cloned() {
+            self.account(&gone.alias).last_lapse = Some(crate::exec::Lapsed {
+                label: gone.label,
+                instrument: gone.instrument,
+                at_ms: gone.at_ms,
+                why: gone.refused,
+            });
+        }
     }
 
     /// **Renew `label`** at `now_ms`, as the pacer lets it go.

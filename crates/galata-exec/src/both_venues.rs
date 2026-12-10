@@ -646,6 +646,43 @@ mod derive_alone {
         assert_eq!(b.signed(), 0);
     }
 
+    /// derive-execution, "Reading the report": the subaccount, its universe
+    /// and halt, the lifetime, the currency's MMP and the key's expiry; no
+    /// size, price, id, address or signature.
+    #[tokio::test]
+    async fn the_report_states_derives_standing_and_holds_no_size_price_or_id() {
+        let mut b = Dx::new().await;
+        let m = Dx::message("purse_s4", "s1", Dx::place(&cloid(7, 1)));
+        assert_eq!(b.handle(&m, false).await, Outcome::Sent("resting".into()));
+        let label = cloid(7, 1);
+        let id = b.e.lifetimes.resting()[&label].order_id.clone();
+        b.e.lifetimes
+            .settle("purse_s4", &Default::default(), T0 + 121_000, T0 + 121_000);
+        b.e.refresh_report();
+        b.e.beat();
+        let report = serde_json::to_value(&b.e.report).unwrap();
+        let a = &report["accounts"]["purse_s4"];
+        assert_eq!(a["universe"], "PRIME");
+        assert_eq!(a["halted"], false);
+        assert_eq!(a["mmp"]["ETH"], "set");
+        assert_eq!(a["last_lapse"]["label"], label.as_str());
+        assert_eq!(report["order_lifetime_secs"], 120);
+        assert_eq!(report["key_expiry_ms"], T0 + 90 * 86_400_000);
+        assert!(report["last_command"].is_array());
+        let text = report.to_string();
+        for private in [
+            S4.to_string().as_str(),
+            "2000",
+            "\"0.1\"",
+            id.as_str(),
+            "0x2222",
+            "0x3333",
+            "signature",
+        ] {
+            assert!(!text.contains(private), "{private} in {text}");
+        }
+    }
+
     #[tokio::test]
     async fn a_venue_refusal_is_the_venues_and_nothing_is_kept() {
         let mut b = Dx::new().await;
