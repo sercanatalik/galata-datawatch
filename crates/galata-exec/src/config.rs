@@ -467,9 +467,9 @@ impl ExecVenue {
     }
 
     /// **Derive's own checks** (`derive-execution`): no shared account, a
-    /// universe of the venue's for each account and for none else, a
-    /// lifetime and a matching share in bounds, and the wallet's
-    /// non-matching budget shared with the ledger.
+    /// guard key of its own, a universe of the venue's for each account and
+    /// for none else, a lifetime and a matching share in bounds, and the
+    /// wallet's non-matching budget shared with the ledger.
     fn check_derive(&self, venue: &str, config: &Config) -> Result<(), ExecConfigError> {
         let v = || venue.to_string();
         let shape = |detail: String| ExecConfigError::Shape { venue: v(), detail };
@@ -477,6 +477,15 @@ impl ExecVenue {
             return Err(shape(
                 "shared accounts and their clients are Hyperliquid's alone".into(),
             ));
+        }
+        // design D3: the guard holds a session key of its own, so one key's
+        // token never reaches the other's service.
+        if self.agent_key_var == self.guard_key_var {
+            return Err(shape(format!(
+                "guard_key_var names {}, galata-exec's own key: the guard holds a session key \
+                 of its own",
+                self.guard_key_var
+            )));
         }
         for alias in &self.accounts {
             match self.universes.get(alias) {
@@ -921,6 +930,13 @@ guard_key_var = "GUARD_KEY"
             "purse_s5 = \"RWA\", purse_s9 = \"ALT\"",
         );
         assert!(refused(&stray).contains("purse_s9"));
+        // design D3: the guard's key is its own.
+        let one_key = DERIVE_GOOD.replace("\"GUARD_KEY\"", "\"EXEC_KEY\"");
+        let why = refused(&one_key);
+        assert!(
+            why.contains("guard_key_var") && why.contains("of its own"),
+            "{why}"
+        );
         // derive-execution, "A configured module address": no setting names
         // a module; the compiled-in trade module is the only one signed for.
         let why = refused(&format!(

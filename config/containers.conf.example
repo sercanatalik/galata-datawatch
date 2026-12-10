@@ -69,9 +69,11 @@
 #           machine's: the repository names none.
 #   exec:<venue>, exec-guard:<venue>
 #           galata-exec, the one process holding a venue trading key, and its
-#           guard (add-hyperliquid-algo-execution): a strategy window per
-#           shared account and a short-lived order queue; 256M each, proposed
-#           until measured. Stated only where [exec.<venue>] is.
+#           guard (add-hyperliquid-algo-execution, add-derive-algo-execution):
+#           a strategy window per account and a short-lived order queue; 256M
+#           each, proposed until measured. Stated only where [exec.<venue>]
+#           is. On Derive each holds a session key of its own, handed to it
+#           alone.
 #   backup:<records|market|reference>
 #           one backup run (add-state-backup): restic against the backup
 #           host's append-only rest-server, started by launchd on its
@@ -104,5 +106,7 @@ reserve                -     15G
 # Where this machine trades real algo orders (its [exec.<venue>]):
 # exec:hyperliquid        1     256M
 # exec-guard:hyperliquid  1     256M
+# exec:derive-xyz         1     256M
+# exec-guard:derive-xyz   1     256M
 # One line per algo, by its name:
 #algo:<name>           1     256M
