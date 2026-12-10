@@ -301,6 +301,41 @@ impl Slot {
         Wanted::Order(price, want)
     }
 
+    /// **Send a cancel for the order it holds**, whatever is wanted: for an
+    /// algo that clears a side before it does something else. Nothing where
+    /// it holds none or a cancel is already out; whether one was sent. The
+    /// end it brings is one the slot asked for, so no wait follows it.
+    pub fn cancel(&mut self, ctx: &mut Ctx) -> bool {
+        self.order.as_mut().is_some_and(|order| order.cancel(ctx))
+    }
+
+    /// **The stuck checks alone**, with nothing placed or moved: what
+    /// [`step`](Slot::step) does first. For an algo holding several slots
+    /// that checks each before it brings any to its wanted order. Called
+    /// again at the same instant, it does nothing more.
+    pub fn check(&mut self, ctx: &mut Ctx, touch: Option<Touch>) -> Did {
+        let now = ctx.now_micros();
+        self.kept.prune(&self.settings.orders, now);
+        let stepped = self
+            .order
+            .as_mut()
+            .map(|order| order.step(ctx, &self.settings.orders, touch));
+        let did = match stepped {
+            Some(Stepped::StuckCancel(stuck)) => {
+                self.stuck_cancels += 1;
+                Did::Cancelled(Why::Stuck(stuck))
+            }
+            Some(Stepped::CancelResent) => Did::CancelResent,
+            Some(Stepped::GaveUp) => {
+                self.stuck_cancels += 1;
+                Did::GaveUp
+            }
+            Some(Stepped::Nothing | Stepped::Ended) | None => Did::Nothing,
+        };
+        self.settle(now);
+        did
+    }
+
     /// **Bring its order to the wanted one.**
     ///
     /// `touch` is the instrument's, where the algo holds one. `position` is
@@ -308,23 +343,10 @@ impl Slot {
     /// paused the slot places only an order that reduces it.
     pub fn step(&mut self, ctx: &mut Ctx, touch: Option<Touch>, position: Num) -> Did {
         let now = ctx.now_micros();
-        self.kept.prune(&self.settings.orders, now);
-        if let Some(order) = self.order.as_mut() {
-            match order.step(ctx, &self.settings.orders, touch) {
-                Stepped::StuckCancel(stuck) => {
-                    self.stuck_cancels += 1;
-                    return Did::Cancelled(Why::Stuck(stuck));
-                }
-                Stepped::CancelResent => return Did::CancelResent,
-                Stepped::GaveUp => {
-                    self.stuck_cancels += 1;
-                    self.settle(now);
-                    return Did::GaveUp;
-                }
-                Stepped::Nothing | Stepped::Ended => {}
-            }
+        let checked = self.check(ctx, touch);
+        if checked != Did::Nothing {
+            return checked;
         }
-        self.settle(now);
         let wanted = self.wanted(ctx, touch);
         let settings = self.settings;
         match self.order.as_mut() {
@@ -463,6 +485,44 @@ mod tests {
             Pricing::Limit(price) => (order.side, order.size, price),
             Pricing::Market => panic!("a slot rests limits"),
         }
+    }
+
+    #[test]
+    fn the_stuck_checks_alone_place_nothing() {
+        let mut bench = Bench::buying();
+        bench.want("100", "2");
+        // Nothing held: the checks do nothing, and place nothing.
+        let (slot, touch) = (&mut bench.slot, bench.touch);
+        let (did, sent) = bench.rig.run(|ctx| slot.check(ctx, touch));
+        assert_eq!((did, sent.len()), (Did::Nothing, 0));
+        // An order never acknowledged is cancelled by them, once: the step
+        // after, at the same instant, sends nothing more.
+        assert_eq!(bench.step().0, Did::Placed);
+        let id = bench.id();
+        bench.rig.after(30);
+        let (slot, touch) = (&mut bench.slot, bench.touch);
+        let (did, sent) = bench.rig.run(|ctx| slot.check(ctx, touch));
+        assert_eq!(did, Did::Cancelled(Why::Stuck(Stuck::Unacknowledged)));
+        assert_eq!(cancelled(&sent), [id.as_str()]);
+        let (did, sent) = bench.step();
+        assert_eq!((did, sent.len()), (Did::Nothing, 0));
+        assert_eq!(bench.slot.stuck_cancels(), 1);
+    }
+
+    #[test]
+    fn a_cancel_the_algo_asks_for_is_followed_by_no_wait() {
+        let mut bench = Bench::buying();
+        let id = bench.rest("100", "2");
+        let slot = &mut bench.slot;
+        let (sent_one, sent) = bench.rig.run(|ctx| slot.cancel(ctx));
+        assert!(sent_one);
+        assert_eq!(cancelled(&sent), [id.as_str()]);
+        // A second is not sent while the first is out.
+        let slot = &mut bench.slot;
+        assert!(!bench.rig.run(|ctx| slot.cancel(ctx)).0);
+        // Its end was asked for: the wanted order is placed again at once.
+        bench.hear(update(&id, "cancelled"));
+        assert_eq!(bench.step().0, Did::Placed);
     }
 
     #[test]

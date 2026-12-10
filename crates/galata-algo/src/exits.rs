@@ -119,10 +119,27 @@ impl Exits {
             } else {
                 (entry - close) / entry
             };
-            if self.settings.stop.is_some_and(|stop| gain <= -stop) {
+            // Judged by products, not by the gain: a quotient is rounded,
+            // and a touch exactly at the distance must close.
+            let (stop, take) = (self.settings.stop, self.settings.take);
+            let stopped = stop.is_some_and(|stop| {
+                if long {
+                    close <= entry * (Num::ONE - stop)
+                } else {
+                    close >= entry * (Num::ONE + stop)
+                }
+            });
+            if stopped {
                 return Some(Exit::Stop);
             }
-            if self.settings.take.is_some_and(|take| gain >= take) {
+            let taken = take.is_some_and(|take| {
+                if long {
+                    close >= entry * (Num::ONE + take)
+                } else {
+                    close <= entry * (Num::ONE - take)
+                }
+            });
+            if taken {
                 return Some(Exit::TakeProfit);
             }
             if let Some(trail) = self.settings.trail {
@@ -189,6 +206,22 @@ mod tests {
 
     fn touch(bid: &str, ask: &str) -> Option<Touch> {
         Some(Touch::new(n(bid), n(ask)))
+    }
+
+    #[test]
+    fn a_touch_exactly_at_the_distance_closes() {
+        // A distance whose quotient does not end: judged by products, the
+        // touch exactly at it closes, and one tick inside does not.
+        let third = n("1") / n("3") / n("100");
+        let mut exits = Exits::new(ExitSettings {
+            stop: Some(third),
+            ..ExitSettings::default()
+        });
+        let at = n("300") * (Num::ONE - third);
+        let inside = Some(Touch::new(at + n("0.0001"), n("301")));
+        assert_eq!(exits.ask(held("2", "300"), inside, 0), None);
+        let on = Some(Touch::new(at, n("301")));
+        assert_eq!(exits.ask(held("2", "300"), on, 1), Some(Exit::Stop));
     }
 
     #[test]
