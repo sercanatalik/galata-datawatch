@@ -42,8 +42,10 @@ pub fn currency_of(instrument: &str) -> &str {
 }
 
 /// **The currencies each declared subaccount trades**, from the algo records
-/// as they stand: each record on `derive-xyz/<alias>`, each Derive scope
-/// entry's chain or ticker.
+/// as galata-markets keeps them (`venue` and `alias`): each record on
+/// `derive-xyz` and a declared alias, each Derive scope entry's chain or
+/// ticker. A disabled record counts too: MMP must be set before it is
+/// enabled.
 pub fn traded_currencies(
     records: &BTreeMap<String, Value>,
     aliases: &[String],
@@ -53,11 +55,12 @@ pub fn traded_currencies(
         .map(|a| (a.clone(), BTreeSet::new()))
         .collect();
     for record in records.values() {
-        let Some(alias) = record["account"]
-            .as_str()
-            .and_then(|a| a.strip_prefix(VENUE))
-            .and_then(|a| a.strip_prefix('/'))
-        else {
+        // As galata-markets keeps a record: the account's venue and alias,
+        // each a field of its own.
+        if record["venue"].as_str() != Some(VENUE) {
+            continue;
+        }
+        let Some(alias) = record["alias"].as_str() else {
             continue;
         };
         let Some(currencies) = traded.get_mut(alias) else {
@@ -323,7 +326,7 @@ mod tests {
         BTreeMap::from([
             (
                 "prime".to_string(),
-                json!({"account": "derive-xyz/purse_s4", "scope": [
+                json!({"venue": "derive-xyz", "alias": "purse_s4", "scope": [
                     {"venue": "derive-xyz", "chain": "BTC", "max_days": 30},
                     {"venue": "derive-xyz", "ticker": "ETH-PERP"},
                     {"venue": "hyperliquid", "ticker": "SOL"},
@@ -331,13 +334,13 @@ mod tests {
             ),
             (
                 "rwa".to_string(),
-                json!({"account": "derive-xyz/purse_s5", "scope": [
+                json!({"venue": "derive-xyz", "alias": "purse_s5", "scope": [
                     {"venue": "derive-xyz", "ticker": "NVDA-PERP"},
                 ]}),
             ),
             (
                 "elsewhere".to_string(),
-                json!({"account": "hyperliquid/purse_s4", "scope": [
+                json!({"venue": "hyperliquid", "alias": "purse_s4", "scope": [
                     {"venue": "derive-xyz", "ticker": "HYPE-PERP"},
                 ]}),
             ),
