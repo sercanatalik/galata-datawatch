@@ -349,6 +349,95 @@ mod tests {
     use super::*;
     use std::str::FromStr;
 
+    /// One vector of Derive's own signing SDK: what it computed for an
+    /// order, every input a placeholder.
+    struct Vector {
+        sub_id: u128,
+        price: &'static str,
+        amount: &'static str,
+        fee: &'static str,
+        is_bid: bool,
+        data: &'static str,
+        action: &'static str,
+        typed: &'static str,
+        signature: &'static str,
+    }
+
+    /// **Computed by Derive's signing SDK**, `derive_action_signing` 0.0.13
+    /// (`SignedAction`, `TradeModuleData`), run once on 2026-12-10 with the
+    /// owner's go-ahead: key `0x11..11`, owner `0x22..22`, asset `0x33..33`,
+    /// subaccount and recipient 1001, nonce 1796000000000000001, expiry
+    /// 1796000120, the trade module and mainnet's domain.
+    const SDK: [Vector; 2] = [
+        Vector {
+            sub_id: 0,
+            price: "2000",
+            amount: "0.1",
+            fee: "3.8",
+            is_bid: true,
+            data: "0x0000000000000000000000003333333333333333333333333333333333333333000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000006c6b935b8bbd400000000000000000000000000000000000000000000000000000016345785d8a000000000000000000000000000000000000000000000000000034bc4fdde27c000000000000000000000000000000000000000000000000000000000000000003e90000000000000000000000000000000000000000000000000000000000000001",
+            action: "0x9ed3bdb5b2e73b5732556b3fb0992e39ddc63c86f6464ec111b8598b0c3c8e41",
+            typed: "0x516cfcb97b34c1b4c0a601b1777aafd4935369c68bc5ac4a5db72b8cea375257",
+            signature: "0xfbf9731066fdcd3cf9f0680f746c01c40ce68698ce5b0d8732030c51cd32353a09e1079a3535ed18bb7fc684e6fae37d63a370b3714550bfc7b37be520d5bca01c",
+        },
+        Vector {
+            sub_id: 39_614_081_257_132_168_796_771_975_168,
+            price: "52.5",
+            amount: "1.25",
+            fee: "4.6",
+            is_bid: false,
+            data: "0x00000000000000000000000033333333333333333333333333333333333333330000000000000000000000000000000000000000800000000000000000000000000000000000000000000000000000000000000000000002d89577d7d40200000000000000000000000000000000000000000000000000001158e460913d00000000000000000000000000000000000000000000000000003fd67ba0cecc000000000000000000000000000000000000000000000000000000000000000003e90000000000000000000000000000000000000000000000000000000000000000",
+            action: "0x187809ef768444dfcec8ac0463a5ee57804474bac5a020a545b73e3cab576ab0",
+            typed: "0x7e2cd86450c742ea434e1544289347ec1f3a5a3a54a43c8800c74dfc3a9951c7",
+            signature: "0x1cd432e20fcdb74e63da5a777e89b67af23539aea3bbb08d7020351a1178c272557f328e713462db74414ae294ea0f22255c1228afcf10e6797f207153e5a15d1c",
+        },
+    ];
+
+    #[test]
+    fn an_order_encodes_hashes_and_signs_as_derives_own_sdk_does() {
+        let key = OrderKey::from_hex(&format!("0x{}", "11".repeat(32))).unwrap();
+        assert_eq!(
+            to_hex(&key.address()),
+            "0x19E7E376E7C213B7E7e7e46cc70A5dD086DAff2A".to_ascii_lowercase()
+        );
+        for v in SDK {
+            let order = TradeOrder {
+                asset: [0x33; 20],
+                sub_id: v.sub_id,
+                limit_price: Decimal::from_str(v.price).unwrap(),
+                amount: Decimal::from_str(v.amount).unwrap(),
+                max_fee: Decimal::from_str(v.fee).unwrap(),
+                recipient_id: 1001,
+                is_bid: v.is_bid,
+            };
+            let data = trade_data(&order).unwrap();
+            assert_eq!(to_hex(&data), v.data, "data, {}", v.price);
+            let action = Action {
+                subaccount_id: 1001,
+                nonce: 1_796_000_000_000_000_001,
+                module: TRADE_MODULE,
+                data,
+                expiry: 1_796_000_120,
+                owner: [0x22; 20],
+                signer: key.address(),
+            };
+            assert_eq!(
+                to_hex(&action_hash(&action)),
+                v.action,
+                "action, {}",
+                v.price
+            );
+            let typed = digest(Chain::Mainnet, &action);
+            assert_eq!(to_hex(&typed), v.typed, "typed data, {}", v.price);
+            assert_eq!(
+                to_hex(&key.sign(&typed)),
+                v.signature,
+                "signature, {}",
+                v.price
+            );
+        }
+    }
+
     fn n(s: &str) -> Decimal {
         Decimal::from_str(s).unwrap()
     }
