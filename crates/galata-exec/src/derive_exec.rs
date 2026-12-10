@@ -41,7 +41,8 @@ use crate::derive_sign::{Address, TradeOrder, parse_address};
 use crate::exec::{AccountReport, Admits, Book, Gate, Outcome, Report, admit};
 use crate::venue::VenueError;
 
-/// **An instrument as an order is signed for it**: its asset and sub id.
+/// **An instrument as an order is signed for it**: its asset and sub id,
+/// and its fee rates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Instrument {
     /// The venue's name.
@@ -50,11 +51,55 @@ pub struct Instrument {
     pub asset: Address,
     /// Its sub id.
     pub sub_id: u128,
+    /// Its fees, as `public/get_instrument` states them.
+    pub fees: Fees,
 }
 
-/// **The most fee an order may pay**, per unit, in the quote currency: the
-/// venue's fee rule, task 7.2's. Handed in, so nothing here guesses it.
-pub type MaxFee = Box<dyn Fn(&Instrument, &Place) -> Decimal + Send + Sync>;
+/// **An instrument's fee rates**, as the venue states them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fees {
+    /// The taker's rate, of notional.
+    pub taker_rate: Decimal,
+    /// The maker's rate, of notional.
+    pub maker_rate: Decimal,
+    /// The taker's base fee per order, USDC.
+    pub base_fee: Decimal,
+}
+
+/// How far above the venue's own rule `max_fee` is set: the matching engine
+/// adds buffers of its own before it accepts one, and a cap set too low
+/// cancels the order (`signed_max_fee_too_low`). A higher cap never costs
+/// more: the fee charged is the schedule's.
+pub const FEE_HEADROOM: u32 = 2;
+
+/// **The most fee an order may pay**, per contract, in USDC, by Derive's rule
+/// (docs.derive.xyz, "Trading fees", read 2026-12-10):
+///
+/// ```text
+///   resting   max_fee > 2 x max(taker, maker) x max(limit price, index)
+///   crossing  + base_fee / amount
+/// ```
+///
+/// galata-exec pays no builder fee. The base fee is counted for every order,
+/// since a cap only caps; the sum is raised by [`FEE_HEADROOM`] and rounded
+/// up to a cent. With no index known the limit price is the notional's.
+pub fn max_fee(
+    fees: &Fees,
+    limit_price: Decimal,
+    amount: Decimal,
+    index: Option<Decimal>,
+) -> Decimal {
+    let notional_price = index.map_or(limit_price, |i| i.max(limit_price));
+    let rate = fees.taker_rate.max(fees.maker_rate);
+    let base = if amount > Decimal::ZERO {
+        fees.base_fee / amount
+    } else {
+        fees.base_fee
+    };
+    let rule = Decimal::from(2) * rate * notional_price + base;
+    (rule * Decimal::from(FEE_HEADROOM))
+        .round_dp_with_strategy(2, rust_decimal::RoundingStrategy::AwayFromZero)
+}
 
 /// A clock, in ms.
 pub type Clock = Box<dyn Fn() -> u64 + Send + Sync>;
@@ -69,7 +114,6 @@ pub struct DeriveExec<V: DeriveVenue> {
     mmp: Arc<MmpGate>,
     /// Every algo order resting, and when each is renewed.
     pub lifetimes: Lifetimes,
-    max_fee: MaxFee,
     clock: Clock,
     instruments: BTreeMap<String, Instrument>,
     executed: HashSet<String>,
@@ -127,7 +171,6 @@ impl<V: DeriveVenue> DeriveExec<V> {
         key: Arc<KeyGate>,
         mmp: Arc<MmpGate>,
         lifetime_secs: u64,
-        max_fee: MaxFee,
     ) -> DeriveExec<V> {
         let report = Report {
             venue: "derive-xyz".into(),
@@ -146,7 +189,6 @@ impl<V: DeriveVenue> DeriveExec<V> {
             key,
             mmp,
             lifetimes: Lifetimes::new(lifetime_secs),
-            max_fee,
             clock: Box::new(crate::venue::now_ms),
             instruments: BTreeMap::new(),
             executed: HashSet::new(),
@@ -394,7 +436,8 @@ impl<V: DeriveVenue> DeriveExec<V> {
     }
 
     /// **The terms of a placement**: the instrument's asset and sub id, its
-    /// price and amount, and the fee rule's most.
+    /// price and amount, and the fee rule's most ([`max_fee`]) at the index
+    /// read for the checks.
     async fn terms(&mut self, sub: u64, p: &Place) -> Result<Terms, Outcome> {
         let name = p.ticker.as_str();
         let instrument = match self.instruments.get(name) {
@@ -417,10 +460,20 @@ impl<V: DeriveVenue> DeriveExec<V> {
                     .ok_or_else(|| {
                         Outcome::Refused(format!("the venue states no sub id for {name}"))
                     })?;
+                let rate = |field: &str| {
+                    decimal(&answer[field]).ok_or_else(|| {
+                        Outcome::Refused(format!("the venue states no {field} for {name}"))
+                    })
+                };
                 let i = Instrument {
                     name: name.to_string(),
                     asset,
                     sub_id,
+                    fees: Fees {
+                        taker_rate: rate("taker_fee_rate")?,
+                        maker_rate: rate("maker_fee_rate")?,
+                        base_fee: rate("base_fee")?,
+                    },
                 };
                 self.instruments.insert(name.to_string(), i.clone());
                 i
@@ -434,7 +487,14 @@ impl<V: DeriveVenue> DeriveExec<V> {
                 sub_id: instrument.sub_id,
                 limit_price: p.price,
                 amount: p.size,
-                max_fee: (self.max_fee)(&instrument, p),
+                max_fee: max_fee(
+                    &instrument.fees,
+                    p.price,
+                    p.size,
+                    underlying(name)
+                        .and_then(|u| self.marks.get(u))
+                        .map(|(i, _)| *i),
+                ),
                 recipient_id: sub,
                 is_bid: p.side == Side::Bid,
             },
@@ -628,5 +688,56 @@ impl<V: DeriveVenue> Admits for DeriveExec<V> {
     }
     fn gate_of(&self) -> Option<&Gate> {
         self.gate.as_ref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(s: &str) -> Decimal {
+        Decimal::from_str(s).unwrap()
+    }
+
+    /// ETH-PERP's rates as the venue states them.
+    fn perp() -> Fees {
+        Fees {
+            taker_rate: d("0.0003"),
+            maker_rate: d("0.0001"),
+            base_fee: d("0.01"),
+        }
+    }
+
+    #[test]
+    fn max_fee_is_derives_rule_at_the_greater_of_limit_and_index_with_headroom() {
+        // 2 x 0.0003 x 3000 + 0.01 / 0.1 = 1.9; doubled.
+        assert_eq!(
+            max_fee(&perp(), d("2000"), d("0.1"), Some(d("3000"))),
+            d("3.8")
+        );
+        // A sell above the index: the limit is the notional's.
+        assert_eq!(
+            max_fee(&perp(), d("3500"), d("0.1"), Some(d("3000"))),
+            d("4.4")
+        );
+        // No index read: the limit price.
+        assert_eq!(max_fee(&perp(), d("2000"), d("0.1"), None), d("2.6"));
+    }
+
+    #[test]
+    fn an_options_max_fee_is_on_the_index_and_carries_its_base_fee() {
+        let option = Fees {
+            taker_rate: d("0.0003"),
+            maker_rate: d("0.0001"),
+            base_fee: d("0.5"),
+        };
+        // 2 x 0.0003 x 3000 + 0.5 / 1 = 2.3; doubled. The premium of 50 is
+        // not the notional.
+        assert_eq!(max_fee(&option, d("50"), d("1"), Some(d("3000"))), d("4.6"));
+        // Rounded up to a cent, never down: (1.8006 + 0.1667) x 2 = 3.9345.
+        assert_eq!(
+            max_fee(&option, d("50"), d("3"), Some(d("3001"))),
+            d("3.94")
+        );
     }
 }

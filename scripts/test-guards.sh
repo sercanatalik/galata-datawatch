@@ -205,6 +205,18 @@ prove "check-margin-reach (a published crate reaches for galata-margin)" \
     "$ROOT/crates/galata-broker/Cargo.toml" \
     own
 
+# A crate other than galata-exec reaching for Derive's order encoder, and the
+# encoder copied (add-derive-algo-execution, task 7.2).
+prove "check-encoder-reach (another crate links galata-exec)" \
+    "$ROOT/scripts/check-encoder-reach.sh" \
+    "$ROOT/crates/galata-margin/Cargo.toml" \
+    own
+prove "check-encoder-reach (the action's type outside the encoder)" \
+    "$ROOT/scripts/check-encoder-reach.sh" \
+    "$ROOT/crates/galata-exec/src/derive_order.rs" \
+    append \
+    $'\nconst COPIED: &str = "Action(uint256 subaccountId,uint256 nonce";\n'
+
 prove "check-secret-reach (a secret read outside the one door)" \
     "$ROOT/scripts/check-secret-reach.sh" \
     "$ROOT/crates/galata-datawatch/src/capture/clock.rs" \

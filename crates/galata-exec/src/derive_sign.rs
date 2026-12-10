@@ -33,7 +33,12 @@ pub type Address = [u8; 20];
 /// domain's verifying contract, the same on every network.
 pub const MATCHING: Address = address_hex("eB8d770ec18DB98Db922E9D83260A585b9F0DeAD");
 
-/// The trade module: the one module galata-exec signs for.
+/// The trade module: the one module galata-exec signs for. **The same on
+/// every network**: "Module addresses are fixed protocol constants —
+/// identical across every deployment" (docs.derive.xyz, "Action signing",
+/// read 2026-12-10). Only the domain's chain id differs ([`Chain`]). An older
+/// testnet's module, which Derive's signing SDK's tests still name, is not
+/// this one and is never signed for.
 pub const TRADE_MODULE: Address = address_hex("B8D20c2B7a1Ad2EE33Bc50eF10876eD3035b5e7b");
 
 /// The type an action is hashed as.

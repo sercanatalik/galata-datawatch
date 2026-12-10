@@ -355,6 +355,9 @@ impl DeriveVenue for DeriveStandin {
                             "tick_size": "0.01",
                             "minimum_amount": "0.1",
                             "amount_step": "0.01",
+                            "taker_fee_rate": "0.0003",
+                            "maker_fee_rate": "0.0001",
+                            "base_fee": "0.01",
                         })),
                         None => Err(VenueError {
                             what: method.into(),

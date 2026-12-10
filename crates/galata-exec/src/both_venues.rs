@@ -253,7 +253,6 @@ mod derive {
                 key.clone(),
                 mmp.clone(),
                 120,
-                Box::new(|_, _| Decimal::from(100)),
             )
             .with_clock(Box::new(|| T0));
             e.set_numbers(BTreeMap::from([("s1".into(), 7), ("s2".into(), 8)]));

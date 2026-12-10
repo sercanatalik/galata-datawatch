@@ -916,6 +916,12 @@ guard_key_var = "GUARD_KEY"
             "purse_s5 = \"RWA\", purse_s9 = \"ALT\"",
         );
         assert!(refused(&stray).contains("purse_s9"));
+        // derive-execution, "A configured module address": no setting names
+        // a module; the compiled-in trade module is the only one signed for.
+        let why = refused(&format!(
+            "{DERIVE_GOOD}trade_module = \"0x87F2863866D85E3192a35A73b388BD625D83f2be\"\n"
+        ));
+        assert!(why.contains("trade_module"), "{why}");
         // derive-execution, "A lifetime too long".
         let why = refused(&format!("{DERIVE_GOOD}order_lifetime_secs = 600\n"));
         assert!(
