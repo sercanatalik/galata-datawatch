@@ -1,9 +1,20 @@
 //! **A stand-in for Derive** in galata-exec's tests (`add-derive-algo-execution`,
-//! task 7.11 grows it): the wallet's subaccounts and the session key's
-//! registration, answered as the venue answers them (measured 2026-12-09,
-//! `design/measured.md`), each subaccount's and instrument's risk universe,
-//! and the venue's universe names. It checks no signature: the signing is
-//! pinned by the venue's own hashes (`derive_sign`).
+//! task 7.11), answering as the venue answers (`design/measured.md`,
+//! 2026-11-27 and 2026-12-09):
+//!
+//! - the wallet's subaccounts and session keys, and each subaccount's and
+//!   instrument's risk universe, with the venue's universe names;
+//! - MMP settings, read per subaccount and currency;
+//! - order, replace, cancel and `cancel_all`, refused where the key is not
+//!   held, has lapsed or does not cover the subaccount, or the nonce is not
+//!   a decimal string (`State::takes`);
+//! - signature expiry: an open order is `expired` once its signature lapses
+//!   by the stand-in's clock, and an expired or cancelled MMP order leaves
+//!   no record, as on the venue;
+//! - open orders, order and trade history, tickers and instruments.
+//!
+//! It checks no signature: the signing is pinned by the venue's own hashes
+//! (`derive_sign`).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -122,6 +133,44 @@ impl State {
             .collect()
     }
 
+    /// Whether the venue takes `method`, which changes orders, from the
+    /// stand-in key: the venue's refusal where it does not. Only where the
+    /// key is registered (`set_key`); a stand-in with no key checks none.
+    ///
+    /// - A key the wallet does not hold, or one whose expiry has passed:
+    ///   14026 "Session key not found". Measured for a key never registered
+    ///   (`design/measured.md`, 2026-11-27); a lapsed key is taken to answer
+    ///   the same, as the venue drops it.
+    /// - A subaccount outside the key's `subaccount_ids`: 14020, measured
+    ///   (2026-12-09).
+    /// - A nonce that is not a decimal string: -32602, measured (2026-12-09).
+    fn takes(&self, method: &str, params: &Value) -> Result<(), String> {
+        let Some(key) = self
+            .keys
+            .iter()
+            .find(|k| k["public_session_key"] == KEY_ADDRESS)
+        else {
+            return Ok(());
+        };
+        let lapsed = key["expiry_sec"].as_u64().unwrap_or(0) <= self.now_s;
+        if !self.key_on_wallet || lapsed {
+            return Err("code 14026: Session key not found".into());
+        }
+        if let (Some(ids), Some(id)) = (
+            key["subaccount_ids"].as_array(),
+            params["subaccount_id"].as_u64(),
+        ) && !ids.iter().any(|i| i.as_u64() == Some(id))
+        {
+            return Err("code 14020: The X-DeriveWallet header does not match the \
+                        requested subaccount_id or wallet"
+                .into());
+        }
+        if matches!(method, "private/order" | "private/replace") && !params["nonce"].is_string() {
+            return Err("code -32602: expected a nonce as a decimal string".into());
+        }
+        Ok(())
+    }
+
     /// An order as the venue states it, from its request.
     fn placed(&mut self, params: &Value) -> Value {
         let order = json!({
@@ -221,6 +270,16 @@ impl DeriveVenue for DeriveStandin {
                 return Err(VenueError {
                     what: method.into(),
                     why: "timed out".into(),
+                });
+            }
+            if matches!(
+                method,
+                "private/order" | "private/replace" | "private/cancel" | "private/cancel_all"
+            ) && let Err(why) = s.takes(method, &params)
+            {
+                return Err(VenueError {
+                    what: method.into(),
+                    why,
                 });
             }
             match method {
@@ -429,5 +488,115 @@ impl DeriveVenue for DeriveStandin {
 
     fn key_address(&self) -> String {
         KEY_ADDRESS.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const S4: u64 = 125_903;
+    const S5: u64 = 125_904;
+    const NOW: u64 = 1_796_000_000;
+
+    fn order(sub: u64, nonce: Value) -> Value {
+        json!({
+            "subaccount_id": sub,
+            "instrument_name": "ETH-PERP",
+            "direction": "buy",
+            "label": "s1-a",
+            "signature_expiry_sec": NOW + 120,
+            "nonce": nonce,
+            "mmp": true,
+        })
+    }
+
+    fn venue() -> DeriveStandin {
+        let v = DeriveStandin::default();
+        v.with(|s| {
+            s.now_s = NOW;
+            s.set_key(&["trade:orderbook:all"], &[], Some(&[S4]), NOW + 86_400);
+        });
+        v
+    }
+
+    async fn why(v: &DeriveStandin, method: &'static str, params: Value) -> String {
+        v.private(method, params).await.unwrap_err().why
+    }
+
+    #[tokio::test]
+    async fn the_venue_takes_an_order_from_the_registered_key_on_its_subaccount() {
+        let v = venue();
+        let placed = v
+            .private("private/order", order(S4, json!("1796000000000000001")))
+            .await
+            .unwrap();
+        assert_eq!(placed["order"]["order_status"], "open");
+    }
+
+    #[tokio::test]
+    async fn a_numeric_nonce_is_refused_as_the_venue_refuses_it() {
+        let v = venue();
+        let w = why(
+            &v,
+            "private/order",
+            order(S4, json!(1_796_000_000_000_000_001_u64)),
+        )
+        .await;
+        assert!(w.contains("-32602"), "{w}");
+        assert!(v.with(|s| s.orders.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn a_subaccount_outside_the_key_is_refused_for_every_order_change() {
+        let v = venue();
+        v.with(|s| s.rest(S5, "ETH-PERP", "s1-b"));
+        for (method, params) in [
+            ("private/order", order(S5, json!("1"))),
+            (
+                "private/cancel",
+                json!({"subaccount_id": S5, "order_id": "order-1"}),
+            ),
+            ("private/cancel_all", json!({"subaccount_id": S5})),
+        ] {
+            let w = why(&v, method, params).await;
+            assert!(w.contains("14020"), "{method}: {w}");
+        }
+        assert_eq!(v.with(|s| s.open_on(S5)).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_key_lapsed_or_not_held_is_not_found() {
+        let v = venue();
+        v.with(|s| s.now_s = NOW + 86_400);
+        let w = why(&v, "private/cancel_all", json!({"subaccount_id": S4})).await;
+        assert!(w.contains("14026"), "{w}");
+        v.with(|s| {
+            s.now_s = NOW;
+            s.key_on_wallet = false;
+        });
+        let w = why(&v, "private/order", order(S4, json!("1"))).await;
+        assert!(w.contains("14026"), "{w}");
+    }
+
+    #[tokio::test]
+    async fn an_order_lapses_with_its_signature_and_leaves_no_record() {
+        let v = venue();
+        v.private("private/order", order(S4, json!("1")))
+            .await
+            .unwrap();
+        v.with(|s| s.now_s = NOW + 120);
+        let open = v
+            .private("private/get_open_orders", json!({"subaccount_id": S4}))
+            .await
+            .unwrap();
+        assert_eq!(open["orders"], json!([]));
+        let w = why(&v, "private/get_order", json!({"order_id": "order-1"})).await;
+        assert!(w.contains("11006"), "{w}");
+        let history = v
+            .private("private/get_order_history", json!({"subaccount_id": S4}))
+            .await
+            .unwrap();
+        assert_eq!(history["orders"], json!([]));
     }
 }

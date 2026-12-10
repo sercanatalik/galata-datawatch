@@ -215,6 +215,14 @@ mod derive {
             let v = DeriveStandin::default();
             v.with(|s| {
                 s.now_s = T0 / 1000;
+                // Registered, so the venue checks every order, replacement
+                // and cancel against the key, as Derive does.
+                s.set_key(
+                    &["trade:orderbook:all"],
+                    &[],
+                    Some(&[S4]),
+                    (T0 + 90 * 86_400_000) / 1000,
+                );
                 s.universes = [(S4, 1)].into();
                 s.instruments = [
                     ("ETH-PERP".to_string(), 1),
@@ -694,5 +702,22 @@ mod derive_alone {
             "{refused:?}"
         );
         assert!(b.e.lifetimes.resting().is_empty());
+    }
+
+    /// The key lapses at the venue before galata-exec's next check of it:
+    /// the venue refuses the order, its reason is the outcome, and nothing
+    /// rests or is kept.
+    #[tokio::test]
+    async fn a_key_lapsed_at_the_venue_is_the_venues_refusal() {
+        let mut b = Dx::new().await;
+        b.v.with(|s| s.set_key(&["trade:orderbook:all"], &[], Some(&[S4]), T0 / 1000));
+        let m = Dx::message("purse_s4", "s1", Dx::place(&cloid(7, 2)));
+        let refused = b.handle(&m, false).await;
+        assert!(
+            matches!(refused, Outcome::VenueRefused(ref w) if w.contains("14026")),
+            "{refused:?}"
+        );
+        assert!(b.e.lifetimes.resting().is_empty());
+        assert!(b.v.with(|s| s.open_on(S4)).is_empty());
     }
 }

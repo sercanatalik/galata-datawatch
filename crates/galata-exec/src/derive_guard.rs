@@ -350,6 +350,31 @@ mod tests {
         assert!(g.report.refused.is_empty());
     }
 
+    /// The guard's key no longer covers a subaccount: the venue refuses that
+    /// subaccount's cancel-all (14020, measured), the guard states it by
+    /// alias, and the other subaccount's orders are still cancelled.
+    #[tokio::test]
+    async fn a_subaccount_outside_the_guards_key_is_refused_and_the_rest_cancelled() {
+        let v = DeriveStandin::default();
+        let mut g = guard(&v);
+        v.with(|s| {
+            s.rest(S4, "ETH-PERP", "s1-a");
+            s.rest(S5, "ETH-PERP", "s1-b");
+            s.set_key(
+                &["trade:orderbook:all"],
+                &[],
+                Some(&[S4]),
+                (T0 + 90 * 86_400_000) / 1000,
+            );
+        });
+        g.check(None, T0).await;
+        let (_, why) = &g.report.refused["purse_s5"];
+        assert!(why.contains("14020"), "{why}");
+        assert!(!g.report.refused.contains_key("purse_s4"));
+        assert!(v.with(|s| s.open_on(S4)).is_empty());
+        assert_eq!(v.with(|s| s.open_on(S5)).len(), 1);
+    }
+
     #[tokio::test]
     async fn its_key_is_checked_as_galata_execs_is() {
         let v = DeriveStandin::default();
