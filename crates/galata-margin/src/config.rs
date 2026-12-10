@@ -55,7 +55,7 @@ pub struct MarginConfig {
     pub venue_cap_pct: u32,
     /// Its share of the Derive wallet's non-matching budget, which the ledger
     /// and galata-exec share with it (`add-derive-algo-execution`).
-    pub derive_share: f64,
+    pub derive_share: Decimal,
 }
 
 /// The accounts per venue.
@@ -95,9 +95,10 @@ struct Raw {
     split_pct: Vec<u32>,
     funding_hours: u32,
     venue_cap_pct: u32,
-    /// Optional: [`MARGIN_DERIVE_SHARE`] where absent.
+    /// Optional: [`MARGIN_DERIVE_SHARE`] where absent. A number or a decimal
+    /// string, read exactly either way.
     #[serde(default)]
-    derive_share: Option<f64>,
+    derive_share: Option<toml::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -230,10 +231,17 @@ impl MarginConfig {
             ));
         }
 
-        let derive_share = raw.derive_share.unwrap_or(MARGIN_DERIVE_SHARE);
-        if !(derive_share > 0.0 && derive_share <= 1.0) {
+        let derive_share = match &raw.derive_share {
+            None => Decimal::try_from(MARGIN_DERIVE_SHARE).unwrap_or_default(),
+            Some(toml::Value::String(text)) => text.parse().unwrap_or(Decimal::ZERO),
+            Some(value) => value.to_string().parse().unwrap_or(Decimal::ZERO),
+        };
+        if !(derive_share > Decimal::ZERO && derive_share <= Decimal::ONE) {
             problems.push(format!(
-                "`derive_share` must be above 0 and at most 1: {derive_share}"
+                "`derive_share` must be a number above 0 and at most 1: {}",
+                raw.derive_share
+                    .as_ref()
+                    .map_or_else(|| derive_share.to_string(), toml::Value::to_string)
             ));
         }
 
@@ -308,15 +316,18 @@ hyperliquid = ["acct"]
     #[test]
     fn the_derive_share_is_the_one_galata_exec_sums_and_is_bounded() {
         let config = MarginConfig::from_table(&table(VALID), Some(300)).unwrap();
-        assert_eq!(config.derive_share, MARGIN_DERIVE_SHARE);
-        let stated = format!("derive_share = 0.3\n{VALID}");
-        assert_eq!(
-            MarginConfig::from_table(&table(&stated), Some(300))
-                .unwrap()
-                .derive_share,
-            0.3
-        );
-        for bad in ["0.0", "1.5"] {
+        assert_eq!(config.derive_share.to_string(), "0.2");
+        for stated in ["0.3", "\"0.3\""] {
+            let text = format!("derive_share = {stated}\n{VALID}");
+            assert_eq!(
+                MarginConfig::from_table(&table(&text), Some(300))
+                    .unwrap()
+                    .derive_share
+                    .to_string(),
+                "0.3"
+            );
+        }
+        for bad in ["0.0", "1.5", "\"lots\""] {
             let why = refused(&format!("derive_share = {bad}\n{VALID}"), Some(300));
             assert!(why.iter().any(|p| p.contains("derive_share")), "{why:?}");
         }
