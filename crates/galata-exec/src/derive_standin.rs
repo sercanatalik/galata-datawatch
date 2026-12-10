@@ -47,6 +47,8 @@ pub struct State {
     pub refuse_order: Option<String>,
     /// Each instrument's ticker, as `public/get_ticker` answers it.
     pub tickers: BTreeMap<String, Value>,
+    /// The wallet's trades, as `private/get_trade_history` lists them.
+    pub trades: Vec<Value>,
 }
 
 impl State {
@@ -254,6 +256,43 @@ impl DeriveVenue for DeriveStandin {
                     }),
                     None => Ok(json!({ "order": s.placed(&params) })),
                 },
+                "private/get_trade_history" => {
+                    let id = params["subaccount_id"].clone();
+                    let size = params["page_size"].as_u64().unwrap_or(100).max(1) as usize;
+                    let page = params["page"].as_u64().unwrap_or(1).max(1) as usize;
+                    let mine: Vec<Value> = s
+                        .trades
+                        .iter()
+                        .filter(|t| t["subaccount_id"] == id)
+                        .cloned()
+                        .collect();
+                    let pages = mine.len().div_ceil(size).max(1);
+                    let shown: Vec<Value> = mine
+                        .into_iter()
+                        .skip((page - 1) * size)
+                        .take(size)
+                        .collect();
+                    Ok(json!({ "trades": shown, "pagination": { "num_pages": pages } }))
+                }
+                "private/get_order" => {
+                    let id = params["order_id"].clone();
+                    // A cancelled or expired MMP order is gone (11006).
+                    s.orders
+                        .iter()
+                        .find(|o| {
+                            o["order_id"] == id
+                                && !(o["mmp"] == true
+                                    && matches!(
+                                        o["order_status"].as_str(),
+                                        Some("cancelled" | "expired")
+                                    ))
+                        })
+                        .cloned()
+                        .ok_or_else(|| VenueError {
+                            what: method.into(),
+                            why: "code 11006: Does not exist".into(),
+                        })
+                }
                 "private/cancel" => {
                     let id = params["order_id"].clone();
                     match s

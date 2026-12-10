@@ -28,6 +28,7 @@ pub mod derive_mmp;
 pub mod derive_order;
 pub mod derive_pace;
 pub mod derive_renew;
+pub mod derive_serve;
 pub mod derive_sign;
 pub mod derive_standin;
 pub mod exec;

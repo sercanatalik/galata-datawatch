@@ -230,6 +230,52 @@ impl<V: DeriveVenue> DeriveExec<V> {
         self.gate = Some(gate);
     }
 
+    /// The venue it trades on.
+    pub fn venue(&self) -> &V {
+        &self.venue
+    }
+
+    /// The subaccounts it trades, by alias.
+    pub fn subaccounts(&self) -> &Subaccounts {
+        &self.subaccounts
+    }
+
+    /// Each strategy's algo number, as last set.
+    pub fn numbers(&self) -> &BTreeMap<String, u16> {
+        &self.numbers
+    }
+
+    /// Who halted `alias` and when, as the halt states it.
+    pub fn halted_by(&mut self, alias: &str, by: Option<String>, at_micros: Option<i64>) {
+        if self.sub(alias).is_none() {
+            return;
+        }
+        let a = self.account(alias);
+        a.halted_by = by;
+        a.halted_at_micros = at_micros;
+    }
+
+    /// Say it is alive, as of now.
+    pub fn beat(&mut self) {
+        self.report.heartbeat_ms = self.now();
+    }
+
+    /// **Renew `label`** at `now_ms`, as the pacer lets it go.
+    pub async fn renew(
+        &mut self,
+        label: &str,
+        now_ms: u64,
+    ) -> Option<crate::derive_renew::Renewal> {
+        crate::derive_renew::renew_one(
+            &self.venue,
+            &self.signer,
+            &mut self.lifetimes,
+            label,
+            now_ms,
+        )
+        .await
+    }
+
     /// What galata-exec holds of `alias` for the checks.
     pub fn book_mut(&mut self, alias: &str) -> &mut Book {
         self.books.entry(alias.to_string()).or_default()
