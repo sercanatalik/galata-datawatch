@@ -32,7 +32,7 @@ use galata_broker::streams::{
     ACCOUNT_STREAM, ALGOS_BUCKET, EXEC_BUCKET, EXEC_ORDER_STREAM, exec_orders_subject,
     strategy_subject,
 };
-use galata_wire::exec::window::{OpenOrder, OpenOrders, Refusal};
+use galata_wire::exec::window::{OpenOrder, OpenOrders, Refusal, StrategyFill};
 use galata_wire::exec::{Command, Message};
 use galata_wire::{Event, Kind, Side};
 use rust_decimal::Decimal;
@@ -128,6 +128,16 @@ pub fn trade_fill(t: &Value) -> Option<FillIn> {
     })
 }
 
+/// **A fill as its strategy is told it**: named by its order's label, as the
+/// open-order sets name the order ([`open_by_strategy`]), so a fill of a
+/// renewed order covers the order the algo knows.
+pub fn named_by_label(mut fill: StrategyFill) -> StrategyFill {
+    if !fill.cloid.is_empty() {
+        fill.order_id = fill.cloid.clone();
+    }
+    fill
+}
+
 /// **Rebuild a subaccount's window** from the venue's trade history since
 /// `from_ms`, page by page: how many fills were taken.
 pub async fn rebuild<V: DeriveVenue>(
@@ -198,6 +208,13 @@ pub async fn owner<V: DeriveVenue>(venue: &V, subaccount_id: u64, order_id: &str
 
 /// **Each strategy's resting orders**, from the venue's open orders on a
 /// subaccount: every strategy the records name, none where it has none.
+///
+/// **An order is named by its label, not the venue's order id.** A renewal,
+/// and an amend, is `private/replace`: the venue gives the order a new id under
+/// the same label. The algo runner follows each order by the id the window
+/// names, and takes one gone from the set as cancelled; named by the venue's
+/// id, every renewal read as the algo's order cancelled, and the algo placed
+/// another beside it (2026-12-10, task 8.1).
 pub fn open_by_strategy(
     open: &[Value],
     numbers: &BTreeMap<String, u16>,
@@ -222,7 +239,7 @@ pub fn open_by_strategy(
                 Side::Bid
             },
             cloid: label.to_string(),
-            order_id: o["order_id"].as_str().unwrap_or_default().to_string(),
+            order_id: label.to_string(),
             remaining: num("amount").map(|a: Decimal| a - num("filled_amount").unwrap_or_default()),
             price: num("limit_price"),
         });
@@ -560,6 +577,7 @@ pub async fn serve<V: DeriveVenue>(
                             }
                         }
                         if let Some((Some(strategy), published)) = window.take(fill, of) {
+                            let published = named_by_label(published);
                             send(&js, strategy_subject(VENUE, &alias, &strategy, "fills"), &published).await;
                             publish_positions(&js, &alias, &strategy, window).await;
                             exec.book_mut(&alias).positions.insert(strategy.clone(), window.positions(&strategy));
