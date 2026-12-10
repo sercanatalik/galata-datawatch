@@ -289,7 +289,7 @@ CPUs and memory are stated and never defaulted.
 | `markets` | galata-markets, reading the archive, the tape and the ledger's projection read-only |
 | `risk` | galata-risk |
 | `paper` | galata-paper |
-| `exec`, `exec-guard` | galata-exec and its guard |
+| `exec:<venue>`, `exec-guard:<venue>` | galata-exec and its guard, on Hyperliquid and Derive, each with a key of its own |
 | `algo:<name>` | one algo, from an image built in its own repository |
 | `backup:<part>` | the off-site copy, and a restore test |
 
@@ -317,7 +317,7 @@ service's start, see [`docs/operations.md`](docs/operations.md).
 | [Storage and the tape](docs/storage-and-tape.md) | the archive's layout, querying the tape, candles at a period |
 | [The account ledger](docs/account-ledger.md) | recording the operator's own accounts, Derive's session keys |
 | [galata-markets](docs/galata-markets.md) | every route: tape, candles, prices, risk, the watchlist, accounts, paper orders, strategies, the algos' records |
-| [Real orders](docs/execution.md) | algos on real accounts, galata-exec and its guard, setting up a sub-account |
+| [Real orders](docs/execution.md) | algos on real accounts, galata-exec and its guard, setting up a sub-account; on Derive, the session keys, MMP, the shares and the order lifetime |
 | [Paper trading](docs/paper-trading.md) | galata-paper's fills, fees and accounts |
 | [Margin advice](docs/margin-advice.md) | placing an option's hedge, costed against the book |
 | [Signals](docs/signals.md) | reading the newest computed signals |

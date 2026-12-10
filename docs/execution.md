@@ -345,3 +345,139 @@ name a limit, is on the refusals subject and in the log.
 **Rolling back**: halt the shared account, which cancels galata's orders
 there; remove `shared` and the client's table; restart the three. galata-exec
 and its guard then resolve no address for the master and send nothing for it.
+
+## galata-exec on Derive
+
+galata-exec trades Derive's options and perpetuals on the same routes and
+checks as Hyperliquid (`add-derive-algo-execution`), for subaccounts of the
+wallet the ledger declares. What differs is the key, the venue's own
+kill-switch (MMP), the request budget and how long an order lives.
+
+```text
+algo runners --> galata-markets (checks) --exec.orders--> galata-exec (checks again, signs)
+                                                              |  a trade-module order, mmp: true,
+                                                              |  its signature living order_lifetime_secs
+galata-exec: renews an order the algo keeps, by replace, at two-thirds of its life
+galata-exec-guard: heartbeat stale --> cancel_all on each subaccount (signs nothing)
+```
+
+**The keys.** galata-exec and its guard each hold a **session key of their
+own**, and neither is the ledger's.
+
+- **Registration.** The owner registers each key on the wallet, with the
+  wallet:
+  - the protocol scope `trade:orderbook:all`, and no off-chain scope;
+  - exactly the subaccounts `accounts` declares;
+  - an expiry.
+- **Making a key.** Each is made as the ledger's is: its private half goes
+  straight into the vault, and only its address is printed:
+  `scripts/make-derive-session-key.sh GALATA_EXEC_DERIVE_SESSION_KEY`, and the
+  guard's likewise.
+- **The ledger's key cannot serve.** It spans every subaccount, so it is
+  refused.
+- **Not `trade:all`.** galata-exec must never be able to loosen its own
+  kill-switch, and `trade:all` could reset MMP.
+- **Checks.** galata-exec checks its key at start and every `key_check_secs`:
+  the scopes, the subaccounts and the expiry. A key that fails takes no new
+  order, and cancels still pass. The guard checks its own key the same way.
+- **The guard signs nothing.** Its binary does not link the order encoder
+  (`scripts/check-encoder-reach.sh`). It cancels with `cancel_all`, an
+  authenticated request.
+- **Containers.** Each key's token reaches its own container alone, and the
+  configuration refuses one variable named for both.
+
+**The owner's MMP settings.** Every order galata-exec sends is an MMP order.
+The owner sets MMP on Derive's interface, per subaccount and per currency each
+algo trades: an amount limit and a delta limit over an interval. When a limit
+is passed, the venue freezes that currency's MMP orders.
+
+- **No limit set.** galata-exec does not start while a traded currency has no
+  limit set. The refusal names the alias and the currency.
+- **Frozen.** While a currency is frozen, galata-exec takes no new order in
+  it. Cancels still pass.
+- **Unfreezing needs a person.** galata-exec never sets, resets or unfreezes
+  MMP.
+- **Not proven to trip.** A taker fill was measured not to count toward MMP
+  (`design/measured.md`, 2026-12-09). galata's own net-delta and greek limits
+  are the cap that does not rest on the venue.
+
+**The shares.** Derive's rate limits are the wallet's, shared by every key on
+it.
+
+- **The non-matching budget.** It is split between the ledger's
+  `ledger_share`, the margin advice's `[margin] derive_share` (0.2 where not
+  set) and galata-exec's `exec_share`. The three sum to at most 1, and more is
+  refused at start.
+- **The matching budget** covers orders, replacements and cancels.
+  galata-exec takes `matching_share` of it, and the rest is left to the owner
+  trading by hand.
+- **The order of sending.** Cancels go first, then renewals, then new orders.
+  A renewal or a new order that would wait longer than `max_wait_secs` for
+  budget is refused as rate-limited rather than sent late. A cancel waits as
+  long as it must.
+
+**The lifetime.** Derive has no cancel deadline that suits galata. Instead,
+each order's signature expires `order_lifetime_secs` after it is signed (60 to
+300, 120 where not set). Once it expires, the venue removes the order with no
+help from galata.
+
+- **Renewal.** galata-exec renews an order the algo keeps at two-thirds of its
+  life, by `private/replace`, keeping its label.
+- **A lapse.** An order that lapses unrenewed is stated in the report as the
+  account's `last_lapse`.
+- **The bound.** The lifetime bounds how long an order can outlive
+  galata-exec and its guard together, **including a Mac that is off**.
+  Cancel-on-disconnect is not used: it needs a key spanning every subaccount.
+
+**Configuration**, in the machine's overlay only, with the ledger declaring
+the wallet (`[ledger.account.<wallet>]`, venue `derive-xyz`):
+
+```toml
+[exec.derive-xyz]
+network = "mainnet"
+allow_mainnet = true
+master = "purse"                         # the wallet's alias in the ledger
+accounts = ["purse_s4", "purse_s5"]      # subaccounts alone; never shared
+universes = { purse_s4 = "PRIME", purse_s5 = "RWA" }   # each account's, by the venue's name
+agent_key_var = "GALATA_EXEC_DERIVE_SESSION_KEY"
+guard_key_var = "GALATA_EXEC_GUARD_DERIVE_SESSION_KEY"  # a key of its own
+exec_share = 0.4                         # ledger_share + margin's derive_share + this <= 1
+# matching_share = 0.5, order_lifetime_secs = 120, key_check_secs = 300,
+# max_wait_secs = 5, agent_key_warn_days = 14, heartbeat_stale_secs = 20
+```
+
+**Universes.** Each account states its risk universe, `PRIME`, `MIDCAP`,
+`ALT` or `RWA`, and galata-exec checks it against the venue at start. An
+order for an instrument outside its account's universe is refused before it
+is signed.
+
+**Deployment.** The two lines in `var/containers.conf` (`exec:derive-xyz` and
+`exec-guard:derive-xyz`), their tokens
+(`scripts/mint-service-tokens.sh exec-derive-xyz exec-guard-derive-xyz`),
+and `scripts/install-services.sh exec:derive-xyz exec-guard:derive-xyz`.
+
+**At each start** galata-exec refuses, naming why:
+
+- the key's scope, subaccounts or expiry;
+- an account's universe;
+- a traded currency with no MMP limit;
+- shares that sum past the whole.
+
+Its report then says why it did not start (`start_refused`). Otherwise it
+cancels every order an earlier run left, and rebuilds each strategy's window
+from the venue's trade history by label.
+
+**What health states** (`exec-derive-xyz.json`, `exec-guard-derive-xyz.json`):
+
+- a start refused;
+- a key expiring or refused;
+- a currency frozen or unset, by alias and currency;
+- an order lapsed;
+- the guard's `cancel_all` refused, by alias.
+
+No figure, wallet or subaccount id appears in either report.
+
+**Halting and rolling back** are as on Hyperliquid:
+`POST /v1/exec/derive-xyz/<alias>/halt`, then
+`scripts/install-services.sh --uninstall exec:derive-xyz`. Anything left
+lapses within the lifetime even if the guard is gone.

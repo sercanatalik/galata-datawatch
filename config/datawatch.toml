@@ -438,6 +438,10 @@ instruments = []
 #   funding_hours = 168
 #   # The largest share of the hedge one venue may hold, in percent.
 #   venue_cap_pct = 100
+#   # Its share of the Derive wallet's request budget, beside the ledger's
+#   # ledger_share and galata-exec's exec_share: the three at most 1.
+#   # Optional; 0.2 if absent.
+#   derive_share = 0.2
 #
 #   [margin.accounts]
 #   # The accounts a placement may land in, by the ledger's aliases.
