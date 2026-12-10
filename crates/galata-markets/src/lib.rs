@@ -36,6 +36,7 @@ pub mod signals;
 pub mod spot;
 pub mod state;
 pub mod status;
+pub mod status_file;
 pub mod strategies;
 pub mod tape;
 pub mod watchlist;
@@ -146,6 +147,9 @@ pub struct Markets {
     pub state_sync: Option<state::Sync>,
     /// How far the backup host's live copy is behind, as last read.
     pub backup_copy: backup::CopyWatch,
+    /// Each status document as last read from the status folder, kept a
+    /// moment for a read that fails (`keep-last-status-read`).
+    pub status_files: status_file::Kept,
 }
 
 impl Markets {
@@ -187,6 +191,7 @@ impl Markets {
             state: None,
             state_sync: None,
             backup_copy: backup::CopyWatch::default(),
+            status_files: status_file::Kept::default(),
         }
     }
 

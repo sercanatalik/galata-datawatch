@@ -160,6 +160,21 @@ curl -sH "$T" "$M/v1/watchlist/candidates/derive-xyz/BTC/2026-12-25"
   - from the status folder: each ledger's status and fold report, the
     launcher's record of each start, and `galata-watch`'s `watch.json`.
 
+  **A report that cannot be read for a moment is judged as it last read**
+  (`keep-last-status-read`). A service replaces its report by renaming a new
+  file over it, and to another container the name is missing for about
+  200 ms each time. So galata-markets keeps the last copy of each status
+  document it read, and uses it for 10 seconds where the file is missing or
+  is not valid JSON:
+  - the file is read every time, and a good read replaces the copy;
+  - the copy is judged as any report is, by the heartbeat inside it, so a
+    service that stopped is seen no later;
+  - a report not read for 10 seconds is absent, as before.
+
+  The checks on a real order read galata-exec's report and the ledger's the
+  same way ([real orders by hand](#real-orders-by-hand-a-client-on-a-shared-account),
+  [algos](#algos)).
+
   Each service is `well`, `warning` or `down`. A finding has an identity,
   `<service>/<kind>[/<subject>]`, that stays the same while the fact holds,
   for instance:
@@ -607,6 +622,14 @@ venue made of it is read back by its id.
   names the case. **A cancel passes every one of these.** The ledger's
   verdict on how far back the account's fills reach (`lost`, for a master
   with years of history) is not a ground here, as it is on an algo account.
+- **A report missing for a moment refuses no order**
+  (`keep-last-status-read`). Each order, a client's or an algo's, is checked
+  against galata-exec's report and the ledger's. Where one cannot be read at
+  that instant, the order is checked against the copy read last, if that was
+  within 10 seconds, by what the copy states: a mismatch it names still
+  refuses, and so does a heartbeat older than a minute. Before 2026-12-10 a
+  single missed read refused an algo's order as "the strategy window is not
+  rebuilt since galata-exec started".
 - **The price band** is galata-markets' alone, since galata-exec holds no
   market data. A buy priced above the instrument's newest mid by more than
   `price_band_pct` percent, or a sell below it by more, is refused (`409`,

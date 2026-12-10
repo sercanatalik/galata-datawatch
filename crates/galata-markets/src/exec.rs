@@ -183,10 +183,14 @@ pub(crate) async fn newest<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&message.payload).ok()
 }
 
-/// A status report from the status folder.
+/// A status report from the status folder, or the copy last read where the
+/// file cannot be read this moment (`keep-last-status-read`): a report being
+/// replaced is missing to this container for an instant, and no order is
+/// refused for that.
 pub(crate) fn status_report(markets: &crate::Markets, name: &str) -> Option<Value> {
-    let bytes = std::fs::read(markets.health.status.join(name)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    markets
+        .status_files
+        .read(&markets.health.status, name, crate::now_micros())
 }
 
 /// **The view a command of `strategy` is checked against**: its positions
