@@ -25,7 +25,7 @@
 //! universes = { purse_s4 = "PRIME", purse_s5 = "RWA" }   # the venue's names, each account's one
 //! agent_key_var = "GALATA_EXEC_DERIVE_SESSION_KEY"
 //! guard_key_var = "GALATA_EXEC_GUARD_DERIVE_SESSION_KEY"
-//! exec_share = 0.5               # of the wallet's non-matching budget, with the ledger's at most 1
+//! exec_share = 0.5               # of the wallet's non-matching budget, with the ledger's and margin's at most 1
 //! matching_share = 0.5           # of the wallet's matching budget, leaving the owner the rest
 //! order_lifetime_secs = 120      # an order's signature lives at most this: 60..=300
 //! key_check_secs = 300           # the session key is checked again this often: 60..=3600
@@ -282,14 +282,17 @@ pub enum ExecConfigError {
     /// **The shares of one Derive wallet's budget above the whole**: the
     /// budget is the wallet's, whichever service asks.
     #[error(
-        "ledger.ledger_share {ledger} and exec.{venue}.exec_share {exec} sum to {sum}, more than \
-         the wallet's whole budget: Derive counts every request of the wallet against one"
+        "ledger.ledger_share {ledger}, margin.derive_share {margin} and exec.{venue}.exec_share \
+         {exec} sum to {sum}, more than the wallet's whole budget: Derive counts every request \
+         of the wallet against one"
     )]
     WalletShares {
         /// Which venue.
         venue: String,
         /// The ledger's.
         ledger: f64,
+        /// The margin optimiser's.
+        margin: f64,
         /// galata-exec's.
         exec: f64,
         /// Their sum.
@@ -538,11 +541,13 @@ impl ExecVenue {
             .as_ref()
             .map(|l| l.ledger_share)
             .unwrap_or(0.0);
-        let sum = ledger + self.exec_share;
+        let margin = config.margin_derive_share();
+        let sum = ledger + margin + self.exec_share;
         if sum > 1.0 + 1e-9 {
             return Err(ExecConfigError::WalletShares {
                 venue: v(),
                 ledger,
+                margin,
                 exec: self.exec_share,
                 sum,
             });
@@ -939,6 +944,43 @@ guard_key_var = "GUARD_KEY"
             why.contains("ledger_share") && why.contains("wallet"),
             "{why}"
         );
+        // derive-execution, "Shares above the wallet's budget": the ledger's
+        // and margin's 0.4 each and galata-exec's 0.3, named with their sum.
+        let with = |ledger_share: &str, exec: &str| {
+            let committed = include_str!("../../../config/datawatch.toml");
+            let ledger = LEDGER.replace("ledger_share = 0.25", ledger_share);
+            let table = DERIVE_GOOD.replace("exec_share = 0.5", exec);
+            let doc = format!(
+                "{committed}\n{ledger}\n{DERIVE_LEDGER}\n[exec.derive-xyz]\n{table}\n\
+                 [margin]\nderive_share = 0.4\n"
+            );
+            let config = Config::load_from_str(
+                &doc,
+                galata_datawatch::config::Origin::File("test".into()),
+                &Any,
+            )
+            .expect("the document loads");
+            ExecVenue::from_config(&config, DERIVE)
+        };
+        let why = with("ledger_share = 0.4", "exec_share = 0.3")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            [
+                "ledger_share 0.4",
+                "derive_share 0.4",
+                "exec_share 0.3",
+                "sum to 1.1"
+            ]
+            .iter()
+            .all(|w| why.contains(w)),
+            "{why}"
+        );
+        assert!(with("ledger_share = 0.3", "exec_share = 0.3").is_ok());
+        // An optimiser stating no share takes its default, 0.2.
+        let defaulted = DERIVE_GOOD.replace("exec_share = 0.5", "exec_share = 0.6");
+        let why = refused(&format!("{defaulted}\n[margin]\nsession_key_var = \"X\"\n"));
+        assert!(why.contains("derive_share 0.2"), "{why}");
         assert!(refused(&format!("{DERIVE_GOOD}shared = [\"purse\"]\n")).contains("Hyperliquid"));
         let mainnet_without_switch = DERIVE_GOOD.replace("allow_mainnet = true\n", "");
         assert!(matches!(

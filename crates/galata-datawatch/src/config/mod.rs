@@ -904,7 +904,29 @@ pub fn check(path: &Path, adapters: &dyn Adapters) -> Result<(), ConfigError> {
     Config::load_from(path, adapters).map(|_| ())
 }
 
+/// **The margin optimiser's share of a Derive wallet's non-matching budget**
+/// where its block does not state `derive_share`: what it may take beside the
+/// ledger and galata-exec, which sum with it to at most the whole
+/// (`add-derive-algo-execution`, `derive-execution`). Here, and not in
+/// galata-margin, so galata-margin and galata-exec read the one figure.
+pub const MARGIN_DERIVE_SHARE: f64 = 0.2;
+
 impl Config {
+    /// **The margin optimiser's share of a Derive wallet's budget**: its
+    /// block's `derive_share`, [`MARGIN_DERIVE_SHARE`] where the block states
+    /// none, and nothing where no optimiser runs. galata-margin bounds the
+    /// value; a value that is no number reads as the default here and is
+    /// refused there.
+    pub fn margin_derive_share(&self) -> f64 {
+        match &self.margin {
+            None => 0.0,
+            Some(block) => block
+                .get("derive_share")
+                .and_then(toml::Value::as_float)
+                .unwrap_or(MARGIN_DERIVE_SHARE),
+        }
+    }
+
     /// Load from a source.
     ///
     /// **The one door.** A file, a document, or anything else that can say what

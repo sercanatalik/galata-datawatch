@@ -27,6 +27,7 @@
 use std::str::FromStr;
 
 use galata_datawatch::config::Config;
+use galata_datawatch::config::MARGIN_DERIVE_SHARE;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 
@@ -52,6 +53,9 @@ pub struct MarginConfig {
     pub funding_hours: u32,
     /// The largest share of the trade, in percent, one venue may hold.
     pub venue_cap_pct: u32,
+    /// Its share of the Derive wallet's non-matching budget, which the ledger
+    /// and galata-exec share with it (`add-derive-algo-execution`).
+    pub derive_share: f64,
 }
 
 /// The accounts per venue.
@@ -91,6 +95,9 @@ struct Raw {
     split_pct: Vec<u32>,
     funding_hours: u32,
     venue_cap_pct: u32,
+    /// Optional: [`MARGIN_DERIVE_SHARE`] where absent.
+    #[serde(default)]
+    derive_share: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -223,6 +230,13 @@ impl MarginConfig {
             ));
         }
 
+        let derive_share = raw.derive_share.unwrap_or(MARGIN_DERIVE_SHARE);
+        if !(derive_share > 0.0 && derive_share <= 1.0) {
+            problems.push(format!(
+                "`derive_share` must be above 0 and at most 1: {derive_share}"
+            ));
+        }
+
         if !problems.is_empty() {
             return Err(ConfigError { problems });
         }
@@ -234,6 +248,7 @@ impl MarginConfig {
             split_pct: raw.split_pct,
             funding_hours: raw.funding_hours,
             venue_cap_pct: raw.venue_cap_pct,
+            derive_share,
         })
     }
 }
@@ -288,6 +303,23 @@ hyperliquid = ["acct"]
         MarginConfig::from_table(&table(text), cadence)
             .expect_err("refused")
             .problems
+    }
+
+    #[test]
+    fn the_derive_share_is_the_one_galata_exec_sums_and_is_bounded() {
+        let config = MarginConfig::from_table(&table(VALID), Some(300)).unwrap();
+        assert_eq!(config.derive_share, MARGIN_DERIVE_SHARE);
+        let stated = format!("derive_share = 0.3\n{VALID}");
+        assert_eq!(
+            MarginConfig::from_table(&table(&stated), Some(300))
+                .unwrap()
+                .derive_share,
+            0.3
+        );
+        for bad in ["0.0", "1.5"] {
+            let why = refused(&format!("derive_share = {bad}\n{VALID}"), Some(300));
+            assert!(why.iter().any(|p| p.contains("derive_share")), "{why:?}");
+        }
     }
 
     #[test]
