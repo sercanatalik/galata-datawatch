@@ -574,11 +574,23 @@ pub struct Ctx<'a> {
     pub(crate) follows: Vec<Instrument>,
     pub(crate) chain_options: &'a BTreeMap<(String, String), Vec<ListedOption>>,
     pub(crate) terms: &'a BTreeMap<Instrument, galata_wire::Instrument>,
+    pub(crate) declared: &'a [Instrument],
+    pub(crate) funding: &'a BTreeMap<Instrument, StatedFunding>,
     pub(crate) limits: Option<&'a RecordLimits>,
     pub(crate) paused: bool,
     pub(crate) counts: &'a mut BTreeMap<String, u64>,
     pub(crate) scope: &'a Scope,
     pub(crate) params: Params<'a>,
+}
+
+/// **A perpetual's funding as its venue last stated it**, as the runner keeps
+/// it: the rate, when it was stated, and the next payment time where the
+/// venue's own message stated one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StatedFunding {
+    pub(crate) rate: Num,
+    pub(crate) stated_micros: i64,
+    pub(crate) next_micros: Option<i64>,
 }
 
 /// **What an algo's params read**: its declaration, its record's values now,
@@ -728,6 +740,48 @@ impl Ctx<'_> {
     /// instrument it did not declare, or whose terms are not yet known.
     pub fn terms(&self, venue: &str, ticker: &str) -> Option<&galata_wire::Instrument> {
         self.terms.get(&Instrument::new(venue, ticker))
+    }
+
+    /// **An instrument's fee rule** (`add-algo-market-helpers`): its venue's
+    /// maker and taker rates, any fixed charge and cap, and the rule's name.
+    /// It is the venue's base tier, which the paper venue charges and which
+    /// an account's own tier can differ from. `None` for an instrument it did
+    /// not declare, or on a venue with no rule stated. Hand it to
+    /// [`crate::costs::fee`] and [`crate::costs::round_trip`].
+    pub fn fees(&self, venue: &str, ticker: &str) -> Option<crate::costs::FeeRule> {
+        self.declared
+            .contains(&Instrument::new(venue, ticker))
+            .then(|| crate::costs::FeeRule::base(venue))
+            .flatten()
+    }
+
+    /// **A perpetual's funding, as its venue last stated it**
+    /// (`add-algo-market-helpers`): the rate, the interval it is for, when it
+    /// is next paid, and when it was stated. The runner follows it for every
+    /// instrument the algo declares, whether or not the algo declared funding
+    /// among the kinds it is handed. The algo judges its age by
+    /// `stated_micros`.
+    ///
+    /// `next_micros` is the venue's own where its message stated one, else
+    /// the end of the interval now running; `None` on a venue that pays
+    /// continuously. The whole answer is `None` before the first rate is
+    /// known, for an instrument it did not declare, and on a venue whose
+    /// funding rule is not stated.
+    pub fn funding(&self, venue: &str, ticker: &str) -> Option<crate::costs::Funding> {
+        let stated = self.funding.get(&Instrument::new(venue, ticker))?;
+        let rule = galata_wire::costs::funding_rule(venue)?;
+        Some(crate::costs::Funding {
+            rate: stated.rate,
+            interval_micros: rule.interval_micros,
+            next_micros: match rule.paid {
+                galata_wire::costs::Paid::Continuously => None,
+                galata_wire::costs::Paid::OnTheInterval => stated
+                    .next_micros
+                    .filter(|next| *next > self.now_micros)
+                    .or_else(|| rule.next_micros(self.now_micros)),
+            },
+            stated_micros: stated.stated_micros,
+        })
     }
 
     /// Its record's limits, where it states them: a real account's always do.

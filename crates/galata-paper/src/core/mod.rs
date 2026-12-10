@@ -50,13 +50,7 @@ pub const PNL_WINDOW: &str = "paper";
 
 const HOUR: i64 = 3_600_000_000;
 
-/// **A figure the engine derived, made one the record can hold**: at most
-/// twelve decimal places (a USDC amount has six), trailing zeros dropped. A
-/// division can give twenty-eight places, and the account's projection
-/// refuses more than eighteen rather than round money itself.
-pub fn money(value: Num) -> Num {
-    value.round_dp(12).normalize()
-}
+pub use galata_wire::costs::{Fees, money};
 
 /// The engine's settings: data, so a test can state its own.
 #[derive(Debug, Clone, PartialEq)]
@@ -79,51 +73,6 @@ pub struct Config {
     /// the touch instead (design D5): the venue's trades are not captured,
     /// or have stopped reaching the engine.
     pub trades_quiet_micros: i64,
-}
-
-/// One venue's base fee rule (design D7).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Fees {
-    /// On a fill that took liquidity, as a fraction of notional.
-    pub taker: Num,
-    /// On a fill that rested, as a fraction of notional.
-    pub maker: Num,
-    /// A fixed charge, in USDC, on each fill that took liquidity.
-    pub taker_base: Num,
-    /// Whether an option's rate applies to its underlying's notional (the
-    /// index times the contracts) rather than to its premium.
-    pub option_on_index: bool,
-    /// The most an option's fee may be, as a fraction of its premium.
-    pub option_cap: Option<Num>,
-}
-
-impl Fees {
-    /// A rule of two rates and nothing else.
-    pub fn rates(taker: Num, maker: Num) -> Fees {
-        Fees {
-            taker,
-            maker,
-            taker_base: Num::ZERO,
-            option_on_index: false,
-            option_cap: None,
-        }
-    }
-
-    /// The fee on one fill of `quantity` at `price`. `index` is an option's
-    /// underlying index, where it is an option.
-    pub fn charge(&self, quantity: Num, price: Num, maker: bool, index: Option<Num>) -> Num {
-        let rate = if maker { self.maker } else { self.taker };
-        let basis = match index {
-            Some(index) if self.option_on_index => quantity * index,
-            _ => quantity * price,
-        };
-        let base = if maker { Num::ZERO } else { self.taker_base };
-        let fee = money(rate * basis + base);
-        match (index, self.option_cap) {
-            (Some(_), Some(cap)) => fee.min(cap * quantity * price),
-            _ => fee,
-        }
-    }
 }
 
 impl Config {

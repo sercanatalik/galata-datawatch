@@ -1217,3 +1217,71 @@ fn one_ticker_on_two_venues_is_published_under_each_venue() {
     assert_eq!(resting.len(), 1);
     assert_eq!(resting[0].instrument_venue.as_deref(), Some("rh-crypto"));
 }
+
+/// The fee an algo computes beforehand from the rule it reads, for the same
+/// price, size and making or taking, is the fee the fill is charged
+/// (`add-algo-market-helpers`): both are the shared table's own charge.
+#[test]
+fn a_fill_is_charged_what_the_shared_rule_computes() {
+    let rule = galata_wire::costs::schedule();
+    let config = Config {
+        fees: crate::fees::schedule(),
+        ..Config::default()
+    };
+    let mut rig = Rig::with(config);
+
+    // Hyperliquid: a taking order worth 10,000, then a resting one.
+    rig.market(
+        "hyperliquid",
+        "BTC",
+        Event::Instrument(instrument("perp", Some(40))),
+    );
+    rig.quote("hyperliquid", "BTC", "9999", "10000", "10");
+    let taker = rig.place("a", "hyperliquid", "BTC", Side::Bid, "1", None);
+    let f = &fills(&taker)[0];
+    assert_eq!(
+        f.fee,
+        Some(rule["hyperliquid"].charge(f.size, f.price, false, None))
+    );
+    assert_eq!(f.fee, Some(n("4.5")));
+    rig.place("b", "hyperliquid", "BTC", Side::Bid, "1", Some("9000"));
+    let maker = hl_trade(&mut rig, "8999", "1");
+    let f = &fills(&maker)[0];
+    assert_eq!(
+        f.fee,
+        Some(rule["hyperliquid"].charge(f.size, f.price, true, None))
+    );
+
+    // Derive: an option that rests and fills, charged on its underlying's
+    // notional and capped by its premium.
+    let expiry = rig.clock + 30 * 24 * HOUR;
+    let option = "BTC-20261225-60000-P";
+    rig.market(
+        "derive-xyz",
+        option,
+        Event::Instrument(put("60000", expiry)),
+    );
+    rig.quote("derive-xyz", option, "110", "130", "10");
+    rig.mark("derive-xyz", option, "120", Some("90000"));
+    rig.place("c", "derive-xyz", option, Side::Bid, "5", Some("120"));
+    let step = rig.quote("derive-xyz", option, "110", "120", "3");
+    let f = &fills(&step)[0];
+    assert_eq!(
+        f.fee,
+        Some(rule["derive-xyz"].charge(f.size, f.price, true, Some(n("90000"))))
+    );
+    // A Derive perpetual that takes: the fixed charge is in it.
+    rig.market(
+        "derive-xyz",
+        "BTC-PERP",
+        Event::Instrument(instrument("perp", Some(20))),
+    );
+    rig.quote("derive-xyz", "BTC-PERP", "9999", "10000", "10");
+    let taken = rig.place("d", "derive-xyz", "BTC-PERP", Side::Bid, "1", None);
+    let f = &fills(&taken)[0];
+    assert_eq!(
+        f.fee,
+        Some(rule["derive-xyz"].charge(f.size, f.price, false, None))
+    );
+    assert_eq!(f.fee, Some(n("3.5")), "0.03% of 10,000 plus 0.50");
+}

@@ -26,6 +26,16 @@ break.
 
 ### Added
 
+**`galata_wire::costs`: each venue's fee rule and funding rule, in one place**
+(`add-algo-market-helpers`). The base fee table the paper venue charges moves
+here from `galata-paper`, figures and sources unchanged, with how each venue
+states and pays a perpetual's funding beside it. The algo runner reads the
+same table: `ctx.fees(venue, ticker)` and `ctx.funding(venue, ticker)` give
+an algo its instruments' fee rule and newest funding in every callback, and
+`galata_algo::costs` computes an order's fee, the least distance that pays
+for an entry and its exit, and the funding a position pays next. A fee an
+algo estimates is the fee its paper fill is charged.
+
 **An algo's scope may name an option chain** (`add-derive-algo-execution`,
 phase 2). `{"venue": "derive-xyz", "chain": "BTC", "max_days": 30}` admits
 every listed, active option of the underlying expiring within the horizon at
