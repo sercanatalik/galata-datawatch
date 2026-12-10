@@ -33,6 +33,73 @@ pub struct State {
     pub instruments: BTreeMap<String, u64>,
     /// Every method asked, in order.
     pub asked: Vec<&'static str>,
+    /// Each subaccount's MMP settings, as `private/get_mmp_config` lists
+    /// them, by id.
+    pub mmp: BTreeMap<u64, Vec<Value>>,
+    /// Every order placed, as the venue states it, oldest first.
+    pub orders: Vec<Value>,
+    /// The venue's clock, unix seconds: an open order whose signature
+    /// expiry is not after it is `expired`, as the venue drops it.
+    pub now_s: u64,
+    /// Why every `private/replace` is refused, where it is.
+    pub refuse_replace: Option<String>,
+}
+
+impl State {
+    /// Set a currency's MMP on a subaccount, as the owner would: a delta
+    /// and an amount limit over ten seconds.
+    pub fn set_mmp(&mut self, subaccount: u64, currency: &str, frozen: bool) {
+        let rows = self.mmp.entry(subaccount).or_default();
+        rows.retain(|r| r["currency"] != currency);
+        rows.push(json!({
+            "currency": currency,
+            "is_frozen": frozen,
+            "mmp_amount_limit": "1",
+            "mmp_delta_limit": "1",
+            "mmp_frozen_time": 0,
+            "mmp_interval": 10_000,
+            "mmp_unfreeze_time": 0,
+        }));
+    }
+
+    /// Drop every open order whose signature has lapsed by the clock.
+    pub fn lapse(&mut self) {
+        let now = self.now_s;
+        for o in &mut self.orders {
+            if o["order_status"] == "open" && o["signature_expiry_sec"].as_u64().unwrap_or(0) <= now
+            {
+                o["order_status"] = json!("expired");
+            }
+        }
+    }
+
+    /// The open orders with `label`.
+    pub fn open_with(&self, label: &str) -> Vec<Value> {
+        self.orders
+            .iter()
+            .filter(|o| o["order_status"] == "open" && o["label"] == label)
+            .cloned()
+            .collect()
+    }
+
+    /// An order as the venue states it, from its request.
+    fn placed(&mut self, params: &Value) -> Value {
+        let order = json!({
+            "order_id": format!("order-{}", self.orders.len() + 1),
+            "subaccount_id": params["subaccount_id"],
+            "instrument_name": params["instrument_name"],
+            "direction": params["direction"],
+            "label": params["label"],
+            "time_in_force": params["time_in_force"],
+            "signature_expiry_sec": params["signature_expiry_sec"],
+            "nonce": params["nonce"],
+            // The venue's default is a plain order.
+            "mmp": params["mmp"].as_bool().unwrap_or(false),
+            "order_status": "open",
+        });
+        self.orders.push(order.clone());
+        order
+    }
 }
 
 /// The venue's universes, as `public/get_all_currencies` names them
@@ -107,6 +174,7 @@ impl DeriveVenue for DeriveStandin {
     async fn private(&self, method: &'static str, params: Value) -> Result<Value, VenueError> {
         self.with(|s| {
             s.asked.push(method);
+            s.lapse();
             if s.unanswered {
                 return Err(VenueError {
                     what: method.into(),
@@ -129,6 +197,50 @@ impl DeriveVenue for DeriveStandin {
                             why: "code 14001: Subaccount does not exist".into(),
                         }),
                     }
+                }
+                "private/get_mmp_config" => {
+                    let id = params["subaccount_id"].as_u64().unwrap_or_default();
+                    let rows = s.mmp.get(&id).cloned().unwrap_or_default();
+                    Ok(Value::Array(
+                        rows.into_iter()
+                            .filter(|r| {
+                                params["currency"].is_null() || r["currency"] == params["currency"]
+                            })
+                            .collect(),
+                    ))
+                }
+                "private/order" => Ok(json!({ "order": s.placed(&params) })),
+                "private/get_open_orders" => {
+                    let id = params["subaccount_id"].clone();
+                    let open: Vec<Value> = s
+                        .orders
+                        .iter()
+                        .filter(|o| o["order_status"] == "open" && o["subaccount_id"] == id)
+                        .cloned()
+                        .collect();
+                    Ok(json!({ "subaccount_id": id, "orders": open }))
+                }
+                "private/replace" => {
+                    if let Some(why) = &s.refuse_replace {
+                        return Err(VenueError {
+                            what: method.into(),
+                            why: why.clone(),
+                        });
+                    }
+                    let old = params["order_id_to_cancel"].clone();
+                    let Some(i) = s
+                        .orders
+                        .iter()
+                        .position(|o| o["order_id"] == old && o["order_status"] == "open")
+                    else {
+                        return Err(VenueError {
+                            what: method.into(),
+                            why: "code 11006: Does not exist".into(),
+                        });
+                    };
+                    s.orders[i]["order_status"] = json!("cancelled");
+                    let cancelled = s.orders[i].clone();
+                    Ok(json!({ "order": s.placed(&params), "cancelled_order": cancelled }))
                 }
                 other => Err(VenueError {
                     what: other.into(),

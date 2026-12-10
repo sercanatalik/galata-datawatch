@@ -7434,6 +7434,7 @@ with no id, address, signature, price or size.
 | The exec key on a subaccount it is not limited to | Refused, 14020 "The X-DeriveWallet header does not match the requested subaccount_id or wallet"; nothing rested. |
 | Turning on cancel-on-disconnect with a key limited to two subaccounts | Refused, 14031 "cancel on disconnect requires a session key scoped for all subaccounts". Off, an MMP and a non-MMP order both stayed open after their socket closed. |
 | An MMP amount limit below one taker fill | Not tripped: after a minimum-size taker buy on an MMP order, `private/get_mmp_config` stated the currency not frozen, and a further MMP order was accepted (`probe_trades.json`: both trades `taker`). |
+| Reading MMP with the exec key (2026-12-10) | `private/get_mmp_config` answers galata-exec's own key: one row per currency set, `{currency, is_frozen, mmp_amount_limit, mmp_delta_limit, mmp_interval, mmp_frozen_time, mmp_unfreeze_time}`, and no row for a currency never set. A subaccount's universe is `risk_universe_id` in `private/get_subaccount`, read with the same key. |
 
 **What follows**:
 

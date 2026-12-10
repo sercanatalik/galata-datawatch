@@ -28,6 +28,8 @@
 //!                                                             places nothing
 //!   subaccount  each declared subaccount's manager and universe, as the
 //!            venue states them; `<alias>` comma-separated     places nothing
+//!   mmp-state  each subaccount's MMP settings, as the exec key reads
+//!            them; `<alias>` comma-separated              places nothing
 //!   positions  what the subaccount holds and has open        places nothing
 //!   history  the probe's orders and trades on the subaccount, saved to
 //!            `$PROBE_OUT` with only allowlisted fields       places nothing
@@ -1287,6 +1289,54 @@ async fn main() -> std::process::ExitCode {
                             println!("  {k} = {v}");
                         }
                     }
+                }
+                Ok(())
+            }
+            "mmp-state" => {
+                // Each subaccount's MMP settings, as galata-exec's own key
+                // reads them, then galata-exec's start check (task 7.5) for
+                // `alias=CCY+CCY,...`: without ids or figures.
+                let exec = session("EXEC_KEY")?;
+                let mut traded = BTreeMap::new();
+                for declared in alias.split(',') {
+                    let (alias, currencies) = declared.split_once('=').unwrap_or((declared, ""));
+                    let id = *by_alias
+                        .get(alias)
+                        .ok_or_else(|| format!("the ledger binds no {alias}"))?;
+                    let answer = private(
+                        &http,
+                        "private/get_mmp_config",
+                        &wallet,
+                        &exec,
+                        json!({ "subaccount_id": id }),
+                    )
+                    .await?;
+                    for row in answer.as_array().into_iter().flatten() {
+                        println!(
+                            "{alias}: {} frozen {} interval set {} limits set {}/{}",
+                            row["currency"],
+                            row["is_frozen"],
+                            row["mmp_interval"].as_u64().unwrap_or(0) > 0,
+                            row["mmp_amount_limit"] != "0",
+                            row["mmp_delta_limit"] != "0",
+                        );
+                    }
+                    traded.insert(
+                        alias.to_string(),
+                        currencies
+                            .split('+')
+                            .filter(|c| !c.is_empty())
+                            .map(str::to_string)
+                            .collect::<std::collections::BTreeSet<_>>(),
+                    );
+                }
+                let subs = galata_exec::derive::Subaccounts(
+                    traded.keys().map(|a| (a.clone(), by_alias[a])).collect(),
+                );
+                let venue = galata_exec::derive::Http::new(REST, Secret::new(wallet.clone()), exec);
+                match galata_exec::derive_mmp::check_mmp(&venue, &subs, &traded).await {
+                    Ok(states) => println!("check: passes {states:?}"),
+                    Err(refusal) => println!("check: refused: {refusal}"),
                 }
                 Ok(())
             }

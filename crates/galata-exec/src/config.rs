@@ -889,7 +889,12 @@ guard_key_var = "GUARD_KEY"
             "purse_s5 = \"RWA\", purse_s9 = \"ALT\"",
         );
         assert!(refused(&stray).contains("purse_s9"));
-        assert!(refused(&format!("{DERIVE_GOOD}order_lifetime_secs = 600\n")).contains("300"));
+        // derive-execution, "A lifetime too long".
+        let why = refused(&format!("{DERIVE_GOOD}order_lifetime_secs = 600\n"));
+        assert!(
+            why.contains("order_lifetime_secs") && why.contains("600") && why.contains("60..=300"),
+            "{why}"
+        );
         assert!(refused(&format!("{DERIVE_GOOD}order_lifetime_secs = 30\n")).contains("60..=300"));
         assert!(refused(&format!("{DERIVE_GOOD}matching_share = 0\n")).contains("matching_share"));
         assert!(refused(&format!("{DERIVE_GOOD}key_check_secs = 10\n")).contains("key_check_secs"));
