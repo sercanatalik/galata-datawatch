@@ -26,6 +26,12 @@ break.
 
 ### Added
 
+**Health states a resync of an algo's position** (`alert-on-algo-resync`).
+The newest resync galata-exec reports for each algo's coin is a finding of
+kind `resynced`, `exec:<venue>/resynced/<alias>/<coin>/<time in ms>`, that
+lowers no state and stands for a day at most. It holds no size and no price.
+A reader that treats an unknown kind as a fault must learn the kind first.
+
 **`galata_wire::costs`: each venue's fee rule and funding rule, in one place**
 (`add-algo-market-helpers`). The base fee table the paper venue charges moves
 here from `galata-paper`, figures and sources unchanged, with how each venue

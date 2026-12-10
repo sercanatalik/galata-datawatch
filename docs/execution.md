@@ -182,7 +182,13 @@ enabled, disabled or paused. Its strategy's position is then the venue's:
   same rule and the algos start from positions as they stand.
 - **It is stated.** The report lists each resync since the start
   (`resyncs`: algo, coin, time, and `fill` or `adoption`), never a size or a
-  price, and each is logged as a warning.
+  price, and each is logged as a warning. Health lists the newest resync of
+  each algo's coin as `exec:<venue>/resynced/<alias>/<coin>/<time in ms>`,
+  of kind `resynced` (`alert-on-algo-resync`): it is no fault, the service
+  still reads `well`, and it stands while the report lists it and for a day
+  at most. Several fills of one hand order are one statement; a later hand
+  trade is a new one. galata-watcher says each once, among the algos'
+  messages.
 - `adopt_after_ms = 0` turns the adoption off, as it does for the hand's. A
   hand fill in an owned coin is still the algo's.
 
