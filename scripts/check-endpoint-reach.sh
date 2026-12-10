@@ -162,6 +162,14 @@ EXPOSE_ALLOWED = {
     # (`Secret::expose`). Added with the same change;
     # `check-no-address-in-names.sh` holds where an address may go.
     "crates/galata-datawatch/src/ledger/accounts.rs",
+    # galata-exec on Derive: the wallet, into a signed request's header and
+    # body, to the venue, and compared with the wallets the venue names for
+    # the key (`Secret::expose`). Added 2026-12-09 with
+    # `add-derive-algo-execution`.
+    "crates/galata-exec/src/derive.rs",
+    # Derive's start: the wallet parsed as the orders' owner, the exec key
+    # into its order signer, and the bus password to the connection.
+    "crates/galata-exec/src/derive_serve.rs",
 }
 # **This list holds three different `expose`s, and the check cannot tell them
 # apart.** `Endpoint::expose` is the one rule 3 is about; `Secret::expose` and

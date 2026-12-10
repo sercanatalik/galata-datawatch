@@ -18,7 +18,7 @@ impl Adapters for Any {
         true
     }
     fn known_names(&self) -> Vec<&'static str> {
-        vec!["hyperliquid"]
+        vec!["hyperliquid", "derive-xyz"]
     }
 }
 
@@ -155,8 +155,13 @@ fn every_configuration_snippet_in_the_execution_doc_loads_at_both_services() {
     }
     assert_eq!(
         snippets.len(),
-        2,
-        "the algo accounts' snippet and the shared one"
+        3,
+        "the algo accounts' snippet, the shared one and Derive's"
+    );
+    let derive = snippets.pop().expect("three");
+    assert!(
+        derive.contains("[exec.derive-xyz]"),
+        "the third is Derive's"
     );
     assert!(
         snippets[1].contains("shared = ["),
@@ -217,6 +222,31 @@ dexes = [""]
         .expect("named for the master");
     assert_eq!(rules.limits.order_usd.unwrap().to_string(), "100");
     assert_eq!(rules.orders_per_minute, 10);
+
+    // Derive's (add-derive-algo-execution): loads at galata-exec as written,
+    // with the ledger declaring the wallet it names.
+    let document = format!(
+        r#"{committed}
+[ledger]
+root = "var/ledger"
+snapshot_secs = 300
+discover_secs = 600
+ledger_share = 0.25
+fingerprint_key_var = "FP"
+
+[ledger.account.purse]
+venue = "derive-xyz"
+address_var = "WALLET"
+session_key_var = "LEDGER_KEY"
+
+{derive}"#
+    );
+    let config = Config::load_from_str(&document, Origin::File("test".into()), &Any)
+        .unwrap_or_else(|e| panic!("Derive's documented snippet does not load: {e}\n{derive}"));
+    let exec = ExecVenue::from_config(&config, "derive-xyz")
+        .unwrap_or_else(|e| panic!("galata-exec refuses Derive's documented snippet: {e}"));
+    assert_eq!(exec.universe_of("purse_s4"), Some("PRIME"));
+    assert_ne!(exec.agent_key_var, exec.guard_key_var);
 }
 
 #[test]

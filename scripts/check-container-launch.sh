@@ -472,6 +472,59 @@ for role in exec exec-guard; do
         say "galata-$role's container line changes when a shared account is declared: a shared account is handed no secret and no mount of its own. Before: $before. After: $line"
     fi
 done
+
+# galata-exec and its guard on Derive (add-derive-algo-execution, task 7.12):
+# the same launch as Hyperliquid's, each with its own session key (design
+# D3), the wallet's address and the fingerprint key, and neither with the
+# other's key nor any Hyperliquid key.
+cat >> "$scratch/var/datawatch.overlay.toml" <<'DERIVE'
+
+[ledger.account.purse]
+venue = "derive-xyz"
+address_var = "GALATA_LEDGER_ADDRESS_PURSE"
+
+[exec.derive-xyz]
+network = "mainnet"
+allow_mainnet = true
+master = "purse"
+accounts = ["purse_s4"]
+universes = { purse_s4 = "PRIME" }
+agent_key_var = "GALATA_EXEC_DERIVE_SESSION_KEY"
+guard_key_var = "GALATA_EXEC_GUARD_DERIVE_SESSION_KEY"
+exec_share = 0.4
+DERIVE
+for t in exec-derive-xyz exec-guard-derive-xyz; do
+    cp "$scratch/var/tokens/capture-hyperliquid.gvt" "$scratch/var/tokens/$t.gvt"
+    chmod 600 "$scratch/var/tokens/$t.gvt"
+done
+printf 'exec:derive-xyz         1     256M\nexec-guard:derive-xyz   1     256M\n' > "$scratch/containers.conf"
+for role in exec exec-guard; do
+    line="$(GALATA_VAULT_BIN="$scratch/vault-bin" GALATA_CONTAINER_BIN="$stubs/up/container" \
+            GALATA_CONTAINERS_CONF="$scratch/containers.conf" \
+            /bin/bash "$scratch/scripts/run-service.sh" --check "$role" derive-xyz 2>&1 || true)"
+    if [[ "$role" == exec ]]; then
+        held="GALATA_EXEC_DERIVE_SESSION_KEY GALATA_LEDGER_ADDRESS_PURSE GALATA_LEDGER_FINGERPRINT_KEY GALATA_BROKER_PASSWORD_EXEC"
+        other="GALATA_EXEC_GUARD_DERIVE_SESSION_KEY"
+    else
+        held="GALATA_EXEC_GUARD_DERIVE_SESSION_KEY GALATA_LEDGER_ADDRESS_PURSE GALATA_LEDGER_FINGERPRINT_KEY"
+        other="GALATA_EXEC_DERIVE_SESSION_KEY "
+    fi
+    if [[ "$line" != ready:* ]]; then
+        say "galata-$role on Derive, listed in containers.conf, does not check as ready: $line"
+        continue
+    fi
+    has() { [[ "$line" == *"$1"* ]] || say "galata-$role on Derive's container line lacks '$1': $2"; }
+    has "hand-secrets.sh $held -- " "its secrets, and no other, are handed over standard input"
+    has " with-secrets $held -- galata-$role derive-xyz" "the image's entrypoint receives the names, then becomes galata-$role"
+    has " run --rm --name galata-$role-derive-xyz --cpus 1 --memory 256M " "it runs under its own name with its line's limits"
+    has " -v $scratch/var/status:/app/var/status " "it is given the status folder"
+    has "source=$scratch/var/ledger,target=/app/var/ledger,readonly" "it is given the ledger's record, read-only"
+    [[ "$line" == *"$other"* ]] && say "galata-$role on Derive is given the other's session key"
+    [[ "$line" == *"_HL_AGENT_KEY"* || "$line" == *"GALATA_LEDGER_ADDRESS_MAIN"* ]] \
+        && say "galata-$role on Derive is given a Hyperliquid secret"
+    [[ "$line" == *"/var/archive"* || "$line" == *"/var/tape:"* || "$line" == *" -v $scratch/var/ledger:"* ]] \
+        && say "galata-$role on Derive is given a root that is not its own, or the ledger's record writable"
+done
 : > "$scratch/containers.conf"
 
 # The broker: reached by the host's tailnet name, so published — on the

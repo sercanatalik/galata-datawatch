@@ -266,6 +266,32 @@ pub struct AccountReport {
     /// empty, as `hand` is.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub undetermined: BTreeMap<String, u64>,
+    /// **Derive's alone** (`add-derive-algo-execution`): the risk universe
+    /// the subaccount trades, by the venue's name. Left out elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub universe: Option<String>,
+    /// Derive's alone: each traded currency's MMP, `set`, `frozen` or
+    /// `unset`, as the venue last stated it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mmp: BTreeMap<String, String>,
+    /// Derive's alone: the last algo order on the subaccount that lapsed,
+    /// its renewal refused or late. Never its size or price.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_lapse: Option<Lapsed>,
+}
+
+/// **An algo order that lapsed**, as the report states it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Lapsed {
+    /// Its client id, the venue's label.
+    pub label: String,
+    /// Its instrument.
+    pub instrument: String,
+    /// When galata-exec learnt it was gone, ms.
+    pub at_ms: u64,
+    /// Why it was not renewed: the venue's refusal, or that it waited too
+    /// long. `None` where none was asked of it in time.
+    pub why: Option<String>,
 }
 
 /// One adoption, as the report states it.
@@ -309,6 +335,25 @@ pub struct Report {
     pub last_failure: Option<(u64, String)>,
     /// When galata-exec last said it was alive: what the guard reads.
     pub heartbeat_ms: u64,
+    /// **Derive's alone**: when the session key expires, ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_expiry_ms: Option<u64>,
+    /// Derive's alone: whole days before the key expires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_days_left: Option<u64>,
+    /// Derive's alone: whether fewer than the declared days remain.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub key_warn: bool,
+    /// Derive's alone: why the key's last check failed; new orders are
+    /// refused while it stands. Names scopes or aliases, never a key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_refused: Option<String>,
+    /// Derive's alone: the declared order lifetime, seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_lifetime_secs: Option<u64>,
+    /// Why galata-exec refused to start, where it did: written as it stops.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_refused: Option<String>,
 }
 
 /// What galata-exec holds of one account for the checks.
@@ -330,6 +375,128 @@ pub struct Book {
 /// **A check a command must pass before it is signed** (`algo-pretrade-checks`):
 /// `Err` with the reason refuses it.
 pub type Gate = Box<dyn Fn(&Message) -> Result<(), String> + Send + Sync>;
+
+/// **What a command is admitted against before any venue's module signs
+/// it** (`execution-gateway`, `algo-pretrade-checks`): the same on every
+/// venue, so Hyperliquid's executor and Derive's ask the same questions in
+/// the same order.
+pub trait Admits {
+    /// The accounts it trades, by alias.
+    fn declared(&self) -> Vec<String>;
+    /// The shared accounts and their clients.
+    fn shared_accounts(&self) -> &Shared;
+    /// Whether `alias` is halted.
+    fn is_halted(&self, alias: &str) -> bool;
+    /// Why `alias` may send no new order today, where it may not.
+    fn capped_now(&self, alias: &str) -> Option<String>;
+    /// The view an algo's command is checked against.
+    fn algo_view(&self, alias: &str, strategy: &str) -> checks::View;
+    /// The view a client's command is checked against.
+    fn shared_view(&self, alias: &str, client: &str) -> checks::ClientView;
+    /// A strategy's limits, as the records state them.
+    fn algo_limits(&self, strategy: &str) -> Option<&checks::AlgoLimits>;
+    /// The checks every placement and amendment passes, where set.
+    fn gate_of(&self) -> Option<&Gate>;
+}
+
+/// A client's command on a shared account: the client's name and number.
+pub type ClientOf = Option<(String, u16)>;
+
+/// **Admit one command, or refuse it unsigned**: its schema, its account,
+/// the account's kind, and for one that adds an order the halt, the day's
+/// cap, the same checks galata-markets made, and the gate.
+pub fn admit(a: &impl Admits, m: &Message) -> Result<ClientOf, Outcome> {
+    if m.schema != SCHEMA {
+        return Err(Outcome::Refused(format!(
+            "schema {} is not {SCHEMA}",
+            m.schema
+        )));
+    }
+    let alias = m.alias.as_str();
+    let declared = a.declared();
+    if !declared.iter().any(|d| d == alias) {
+        return Err(Outcome::Refused(format!(
+            "`{alias}` is not an execution account: galata-exec trades {declared:?} alone"
+        )));
+    }
+    // An account takes an algo's orders or a client's, by its kind
+    // (`shared-account-orders`): what reached the stream for the other
+    // kind is not signed.
+    let client = match (&m.client, a.shared_accounts().is_shared(alias)) {
+        (Some(_), false) => {
+            return Err(Outcome::Refused(format!(
+                "`{alias}` is not a shared account: a client's order is taken on a \
+                 shared account alone"
+            )));
+        }
+        (None, true) => {
+            return Err(Outcome::Refused(format!(
+                "`{alias}` is a shared account: it takes a granted client's orders, and \
+                 no algo's"
+            )));
+        }
+        (Some(client), true) => {
+            let Some(rules) = a.shared_accounts().rules(client, alias) else {
+                return Err(Outcome::Refused(format!(
+                    "the configuration names `{client}` for no order on {alias}"
+                )));
+            };
+            Some((client.as_str(), rules.number, rules.limits))
+        }
+        (None, false) => None,
+    };
+    if let Some((client, number, limits)) = client {
+        // The order is the client's own: its id bears the client's mark
+        // and number, so it is none placed by hand and no other client's.
+        if let Some(cloid) = m.command.cloid()
+            && !matches!(Placed::of(Some(cloid)), Placed::Client(id) if id.number == number)
+        {
+            return Err(Outcome::Refused(format!(
+                "{cloid} is not a client order of {client}'s"
+            )));
+        }
+        if m.command.adds() {
+            if a.is_halted(alias) {
+                return Err(Outcome::Refused(format!(
+                    "{alias} is halted: cancels alone are sent"
+                )));
+            }
+            if let Some(why) = a.capped_now(alias) {
+                return Err(Outcome::Refused(why));
+            }
+            // The same checks galata-markets made, against galata-exec's
+            // own state and the same configuration.
+            let view = a.shared_view(alias, client);
+            if let Err(why) = checks::check_client(&m.command, &limits, &view) {
+                return Err(Outcome::Refused(why));
+            }
+        }
+    } else if m.command.adds() {
+        if a.is_halted(alias) {
+            return Err(Outcome::Refused(format!(
+                "{alias} is halted: cancels alone are sent"
+            )));
+        }
+        if let Some(why) = a.capped_now(alias) {
+            return Err(Outcome::Refused(why));
+        }
+        // The same checks galata-markets made, against galata-exec's own
+        // state: what reached the stream by mistake is still not signed
+        // (`algo-pretrade-checks`).
+        let view = a.algo_view(alias, &m.strategy);
+        if let Err(why) =
+            checks::check_algo(&m.command, &m.strategy, a.algo_limits(&m.strategy), &view)
+        {
+            return Err(Outcome::Refused(why));
+        }
+        if let Some(gate) = a.gate_of()
+            && let Err(why) = gate(m)
+        {
+            return Err(Outcome::Refused(why));
+        }
+    }
+    Ok(client.map(|(client, number, _)| (client.to_string(), number)))
+}
 
 /// **One venue's executor.**
 pub struct Exec<V: Venue> {
@@ -643,86 +810,14 @@ impl<V: Venue> Exec<V> {
     }
 
     async fn execute(&mut self, m: &Message, redelivered: bool) -> Outcome {
-        if m.schema != SCHEMA {
-            return Outcome::Refused(format!("schema {} is not {SCHEMA}", m.schema));
-        }
+        let client = match admit(self, m) {
+            Ok(client) => client,
+            Err(refused) => return refused,
+        };
         let alias = m.alias.as_str();
         let Some(sub) = self.sub(alias) else {
-            return Outcome::Refused(format!(
-                "`{alias}` is not an execution account: galata-exec trades {:?} alone",
-                self.accounts.0.keys().collect::<Vec<_>>()
-            ));
+            return Outcome::Refused(format!("`{alias}` is not an execution account"));
         };
-        // An account takes an algo's orders or a client's, by its kind
-        // (`shared-account-orders`): what reached the stream for the other
-        // kind is not signed.
-        let client = match (&m.client, self.shared.is_shared(alias)) {
-            (Some(_), false) => {
-                return Outcome::Refused(format!(
-                    "`{alias}` is not a shared account: a client's order is taken on a \
-                     shared account alone"
-                ));
-            }
-            (None, true) => {
-                return Outcome::Refused(format!(
-                    "`{alias}` is a shared account: it takes a granted client's orders, and \
-                     no algo's"
-                ));
-            }
-            (Some(client), true) => {
-                let Some(rules) = self.shared.rules(client, alias) else {
-                    return Outcome::Refused(format!(
-                        "the configuration names `{client}` for no order on {alias}"
-                    ));
-                };
-                Some((client.as_str(), rules.number, rules.limits))
-            }
-            (None, false) => None,
-        };
-        if let Some((client, number, limits)) = client {
-            // The order is the client's own: its id bears the client's mark
-            // and number, so it is none placed by hand and no other client's.
-            if let Some(cloid) = m.command.cloid()
-                && !matches!(Placed::of(Some(cloid)), Placed::Client(id) if id.number == number)
-            {
-                return Outcome::Refused(format!("{cloid} is not a client order of {client}'s"));
-            }
-            if m.command.adds() {
-                if self.halted.contains(alias) {
-                    return Outcome::Refused(format!("{alias} is halted: cancels alone are sent"));
-                }
-                if let Some(why) = self.capped(alias) {
-                    return Outcome::Refused(why);
-                }
-                // The same checks galata-markets made, against galata-exec's
-                // own state and the same configuration.
-                let view = self.client_view(alias, client);
-                if let Err(why) = checks::check_client(&m.command, &limits, &view) {
-                    return Outcome::Refused(why);
-                }
-            }
-        } else if m.command.adds() {
-            if self.halted.contains(alias) {
-                return Outcome::Refused(format!("{alias} is halted: cancels alone are sent"));
-            }
-            if let Some(why) = self.capped(alias) {
-                return Outcome::Refused(why);
-            }
-            // The same checks galata-markets made, against galata-exec's own
-            // state: what reached the stream by mistake is still not signed
-            // (`algo-pretrade-checks`).
-            let view = self.view(alias, &m.strategy);
-            if let Err(why) =
-                checks::check_algo(&m.command, &m.strategy, self.limits.get(&m.strategy), &view)
-            {
-                return Outcome::Refused(why);
-            }
-            if let Some(gate) = &self.gate
-                && let Err(why) = gate(m)
-            {
-                return Outcome::Refused(why);
-            }
-        }
         match &m.command {
             Command::Place(p) => {
                 if self.executed.contains(&p.cloid) {
@@ -809,7 +904,7 @@ impl<V: Venue> Exec<V> {
             Command::CancelStrategy => {
                 // A client's cancel-all: its own client orders, and no order
                 // placed by hand or by another client.
-                if let Some((_, number, _)) = client {
+                if let Some((_, number)) = client {
                     return self
                         .cancel_open(alias, move |cloid| {
                             matches!(Placed::of(cloid), Placed::Client(id) if id.number == number)
@@ -1050,6 +1145,33 @@ impl<V: Venue> Exec<V> {
             self.halted.remove(alias);
         }
         None
+    }
+}
+
+impl<V: Venue> Admits for Exec<V> {
+    fn declared(&self) -> Vec<String> {
+        self.accounts.0.keys().cloned().collect()
+    }
+    fn shared_accounts(&self) -> &Shared {
+        &self.shared
+    }
+    fn is_halted(&self, alias: &str) -> bool {
+        self.halted.contains(alias)
+    }
+    fn capped_now(&self, alias: &str) -> Option<String> {
+        self.capped(alias)
+    }
+    fn algo_view(&self, alias: &str, strategy: &str) -> checks::View {
+        self.view(alias, strategy)
+    }
+    fn shared_view(&self, alias: &str, client: &str) -> checks::ClientView {
+        self.client_view(alias, client)
+    }
+    fn algo_limits(&self, strategy: &str) -> Option<&checks::AlgoLimits> {
+        self.limits.get(strategy)
+    }
+    fn gate_of(&self) -> Option<&Gate> {
+        self.gate.as_ref()
     }
 }
 

@@ -65,6 +65,14 @@ async fn start(venue: &str) -> Result<(), String> {
         .and_then(|source| Config::load(&source, &Resolver))
         .map_err(|e| e.to_string())?;
     let secrets = EnvSecrets;
+    // Derive's guard (`add-derive-algo-execution`): its own key and
+    // cancel_all; nothing of Hyperliquid's below is started for it.
+    if venue == galata_exec::config::DERIVE {
+        return galata_exec::derive_guard::start(&config, &secrets, async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await;
+    }
     let started = Started::read(&config, venue, &secrets)?;
     let network = match started.exec.network {
         Network::Mainnet => sign::Network::Mainnet,

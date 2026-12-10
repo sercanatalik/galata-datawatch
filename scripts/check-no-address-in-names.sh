@@ -71,6 +71,8 @@ allowed() {
         galata-datawatch-vault/src/lib.rs)                    ;; # the vault's answer, into the loader
         galata-exec/src/run.rs)                               ;; # the master's address, parsed for the venue's reads and a fingerprint; an API wallet's key, into the signer (add-hyperliquid-algo-execution)
         galata-exec/src/bin/galata-exec.rs)                   ;; # galata-exec's bus password, to the connection (add-hyperliquid-algo-execution)
+        galata-exec/src/derive.rs)                            ;; # the Derive wallet, into a signed request's header and body, to the venue, and compared with the wallets the venue names for the key (add-derive-algo-execution)
+        galata-exec/src/derive_serve.rs)                      ;; # the Derive wallet, parsed as the owner orders are signed for; the exec key, into its order signer; galata-exec's bus password, to the connection (add-derive-algo-execution)
         *) return 1 ;;
     esac
 }

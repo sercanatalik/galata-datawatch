@@ -73,7 +73,7 @@ pub const ACCOUNT_KINDS: [&str; 4] = ["fills", "order_updates", "orders", "posit
 
 /// Publish one message to the strategy window, acknowledged; a failure is
 /// logged, and the next complete set repairs it.
-async fn send<T: serde::Serialize>(js: &jetstream::Context, subject: String, value: &T) {
+pub(crate) async fn send<T: serde::Serialize>(js: &jetstream::Context, subject: String, value: &T) {
     let payload = serde_json::to_vec(value).expect("serialises");
     let stored = async { js.publish(subject.clone(), payload.into()).await?.await };
     if let Err(e) = stored.await {
@@ -82,7 +82,7 @@ async fn send<T: serde::Serialize>(js: &jetstream::Context, subject: String, val
 }
 
 /// A strategy's complete set of positions.
-async fn publish_positions(
+pub(crate) async fn publish_positions(
     js: &jetstream::Context,
     venue: &str,
     alias: &str,
@@ -379,7 +379,7 @@ fn exec_update(command: &Command, outcome: &Outcome) -> Option<OrderUpdate> {
 }
 
 /// A time in ms as the broker takes a start.
-fn start_time(ms: u64) -> Result<time::OffsetDateTime, String> {
+pub(crate) fn start_time(ms: u64) -> Result<time::OffsetDateTime, String> {
     time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
         .map_err(|e| e.to_string())
 }
@@ -400,18 +400,18 @@ pub fn halt_key(venue: &str, alias: &str) -> String {
 }
 
 /// Whether a halt record says halted.
-fn halted(value: &[u8]) -> bool {
+pub(crate) fn halted(value: &[u8]) -> bool {
     serde_json::from_slice::<Value>(value).is_ok_and(|v| v["halted"] == true)
 }
 
 /// Who halted an account and when, as its halt record states.
-fn who(value: &[u8]) -> (Option<String>, Option<i64>) {
+pub(crate) fn who(value: &[u8]) -> (Option<String>, Option<i64>) {
     let v = serde_json::from_slice::<Value>(value).unwrap_or_default();
     (v["by"].as_str().map(str::to_string), v["at"].as_i64())
 }
 
 /// Each strategy's algo number, from the records as they stand.
-fn numbers_of(records: &BTreeMap<String, Value>) -> BTreeMap<String, u16> {
+pub(crate) fn numbers_of(records: &BTreeMap<String, Value>) -> BTreeMap<String, u16> {
     records
         .values()
         .filter_map(|r| {
@@ -443,7 +443,7 @@ fn owners_of(
 
 /// Each strategy's limits with its classes' figures, from the records as
 /// they stand (`add-algo-params`).
-fn limits_of(records: &BTreeMap<String, Value>) -> BTreeMap<String, checks::AlgoLimits> {
+pub(crate) fn limits_of(records: &BTreeMap<String, Value>) -> BTreeMap<String, checks::AlgoLimits> {
     records
         .values()
         .filter_map(|r| {
@@ -456,7 +456,7 @@ fn limits_of(records: &BTreeMap<String, Value>) -> BTreeMap<String, checks::Algo
 }
 
 /// The algo records as they stand, by name.
-async fn records_of(algos: &kv::Store) -> BTreeMap<String, Value> {
+pub(crate) async fn records_of(algos: &kv::Store) -> BTreeMap<String, Value> {
     let mut held = BTreeMap::new();
     if let Ok(mut keys) = algos.keys().await {
         while let Some(Ok(key)) = keys.next().await {

@@ -34,5 +34,8 @@ thiserror.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+# The venue-facts probe's WebSocket (examples/derive_probe.rs): cancel-on-disconnect
+# applies to orders sent over the connection that drops.
+tokio-tungstenite.workspace = true
 # A paused clock, for the time the venue is given to answer.
 tokio = { workspace = true, features = ["test-util"] }

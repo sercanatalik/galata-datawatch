@@ -17,6 +17,20 @@
 //! adopt_after_ms = 60000         # a position no algo holds is the hand's after this; 0 never
 //! action_cap_share = 0.9         # new orders stop at this share of the venue's daily cap
 //!
+//! [exec.derive-xyz]             # (add-derive-algo-execution)
+//! network = "mainnet"
+//! allow_mainnet = true
+//! master = "purse"               # the wallet's alias in the ledger
+//! accounts = ["purse_s4", "purse_s5"]
+//! universes = { purse_s4 = "PRIME", purse_s5 = "RWA" }   # the venue's names, each account's one
+//! agent_key_var = "GALATA_EXEC_DERIVE_SESSION_KEY"
+//! guard_key_var = "GALATA_EXEC_GUARD_DERIVE_SESSION_KEY"
+//! exec_share = 0.5               # of the wallet's non-matching budget, with the ledger's and margin's at most 1
+//! matching_share = 0.5           # of the wallet's matching budget, leaving the owner the rest
+//! order_lifetime_secs = 120      # an order's signature lives at most this: 60..=300
+//! key_check_secs = 300           # the session key is checked again this often: 60..=3600
+//! max_wait_secs = 5              # a renewal or new order waits for budget at most this: 1..=30
+//!
 //! [exec.hyperliquid.clients.mcp] # optional: a client granted real orders
 //! accounts = ["acct"]            # shared accounts alone
 //! order_usd = "..."              # each a positive decimal, as text
@@ -103,7 +117,56 @@ pub struct ExecVenue {
     /// refused.
     #[serde(default = "cap_share")]
     pub action_cap_share: f64,
+    /// **Each account's risk universe**, by the venue's own name: Derive's
+    /// alone, required for each of its accounts (`derive-execution`, "Each
+    /// subaccount trades only its declared risk universe").
+    #[serde(default)]
+    pub universes: BTreeMap<String, String>,
+    /// **How long a Derive order's signature lives**, in seconds, 60 to 300:
+    /// the venue removes an order whose signature has lapsed, so this bounds
+    /// how long one outlives galata-exec and its guard together. galata-exec
+    /// renews an order the algo keeps before it lapses. Derive's alone;
+    /// [`ORDER_LIFETIME_SECS`] where not set.
+    #[serde(default)]
+    pub order_lifetime_secs: Option<u64>,
+    /// **galata-exec's share of the wallet's matching budget**: Derive's
+    /// alone; [`MATCHING_SHARE`] where not set, leaving the owner the rest.
+    #[serde(default)]
+    pub matching_share: Option<f64>,
+    /// **How often galata-exec checks its Derive session key again**, in
+    /// seconds: its scopes, its subaccounts and its expiry. Derive's alone;
+    /// [`KEY_CHECK_SECS`] where not set.
+    #[serde(default)]
+    pub key_check_secs: Option<u64>,
+    /// **How long a renewal or a new order may wait for the wallet's
+    /// budget**, in seconds, before it is refused as rate-limited rather than
+    /// sent late. A cancel waits as long as it must. Derive's alone;
+    /// [`MAX_WAIT_SECS`] where not set.
+    #[serde(default)]
+    pub max_wait_secs: Option<u64>,
 }
+
+/// Derive's risk universes, by the venue's names (`design/measured.md`,
+/// 2026-12-09).
+pub const UNIVERSES: [&str; 4] = ["PRIME", "MIDCAP", "ALT", "RWA"];
+
+/// A Derive order's signature lifetime where the configuration does not
+/// say: two minutes.
+pub const ORDER_LIFETIME_SECS: u64 = 120;
+
+/// How often the Derive session key is checked again where the
+/// configuration does not say: five minutes.
+pub const KEY_CHECK_SECS: u64 = 300;
+
+/// How long a Derive renewal or new order may wait for budget where the
+/// configuration does not say.
+pub const MAX_WAIT_SECS: u64 = 5;
+
+/// galata-exec's share of Derive's matching budget where not said.
+pub const MATCHING_SHARE: f64 = 0.5;
+
+/// The venue whose settings above are its alone.
+pub const DERIVE: &str = "derive-xyz";
 
 fn adopt_after() -> u64 {
     60_000
@@ -125,8 +188,8 @@ fn cap_share() -> f64 {
     0.9
 }
 
-/// The venues galata-exec trades today.
-pub const VENUES: [&str; 1] = ["hyperliquid"];
+/// The venues galata-exec's configuration takes.
+pub const VENUES: [&str; 2] = ["hyperliquid", DERIVE];
 
 /// Why `[exec]` was refused.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -216,6 +279,25 @@ pub enum ExecConfigError {
     /// The shared accounts or their clients, refused by their one parser.
     #[error(transparent)]
     Shared(#[from] SharedError),
+    /// **The shares of one Derive wallet's budget above the whole**: the
+    /// budget is the wallet's, whichever service asks.
+    #[error(
+        "ledger.ledger_share {ledger}, margin.derive_share {margin} and exec.{venue}.exec_share \
+         {exec} sum to {sum}, more than the wallet's whole budget: Derive counts every request \
+         of the wallet against one"
+    )]
+    WalletShares {
+        /// Which venue.
+        venue: String,
+        /// The ledger's.
+        ledger: f64,
+        /// The margin optimiser's.
+        margin: f64,
+        /// galata-exec's.
+        exec: f64,
+        /// Their sum.
+        sum: f64,
+    },
     /// A value out of its bounds.
     #[error("[exec.{venue}] {field} = {value} is outside {bounds}")]
     Bounds {
@@ -351,6 +433,23 @@ impl ExecVenue {
                 });
             }
         }
+        if venue == DERIVE {
+            return self.check_derive(venue, config);
+        }
+        for (field, set) in [
+            ("universes", !self.universes.is_empty()),
+            ("order_lifetime_secs", self.order_lifetime_secs.is_some()),
+            ("matching_share", self.matching_share.is_some()),
+            ("key_check_secs", self.key_check_secs.is_some()),
+            ("max_wait_secs", self.max_wait_secs.is_some()),
+        ] {
+            if set {
+                return Err(ExecConfigError::Shape {
+                    venue: v(),
+                    detail: format!("{field} is Derive's alone"),
+                });
+            }
+        }
         self.shared(venue)?;
         let walk = config.capture.walk_share;
         let ledger_share = ledger.map(|l| l.ledger_share).unwrap_or(0.0);
@@ -365,6 +464,129 @@ impl ExecVenue {
             });
         }
         Ok(())
+    }
+
+    /// **Derive's own checks** (`derive-execution`): no shared account, a
+    /// guard key of its own, a universe of the venue's for each account and
+    /// for none else, a lifetime and a matching share in bounds, and the
+    /// wallet's non-matching budget shared with the ledger.
+    fn check_derive(&self, venue: &str, config: &Config) -> Result<(), ExecConfigError> {
+        let v = || venue.to_string();
+        let shape = |detail: String| ExecConfigError::Shape { venue: v(), detail };
+        if !self.shared.is_empty() || !self.clients.is_empty() {
+            return Err(shape(
+                "shared accounts and their clients are Hyperliquid's alone".into(),
+            ));
+        }
+        // design D3: the guard holds a session key of its own, so one key's
+        // token never reaches the other's service.
+        if self.agent_key_var == self.guard_key_var {
+            return Err(shape(format!(
+                "guard_key_var names {}, galata-exec's own key: the guard holds a session key \
+                 of its own",
+                self.guard_key_var
+            )));
+        }
+        for alias in &self.accounts {
+            match self.universes.get(alias) {
+                None => {
+                    return Err(shape(format!(
+                        "universes states none for `{alias}`: each account trades the one \
+                         universe it states, one of {UNIVERSES:?}"
+                    )));
+                }
+                Some(u) if !UNIVERSES.contains(&u.as_str()) => {
+                    return Err(shape(format!(
+                        "universes states `{u}` for `{alias}`, which is not one of the venue's \
+                         {UNIVERSES:?}"
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
+        if let Some(alias) = self.universes.keys().find(|a| !self.accounts.contains(a)) {
+            return Err(shape(format!(
+                "universes names `{alias}`, which accounts does not"
+            )));
+        }
+        let lifetime = self.order_lifetime_secs();
+        if !(60..=300).contains(&lifetime) {
+            return Err(ExecConfigError::Bounds {
+                venue: v(),
+                field: "order_lifetime_secs",
+                value: lifetime.to_string(),
+                bounds: "60..=300",
+            });
+        }
+        let every = self.key_check_secs();
+        if !(60..=3600).contains(&every) {
+            return Err(ExecConfigError::Bounds {
+                venue: v(),
+                field: "key_check_secs",
+                value: every.to_string(),
+                bounds: "60..=3600",
+            });
+        }
+        let wait = self.max_wait_secs();
+        if !(1..=30).contains(&wait) {
+            return Err(ExecConfigError::Bounds {
+                venue: v(),
+                field: "max_wait_secs",
+                value: wait.to_string(),
+                bounds: "1..=30",
+            });
+        }
+        let matching = self.matching_share();
+        if !(0.01..=1.0).contains(&matching) {
+            return Err(ExecConfigError::Bounds {
+                venue: v(),
+                field: "matching_share",
+                value: matching.to_string(),
+                bounds: "0.01..=1",
+            });
+        }
+        let ledger = config
+            .ledger
+            .as_ref()
+            .map(|l| l.ledger_share)
+            .unwrap_or(0.0);
+        let margin = config.margin_derive_share();
+        let sum = ledger + margin + self.exec_share;
+        if sum > 1.0 + 1e-9 {
+            return Err(ExecConfigError::WalletShares {
+                venue: v(),
+                ledger,
+                margin,
+                exec: self.exec_share,
+                sum,
+            });
+        }
+        Ok(())
+    }
+
+    /// An account's risk universe, where its venue states one.
+    pub fn universe_of(&self, alias: &str) -> Option<&str> {
+        self.universes.get(alias).map(String::as_str)
+    }
+
+    /// How long an order's signature lives, in seconds.
+    pub fn order_lifetime_secs(&self) -> u64 {
+        self.order_lifetime_secs.unwrap_or(ORDER_LIFETIME_SECS)
+    }
+
+    /// How often the session key is checked again, in seconds.
+    pub fn key_check_secs(&self) -> u64 {
+        self.key_check_secs.unwrap_or(KEY_CHECK_SECS)
+    }
+
+    /// How long a renewal or a new order may wait for budget, in seconds.
+    pub fn max_wait_secs(&self) -> u64 {
+        self.max_wait_secs.unwrap_or(MAX_WAIT_SECS)
+    }
+
+    /// galata-exec's share of the wallet's matching budget.
+    pub fn matching_share(&self) -> f64 {
+        self.matching_share.unwrap_or(MATCHING_SHARE)
     }
 
     /// **The shared accounts and their clients**, as `galata_wire::shared`
@@ -635,5 +857,165 @@ orders_per_minute = 10
         ))
         .unwrap();
         assert_eq!(one.agent_key_var, one.guard_key_var);
+    }
+
+    // ---- Derive (add-derive-algo-execution) --------------------------------
+
+    const DERIVE_LEDGER: &str = r#"
+[ledger.account.purse]
+venue = "derive-xyz"
+address_var = "WALLET"
+session_key_var = "LEDGER_KEY"
+market = "mainnet"
+"#;
+
+    fn derive(extra: &str) -> Result<ExecVenue, ExecConfigError> {
+        let committed = include_str!("../../../config/datawatch.toml");
+        let doc = format!("{committed}\n{LEDGER}\n{DERIVE_LEDGER}\n[exec.derive-xyz]\n{extra}");
+        let config = Config::load_from_str(
+            &doc,
+            galata_datawatch::config::Origin::File("test".into()),
+            &Any,
+        )
+        .expect("the document loads");
+        ExecVenue::from_config(&config, DERIVE)
+    }
+
+    const DERIVE_GOOD: &str = r#"
+network = "mainnet"
+allow_mainnet = true
+master = "purse"
+accounts = ["purse_s4", "purse_s5"]
+universes = { purse_s4 = "PRIME", purse_s5 = "RWA" }
+agent_key_var = "EXEC_KEY"
+exec_share = 0.5
+guard_key_var = "GUARD_KEY"
+"#;
+
+    #[test]
+    fn a_derive_table_states_each_accounts_universe_and_takes_its_defaults() {
+        let e = derive(DERIVE_GOOD).unwrap();
+        assert_eq!(e.universe_of("purse_s4"), Some("PRIME"));
+        assert_eq!(e.universe_of("purse_s5"), Some("RWA"));
+        assert_eq!(e.order_lifetime_secs(), 120);
+        assert_eq!(e.key_check_secs(), 300);
+        assert_eq!(e.max_wait_secs(), 5);
+        assert_eq!(e.matching_share(), 0.5);
+        let e = derive(&format!(
+            "{DERIVE_GOOD}order_lifetime_secs = 300\nmatching_share = 0.3\n"
+        ))
+        .unwrap();
+        assert_eq!((e.order_lifetime_secs(), e.matching_share()), (300, 0.3));
+    }
+
+    #[test]
+    fn a_derive_table_is_refused_by_name_for_each_fault() {
+        let refused = |doc: &str| derive(doc).unwrap_err().to_string();
+        let without_universes = DERIVE_GOOD.replace(
+            "universes = { purse_s4 = \"PRIME\", purse_s5 = \"RWA\" }\n",
+            "universes = { purse_s4 = \"PRIME\" }\n",
+        );
+        assert!(refused(&without_universes).contains("purse_s5"));
+        // derive-execution, "A universe the venue does not name".
+        let crypto = DERIVE_GOOD.replace("\"RWA\"", "\"crypto\"");
+        let why = refused(&crypto);
+        assert!(
+            ["crypto", "purse_s5", "PRIME", "MIDCAP", "ALT", "RWA"]
+                .iter()
+                .all(|w| why.contains(w)),
+            "{why}"
+        );
+        let stray = DERIVE_GOOD.replace(
+            "purse_s5 = \"RWA\"",
+            "purse_s5 = \"RWA\", purse_s9 = \"ALT\"",
+        );
+        assert!(refused(&stray).contains("purse_s9"));
+        // design D3: the guard's key is its own.
+        let one_key = DERIVE_GOOD.replace("\"GUARD_KEY\"", "\"EXEC_KEY\"");
+        let why = refused(&one_key);
+        assert!(
+            why.contains("guard_key_var") && why.contains("of its own"),
+            "{why}"
+        );
+        // derive-execution, "A configured module address": no setting names
+        // a module; the compiled-in trade module is the only one signed for.
+        let why = refused(&format!(
+            "{DERIVE_GOOD}trade_module = \"0x87F2863866D85E3192a35A73b388BD625D83f2be\"\n"
+        ));
+        assert!(why.contains("trade_module"), "{why}");
+        // derive-execution, "A lifetime too long".
+        let why = refused(&format!("{DERIVE_GOOD}order_lifetime_secs = 600\n"));
+        assert!(
+            why.contains("order_lifetime_secs") && why.contains("600") && why.contains("60..=300"),
+            "{why}"
+        );
+        assert!(refused(&format!("{DERIVE_GOOD}order_lifetime_secs = 30\n")).contains("60..=300"));
+        assert!(refused(&format!("{DERIVE_GOOD}matching_share = 0\n")).contains("matching_share"));
+        assert!(refused(&format!("{DERIVE_GOOD}key_check_secs = 10\n")).contains("key_check_secs"));
+        assert!(refused(&format!("{DERIVE_GOOD}max_wait_secs = 60\n")).contains("1..=30"));
+        // The wallet's budget: the ledger's 0.25 and 0.8 is more than the whole.
+        let greedy = DERIVE_GOOD.replace("exec_share = 0.5", "exec_share = 0.8");
+        let why = refused(&greedy);
+        assert!(
+            why.contains("ledger_share") && why.contains("wallet"),
+            "{why}"
+        );
+        // derive-execution, "Shares above the wallet's budget": the ledger's
+        // and margin's 0.4 each and galata-exec's 0.3, named with their sum.
+        let with = |ledger_share: &str, exec: &str| {
+            let committed = include_str!("../../../config/datawatch.toml");
+            let ledger = LEDGER.replace("ledger_share = 0.25", ledger_share);
+            let table = DERIVE_GOOD.replace("exec_share = 0.5", exec);
+            let doc = format!(
+                "{committed}\n{ledger}\n{DERIVE_LEDGER}\n[exec.derive-xyz]\n{table}\n\
+                 [margin]\nderive_share = 0.4\n"
+            );
+            let config = Config::load_from_str(
+                &doc,
+                galata_datawatch::config::Origin::File("test".into()),
+                &Any,
+            )
+            .expect("the document loads");
+            ExecVenue::from_config(&config, DERIVE)
+        };
+        let why = with("ledger_share = 0.4", "exec_share = 0.3")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            [
+                "ledger_share 0.4",
+                "derive_share 0.4",
+                "exec_share 0.3",
+                "sum to 1.1"
+            ]
+            .iter()
+            .all(|w| why.contains(w)),
+            "{why}"
+        );
+        assert!(with("ledger_share = 0.3", "exec_share = 0.3").is_ok());
+        // An optimiser stating no share takes its default, 0.2.
+        let defaulted = DERIVE_GOOD.replace("exec_share = 0.5", "exec_share = 0.6");
+        let why = refused(&format!("{defaulted}\n[margin]\nsession_key_var = \"X\"\n"));
+        assert!(why.contains("derive_share 0.2"), "{why}");
+        assert!(refused(&format!("{DERIVE_GOOD}shared = [\"purse\"]\n")).contains("Hyperliquid"));
+        let mainnet_without_switch = DERIVE_GOOD.replace("allow_mainnet = true\n", "");
+        assert!(matches!(
+            derive(&mainnet_without_switch),
+            Err(ExecConfigError::MainnetNotAllowed(_))
+        ));
+    }
+
+    #[test]
+    fn derives_fields_are_refused_on_hyperliquid() {
+        for field in [
+            "universes = { acct_s1 = \"PRIME\" }",
+            "order_lifetime_secs = 120",
+            "matching_share = 0.5",
+            "key_check_secs = 300",
+            "max_wait_secs = 5",
+        ] {
+            let why = exec(&format!("{GOOD}{field}\n")).unwrap_err().to_string();
+            assert!(why.contains("Derive's alone"), "{field}: {why}");
+        }
     }
 }

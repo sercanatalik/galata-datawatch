@@ -7408,3 +7408,43 @@ Publication on `accounts.derive-xyz.*` follows the receipt on the same host
 and was not timed separately. Half a second is well inside what a hedge that
 reprices at most once a minute needs, so the strategy window can fold the
 ledger's stream as it does for Hyperliquid and no second fill path is needed.
+
+## Derive's order path, probed on mainnet — 2026-12-09
+
+`add-derive-algo-execution` task 6.1 (design D5, D12).
+`crates/galata-exec/examples/derive_probe.rs`, run by hand on a new PRIME
+portfolio subaccount with ETH-PERP, each step with the owner's go-ahead.
+Three session keys, registered by the owner and limited to the two new
+subaccounts: the exec key, the guard key and a short-lived probe key. Every
+order was the venue's minimum size and post-only at the lowest price the
+venue takes, which cannot fill, except the MMP step's one taker trade and
+the trade that closed it. The venue's answers are kept in
+`crates/galata-datawatch/tests/fixtures/derive_xyz/venue_facts/probe_*.json`,
+with no id, address, signature, price or size.
+
+| Fact | Measured |
+|---|---|
+| An order signed by `derive_sign` (design D4) | `private/order_debug` computed the same action hash, encoded data, data hash and typed-data hash, naming the exec key as signer. Placed, it was accepted, resting `open` with its label and `mmp: true`. |
+| The nonce | Must be a decimal string. A JSON number is refused: -32602, "expected a nonce as a decimal string" (`probe_refusals.json`). |
+| The price band | The lowest accepted ETH-PERP buy (`minp` on the ticker) was about 2% under the index. A post-only order far from mid is not available. |
+| `private/replace` | The new order rests with the same label; the old one is `cancelled`. |
+| An MMP order signed for 30 s | Gone from open orders after 26 s, and `private/get_order` then answers 11006 "Does not exist". |
+| A cancelled or expired MMP order | **Absent from the venue's record**: `private/get_order_history` for the day lists the two cancelled non-MMP orders and the two filled orders, and none of the eight cancelled or lapsed MMP ones (`probe_orders.json`). |
+| `cancel_all` with the guard's key | Cancelled the order the exec key had placed. |
+| The exec key on a subaccount it is not limited to | Refused, 14020 "The X-DeriveWallet header does not match the requested subaccount_id or wallet"; nothing rested. |
+| Turning on cancel-on-disconnect with a key limited to two subaccounts | Refused, 14031 "cancel on disconnect requires a session key scoped for all subaccounts". Off, an MMP and a non-MMP order both stayed open after their socket closed. |
+| An MMP amount limit below one taker fill | Not tripped: after a minimum-size taker buy on an MMP order, `private/get_mmp_config` stated the currency not frozen, and a further MMP order was accepted (`probe_trades.json`: both trades `taker`). |
+| Reading MMP with the exec key (2026-12-10) | `private/get_mmp_config` answers galata-exec's own key: one row per currency set, `{currency, is_frozen, mmp_amount_limit, mmp_delta_limit, mmp_interval, mmp_frozen_time, mmp_unfreeze_time}`, and no row for a currency never set. A subaccount's universe is `risk_universe_id` in `private/get_subaccount`, read with the same key. |
+
+**What follows**:
+
+- **The signature's expiry is the order's deadline** (design D5): the venue
+  removes the order without galata-exec. Cancel-on-disconnect is not used.
+  It would need a key spanning every subaccount, which design D3 forbids.
+- **galata-exec cannot learn a lapse from order history**: an MMP order
+  that lapses or is cancelled leaves no record there. It learns it from open
+  orders and from `private/get_order` answering 11006. The ledger's order
+  updates, which come from the same history, never name such an order.
+- **MMP's trip is unproven.** A taker fill does not count toward it, so a
+  hedge sent as a taker does not trip it either. galata's own net-delta and
+  greek limits are the cap that does not depend on the venue.

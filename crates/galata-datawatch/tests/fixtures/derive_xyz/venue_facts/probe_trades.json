@@ -1,0 +1,16 @@
+[
+  {
+    "direction": "buy",
+    "instrument_name": "ETH-PERP",
+    "label": "probe-mmp-buy",
+    "liquidity_role": "taker",
+    "timestamp": 1796847823829
+  },
+  {
+    "direction": "sell",
+    "instrument_name": "ETH-PERP",
+    "label": "probe-mmp-close",
+    "liquidity_role": "taker",
+    "timestamp": 1796847825908
+  }
+]

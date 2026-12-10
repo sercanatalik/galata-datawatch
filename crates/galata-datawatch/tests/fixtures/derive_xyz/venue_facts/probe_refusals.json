@@ -1,0 +1,19 @@
+{
+  "_note": "The venue's error objects from the 6.1 probe, 2026-12-09, quoted from the probe's output; subaccount ids replaced with <subaccount>.",
+  "order_on_a_subaccount_the_key_is_not_limited_to": {
+    "method": "private/order",
+    "error": { "code": 14020, "message": "The X-DeriveWallet header does not match the requested subaccount_id or wallet", "data": null }
+  },
+  "cancel_on_disconnect_with_a_limited_key": {
+    "method": "private/set_cancel_on_disconnect",
+    "error": { "code": 14031, "message": "Unauthorized Key Scope", "data": "cancel on disconnect requires a session key scoped for all subaccounts; the key is scoped only to subaccounts [<subaccount>, <subaccount>]" }
+  },
+  "an_mmp_order_after_its_signature_lapsed": {
+    "method": "private/get_order",
+    "error": { "code": 11006, "message": "Does not exist", "data": "Order does not exist." }
+  },
+  "nonce_as_a_number": {
+    "method": "private/order_debug",
+    "error": { "code": -32602, "message": "Invalid params", "data": "Invalid params: invalid type: number, expected a nonce as a decimal string" }
+  }
+}

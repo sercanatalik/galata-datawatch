@@ -27,6 +27,7 @@
 use std::str::FromStr;
 
 use galata_datawatch::config::Config;
+use galata_datawatch::config::MARGIN_DERIVE_SHARE;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 
@@ -52,6 +53,9 @@ pub struct MarginConfig {
     pub funding_hours: u32,
     /// The largest share of the trade, in percent, one venue may hold.
     pub venue_cap_pct: u32,
+    /// Its share of the Derive wallet's non-matching budget, which the ledger
+    /// and galata-exec share with it (`add-derive-algo-execution`).
+    pub derive_share: Decimal,
 }
 
 /// The accounts per venue.
@@ -91,6 +95,10 @@ struct Raw {
     split_pct: Vec<u32>,
     funding_hours: u32,
     venue_cap_pct: u32,
+    /// Optional: [`MARGIN_DERIVE_SHARE`] where absent. A number or a decimal
+    /// string, read exactly either way.
+    #[serde(default)]
+    derive_share: Option<toml::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -223,6 +231,20 @@ impl MarginConfig {
             ));
         }
 
+        let derive_share = match &raw.derive_share {
+            None => Decimal::try_from(MARGIN_DERIVE_SHARE).unwrap_or_default(),
+            Some(toml::Value::String(text)) => text.parse().unwrap_or(Decimal::ZERO),
+            Some(value) => value.to_string().parse().unwrap_or(Decimal::ZERO),
+        };
+        if !(derive_share > Decimal::ZERO && derive_share <= Decimal::ONE) {
+            problems.push(format!(
+                "`derive_share` must be a number above 0 and at most 1: {}",
+                raw.derive_share
+                    .as_ref()
+                    .map_or_else(|| derive_share.to_string(), toml::Value::to_string)
+            ));
+        }
+
         if !problems.is_empty() {
             return Err(ConfigError { problems });
         }
@@ -234,6 +256,7 @@ impl MarginConfig {
             split_pct: raw.split_pct,
             funding_hours: raw.funding_hours,
             venue_cap_pct: raw.venue_cap_pct,
+            derive_share,
         })
     }
 }
@@ -288,6 +311,26 @@ hyperliquid = ["acct"]
         MarginConfig::from_table(&table(text), cadence)
             .expect_err("refused")
             .problems
+    }
+
+    #[test]
+    fn the_derive_share_is_the_one_galata_exec_sums_and_is_bounded() {
+        let config = MarginConfig::from_table(&table(VALID), Some(300)).unwrap();
+        assert_eq!(config.derive_share.to_string(), "0.2");
+        for stated in ["0.3", "\"0.3\""] {
+            let text = format!("derive_share = {stated}\n{VALID}");
+            assert_eq!(
+                MarginConfig::from_table(&table(&text), Some(300))
+                    .unwrap()
+                    .derive_share
+                    .to_string(),
+                "0.3"
+            );
+        }
+        for bad in ["0.0", "1.5", "\"lots\""] {
+            let why = refused(&format!("derive_share = {bad}\n{VALID}"), Some(300));
+            assert!(why.iter().any(|p| p.contains("derive_share")), "{why:?}");
+        }
     }
 
     #[test]
