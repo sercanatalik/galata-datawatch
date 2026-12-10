@@ -1011,6 +1011,18 @@ impl Algo for Chaser {
         Declared::market([], [Kind::Quotes])
     }
     fn on_start(&mut self, ctx: &mut Ctx, _book: &Book) {
+        // A listing the runner read before the algo was running is kept, not
+        // handed: it is in the chain's options at start (core, "Kept in every
+        // phase, handed while running"). The runner's first read of its
+        // chains races the start, so the listing reaches the algo here or
+        // through `on_listing`, and either is its chain's listing reaching it.
+        let mut listed = self.listed.lock().unwrap();
+        listed.extend(
+            ctx.chain_options("derive-xyz", "BTC")
+                .iter()
+                .map(|o| o.ticker.clone()),
+        );
+        drop(listed);
         ctx.follow(Instrument::new("derive-xyz", &self.option));
     }
     fn on_market(&mut self, _ctx: &mut Ctx, envelope: &Envelope) {
