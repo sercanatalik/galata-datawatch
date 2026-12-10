@@ -40,6 +40,9 @@ pub struct Resting {
     pub expiry: u64,
     /// Why its renewal was refused: it is left to lapse.
     pub refused: Option<String>,
+    /// Whether its renewal waits for budget (`derive_pace`): not due again
+    /// meanwhile.
+    pub queued: bool,
 }
 
 /// **An algo order no longer resting**, for the strategy window and the
@@ -132,6 +135,7 @@ impl Lifetimes {
                 signed_ms,
                 expiry: request.action.expiry,
                 refused: None,
+                queued: false,
             },
         );
     }
@@ -159,11 +163,28 @@ impl Lifetimes {
             .iter()
             .filter(|(_, r)| {
                 r.refused.is_none()
+                    && !r.queued
                     && self.renew_at_ms(r.signed_ms) <= now_ms
                     && now_ms < r.expiry * 1000
             })
             .map(|(label, _)| label.clone())
             .collect()
+    }
+
+    /// Mark `label`'s renewal as waiting for budget.
+    pub fn queued(&mut self, label: &str) {
+        if let Some(r) = self.resting.get_mut(label) {
+            r.queued = true;
+        }
+    }
+
+    /// **Refuse `label`'s renewal** (rate-limited, or not sent in time): it
+    /// is left to lapse at its expiry.
+    pub fn refuse(&mut self, label: &str, why: &str) {
+        if let Some(r) = self.resting.get_mut(label) {
+            r.refused = Some(why.to_string());
+            r.queued = false;
+        }
     }
 
     /// **Learn from the venue's open orders on `alias`**, read at
@@ -249,8 +270,8 @@ pub async fn open_ids<V: DeriveVenue>(
 }
 
 /// **Renew every order due at `now_ms`** by `private/replace`, each signed
-/// afresh for the declared lifetime with its label kept. A refusal is not
-/// retried: the order lapses at its expiry.
+/// afresh for the declared lifetime with its label kept, unpaced. A refusal
+/// is not retried: the order lapses at its expiry.
 pub async fn renew_due<V: DeriveVenue>(
     venue: &V,
     signer: &Signer,
@@ -259,43 +280,59 @@ pub async fn renew_due<V: DeriveVenue>(
 ) -> Vec<Renewal> {
     let mut out = Vec::new();
     for label in lifetimes.due(now_ms) {
-        let Some(r) = lifetimes.resting.get(&label).cloned() else {
-            continue;
-        };
-        let expiry = lifetimes.expiry(now_ms);
-        let sent = match signer.sign(&r.terms, now_ms, expiry) {
+        out.extend(renew_one(venue, signer, lifetimes, &label, now_ms).await);
+    }
+    out
+}
+
+/// **Renew `label`** at `now_ms`, as the pacer lets it go. `None` where it is
+/// no longer kept; refused where its signature has lapsed meanwhile.
+pub async fn renew_one<V: DeriveVenue>(
+    venue: &V,
+    signer: &Signer,
+    lifetimes: &mut Lifetimes,
+    label: &str,
+    now_ms: u64,
+) -> Option<Renewal> {
+    let r = lifetimes.resting.get(label).cloned()?;
+    let expiry = lifetimes.expiry(now_ms);
+    let sent = if now_ms >= r.expiry * 1000 {
+        Err("not sent before its expiry".to_string())
+    } else {
+        match signer.sign(&r.terms, now_ms, expiry) {
             Ok(request) => derive_order::renew(venue, &r.order_id, &request)
                 .await
                 .map_err(|e| e.to_string()),
             Err(e) => Err(e.to_string()),
-        };
-        let new = sent.and_then(|order: Value| {
-            order["order_id"]
-                .as_str()
-                .map(str::to_string)
-                .ok_or_else(|| "the venue's replacement stated no order id".to_string())
-        });
-        let Some(kept) = lifetimes.resting.get_mut(&label) else {
-            continue;
-        };
-        match new {
-            Ok(new) => {
-                kept.order_id = new.clone();
-                kept.signed_ms = now_ms;
-                kept.expiry = expiry;
-                out.push(Renewal::Renewed {
-                    label,
-                    old: r.order_id,
-                    new,
-                });
-            }
-            Err(why) => {
-                kept.refused = Some(why.clone());
-                out.push(Renewal::Refused { label, why });
-            }
+        }
+    };
+    let new = sent.and_then(|order: Value| {
+        order["order_id"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| "the venue's replacement stated no order id".to_string())
+    });
+    match new {
+        Ok(new) => {
+            let kept = lifetimes.resting.get_mut(label)?;
+            kept.order_id = new.clone();
+            kept.signed_ms = now_ms;
+            kept.expiry = expiry;
+            kept.queued = false;
+            Some(Renewal::Renewed {
+                label: label.to_string(),
+                old: r.order_id,
+                new,
+            })
+        }
+        Err(why) => {
+            lifetimes.refuse(label, &why);
+            Some(Renewal::Refused {
+                label: label.to_string(),
+                why,
+            })
         }
     }
-    out
 }
 
 #[cfg(test)]
@@ -515,5 +552,51 @@ mod tests {
         assert_eq!(AlgoId::decode(&published.cloid), AlgoId::decode(&label()));
         // The renewal released when the algo cancels or the order fills.
         assert!(l.release(&label()).is_some_and(|r| &r.order_id == new));
+    }
+
+    /// derive-execution, pacing: a renewal waits behind a cancel, and one
+    /// held past the bound is refused as rate-limited and lapses.
+    #[tokio::test]
+    async fn a_paced_renewal_goes_after_a_cancel_and_one_held_too_long_lapses() {
+        use crate::derive_pace::{Kind, Pacer};
+        let (v, s, mut l) = (DeriveStandin::default(), signer(), Lifetimes::new(120));
+        placed(&v, &s, &mut l).await;
+        let at = T0 + 80 * SECOND;
+        v.with(|st| st.now_s = at / SECOND);
+        let mut pacer: Pacer<String> = Pacer::new(0.5, 0.5, 5, T0);
+        for label in l.due(at) {
+            pacer.push(Kind::Renewal, &terms().instrument, label.clone(), at);
+            l.queued(&label);
+        }
+        assert!(l.due(at + SECOND).is_empty(), "queued once");
+        pacer.push(Kind::Cancel, "BTC-PERP", "a cancel".into(), at);
+        let first = pacer.next(at).unwrap();
+        assert_eq!(first.kind, Kind::Cancel);
+        let second = pacer.next(at).unwrap();
+        let r = renew_one(&v, &s, &mut l, &second.item, at).await;
+        assert!(matches!(r, Some(Renewal::Renewed { .. })), "{r:?}");
+        assert!(!l.resting()[&label()].queued);
+
+        // The next one waits past the bound: refused, and left to lapse.
+        let at = at + 80 * SECOND;
+        for label in l.due(at) {
+            pacer.push(Kind::Renewal, &terms().instrument, label.clone(), at);
+            l.queued(&label);
+        }
+        for _ in 0..10 {
+            pacer.push(Kind::Cancel, "BTC-PERP", "a cancel".into(), at);
+        }
+        let late = pacer.overdue(at + 6 * SECOND);
+        assert_eq!(late.len(), 1);
+        l.refuse(&late[0].0.item, &late[0].1.to_string());
+        assert!(l.due(at + 7 * SECOND).is_empty());
+        let gone = l.lapse_expired(at + 41 * SECOND);
+        assert!(
+            gone[0].lapsed
+                && gone[0]
+                    .refused
+                    .as_deref()
+                    .is_some_and(|w| w.starts_with("rate-limited"))
+        );
     }
 }

@@ -29,6 +29,7 @@
 //! matching_share = 0.5           # of the wallet's matching budget, leaving the owner the rest
 //! order_lifetime_secs = 120      # an order's signature lives at most this: 60..=300
 //! key_check_secs = 300           # the session key is checked again this often: 60..=3600
+//! max_wait_secs = 5              # a renewal or new order waits for budget at most this: 1..=30
 //!
 //! [exec.hyperliquid.clients.mcp] # optional: a client granted real orders
 //! accounts = ["acct"]            # shared accounts alone
@@ -137,6 +138,12 @@ pub struct ExecVenue {
     /// [`KEY_CHECK_SECS`] where not set.
     #[serde(default)]
     pub key_check_secs: Option<u64>,
+    /// **How long a renewal or a new order may wait for the wallet's
+    /// budget**, in seconds, before it is refused as rate-limited rather than
+    /// sent late. A cancel waits as long as it must. Derive's alone;
+    /// [`MAX_WAIT_SECS`] where not set.
+    #[serde(default)]
+    pub max_wait_secs: Option<u64>,
 }
 
 /// Derive's risk universes, by the venue's names (`design/measured.md`,
@@ -150,6 +157,10 @@ pub const ORDER_LIFETIME_SECS: u64 = 120;
 /// How often the Derive session key is checked again where the
 /// configuration does not say: five minutes.
 pub const KEY_CHECK_SECS: u64 = 300;
+
+/// How long a Derive renewal or new order may wait for budget where the
+/// configuration does not say.
+pub const MAX_WAIT_SECS: u64 = 5;
 
 /// galata-exec's share of Derive's matching budget where not said.
 pub const MATCHING_SHARE: f64 = 0.5;
@@ -427,6 +438,7 @@ impl ExecVenue {
             ("order_lifetime_secs", self.order_lifetime_secs.is_some()),
             ("matching_share", self.matching_share.is_some()),
             ("key_check_secs", self.key_check_secs.is_some()),
+            ("max_wait_secs", self.max_wait_secs.is_some()),
         ] {
             if set {
                 return Err(ExecConfigError::Shape {
@@ -503,6 +515,15 @@ impl ExecVenue {
                 bounds: "60..=3600",
             });
         }
+        let wait = self.max_wait_secs();
+        if !(1..=30).contains(&wait) {
+            return Err(ExecConfigError::Bounds {
+                venue: v(),
+                field: "max_wait_secs",
+                value: wait.to_string(),
+                bounds: "1..=30",
+            });
+        }
         let matching = self.matching_share();
         if !(0.01..=1.0).contains(&matching) {
             return Err(ExecConfigError::Bounds {
@@ -542,6 +563,11 @@ impl ExecVenue {
     /// How often the session key is checked again, in seconds.
     pub fn key_check_secs(&self) -> u64 {
         self.key_check_secs.unwrap_or(KEY_CHECK_SECS)
+    }
+
+    /// How long a renewal or a new order may wait for budget, in seconds.
+    pub fn max_wait_secs(&self) -> u64 {
+        self.max_wait_secs.unwrap_or(MAX_WAIT_SECS)
     }
 
     /// galata-exec's share of the wallet's matching budget.
@@ -859,6 +885,7 @@ guard_key_var = "GUARD_KEY"
         assert_eq!(e.universe_of("purse_s5"), Some("RWA"));
         assert_eq!(e.order_lifetime_secs(), 120);
         assert_eq!(e.key_check_secs(), 300);
+        assert_eq!(e.max_wait_secs(), 5);
         assert_eq!(e.matching_share(), 0.5);
         let e = derive(&format!(
             "{DERIVE_GOOD}order_lifetime_secs = 300\nmatching_share = 0.3\n"
@@ -898,6 +925,7 @@ guard_key_var = "GUARD_KEY"
         assert!(refused(&format!("{DERIVE_GOOD}order_lifetime_secs = 30\n")).contains("60..=300"));
         assert!(refused(&format!("{DERIVE_GOOD}matching_share = 0\n")).contains("matching_share"));
         assert!(refused(&format!("{DERIVE_GOOD}key_check_secs = 10\n")).contains("key_check_secs"));
+        assert!(refused(&format!("{DERIVE_GOOD}max_wait_secs = 60\n")).contains("1..=30"));
         // The wallet's budget: the ledger's 0.25 and 0.8 is more than the whole.
         let greedy = DERIVE_GOOD.replace("exec_share = 0.5", "exec_share = 0.8");
         let why = refused(&greedy);
@@ -920,6 +948,7 @@ guard_key_var = "GUARD_KEY"
             "order_lifetime_secs = 120",
             "matching_share = 0.5",
             "key_check_secs = 300",
+            "max_wait_secs = 5",
         ] {
             let why = exec(&format!("{GOOD}{field}\n")).unwrap_err().to_string();
             assert!(why.contains("Derive's alone"), "{field}: {why}");
