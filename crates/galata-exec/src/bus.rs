@@ -82,7 +82,7 @@ pub(crate) async fn send<T: serde::Serialize>(js: &jetstream::Context, subject: 
 }
 
 /// A strategy's complete set of positions.
-async fn publish_positions(
+pub(crate) async fn publish_positions(
     js: &jetstream::Context,
     venue: &str,
     alias: &str,

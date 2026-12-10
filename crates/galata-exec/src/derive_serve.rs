@@ -32,7 +32,7 @@ use galata_broker::streams::{
     ACCOUNT_STREAM, ALGOS_BUCKET, EXEC_BUCKET, EXEC_ORDER_STREAM, exec_orders_subject,
     strategy_subject,
 };
-use galata_wire::exec::window::{OpenOrder, OpenOrders, Positions, Refusal};
+use galata_wire::exec::window::{OpenOrder, OpenOrders, Refusal};
 use galata_wire::exec::{Command, Message};
 use galata_wire::{Event, Kind, Side};
 use rust_decimal::Decimal;
@@ -645,16 +645,7 @@ fn report_gone(gone: &[Gone]) {
 }
 
 async fn publish_positions(js: &jetstream::Context, alias: &str, strategy: &str, window: &Window) {
-    let set = Positions {
-        as_of_ms: now_ms(),
-        positions: window.positions(strategy),
-    };
-    send(
-        js,
-        strategy_subject(crate::config::DERIVE, alias, strategy, "positions"),
-        &set,
-    )
-    .await;
+    crate::bus::publish_positions(js, crate::config::DERIVE, alias, strategy, window).await;
 }
 
 /// **Start galata-exec on Derive** (`derive-execution`, `execution-gateway`):
