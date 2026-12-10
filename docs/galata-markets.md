@@ -173,6 +173,16 @@ curl -sH "$T" "$M/v1/watchlist/candidates/derive-xyz/BTC/2026-12-25"
   ([execution](execution.md#a-position-held-by-hand-on-an-algo-account)),
   is `well`. galata-watcher says it once and sends no recovery.
 
+  **A finding of kind `resynced` is a statement too**
+  (`alert-on-algo-resync`): `exec:<venue>/resynced/<alias>/<coin>/<time in ms>`
+  says an algo's position in a coin only it trades was set to the venue's
+  after a hand trade
+  ([execution](execution.md)). It names the account, the algo, the coin, the
+  time and whether a hand fill or an adoption made it, never a size or a
+  price. It stands while galata-exec's report lists that resync and for 24
+  hours at most. A reader built before the kind takes it for a fault, so
+  galata-watcher is updated first.
+
   `exec:<venue>/undetermined-fill/<alias>/<coin>` is a warning: a fill whose
   owner the venue has not stated for a minute, held with the hand's while
   galata-exec asks again

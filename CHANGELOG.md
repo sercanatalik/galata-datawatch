@@ -26,6 +26,12 @@ break.
 
 ### Added
 
+**Health states a resync of an algo's position** (`alert-on-algo-resync`).
+The newest resync galata-exec reports for each algo's coin is a finding of
+kind `resynced`, `exec:<venue>/resynced/<alias>/<coin>/<time in ms>`, that
+lowers no state and stands for a day at most. It holds no size and no price.
+A reader that treats an unknown kind as a fault must learn the kind first.
+
 **An algo's scope may name an option chain** (`add-derive-algo-execution`,
 phase 2). `{"venue": "derive-xyz", "chain": "BTC", "max_days": 30}` admits
 every listed, active option of the underlying expiring within the horizon at
