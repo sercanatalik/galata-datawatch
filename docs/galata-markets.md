@@ -921,3 +921,48 @@ GET    /v1/algos/{name}/chains  -> {chains: [{venue, underlying, max_days, read_
   time, and on a disable or a pause how many orders it cancelled. No answer and no change
   carries the digest. The records themselves are the `ALGOS` bucket; only
   galata-markets writes either.
+
+## Memory: jemalloc, and what it gives back
+
+On Linux, galata-markets allocates with **jemalloc**, linked into this binary
+alone (`adopt-markets-jemalloc`). It is jemalloc 5.3.0, from
+`tikv-jemallocator` 0.6.1, pinned: 5.4.0 (from 0.8) gave memory back as well,
+but peaked about 450 MB higher inside each burst. The other services in the
+markets image keep the system allocator. Under bursts of large history answers
+(a day of an account's `positions` is tens of thousands of rows), glibc kept
+about 1 GB resident between bursts, even with `MALLOC_ARENA_MAX=2`. jemalloc
+with the settings below returned to about 40 MB within seconds of answering
+(`measure-markets-allocator`, measured on a copy, never on production).
+
+**Its settings are compiled in**, from the workspace's `.cargo/config.toml`:
+
+```text
+background_thread:true   a thread of jemalloc's own returns freed pages while the service is idle
+dirty_decay_ms:1000      freed pages go back to the system after a second
+muzzy_decay_ms:0         and are not held in between
+```
+
+**It says what it runs with at start**, one line in its log:
+
+```text
+INFO galata_markets: allocator allocator=jemalloc 5.3.0-…, background_thread true, compiled with background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0
+```
+
+`background_thread true` is read back from jemalloc and is the proof the
+compiled-in settings applied (jemalloc's default is off). A line saying
+`compiled with no configuration`, or `background_thread false`, means a build
+without `.cargo/config.toml`: do not deploy it. Two things fail in that case:
+a test in `crates/galata-markets/src/allocator.rs`, and the image build itself.
+`deploy/container/Containerfile.markets` copies `.cargo/` into its build stage
+and runs the new binary once, refusing the image unless its first line reads
+`background_thread true`. (The first build of this change left `.cargo/` out
+of the image and ran jemalloc untuned. Its start-up line showed it before
+anything was deployed.)
+
+**To try other settings without a rebuild**, set `_RJEM_MALLOC_CONF` on its
+container. jemalloc's symbols are prefixed `_rjem_`, so a plain `MALLOC_CONF`
+is not read. Nothing sets it today.
+
+**`MALLOC_ARENA_MAX=2` stays on its launcher line** (`scripts/run-service.sh`).
+Once Rust allocates through jemalloc it governs almost nothing, but it means an
+earlier image, rolled back to, runs exactly as it did.

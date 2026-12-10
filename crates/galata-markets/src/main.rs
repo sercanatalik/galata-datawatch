@@ -19,8 +19,19 @@ use galata_broker::{GALATA_MARKETS, GALATA_MARKETS_INBOX, password_var};
 use galata_datawatch::adapters;
 use galata_datawatch::config::{Adapters, Config, EnvSecrets, FileSource, SecretSource};
 use galata_markets::access::Tokens;
+use galata_markets::allocator::Allocator;
 use galata_markets::fill::Normalisers;
 use galata_markets::{Markets, service, status};
+
+/// **jemalloc, on Linux** (`adopt-markets-jemalloc`): under bursts of large
+/// history answers it gives memory back between them, where glibc kept about
+/// 1 GB (`measure-markets-allocator`). Its settings are compiled in from the
+/// workspace's `.cargo/config.toml`; [`Allocator`] reports them at start.
+/// This binary alone: the other services in the image keep the system
+/// allocator.
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 const USAGE: &str = "usage: galata-markets [--listen ADDR]";
 
@@ -74,6 +85,12 @@ fn main() -> ExitCode {
         )
         .with_writer(std::io::stderr)
         .init();
+    // What it allocates with, as the allocator reports it. Not being able to
+    // ask is said, and is no reason not to serve.
+    match Allocator::read() {
+        Ok(allocator) => tracing::info!(%allocator, "allocator"),
+        Err(error) => tracing::warn!("the allocator could not be asked what it runs with: {error}"),
+    }
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(error) => {
