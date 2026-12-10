@@ -78,6 +78,10 @@ pub struct TargetSettings {
     /// How long it sends nothing after its order is refused, or ends with
     /// nothing filled. 30 seconds by default.
     pub wait_micros: i64,
+    /// How long it sends nothing after any order of its ends, filled or
+    /// not: the least time between two parts of one move. 0 by default: the
+    /// next part follows as soon as the account states the position.
+    pub rest_micros: i64,
 }
 
 impl Default for TargetSettings {
@@ -88,6 +92,7 @@ impl Default for TargetSettings {
             worst: Num::new(2, 2),
             market: false,
             wait_micros: 30_000_000,
+            rest_micros: 0,
         }
     }
 }
@@ -194,6 +199,9 @@ impl Target {
         if end == End::Refused {
             self.after = now + self.settings.wait_micros;
         }
+        if self.settings.rest_micros > 0 {
+            self.after = self.after.max(now + self.settings.rest_micros);
+        }
         self.kept.keep(order);
     }
 
@@ -233,20 +241,52 @@ impl Target {
             order.step(ctx, &self.settings.orders, touch);
         }
         self.settle(now);
+        // The account has stated the position after the last fill, or has
+        // had its time to.
+        if self
+            .awaiting
+            .is_some_and(|(at_send, since)| !self.awaits(position, at_send, since, now))
+            && self.order.is_none()
+            && self.target.is_some()
+            && now >= self.after
+        {
+            self.awaiting = None;
+        }
+        match self.next(ctx, position, touch) {
+            Ok(order) => {
+                self.sent_at = position;
+                self.order = Some(Tracked::place(ctx, order));
+                Moved::Sent
+            }
+            Err(moved) => moved,
+        }
+    }
+
+    fn awaits(&self, position: Num, at_send: Num, since: i64, now: i64) -> bool {
+        position == at_send && now - since < self.settings.orders.stuck_micros
+    }
+
+    /// **The order a step would send now**, or why it would send none.
+    /// Nothing is sent and nothing changes: for an algo that does something
+    /// first where an order is due, such as cancelling what rests. An order
+    /// of its still in flight answers [`Moved::InFlight`], though a step may
+    /// find it has ended.
+    pub fn next(&self, ctx: &Ctx, position: Num, touch: Option<Touch>) -> Result<Order, Moved> {
+        let now = ctx.now_micros();
         if self.order.is_some() {
-            return Moved::InFlight;
+            return Err(Moved::InFlight);
         }
         let Some(target) = self.target else {
-            return Moved::Idle;
+            return Err(Moved::Idle);
         };
         if now < self.after {
-            return Moved::Waiting;
+            return Err(Moved::Waiting);
         }
-        if let Some((at_send, since)) = self.awaiting {
-            if position == at_send && now - since < self.settings.orders.stuck_micros {
-                return Moved::AwaitingPosition;
-            }
-            self.awaiting = None;
+        if self
+            .awaiting
+            .is_some_and(|(at_send, since)| self.awaits(position, at_send, since, now))
+        {
+            return Err(Moved::AwaitingPosition);
         }
         // Through zero: the reducing part first, to flat.
         let through = position * target < Num::ZERO;
@@ -255,7 +295,7 @@ impl Target {
         let difference = toward - position;
         let want = difference.abs();
         if want <= Num::ZERO || want < self.settings.band {
-            return Moved::AtTarget;
+            return Err(Moved::AtTarget);
         }
         let side = if difference > Num::ZERO {
             Side::Bid
@@ -264,14 +304,14 @@ impl Target {
         };
         let (venue, ticker) = (&self.instrument.venue, &self.instrument.ticker);
         let Some(terms) = ctx.terms(venue, ticker) else {
-            return Moved::NoTerms;
+            return Err(Moved::NoTerms);
         };
         let close = touch.map(|t| t.opposite(side));
         let limit = if self.settings.market {
             None
         } else {
             let Some(close) = close else {
-                return Moved::NoTouch;
+                return Err(Moved::NoTouch);
             };
             let worst = match side {
                 Side::Bid => valid_price(terms, close * (Num::ONE + self.settings.worst), true),
@@ -279,7 +319,7 @@ impl Target {
             };
             match worst {
                 Some(price) => Some(price),
-                None => return Moved::NoOrder(NoOrder::NoPrice),
+                None => return Err(Moved::NoOrder(NoOrder::NoPrice)),
             }
         };
         // The per-order limit holds reducing orders too: a close larger than
@@ -288,7 +328,7 @@ impl Target {
         let judged = limit.or(close);
         if let Some(limits) = ctx.limits_for(venue, ticker) {
             let Some(price) = judged.filter(|p| *p > Num::ZERO) else {
-                return Moved::NoTouch;
+                return Err(Moved::NoTouch);
             };
             size = size.min(floor_size(terms, limits.order_usd / price));
         }
@@ -297,22 +337,23 @@ impl Target {
             // A market order with no touch has no worth to judge: its size
             // alone is checked.
             Err(NoOrder::BelowMinNotional) if judged.is_none() => floor_size(terms, size),
-            Err(why) => return Moved::NoOrder(why),
+            Err(why) => return Err(Moved::NoOrder(why)),
         };
-        let mut order = match (limit, side) {
-            (Some(price), Side::Bid) => Order::limit_buy(venue, ticker, size, price),
-            (Some(price), Side::Ask) => Order::limit_sell(venue, ticker, size, price),
+        // A limit is immediate or cancelled. A market order is immediate by
+        // what it is, and is sent as the venue's own kind of one.
+        let order = match (limit, side) {
+            (Some(price), Side::Bid) => ioc(Order::limit_buy(venue, ticker, size, price)),
+            (Some(price), Side::Ask) => ioc(Order::limit_sell(venue, ticker, size, price)),
             (None, Side::Bid) => Order::market_buy(venue, ticker, size),
             (None, Side::Ask) => Order::market_sell(venue, ticker, size),
         };
-        order.time_in_force = TimeInForce::Ioc;
-        if reduces {
-            order = order.reduce_only();
-        }
-        self.sent_at = position;
-        self.order = Some(Tracked::place(ctx, order));
-        Moved::Sent
+        Ok(if reduces { order.reduce_only() } else { order })
     }
+}
+
+fn ioc(mut order: Order) -> Order {
+    order.time_in_force = TimeInForce::Ioc;
+    order
 }
 
 #[cfg(test)]
@@ -383,6 +424,62 @@ mod tests {
             Pricing::Market => None,
         };
         (order.side, order.size, limit, order.reduce_only)
+    }
+
+    #[test]
+    fn the_next_order_is_told_without_being_sent() {
+        let mut bench = Bench::new();
+        bench.target.set(Some(Num::ZERO));
+        let (target, touch) = (&bench.target, bench.touch);
+        let (next, sent) = bench.rig.run(|ctx| target.next(ctx, n("3"), touch));
+        let order = next.expect("an order is due");
+        assert_eq!(
+            (order.side, order.size, order.reduce_only),
+            (Side::Ask, n("3"), true)
+        );
+        assert!(sent.is_empty());
+        assert!(bench.target.order().is_none());
+        // The step sends the same order; while it is out, none is next.
+        let (_, sent) = bench.step("3");
+        assert_eq!(placed(&sent), [&order]);
+        let (target, touch) = (&bench.target, bench.touch);
+        let (next, _) = bench.rig.run(|ctx| target.next(ctx, n("3"), touch));
+        assert_eq!(next, Err(Moved::InFlight));
+    }
+
+    #[test]
+    fn a_rest_after_each_order_spaces_the_parts_of_a_move() {
+        let mut bench = Bench::with(TargetSettings {
+            rest_micros: 30_000_000,
+            ..TargetSettings::default()
+        });
+        bench.target.set(Some(Num::ZERO));
+        assert_eq!(bench.step("3").0, Moved::Sent);
+        // Filled in part and ended: the account states 2 left, and the next
+        // part still waits out the rest.
+        bench.fills("ask", "1", "cancelled");
+        bench.rig.after(29);
+        assert_eq!(bench.step("2").0, Moved::Waiting);
+        bench.rig.after(1);
+        let (moved, sent) = bench.step("2");
+        assert_eq!(moved, Moved::Sent);
+        assert_eq!(the_order(&sent).1, n("2"));
+    }
+
+    #[test]
+    fn a_market_order_is_sent_as_one() {
+        let mut bench = Bench::with(TargetSettings {
+            market: true,
+            ..TargetSettings::default()
+        });
+        bench.target.set(Some(Num::ZERO));
+        let (_, sent) = bench.step("3");
+        let orders = placed(&sent);
+        assert_eq!(orders[0].pricing, Pricing::Market);
+        assert_eq!(
+            orders[0].time_in_force,
+            Order::market_sell("hyperliquid", "X", n("3")).time_in_force
+        );
     }
 
     #[test]

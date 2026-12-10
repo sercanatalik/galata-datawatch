@@ -325,6 +325,10 @@ impl Mine {
   immediate-or-cancel order ends by an update, by fills reaching its size, or
   by the stuck time passing with no word of it: a real account tells such an
   order by its fills alone, and may never tell one filled in part as ended.
+  That time runs from the last word of the order, or with
+  `immediate_from_send` from when it was sent, whatever was heard since.
+- **An order update changes neither its size nor, with no amendment out, its
+  price.** A real account's update states what remains as the size.
 - **The stuck checks**, made when it is stepped: an order never acknowledged
   is cancelled; a resting order the opposite touch has crossed without
   filling it is cancelled, the time crossed starting again whenever the touch
@@ -342,6 +346,7 @@ impl Mine {
 | `stuck_micros` | 30 seconds | unacknowledged, cancel unconfirmed, crossed, or an immediate order unheard of |
 | `cancel_tries` | 3 | cancels sent for one order before it is given up |
 | `keep_ended_micros` | 10 minutes | how long an ended order is kept for a late fill |
+| `immediate_from_send` | no | an immediate order's stuck time runs from when it was sent |
 
 ### A slot
 
@@ -389,6 +394,10 @@ fn keep(slot: &mut Slot, ctx: &mut Ctx, touch: Touch, position: Num, price: Num,
   an order update states it.
 - **Within reach** (`reach`): it places only while the wanted price is within
   that distance of the touch, and cancels when it leaves it.
+- **For an algo holding several slots**: `check` makes the stuck checks
+  alone, placing and moving nothing, so each slot can be checked before any
+  is brought to its wanted order; `cancel` sends a cancel for the order held
+  whatever is wanted, and no wait follows the end it brings.
 
 ### A position target and exit rules
 
@@ -424,9 +433,13 @@ fn a_stop_of_three_percent() -> Exits {
 - **Priced at a worst price**: a limit at the touch it trades against, moved
   against the algo by `worst` (2%) and rounded outward to a valid price;
   where there is none, nothing is sent and the step says why. `market` sends
-  a market order instead, for a venue that takes one.
+  a market order instead, for a venue that takes one, with the default time
+  in force.
 - **No larger than one order may be**: where a per-order limit is in force
-  the rest follows as further orders, each once the one before has ended.
+  the rest follows as further orders, each once the one before has ended,
+  and no sooner than `rest_micros` (0) after it.
+- **`next` tells the order a step would send**, or why none, and sends
+  nothing: for an algo that does something first where an order is due.
 - **Reduce-only where it reduces.** A move through zero goes as two orders,
   the reducing one first.
 - **The position is the account's, never a sum of fills.** `Held` reads it
@@ -435,7 +448,8 @@ fn a_stop_of_three_percent() -> Exits {
   after it.
 - **Exit rules only answer**: a stop, a take-profit, a trailing stop (armed
   at a gain, then following the best price since) and a time limit, each
-  optional, each distance the algo's own as a fraction of the entry. After a
+  optional, each distance the algo's own as a fraction of the entry. A touch
+  exactly at a stop's or a take-profit's distance closes. After a
   close, `may_enter` answers no for the settings' wait.
 
 ### Sizing

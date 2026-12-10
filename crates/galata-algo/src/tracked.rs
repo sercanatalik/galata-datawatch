@@ -33,6 +33,10 @@ pub struct Settings {
     /// How long an ended order is kept, for a fill that arrives after its
     /// end. 10 minutes by default.
     pub keep_ended_micros: i64,
+    /// Whether an immediate order's stuck time runs from when it was sent,
+    /// whatever was heard of it since, and not from the last word of it. No
+    /// by default: a fill in part starts the time again.
+    pub immediate_from_send: bool,
 }
 
 impl Default for Settings {
@@ -41,6 +45,7 @@ impl Default for Settings {
             stuck_micros: 30_000_000,
             cancel_tries: 3,
             keep_ended_micros: 600_000_000,
+            immediate_from_send: false,
         }
     }
 }
@@ -426,14 +431,18 @@ impl Tracked {
                         if self.state == State::Sent {
                             self.state = State::Open;
                         }
-                        if let Some(price) = o.limit_price {
+                        // Its price is read from an update only while an
+                        // amendment is out: the price is otherwise the one
+                        // it was placed at. Its size is never read from one:
+                        // a real account's update states what remains as
+                        // the size.
+                        if self.amending.is_some()
+                            && let Some(price) = o.limit_price
+                        {
                             self.price = Some(price);
                             if self.amending == Some(price) {
                                 self.amending = None;
                             }
-                        }
-                        if let Some(size) = o.size {
-                            self.size = size;
                         }
                         Heard::Update
                     }
@@ -512,7 +521,12 @@ impl Tracked {
             return Stepped::Nothing;
         }
         if self.immediate {
-            if now - self.heard >= settings.stuck_micros {
+            let since = if settings.immediate_from_send {
+                self.since
+            } else {
+                self.heard
+            };
+            if now - since >= settings.stuck_micros {
                 self.end(End::Unanswered, now);
                 return Stepped::Ended;
             }
@@ -732,6 +746,45 @@ mod tests {
             assert_eq!(order.ended(), Some(End::Unanswered));
             assert_eq!(order.filled(), n("1"));
         });
+    }
+
+    #[test]
+    fn an_immediate_orders_time_may_run_from_when_it_was_sent() {
+        let settings = Settings {
+            immediate_from_send: true,
+            ..Settings::default()
+        };
+        let mut rig = Rig::new();
+        let mut order = ioc(&mut rig, "2");
+        let id = order.id().to_string();
+        // A fill in part 20 s on does not start the time again.
+        rig.after(20);
+        order.on_account(&fill(&id, "ask", "99", "1"), rig.now);
+        rig.after(9);
+        let (stepped, _) = rig.run(|ctx| order.step(ctx, &settings, None));
+        assert_eq!(stepped, Stepped::Nothing);
+        rig.after(1);
+        let (stepped, _) = rig.run(|ctx| order.step(ctx, &settings, None));
+        assert_eq!(stepped, Stepped::Ended);
+        assert_eq!(order.filled(), n("1"));
+    }
+
+    #[test]
+    fn an_update_stating_what_remains_does_not_change_the_order() {
+        let mut rig = Rig::new();
+        let mut order = buy(&mut rig, "2", "100");
+        let id = order.id().to_string();
+        // A real account's update states what remains as the size, and may
+        // state another price: with no amendment out, neither is read.
+        let mut stated = update(&id, "open");
+        if let Event::OrderUpdate(o) = &mut stated.event {
+            o.size = Some(n("1.5"));
+            o.remaining = Some(n("1.5"));
+            o.limit_price = Some(n("99"));
+        }
+        assert_eq!(order.on_account(&stated, rig.now), Heard::Update);
+        assert_eq!(order.size(), n("2"));
+        assert_eq!(order.price(), Some(n("100")));
     }
 
     #[test]
