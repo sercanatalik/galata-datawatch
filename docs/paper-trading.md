@@ -34,7 +34,9 @@ key and sends nothing to any venue.
   order with no quote in the staleness bound (10 s on Hyperliquid, 30 s
   elsewhere) is cancelled as `no_market_data`.
 - **Fees** are each venue's base tier, with their sources in
-  [`crates/galata-paper/src/fees.rs`](../crates/galata-paper/src/fees.rs).
+  [`crates/galata-wire/src/costs.rs`](../crates/galata-wire/src/costs.rs):
+  one table, which an algo also reads (`ctx.fees`), so the fee it estimates
+  for an order is the fee its paper fill is charged.
   Robinhood Crypto's depend on an account tier nothing on the bus states, and
   are charged as zero.
 - **Funding** is settled on each net perpetual position every hour, at the

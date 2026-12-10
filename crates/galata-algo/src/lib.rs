@@ -4,6 +4,7 @@
 pub mod algo;
 pub mod bus;
 pub mod core;
+pub mod costs;
 pub mod example;
 pub mod ids;
 pub mod markets;

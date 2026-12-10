@@ -39,6 +39,13 @@ public; the algos are not, and this repository names none of them.
   answers, and replaced by each newer instrument message the market window
   carries; `None` until known. An algo sizes its
   orders by them, as galata-markets checks them.
+- **Its instruments' fees and funding** (`add-algo-market-helpers`), readable
+  in any callback: `ctx.fees(venue, ticker)` is the venue's fee rule for an
+  instrument it declares, and `ctx.funding(venue, ticker)` a perpetual's
+  funding as its venue last stated it. The runner follows funding for every
+  declared instrument whether or not the algo declared that kind, and hands
+  no funding event the algo did not declare. See
+  [Fees and funding](#fees-and-funding).
 - **Its orders go through galata-markets alone**, each under its record's
   strategy and on its record's paper account whatever it asks, with a client
   id `<name>-<run>-<seq>` no other run of it shares. galata-markets checks
@@ -186,6 +193,65 @@ fn size(ctx: &Ctx, venue: &str, ticker: &str) -> Option<galata_wire::Num> {
 - `ctx.limits()` gives the record's default limits; `ctx.limits_for(venue,
   ticker)` the limits in force for that instrument after its class's figures.
   Both follow the record as it changes, without a restart.
+
+## Fees and funding
+
+What an order costs and what a position pays to be held, so that an algo
+prices and exits net of them (`add-algo-market-helpers`).
+
+```no_run
+use galata_algo::costs::{fee, funding_to_next, round_trip};
+use galata_algo::Ctx;
+use galata_wire::Num;
+
+/// The least take-profit distance worth resting, and what the position
+/// held would pay at the next funding.
+fn costs(ctx: &Ctx, venue: &str, ticker: &str, position: Num, mark: Num) -> Option<(Num, Num)> {
+    // No rule for this venue: no figure, never a zero.
+    let rule = ctx.fees(venue, ticker)?;
+    // An order of 0.5 resting at `mark`: what the paper venue would charge it.
+    let half: Num = "0.5".parse().unwrap();
+    let resting = fee(&rule, mark, half, true, None);
+    assert_eq!(resting.rule, "base", "the venue's base tier, not the account's own");
+    // Resting in, resting out: the exit must be at least this far, as a
+    // fraction of the entry, to pay both fees.
+    let least = round_trip(&rule, half * mark, true, true)?;
+    // Funding, judged by its age before it is used.
+    let funding = ctx.funding(venue, ticker)?;
+    if ctx.now_micros() - funding.stated_micros > 2 * funding.interval_micros {
+        return None;
+    }
+    Some((least, funding_to_next(&funding, position, mark)))
+}
+```
+
+- **`ctx.fees(venue, ticker)`** is the venue's rule for an instrument the algo
+  declared: its maker and taker rates, any fixed charge on a taking fill, and
+  any cap on an option's fee. `None` on a venue with no rule, or for an
+  instrument it did not declare; the runner never fails for want of one.
+- **The rule is the venue's base tier**, named `base` on the rule and on every
+  fee computed from it. A real account's own tier can differ, and nothing on
+  the bus states it. It is the rule the paper venue charges
+  ([`galata_wire::costs`](../galata-wire/src/costs.rs)), so on a paper
+  account `fee` is exactly what the fill will be charged.
+- **`fee(rule, price, size, makes, index)`** is one order's fee; `index` is an
+  option's underlying index, which a rule that charges an option on its
+  underlying's notional needs.
+- **`round_trip(rule, notional, entry_makes, exit_makes)`** is the least
+  distance between an entry and its exit that pays both fees, as a fraction of
+  the entry price, rounded up. It is for a perpetual or spot position; an
+  option's cost is each leg's `fee`.
+- **`ctx.funding(venue, ticker)`** is a perpetual's newest stated rate, the
+  interval it is for, when it is next paid and when it was stated. `None`
+  before the first is known. Hyperliquid pays on the hour; Derive settles
+  continuously, so its `next_micros` is `None` and the rate is for one hour.
+  The runner applies no bound on its age: the algo does.
+- **`funding_to_next(funding, position, mark)`** is what the position pays
+  (negative) or receives (positive) at the next payment, signed as the venue
+  signs a funding payment.
+
+Every figure is a function of what it is handed, in decimals: the same in a
+live run, a test and a replay.
 
 ## Option chains
 
