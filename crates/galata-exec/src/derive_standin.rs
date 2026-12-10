@@ -49,6 +49,8 @@ pub struct State {
     pub tickers: BTreeMap<String, Value>,
     /// The wallet's trades, as `private/get_trade_history` lists them.
     pub trades: Vec<Value>,
+    /// The subaccounts whose `private/cancel_all` is refused, and why.
+    pub refuse_cancel_all: BTreeMap<u64, String>,
 }
 
 impl State {
@@ -312,6 +314,12 @@ impl DeriveVenue for DeriveStandin {
                 }
                 "private/cancel_all" => {
                     let id = params["subaccount_id"].clone();
+                    if let Some(why) = id.as_u64().and_then(|i| s.refuse_cancel_all.get(&i)) {
+                        return Err(VenueError {
+                            what: method.into(),
+                            why: why.clone(),
+                        });
+                    }
                     for o in s.orders.iter_mut() {
                         if o["order_status"] == "open" && o["subaccount_id"] == id {
                             o["order_status"] = json!("cancelled");

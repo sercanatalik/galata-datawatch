@@ -217,6 +217,13 @@ prove "check-encoder-reach (the action's type outside the encoder)" \
     append \
     $'\nconst COPIED: &str = "Action(uint256 subaccountId,uint256 nonce";\n'
 
+prove "check-encoder-reach (the guard reaches the encoder)" \
+    "$ROOT/scripts/check-encoder-reach.sh" \
+    "$ROOT/crates/galata-exec/src/derive_guard.rs" \
+    replace \
+    'use crate::derive::{DeriveVenue, KeyRefusal, Subaccounts, check_key};' \
+    $'use crate::derive::{DeriveVenue, KeyRefusal, Subaccounts, check_key};\nuse crate::derive_order::Signer;'
+
 prove "check-secret-reach (a secret read outside the one door)" \
     "$ROOT/scripts/check-secret-reach.sh" \
     "$ROOT/crates/galata-datawatch/src/capture/clock.rs" \

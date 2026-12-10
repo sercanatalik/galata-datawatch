@@ -19,6 +19,14 @@
 #      module's address appear in `derive_sign.rs` alone, across every crate's
 #      sources and examples. A second encoder would not need the first.
 #
+#   3. THE GUARD DOES NOT REACH THE ENCODER (task 7.10). The guard binary is
+#      in galata-exec's crate, so the crate edge cannot tell; the modules can.
+#      Every galata-exec module the guard binary names, and every module those
+#      name, comments and test modules left out, must not include
+#      `derive_sign` or the order code built on it. The guard cancels with
+#      an authenticated request; a guard that could sign an order is no
+#      guard.
+#
 # Usage: check-encoder-reach.sh [check|plant] [root]
 
 set -euo pipefail
@@ -80,10 +88,40 @@ if [[ -n "$copies" ]]; then
     failed=1
 fi
 
+# 3. The guard binary's module closure.
+reached=$(python3 - "$ROOT/crates/galata-exec/src" <<'PY'
+import pathlib, re, sys
+src = pathlib.Path(sys.argv[1])
+def shipped(path):
+    text = path.read_text()
+    cut = text.find("#[cfg(test)]")
+    text = text if cut < 0 else text[:cut]
+    return re.sub(r"//.*", "", text)
+mods = {p.stem: shipped(p) for p in src.glob("*.rs") if p.stem != "lib"}
+def refs(text):
+    out = set(re.findall(r"\b(?:crate|galata_exec)::(\w+)", text))
+    for group in re.findall(r"\b(?:crate|galata_exec)::\{([^}]*)\}", text):
+        out |= {x.strip().split("::")[0] for x in group.split(",") if x.strip()}
+    return {m for m in out if m in mods}
+seen, todo = set(), list(refs(shipped(src / "bin" / "galata-exec-guard.rs")))
+while todo:
+    m = todo.pop()
+    if m not in seen:
+        seen.add(m)
+        todo += list(refs(mods[m]))
+forbidden = {"derive_sign", "derive_order", "derive_exec", "derive_renew", "derive_serve"}
+print(" ".join(sorted(seen & forbidden)))
+PY
+)
+if [[ -n "$reached" ]]; then
+    echo "check-encoder-reach: the guard binary reaches Derive's order code: $reached" >&2
+    failed=1
+fi
+
 if [[ $failed -ne 0 ]]; then
     echo "  Only galata-exec signs Derive orders: no other crate links it, and no other" >&2
     echo "  file encodes the trade module's action." >&2
     exit 1
 fi
 
-echo "encoder reach: ok. no crate but galata-exec ships it, and the encoder is in one file"
+echo "encoder reach: ok. no crate but galata-exec ships it, the encoder is in one file, and the guard reaches none of it"

@@ -24,6 +24,7 @@ pub mod bus;
 pub mod config;
 pub mod derive;
 pub mod derive_exec;
+pub mod derive_guard;
 pub mod derive_mmp;
 pub mod derive_order;
 pub mod derive_pace;

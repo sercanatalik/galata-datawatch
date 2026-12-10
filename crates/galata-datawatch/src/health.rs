@@ -1129,6 +1129,23 @@ fn exec_guard(reports: &ExecReports, now: i64) -> (String, Judged) {
         .and_then(|r| r["checked_ms"].as_i64())
         .map(|m| m * 1_000);
     let mut judged = Judged::at(checked);
+    // **The Derive guard refused to start** (`add-derive-algo-execution`):
+    // why, as it wrote it while stopping.
+    if let Some(why) = reports
+        .guard
+        .as_ref()
+        .and_then(|r| r["start_refused"].as_str())
+    {
+        judged.say(
+            State::Down,
+            format!("{service}/start-refused"),
+            "start-refused",
+            format!("the guard refused to start: {why}"),
+            "every start check passed".into(),
+            checked,
+        );
+        return (service, judged);
+    }
     if checked.is_none_or(|c| now - c > EXEC_REPORT_SECS * SECOND) {
         judged.say(
             State::Down,
@@ -1161,6 +1178,64 @@ fn exec_guard(reports: &ExecReports, now: i64) -> (String, Judged) {
             ),
             "galata-exec alive, and nothing for the guard to cancel".into(),
             Some(at * 1_000),
+        );
+    }
+    // Derive's guard (`add-derive-algo-execution`): a cancel-all the venue
+    // refused, by alias with the venue's reason, and its own key. A
+    // Hyperliquid guard's report states none of these.
+    for (alias, refused) in guard["refused"].as_object().into_iter().flatten() {
+        let at = refused[0].as_i64().map(|m| m * 1_000);
+        if at.is_some_and(|a| now - a > EXEC_RECENT_SECS * SECOND) {
+            continue;
+        }
+        judged.say(
+            State::Warning,
+            format!("{service}/cancel-all-refused/{alias}"),
+            "cancel-all-refused",
+            format!(
+                "the guard's cancel-all for {alias} was refused at {}: {}",
+                at.map_or("an unstated time".into(), time_of),
+                refused[1].as_str().unwrap_or("for an unstated reason")
+            ),
+            "every cancel-all the guard sends accepted".into(),
+            at,
+        );
+    }
+    if let Some(why) = guard["key_refused"].as_str() {
+        judged.say(
+            State::Warning,
+            format!("{service}/key-refused"),
+            "key-refused",
+            format!("the guard's session key no longer passes its check: {why}"),
+            "a key limited to the declared subaccounts".into(),
+            None,
+        );
+    }
+    if let Some(why) = guard["key_unchecked"].as_str() {
+        judged.say(
+            State::Warning,
+            format!("{service}/key-unchecked"),
+            "key-unchecked",
+            format!("the guard's session key could not be checked: {why}"),
+            "the venue answering the guard's key check".into(),
+            None,
+        );
+    }
+    if guard["key_warn"] == true {
+        let until = guard["key_expiry_ms"].as_i64().map(|m| m * 1_000);
+        judged.say(
+            State::Warning,
+            format!("{service}/key-expiring"),
+            "key-expiring",
+            format!(
+                "the guard's session key expires in {} days, at {}",
+                guard["key_days_left"]
+                    .as_u64()
+                    .map_or("an unstated number of".into(), |d| d.to_string()),
+                until.map_or("an unstated time".into(), time_of)
+            ),
+            "a session key registered again before it expires".into(),
+            until,
         );
     }
     (service, judged)
@@ -2214,6 +2289,60 @@ mod tests {
             s.findings[0].observed.contains("`purse_s5`")
                 && s.findings[0].observed.contains("`RWA`")
         );
+    }
+
+    fn derive_guard_service(guard: serde_json::Value, now: i64) -> ServiceHealth {
+        let reports = Reports {
+            execs: vec![ExecReports {
+                venue: "derive-xyz".into(),
+                exec: None,
+                guard: Some(guard),
+            }],
+            ..Reports::default()
+        };
+        judge(&reports, now)
+            .services
+            .into_iter()
+            .find(|s| s.service == "exec-guard:derive-xyz")
+            .expect("judged")
+    }
+
+    /// service-health, "A refused cancel-all".
+    #[test]
+    fn a_refused_cancel_all_names_the_subaccount_and_the_venues_reason() {
+        let now = 1_796_000_000_000_000;
+        let s = derive_guard_service(
+            json!({
+                "venue": "derive-xyz", "checked_ms": now / 1_000, "stale": true,
+                "refused": {"purse_s5": [now / 1_000, "code 14014: Rate limit exceeded"]},
+                "key_refused": null, "key_unchecked": "private/session_keys: timed out"
+            }),
+            now,
+        );
+        let ids: Vec<&str> = s.findings.iter().map(|f| f.id.as_str()).collect();
+        assert!(
+            ids.contains(&"exec-guard:derive-xyz/cancel-all-refused/purse_s5"),
+            "{ids:?}"
+        );
+        assert!(
+            ids.contains(&"exec-guard:derive-xyz/key-unchecked"),
+            "{ids:?}"
+        );
+        let f = s
+            .findings
+            .iter()
+            .find(|f| f.id.ends_with("purse_s5"))
+            .unwrap();
+        assert!(f.observed.contains("purse_s5") && f.observed.contains("14014"));
+        assert_ne!(s.state, State::Well);
+
+        let s = derive_guard_service(
+            json!({"venue": "derive-xyz", "checked_ms": now / 1_000,
+                   "start_refused": "the guard's key: galata-exec's session key holds `withdraw`"}),
+            now,
+        );
+        assert_eq!(s.state, State::Down);
+        assert_eq!(s.findings[0].id, "exec-guard:derive-xyz/start-refused");
     }
 
     #[test]
