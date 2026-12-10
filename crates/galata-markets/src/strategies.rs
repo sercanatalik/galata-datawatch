@@ -34,6 +34,14 @@
 //! the books at its end less the books at its start, so a period never
 //! changes how an average cost is reached.
 //!
+//! **On an algo account, an instrument one algo trades is that algo's**
+//! (`resync-algo-to-venue`): an order no algo placed, and an opening holding,
+//! in an instrument exactly one algo of the account has in its scope, are
+//! under that algo's strategy, whatever an override says, and are moved no
+//! more than its own orders are. galata-exec's strategy window gives those
+//! fills to the same algo ([`galata_wire::ownership`]), so position and PnL
+//! by strategy agree between the two.
+//!
 //! **A real account's opening holding** is what its fills do not explain:
 //! each instrument's position now less every fill since the history began,
 //! held from that start under `opening` until it is moved, as a whole.
@@ -614,6 +622,37 @@ async fn algo_orders(
         .iter()
         .filter_map(|(order_id, cid)| numbers.of(cid).map(|held| (order_id.clone(), held)))
         .collect())
+}
+
+/// **Each ticker one algo owns on a real account**, with its algo and
+/// strategy, from the registry as it stands (`resync-algo-to-venue`). None
+/// on a paper account: every paper order carries its strategy.
+fn owned_on(markets: &Shared, venue: &str, alias: &str) -> BTreeMap<String, (String, String)> {
+    if venue == crate::accounts::PAPER {
+        return BTreeMap::new();
+    }
+    let records = markets.algos.all();
+    let owned = galata_wire::ownership::owned(
+        records.values().map(|r| galata_wire::ownership::Algo {
+            strategy: &r.strategy,
+            venue: &r.venue,
+            alias: &r.alias,
+            scope: r
+                .scope
+                .iter()
+                .map(|e| (e.venue.as_str(), e.ticker.as_str()))
+                .collect(),
+        }),
+        venue,
+        alias,
+    );
+    owned
+        .into_iter()
+        .filter_map(|(ticker, strategy)| {
+            let (algo, _) = records.iter().find(|(_, r)| r.strategy == strategy)?;
+            Some((ticker, (algo.clone(), strategy)))
+        })
+        .collect()
 }
 
 /// **The refusal of a move touching an algo's order**
@@ -1388,8 +1427,11 @@ pub struct Folded {
     labels: Labels,
     placed: BTreeMap<String, String>,
     client_of: BTreeMap<String, String>,
-    /// Each real order an algo placed: its algo and strategy.
+    /// Each real order that is an algo's: its algo and strategy. One the
+    /// algo placed, or one no algo placed in an instrument the algo owns.
     algo_of: BTreeMap<String, (String, String)>,
+    /// Each ticker one algo owns on a real account: its algo and strategy.
+    owned: BTreeMap<String, (String, String)>,
     /// Each order's strategy now: every order with an update or a fill,
     /// never a settlement or an opening holding.
     orders: BTreeMap<String, String>,
@@ -1405,13 +1447,23 @@ pub struct Folded {
 impl Folded {
     fn strategy_of(&self, order_id: &str) -> String {
         match order_id.strip_prefix(OPENING_ORDER) {
-            Some(ticker) => self.labels.opening(ticker),
+            Some(ticker) => match self.owner_of(ticker) {
+                // What an owned instrument held from before the history
+                // is its algo's, as galata-exec's window adopts it.
+                Some((_, strategy)) => strategy.clone(),
+                None => self.labels.opening(ticker),
+            },
             None => self
                 .orders
                 .get(order_id)
                 .cloned()
                 .unwrap_or_else(|| self.venue.clone()),
         }
+    }
+
+    /// The algo that owns `ticker` and its strategy, where one does.
+    fn owner_of(&self, ticker: &str) -> Option<&(String, String)> {
+        self.owned.get(galata_wire::ownership::ticker_of(ticker))
     }
 
     /// The fold, with the books copied at `since`, a period's start.
@@ -1524,7 +1576,16 @@ async fn folded(
     alias: &str,
     asked: Option<u32>,
 ) -> Result<Arc<Folded>, Response> {
-    let version = version(markets, venue, alias).await;
+    let mut version = version(markets, venue, alias).await;
+    // Who owns what is part of what a fold reflects: a scope that changes
+    // changes how the same fills are attributed.
+    let owned = owned_on(markets, venue, alias);
+    version.push({
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        owned.hash(&mut h);
+        h.finish()
+    });
     let span = if venue == PAPER {
         Some(span(markets, alias, asked).await?)
     } else if asked.is_some() {
@@ -1581,9 +1642,28 @@ async fn folded(
     // **An algo's real order is its algo's strategy** (`algo-client-ids`):
     // below an override, above what it was placed with, decoded from its
     // client id against every number the registry ever gave.
-    let algo_of = algo_orders(markets, venue, &client_of).await?;
+    let mut algo_of = algo_orders(markets, venue, &client_of).await?;
     for (order_id, (_, strategy)) in &algo_of {
         placed.insert(order_id.clone(), strategy.clone());
+    }
+    // **An order no algo placed, in an instrument one algo owns, is that
+    // algo's** (`resync-algo-to-venue`), above any override.
+    let mut owned_orders: BTreeMap<String, String> = BTreeMap::new();
+    for row in &rows.fills {
+        let Some(order_id) = text(row, "order_id") else {
+            continue;
+        };
+        if algo_of.contains_key(order_id)
+            || order_id.starts_with("settlement-")
+            || order_id.starts_with(OPENING_ORDER)
+        {
+            continue;
+        }
+        let ticker = ticker_of(row);
+        if let Some((algo, strategy)) = owned.get(galata_wire::ownership::ticker_of(&ticker)) {
+            owned_orders.insert(order_id.to_string(), strategy.clone());
+            algo_of.insert(order_id.to_string(), (algo.clone(), strategy.clone()));
+        }
     }
     let (mut openings_at, mut openings_unknown, mut unresolved) =
         (BTreeMap::new(), BTreeSet::new(), BTreeSet::new());
@@ -1628,7 +1708,13 @@ async fn folded(
         .map(String::as_str)
         .chain(rows.fills.iter().filter_map(|r| text(r, "order_id")))
         .filter(|id| !id.starts_with("settlement-") && !id.starts_with(OPENING_ORDER))
-        .map(|id| (id.to_string(), effective(id, &by_order, &placed, venue)))
+        .map(|id| {
+            let strategy = match owned_orders.get(id) {
+                Some(owner) => owner.clone(),
+                None => effective(id, &by_order, &placed, venue),
+            };
+            (id.to_string(), strategy)
+        })
         .collect();
     let position = version
         .iter()
@@ -1647,6 +1733,7 @@ async fn folded(
         placed,
         client_of,
         algo_of,
+        owned,
         orders,
         openings: openings_at,
         openings_unknown,
@@ -2156,7 +2243,15 @@ pub async fn clear_client_id_route(
 /// The opening holding of `ticker`, and its strategy now: refused where the
 /// account holds none.
 fn opening_of(f: &Folded, venue: &str, alias: &str, ticker: &str) -> Result<String, Response> {
-    if f.openings.contains_key(ticker) {
+    if let (true, Some((algo, _))) = (f.openings.contains_key(ticker), f.owner_of(ticker)) {
+        Err(refuse(
+            StatusCode::CONFLICT,
+            format!(
+                "{ticker} is algo {algo}'s instrument on {venue}/{alias}: \
+                 its opening holding is {algo}'s and is never moved"
+            ),
+        ))
+    } else if f.openings.contains_key(ticker) {
         Ok(f.labels.opening(ticker))
     } else {
         Err(refuse(

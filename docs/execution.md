@@ -149,6 +149,49 @@ the venue states. What the venue holds beyond them is **the hand's position**
 
 Nothing is adopted on a shared account, whose position is recorded at start.
 
+### A coin one algo trades follows the venue
+
+On an algo account, a coin in the scope of **exactly one** algo recorded on
+that account is that algo's (`resync-algo-to-venue`), whether the algo is
+enabled, disabled or paused. Its strategy's position is then the venue's:
+
+```text
+   a hand order fills in the coin        --> the algo's fill, at its price
+   the venue differs for adopt_after_ms  --> the algo's position becomes the
+                                             venue's, size and entry
+   the algo's scope takes in a coin the
+   hand holds                            --> the algo takes what the hand held
+```
+
+- **Each of these is a resync.** No order is sent and none is cancelled. The
+  algo's next position set names the coin and when it was resynced
+  (`resynced`), and its runner hands the algo a reset for that coin
+  ([galata-algo](../crates/galata-algo/README.md)), so it can drop what a new size alone does not
+  correct: levels, entries, orders sized for the old position.
+- **The hand holds nothing in such a coin.** A position closed, opened or
+  changed by hand there is the algo's from then on, with its PnL.
+  galata-markets' drill-down attributes it the same way. A position meant to
+  be held by hand belongs in a coin no algo trades, or on another account.
+- **A coin in two algos' scopes, or in none, is as before:** the hand takes
+  the fill, and the difference is adopted as the hand's.
+- **A fill of an order not yet known** is counted with the owning algo at
+  once. It is a resync only once the venue says it was a hand order, or has
+  not answered for ten minutes; where the order turns out to be the algo's
+  own, it is none.
+- **A rebuild states no resync.** At a start the history is folded by the
+  same rule and the algos start from positions as they stand.
+- **It is stated.** The report lists each resync since the start
+  (`resyncs`: algo, coin, time, and `fill` or `adoption`), never a size or a
+  price, and each is logged as a warning. Health lists the newest resync of
+  each algo's coin as `exec:<venue>/resynced/<alias>/<coin>/<time in ms>`,
+  of kind `resynced` (`alert-on-algo-resync`): it is no fault, the service
+  still reads `well`, and it stands while the report lists it and for a day
+  at most. Several fills of one hand order are one statement; a later hand
+  trade is a new one. galata-watcher says each once, among the algos'
+  messages.
+- `adopt_after_ms = 0` turns the adoption off, as it does for the hand's. A
+  hand fill in an owned coin is still the algo's.
+
 ### Whose a fill is, and a fill not yet known
 
 The account's stream states a fill by the venue's order id alone, with no

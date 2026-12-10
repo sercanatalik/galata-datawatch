@@ -175,6 +175,8 @@ struct Rig {
     /// Connected as galata-markets.
     writer: async_nats::Client,
     app: Router,
+    /// galata-markets' own state.
+    markets: Arc<Markets>,
     dir: tempfile::TempDir,
 }
 
@@ -243,11 +245,13 @@ async fn rig_with(rules: Shared) -> Rig {
     markets.bus = Some(bus);
     markets.algo_activity =
         galata_markets::algo_activity::Activity::in_memory(galata_markets::now_micros());
-    let app = service(Tokens::from_source(&Stand).unwrap(), Arc::new(markets));
+    let markets = Arc::new(markets);
+    let app = service(Tokens::from_source(&Stand).unwrap(), markets.clone());
     let rig = Rig {
         broker,
         writer,
         app,
+        markets,
         dir,
     };
     rig.reports(Report::default());
@@ -962,6 +966,63 @@ async fn a_missing_limit_refuses_every_order_naming_it() {
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert!(error(&body).contains("no instrument_usd limit"), "{body}");
     assert!(rig.commands().await.is_empty());
+}
+
+/// `keep-last-status-read`: a client's order is checked against galata-exec's
+/// report and the ledger's as last read while they cannot be read for a
+/// moment, by what the copy states, and refused once they stay unreadable.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_missing_for_a_moment_refuses_no_client_order() {
+    let rig = rig().await;
+    let status_dir = rig.dir.path().join("status");
+    let gone = || {
+        for name in ["exec-hyperliquid.json", "ledger-hyperliquid.json"] {
+            let _ = std::fs::remove_file(status_dir.join(name));
+        }
+    };
+    let (status, body) = rig.place(buy("o-1")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    // Missing for a moment: the baseline and galata-exec's heartbeat are the
+    // kept copy's.
+    gone();
+    let (status, body) = rig.place(buy("o-2")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    // A kept copy is judged by its own heartbeat: a stopped galata-exec is
+    // still stopped.
+    rig.reports(Report {
+        heartbeat_ms: now_ms() - 120_000,
+        ..Report::default()
+    });
+    let (_, body) = rig.place(buy("o-3")).await;
+    assert!(
+        error(&body).contains("galata-exec is not running"),
+        "{body}"
+    );
+    gone();
+    let (status, body) = rig.place(buy("o-4")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        error(&body).contains("galata-exec is not running"),
+        "{body}"
+    );
+
+    // Read well again, then missing until the copy is too old: refused, as
+    // with no report.
+    rig.reports(Report::default());
+    let (status, body) = rig.place(buy("o-5")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    gone();
+    let placed = rig.commands().await.len();
+    rig.markets.status_files.keep_for(Duration::from_millis(50));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let (status, body) = rig.place(buy("o-6")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(rig.commands().await.len(), placed, "nothing published");
+    // The cancel is taken.
+    let (status, body) = rig.ask("DELETE", &format!("{PATH}/o-1"), MCP, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

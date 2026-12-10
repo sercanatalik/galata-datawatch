@@ -160,6 +160,21 @@ curl -sH "$T" "$M/v1/watchlist/candidates/derive-xyz/BTC/2026-12-25"
   - from the status folder: each ledger's status and fold report, the
     launcher's record of each start, and `galata-watch`'s `watch.json`.
 
+  **A report that cannot be read for a moment is judged as it last read**
+  (`keep-last-status-read`). A service replaces its report by renaming a new
+  file over it, and to another container the name is missing for about
+  200 ms each time. So galata-markets keeps the last copy of each status
+  document it read, and uses it for 10 seconds where the file is missing or
+  is not valid JSON:
+  - the file is read every time, and a good read replaces the copy;
+  - the copy is judged as any report is, by the heartbeat inside it, so a
+    service that stopped is seen no later;
+  - a report not read for 10 seconds is absent, as before.
+
+  The checks on a real order read galata-exec's report and the ledger's the
+  same way ([real orders by hand](#real-orders-by-hand-a-client-on-a-shared-account),
+  [algos](#algos)).
+
   Each service is `well`, `warning` or `down`. A finding has an identity,
   `<service>/<kind>[/<subject>]`, that stays the same while the fact holds,
   for instance:
@@ -172,6 +187,16 @@ curl -sH "$T" "$M/v1/watchlist/candidates/derive-xyz/BTC/2026-12-25"
   position on an algo account adopted as the hand's
   ([execution](execution.md#a-position-held-by-hand-on-an-algo-account)),
   is `well`. galata-watcher says it once and sends no recovery.
+
+  **A finding of kind `resynced` is a statement too**
+  (`alert-on-algo-resync`): `exec:<venue>/resynced/<alias>/<coin>/<time in ms>`
+  says an algo's position in a coin only it trades was set to the venue's
+  after a hand trade
+  ([execution](execution.md)). It names the account, the algo, the coin, the
+  time and whether a hand fill or an adoption made it, never a size or a
+  price. It stands while galata-exec's report lists that resync and for 24
+  hours at most. A reader built before the kind takes it for a fault, so
+  galata-watcher is updated first.
 
   `exec:<venue>/undetermined-fill/<alias>/<coin>` is a warning: a fill whose
   owner the venue has not stated for a minute, held with the hand's while
@@ -597,6 +622,14 @@ venue made of it is read back by its id.
   names the case. **A cancel passes every one of these.** The ledger's
   verdict on how far back the account's fills reach (`lost`, for a master
   with years of history) is not a ground here, as it is on an algo account.
+- **A report missing for a moment refuses no order**
+  (`keep-last-status-read`). Each order, a client's or an algo's, is checked
+  against galata-exec's report and the ledger's. Where one cannot be read at
+  that instant, the order is checked against the copy read last, if that was
+  within 10 seconds, by what the copy states: a mismatch it names still
+  refuses, and so does a heartbeat older than a minute. Before 2026-12-10 a
+  single missed read refused an algo's order as "the strategy window is not
+  rebuilt since galata-exec started".
 - **The price band** is galata-markets' alone, since galata-exec holds no
   market data. A buy priced above the instrument's newest mid by more than
   `price_band_pct` percent, or a sell below it by more, is refused (`409`,
@@ -921,3 +954,48 @@ GET    /v1/algos/{name}/chains  -> {chains: [{venue, underlying, max_days, read_
   time, and on a disable or a pause how many orders it cancelled. No answer and no change
   carries the digest. The records themselves are the `ALGOS` bucket; only
   galata-markets writes either.
+
+## Memory: jemalloc, and what it gives back
+
+On Linux, galata-markets allocates with **jemalloc**, linked into this binary
+alone (`adopt-markets-jemalloc`). It is jemalloc 5.3.0, from
+`tikv-jemallocator` 0.6.1, pinned: 5.4.0 (from 0.8) gave memory back as well,
+but peaked about 450 MB higher inside each burst. The other services in the
+markets image keep the system allocator. Under bursts of large history answers
+(a day of an account's `positions` is tens of thousands of rows), glibc kept
+about 1 GB resident between bursts, even with `MALLOC_ARENA_MAX=2`. jemalloc
+with the settings below returned to about 40 MB within seconds of answering
+(`measure-markets-allocator`, measured on a copy, never on production).
+
+**Its settings are compiled in**, from the workspace's `.cargo/config.toml`:
+
+```text
+background_thread:true   a thread of jemalloc's own returns freed pages while the service is idle
+dirty_decay_ms:1000      freed pages go back to the system after a second
+muzzy_decay_ms:0         and are not held in between
+```
+
+**It says what it runs with at start**, one line in its log:
+
+```text
+INFO galata_markets: allocator allocator=jemalloc 5.3.0-…, background_thread true, compiled with background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0
+```
+
+`background_thread true` is read back from jemalloc and is the proof the
+compiled-in settings applied (jemalloc's default is off). A line saying
+`compiled with no configuration`, or `background_thread false`, means a build
+without `.cargo/config.toml`: do not deploy it. Two things fail in that case:
+a test in `crates/galata-markets/src/allocator.rs`, and the image build itself.
+`deploy/container/Containerfile.markets` copies `.cargo/` into its build stage
+and runs the new binary once, refusing the image unless its first line reads
+`background_thread true`. (The first build of this change left `.cargo/` out
+of the image and ran jemalloc untuned. Its start-up line showed it before
+anything was deployed.)
+
+**To try other settings without a rebuild**, set `_RJEM_MALLOC_CONF` on its
+container. jemalloc's symbols are prefixed `_rjem_`, so a plain `MALLOC_CONF`
+is not read. Nothing sets it today.
+
+**`MALLOC_ARENA_MAX=2` stays on its launcher line** (`scripts/run-service.sh`).
+Once Rust allocates through jemalloc it governs almost nothing, but it means an
+earlier image, rolled back to, runs exactly as it did.

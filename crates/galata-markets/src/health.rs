@@ -11,7 +11,7 @@
 //! only, and a finding names no address, identifier or amount. The answer is
 //! the judgement alone, never a status document.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use axum::Json;
 use axum::extract::State;
@@ -58,27 +58,22 @@ impl Sources {
     }
 }
 
-/// A status document in the folder, where it exists and is JSON.
-fn document(folder: &Path, name: &str) -> Option<serde_json::Value> {
-    let text = std::fs::read_to_string(folder.join(name)).ok()?;
-    serde_json::from_str(&text).ok()
-}
-
-/// Every report, as it stands now.
+/// Every report, as it stands now. A report that cannot be read this moment
+/// is the copy last read, for ten seconds (`keep-last-status-read`): it is
+/// judged as any report is, by what it states and how old that is.
 pub fn reports(markets: &crate::Markets) -> Reports {
     let sources = &markets.health;
     let folder = sources.status.as_path();
-    let starts = std::fs::read_dir(folder)
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().to_string();
-            (name.starts_with("service-") && name.ends_with(".json"))
-                .then(|| document(folder, &name))
-                .flatten()
-        })
+    let now = crate::now_micros();
+    let kept = &markets.status_files;
+    // A status document in the folder, where it exists and is JSON.
+    let document = |name: &str| kept.read(folder, name, now);
+    let starts = kept
+        .names(folder, "service-", now)
+        .iter()
+        .filter_map(|name| document(name))
         .collect();
+    let paper_report = document(galata_datawatch::health::PAPER_REPORT);
     Reports {
         captures: sources
             .captures
@@ -93,24 +88,22 @@ pub fn reports(markets: &crate::Markets) -> Reports {
             .iter()
             .map(|venue| LedgerReports {
                 venue: venue.clone(),
-                status: document(folder, &format!("ledger-{venue}.json")),
-                fold: document(folder, &format!("ledger-fold-{venue}.json")),
+                status: document(&format!("ledger-{venue}.json")),
+                fold: document(&format!("ledger-fold-{venue}.json")),
             })
             .collect(),
         starts,
-        record: document(
-            folder,
-            &format!("{}.json", galata_datawatch::watch::REPORT_NAME),
-        ),
+        record: document(&format!("{}.json", galata_datawatch::watch::REPORT_NAME)),
         snapshot_secs: sources.snapshot_secs,
         events_secs: sources.events_secs,
         // galata-paper, where it is deployed: its launcher's start record,
         // or its own report, is in the folder (`add-paper-trading`).
-        paper: (folder
-            .join(galata_datawatch::health::PAPER_REPORT)
-            .is_file()
+        paper: (paper_report.is_some()
+            || folder
+                .join(galata_datawatch::health::PAPER_REPORT)
+                .is_file()
             || folder.join("service-paper.json").is_file())
-        .then(|| document(folder, galata_datawatch::health::PAPER_REPORT)),
+        .then_some(paper_report),
         // How the algo records are followed, where galata-markets is on the
         // bus (`add-algo-runner`).
         algo_records: markets.bus.as_ref().and(markets.algos.following()),
@@ -120,8 +113,8 @@ pub fn reports(markets: &crate::Markets) -> Reports {
             .iter()
             .map(|venue| galata_datawatch::health::ExecReports {
                 venue: venue.clone(),
-                exec: document(folder, &format!("exec-{venue}.json")),
-                guard: document(folder, &format!("exec-guard-{venue}.json")),
+                exec: document(&format!("exec-{venue}.json")),
+                guard: document(&format!("exec-guard-{venue}.json")),
             })
             .collect(),
         // What the start made of the state folder (add-state-backup).
@@ -131,19 +124,13 @@ pub fn reports(markets: &crate::Markets) -> Reports {
             .and_then(|s| serde_json::to_value(s).ok()),
         // Each backup job's report, the live copy's lag and the restore
         // test's report (add-state-backup).
-        backups: std::fs::read_dir(folder)
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .filter_map(|entry| {
-                let name = entry.file_name().to_string_lossy().to_string();
-                (name.starts_with("backup-") && name.ends_with(".json"))
-                    .then(|| document(folder, &name))
-                    .flatten()
-            })
+        backups: kept
+            .names(folder, "backup-", now)
+            .iter()
+            .filter_map(|name| document(name))
             .collect(),
         backup_copy: markets.backup_copy.lags(),
-        restore_test: document(folder, galata_datawatch::health::RESTORE_TEST_REPORT),
+        restore_test: document(galata_datawatch::health::RESTORE_TEST_REPORT),
     }
 }
 
@@ -274,6 +261,53 @@ mod tests {
         ] {
             assert!(ids.contains(&id), "{id} in {ids:?}");
         }
+    }
+
+    /// `keep-last-status-read`: a report being replaced is missing to this
+    /// container for a moment, and the service is judged from the copy last
+    /// read; one that stays missing is not reporting, and a report whose own
+    /// heartbeat is too old is not reporting whatever is kept.
+    #[tokio::test]
+    async fn a_report_missing_for_a_moment_is_judged_as_it_last_read() {
+        let (dir, markets) = deployment();
+        let mut with_exec = crate::Markets::over(dir.path().join("tape"));
+        with_exec.health = Sources {
+            execs: vec!["hyperliquid".into()],
+            ..markets.health.clone()
+        };
+        let markets: Shared = Arc::new(with_exec);
+        let report = dir.path().join("status/exec-hyperliquid.json");
+        let beating = |ago_ms: i64| {
+            let now_ms = crate::now_micros() / 1_000;
+            std::fs::write(
+                &report,
+                serde_json::json!({"heartbeat_ms": now_ms - ago_ms, "accounts": {}}).to_string(),
+            )
+            .unwrap();
+        };
+        let not_reporting = |markets: Shared| async move {
+            let (_, body) = ask(markets, "/v1/health", None).await;
+            body.contains("exec:hyperliquid/not-reporting")
+        };
+
+        beating(2_000);
+        assert!(!not_reporting(markets.clone()).await);
+        // Missing for a moment: judged from the copy.
+        std::fs::remove_file(&report).unwrap();
+        assert!(!not_reporting(markets.clone()).await);
+        // Gone: not reporting, as before.
+        markets
+            .status_files
+            .keep_for(std::time::Duration::from_millis(50));
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        assert!(not_reporting(markets.clone()).await);
+        // Stopped: its own heartbeat says so, while the file stands and while
+        // only the copy does.
+        markets.status_files.keep_for(crate::status_file::KEPT);
+        beating(3_600_000);
+        assert!(not_reporting(markets.clone()).await);
+        std::fs::remove_file(&report).unwrap();
+        assert!(not_reporting(markets.clone()).await);
     }
 
     #[tokio::test]

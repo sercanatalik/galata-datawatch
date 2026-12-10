@@ -161,6 +161,10 @@ pub const EXEC_RECENT_SECS: i64 = 86_400;
 /// How long a fill may stand with its owner unknown before it is a finding:
 /// galata-exec asks the venue again within seconds, and most settle there.
 pub const EXEC_UNDETERMINED_SECS: i64 = 60;
+/// How long health states a resync of an algo's position after it happened
+/// (`alert-on-algo-resync`): galata-exec's report lists it until its next
+/// start, which can be weeks, and a statement that old tells nobody anything.
+pub const EXEC_RESYNC_STATED_SECS: i64 = 24 * 3_600;
 
 /// How galata-markets follows the algo records (`add-algo-runner`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1074,6 +1078,48 @@ fn exec(reports: &ExecReports, now: i64) -> (String, Judged) {
                 },
                 "nothing to do: the algos trade the coin beside it".into(),
                 adopted,
+            );
+        }
+        // **An algo's position set to the venue's is stated, and is no
+        // fault** (`alert-on-algo-resync`): a hand trade in a coin only that
+        // algo trades became the algo's. The newest resync of each algo's
+        // coin is one statement, its identity ending in that resync's time,
+        // so several fills of one hand order are one statement and a later
+        // hand trade is a new one. It stands while the report lists it and
+        // for a day at most. A report from before the field states none.
+        let mut newest: BTreeMap<(&str, &str), (i64, &str)> = BTreeMap::new();
+        for x in a["resyncs"].as_array().into_iter().flatten() {
+            let (Some(algo), Some(coin), Some(at_ms)) =
+                (x["algo"].as_str(), x["coin"].as_str(), x["at_ms"].as_i64())
+            else {
+                continue;
+            };
+            let by = x["by"].as_str().unwrap_or_default();
+            let last = newest.entry((algo, coin)).or_insert((at_ms, by));
+            if at_ms > last.0 {
+                *last = (at_ms, by);
+            }
+        }
+        for ((algo, coin), (at_ms, by)) in newest {
+            let at = at_ms * 1_000;
+            if now - at > EXEC_RESYNC_STATED_SECS * SECOND {
+                continue;
+            }
+            judged.say(
+                State::Well,
+                format!("{service}/resynced/{alias}/{coin}/{at_ms}"),
+                "resynced",
+                format!(
+                    "on {alias}, {algo}'s {coin} position was set to the venue's after {} at {}: no order was sent",
+                    if by == "adoption" {
+                        "a difference was adopted"
+                    } else {
+                        "a hand fill"
+                    },
+                    time_of(at)
+                ),
+                format!("nothing to do: {algo} trades on from the venue's position"),
+                Some(at),
             );
         }
         // **A fill whose owner the venue has not stated yet**
@@ -2426,6 +2472,143 @@ mod tests {
             "adoptions": [{"coin": "SOL", "at_ms": now_ms - 600_000}],
         }));
         assert_eq!((state, findings.len()), (State::Well, 0));
+    }
+
+    #[test]
+    fn a_resync_of_an_algos_coin_is_stated_newest_only_and_lowers_no_state() {
+        let now_ms = T / 1_000;
+        let exec = |account: serde_json::Value| {
+            let reports = exec_reports(
+                json!({"heartbeat_ms": now_ms - 3_000, "accounts": {"acct_s1": account}}),
+                json!({"checked_ms": now_ms - 2_000, "last_cancelled": null}),
+            );
+            let j = judge(&reports, T);
+            let s = j
+                .services
+                .iter()
+                .find(|s| s.service == "exec:hyperliquid")
+                .unwrap()
+                .clone();
+            (s.state, s.findings, serde_json::to_string(&j).unwrap())
+        };
+        let (t1, t2, t3) = (now_ms - 600_000, now_ms - 599_000, now_ms - 60_000);
+        // One resync and nothing else: stated, and well.
+        let (state, findings, _) = exec(json!({
+            "window_rebuilt": true, "mismatched": [],
+            "resyncs": [{"algo": "a1", "coin": "BTC", "at_ms": t1, "by": "fill"}],
+        }));
+        assert_eq!(state, State::Well);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(
+            findings[0].id,
+            format!("exec:hyperliquid/resynced/acct_s1/BTC/{t1}")
+        );
+        assert_eq!(findings[0].kind, "resynced");
+        for words in [
+            "on acct_s1",
+            "a1's BTC",
+            "after a hand fill",
+            "no order was sent",
+        ] {
+            assert!(
+                findings[0].observed.contains(words),
+                "{words}: {}",
+                findings[0].observed
+            );
+        }
+        assert_eq!(findings[0].since_micros, Some(t1 * 1_000));
+        // Two fills of one hand order: one statement, the later's.
+        let (_, findings, _) = exec(json!({
+            "window_rebuilt": true, "mismatched": [],
+            "resyncs": [
+                {"algo": "a1", "coin": "BTC", "at_ms": t1, "by": "fill"},
+                {"algo": "a1", "coin": "BTC", "at_ms": t2, "by": "fill"},
+            ],
+        }));
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].id.ends_with(&format!("/BTC/{t2}")));
+        // A later hand trade: its identity, and the earlier one's no more.
+        // Another coin, resynced by an adoption, is a statement of its own.
+        let (state, findings, _) = exec(json!({
+            "window_rebuilt": true, "mismatched": [],
+            "resyncs": [
+                {"algo": "a1", "coin": "BTC", "at_ms": t1, "by": "fill"},
+                {"algo": "a1", "coin": "BTC", "at_ms": t2, "by": "fill"},
+                {"algo": "a1", "coin": "ETH", "at_ms": t2, "by": "adoption"},
+                {"algo": "a1", "coin": "BTC", "at_ms": t3, "by": "fill"},
+            ],
+        }));
+        assert_eq!(state, State::Well);
+        let ids: Vec<&str> = findings.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                format!("exec:hyperliquid/resynced/acct_s1/BTC/{t3}"),
+                format!("exec:hyperliquid/resynced/acct_s1/ETH/{t2}"),
+            ]
+        );
+        assert!(
+            findings[1]
+                .observed
+                .contains("after a difference was adopted")
+        );
+        // Beside a real finding: that finding's state.
+        let (state, findings, _) = exec(json!({
+            "window_rebuilt": true, "mismatched": ["SOL"],
+            "resyncs": [{"algo": "a1", "coin": "BTC", "at_ms": t1, "by": "fill"}],
+        }));
+        assert_eq!((state, findings.len()), (State::Warning, 2));
+    }
+
+    #[test]
+    fn a_resync_is_stated_for_a_day_at_most_and_holds_no_figure() {
+        let now_ms = T / 1_000;
+        let exec = |account: serde_json::Value| {
+            let reports = exec_reports(
+                json!({"heartbeat_ms": now_ms - 3_000, "accounts": {"acct_s1": account}}),
+                json!({"checked_ms": now_ms - 2_000, "last_cancelled": null}),
+            );
+            let j = judge(&reports, T);
+            let s = j
+                .services
+                .iter()
+                .find(|s| s.service == "exec:hyperliquid")
+                .unwrap()
+                .clone();
+            (s.state, s.findings, serde_json::to_string(&j).unwrap())
+        };
+        let day_ms = EXEC_RESYNC_STATED_SECS * 1_000;
+        // Just inside the day: stated. Just past it: not, though still listed.
+        let (_, findings, _) = exec(json!({
+            "window_rebuilt": true, "mismatched": [],
+            "resyncs": [{"algo": "a1", "coin": "BTC", "at_ms": now_ms - day_ms + 1_000, "by": "fill"}],
+        }));
+        assert_eq!(findings.len(), 1);
+        let (state, findings, _) = exec(json!({
+            "window_rebuilt": true, "mismatched": [],
+            "resyncs": [{"algo": "a1", "coin": "BTC", "at_ms": now_ms - day_ms - 1_000, "by": "fill"}],
+        }));
+        assert_eq!((state, findings.len()), (State::Well, 0));
+        // galata-exec restarted, or was built before resyncs: none stated.
+        for account in [
+            json!({"window_rebuilt": true, "mismatched": [], "resyncs": []}),
+            json!({"window_rebuilt": true, "mismatched": []}),
+        ] {
+            let (state, findings, _) = exec(account);
+            assert_eq!((state, findings.len()), (State::Well, 0));
+        }
+        // No size and no price: a figure a report might carry beside the
+        // resync is not copied into the judgement.
+        let (_, findings, judgement) = exec(json!({
+            "window_rebuilt": true, "mismatched": [],
+            "resyncs": [{"algo": "a1", "coin": "BTC", "at_ms": now_ms - 60_000, "by": "fill",
+                         "size": "3.14159", "price": "27182.8"}],
+        }));
+        assert_eq!(findings.len(), 1);
+        assert!(
+            !judgement.contains("3.14159") && !judgement.contains("27182"),
+            "{judgement}"
+        );
     }
 
     #[test]

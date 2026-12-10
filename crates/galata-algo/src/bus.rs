@@ -469,6 +469,7 @@ pub async fn real_account(
         let (from_window, message) = message;
         let mut told = Vec::new();
         let mut before = None;
+        let mut resynced = Vec::new();
         let input = if from_window {
             let kind = message
                 .subject
@@ -491,7 +492,12 @@ pub async fn real_account(
                     }),
                 "positions" => serde_json::from_slice::<Positions>(p)
                     .ok()
-                    .and_then(|x| crate::real::positions(v, a, &x))
+                    .and_then(|x| {
+                        // The set first, then each resync it names: the
+                        // core hands the algo those it has not had.
+                        resynced = crate::real::resynced(v, &x);
+                        crate::real::positions(v, a, &x)
+                    })
                     .map(Input::Account),
                 "open_orders" => serde_json::from_slice::<OpenOrders>(p)
                     .ok()
@@ -521,6 +527,11 @@ pub async fn real_account(
             .into_iter()
             .chain(input)
             .chain(told.into_iter().map(Input::Account))
+            .chain(
+                resynced
+                    .into_iter()
+                    .map(|(instrument, at_ms)| Input::Resynced { instrument, at_ms }),
+            )
         {
             if tx.send(input).await.is_err() {
                 return Ok(());
@@ -546,12 +557,18 @@ pub async fn real_book(js: &jetstream::Context, account: &RealAccount) -> Result
         _ => Vec::new(),
     };
     let mut book = Book::default();
-    let positions = window
+    let stated = window
         .get_last_raw_message_by_subject(&account.window("positions"))
         .await
         .ok()
-        .and_then(|m| serde_json::from_slice::<Positions>(&m.payload).ok())
-        .and_then(|p| crate::real::positions(&account.venue, &account.alias, &p));
+        .and_then(|m| serde_json::from_slice::<Positions>(&m.payload).ok());
+    // What these positions already hold of each resync: none of them is
+    // handed to the algo again after it starts from this book.
+    book.resynced = stated
+        .iter()
+        .flat_map(|p| crate::real::resynced(&account.venue, p))
+        .collect();
+    let positions = stated.and_then(|p| crate::real::positions(&account.venue, &account.alias, &p));
     book.sets.insert(Kind::Positions, rows_of(positions));
     let orders = window
         .get_last_raw_message_by_subject(&account.window("open_orders"))

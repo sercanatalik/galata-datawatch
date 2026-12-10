@@ -26,6 +26,33 @@ break.
 
 ### Added
 
+**`galata-algo`: order handling for every algo** (`add-algo-order-tracking`).
+Four new modules, each plain state that acts only inside a call the algo
+makes: `tracked`, one order followed from sent to ended, with the stuck
+checks (never acknowledged, cancel unconfirmed, crossed and not filled) and
+one rule for an order's end on paper and on a real account; `slot`, one
+wanted order kept in place, replaced only once its cancel is confirmed;
+`target` and `exits`, a position brought to a size by immediate orders, and
+the stop, take-profit, trailing stop and time limit that say when to close;
+`sizing`, valid prices, sizes on the step, ladders of levels and an advisory
+check against the limits in force. No existing type or behaviour changes.
+
+**Health states a resync of an algo's position** (`alert-on-algo-resync`).
+The newest resync galata-exec reports for each algo's coin is a finding of
+kind `resynced`, `exec:<venue>/resynced/<alias>/<coin>/<time in ms>`, that
+lowers no state and stands for a day at most. It holds no size and no price.
+A reader that treats an unknown kind as a fault must learn the kind first.
+
+**`galata_wire::costs`: each venue's fee rule and funding rule, in one place**
+(`add-algo-market-helpers`). The base fee table the paper venue charges moves
+here from `galata-paper`, figures and sources unchanged, with how each venue
+states and pays a perpetual's funding beside it. The algo runner reads the
+same table: `ctx.fees(venue, ticker)` and `ctx.funding(venue, ticker)` give
+an algo its instruments' fee rule and newest funding in every callback, and
+`galata_algo::costs` computes an order's fee, the least distance that pays
+for an entry and its exit, and the funding a position pays next. A fee an
+algo estimates is the fee its paper fill is charged.
+
 **An algo's scope may name an option chain** (`add-derive-algo-execution`,
 phase 2). `{"venue": "derive-xyz", "chain": "BTC", "max_days": 30}` admits
 every listed, active option of the underlying expiring within the horizon at
@@ -75,6 +102,27 @@ written without `..Default::default()`.
   its container's own address and not on the tailnet address, twice. Seen on
   2026-12-07, when the live algo could read no signals for minutes. When
   galata-markets answers nowhere, or is not running, nothing is done.
+
+**A coin one algo trades follows the venue** (`galata-exec`, `galata-algo`,
+`galata-markets`, `resync-algo-to-venue`)
+
+- On an algo account, a coin in exactly one algo's scope is that algo's.
+  galata-exec's strategy window books a fill of an order placed by hand in it
+  to the algo's strategy at the fill's price, sets the algo's position to the
+  venue's size and entry where a difference has lasted `adopt_after_ms`, and
+  moves a hand holding to the algo when the coin becomes its own. No order is
+  sent. A coin two algos trade, or none, is adopted as the hand's as before.
+- The strategy's position set gains `resynced` (coin and time, left out while
+  empty): `galata_wire::exec::window::Positions` gains a public field, which
+  breaks a struct literal. galata-exec's report gains `resyncs` per account
+  (algo, coin, time, and `fill` or `adoption`).
+- `Algo::on_resync(ctx, instrument, book)`, with a default that does nothing, is
+  called after the position set, once per resync newer than the algo's last
+  start. `Book` gains `resynced`, `galata_algo::core::Input` gains
+  `Resynced`, and the runner's report gains `last_reset`.
+- galata-markets' strategy drill-down attributes by the same rule, above any
+  override, and refuses a move of an opening holding in an algo's instrument.
+- `galata_wire::ownership` holds the rule for both.
 
 **A position held by hand on an algo account is adopted, not mismatched**
 (`galata-exec`, `galata-datawatch`, `adopt-hand-positions-on-algo-accounts`)
@@ -703,6 +751,30 @@ trades by hand** (`galata-wire`, `galata-exec`, `galata-markets`,
 
 ### Changed
 
+**galata-markets allocates with jemalloc on Linux** (`crates/galata-markets`,
+`adopt-markets-jemalloc`). Under bursts of large account history answers,
+glibc kept about 1 GB resident between them, even with `MALLOC_ARENA_MAX=2`.
+jemalloc with background purging and a one-second decay returned to about 40 MB
+(`measure-markets-allocator`).
+- `tikv-jemallocator` is the global allocator of the `galata-markets` binary
+  alone, on Linux alone. It is pinned to 0.6.1 (jemalloc 5.3.0): 0.8.0
+  (jemalloc 5.4.0) peaked about 450 MB higher inside each burst. galata-risk, galata-paper, galata-exec and
+  galata-exec-guard, built into the same image, are unchanged, and so is a
+  macOS build.
+- Its settings, `background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0`,
+  are compiled in from the workspace's new `.cargo/config.toml`
+  (`JEMALLOC_SYS_WITH_MALLOC_CONF`). `_RJEM_MALLOC_CONF` overrides them at
+  runtime; nothing sets it.
+- At start it logs one `allocator` line: jemalloc's version, whether
+  background purging is on as jemalloc reports it, and the configuration
+  compiled in (`galata_markets::allocator`). A test fails when the
+  configuration did not reach the build.
+- `deploy/container/Containerfile.markets` copies `.cargo/` into its build
+  stage, and refuses the image unless the new binary's start-up line reads
+  `background_thread true`.
+- The launcher keeps `MALLOC_ARENA_MAX=2` on its line, so a rollback to an
+  earlier image needs no other change.
+
 **BREAKING (retention): the bus's account and risk streams keep seven days or
 a byte cap, whichever is less** (`galata_broker::streams`, `cap-bus-streams`).
 On 2026-12-05 `ACCOUNTS`, with no cap of its own, held 3.02 GB of the
@@ -956,6 +1028,20 @@ take tens of seconds.
   through galata-markets' STATUS consumer.
 
 ### Fixed
+
+**A report missing for a moment refuses no order and makes no finding**
+(`galata-markets`, `keep-last-status-read`)
+
+- A service replaces its report in the status folder by renaming a new file
+  over it. Read from another container, the name is missing for about 200 ms
+  at each replacement. An order checked at that instant was refused as "the
+  strategy window is not rebuilt since galata-exec started", and health asked
+  at that instant could read a running service as not reporting.
+- galata-markets now keeps the last copy of each status document it read, and
+  uses it for 10 seconds where the file is missing or not valid. The file is
+  still read every time, and the copy is judged by the heartbeat inside it, so
+  a stopped service is seen no later.
+- `galata_markets::Markets` gains the public field `status_files`.
 
 **An algo's own fill is no longer kept from it when the venue is silent**
 (`galata-exec`, `galata-datawatch`, `reattribute-unanswered-algo-fills`)

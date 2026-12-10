@@ -120,6 +120,15 @@ pub enum Input {
     Followed(Instrument),
     /// **What changed in one of its chains' listings**.
     Listing(crate::algo::ChainListing),
+    /// **Its position set names `instrument` as resynced at `at_ms`**
+    /// (`resync-algo-to-venue`). Every set names every resync, so this
+    /// comes again with each: the core hands the algo each one once.
+    Resynced {
+        /// The instrument.
+        instrument: Instrument,
+        /// When it was last resynced, in ms.
+        at_ms: u64,
+    },
 }
 
 /// What the core asks of the runner.
@@ -191,6 +200,10 @@ pub struct Core {
     placed: HashMap<String, (Option<String>, String)>,
     /// Each declared instrument's latest terms (design D1).
     terms: BTreeMap<Instrument, galata_wire::Instrument>,
+    /// **Each declared instrument's funding as last stated**
+    /// (`add-algo-market-helpers`): kept in every phase and whatever kinds
+    /// the algo declared, as terms are; read, not handed.
+    funding: BTreeMap<Instrument, crate::algo::StatedFunding>,
     /// Each instrument's newest touch, (bid, ask), from its quotes: the
     /// worst price a market order on a real account is sent at.
     touch: BTreeMap<Instrument, (galata_wire::Num, galata_wire::Num)>,
@@ -208,6 +221,15 @@ pub struct Core {
     /// The record's param values at the algo's last start: what a param
     /// taken at start reads until the next.
     params_at_start: galata_wire::params::Values,
+    /// Each instrument's last resync the algo has had: as its book stated
+    /// at its last start, then each one handed since, in ms.
+    resynced: BTreeMap<Instrument, u64>,
+    /// The last reset handed to the algo: its instrument and the resync's
+    /// time, in ms.
+    last_reset: Option<(Instrument, u64)>,
+    /// Its account as it stands: the book it started from, with each
+    /// complete set handed since in its place. What a reset is handed.
+    book: Book,
 }
 
 impl std::fmt::Debug for Core {
@@ -232,6 +254,7 @@ impl Core {
             scope,
             placed: HashMap::new(),
             terms: BTreeMap::new(),
+            funding: BTreeMap::new(),
             touch: BTreeMap::new(),
             chain_options: BTreeMap::new(),
             placed_order: VecDeque::new(),
@@ -241,7 +264,16 @@ impl Core {
             handed: BTreeMap::new(),
             counts,
             params_at_start: galata_wire::params::Values::new(),
+            resynced: BTreeMap::new(),
+            last_reset: None,
+            book: Book::default(),
         }
+    }
+
+    /// The last reset handed to the algo: its instrument and the resync's
+    /// time, in ms.
+    pub fn last_reset(&self) -> Option<&(Instrument, u64)> {
+        self.last_reset.as_ref()
     }
 
     /// Each counter the algo declared, with its count since the run began.
@@ -316,6 +348,31 @@ impl Core {
                 self.terms.insert(key, terms.clone());
             }
         }
+        // Funding likewise: followed for every declared instrument, so that
+        // an algo reads it without having declared the kind. A statement
+        // older than the one held (a walked history row, say) changes nothing.
+        if let Input::Market(envelope) = &input
+            && let galata_wire::Event::Funding(funding) = &envelope.event
+            && let (Some(venue), Some(ticker)) = (envelope.venue(), envelope.ticker())
+        {
+            let key = Instrument::new(venue.as_str(), ticker.as_str());
+            let stated_micros = envelope.at_micros.unwrap_or(envelope.recv_micros);
+            if self.declared.instruments.contains(&key)
+                && self
+                    .funding
+                    .get(&key)
+                    .is_none_or(|held| stated_micros >= held.stated_micros)
+            {
+                self.funding.insert(
+                    key,
+                    crate::algo::StatedFunding {
+                        rate: funding.rate,
+                        stated_micros,
+                        next_micros: funding.next_micros,
+                    },
+                );
+            }
+        }
         match input {
             // Kept in every phase, handed while running: a chain listed while
             // the algo is disabled is there for it to read once it starts.
@@ -367,6 +424,9 @@ impl Core {
                         self.remember(id, order.instrument_venue.clone(), &order.market);
                     }
                 }
+                // What was resynced before this start is in these positions.
+                self.resynced = book.resynced.clone();
+                self.book = book.clone();
                 self.call("on_start", now_micros, |algo, ctx| {
                     algo.on_start(ctx, &book)
                 })
@@ -380,9 +440,14 @@ impl Core {
                     algo.on_market(ctx, &envelope)
                 })
             }
-            Input::Account(envelope) => self.call("on_account", now_micros, |algo, ctx| {
-                algo.on_account(ctx, &envelope)
-            }),
+            Input::Account(envelope) => {
+                if let galata_wire::Event::StateSet(set) = &envelope.event {
+                    self.book.sets.insert(set.kind, set.rows.clone());
+                }
+                self.call("on_account", now_micros, |algo, ctx| {
+                    algo.on_account(ctx, &envelope)
+                })
+            }
             Input::Signal(row) => {
                 let key = (
                     row.signal.clone(),
@@ -402,6 +467,21 @@ impl Core {
                 self.handed.insert(key, row.asof_micros);
                 self.call("on_signal", now_micros, |algo, ctx| {
                     algo.on_signal(ctx, &row)
+                })
+            }
+            Input::Resynced { instrument, at_ms } => {
+                if self
+                    .resynced
+                    .get(&instrument)
+                    .is_some_and(|last| at_ms <= *last)
+                {
+                    return Ok(Vec::new());
+                }
+                self.resynced.insert(instrument.clone(), at_ms);
+                self.last_reset = Some((instrument.clone(), at_ms));
+                let book = self.book.clone();
+                self.call("on_resync", now_micros, |algo, ctx| {
+                    algo.on_resync(ctx, &instrument, &book)
                 })
             }
             Input::Timer => self.call("on_timer", now_micros, |algo, ctx| algo.on_timer(ctx)),
@@ -435,6 +515,8 @@ impl Core {
             follows: Vec::new(),
             chain_options: &self.chain_options,
             terms: &self.terms,
+            declared: &self.declared.instruments,
+            funding: &self.funding,
             limits: self.record.as_ref().and_then(|r| r.limits.as_ref()),
             paused: self.record.as_ref().is_some_and(|r| r.paused),
             counts: &mut self.counts,
@@ -627,6 +709,8 @@ mod tests {
         market: Vec<String>,
         signals: Vec<i64>,
         refused: Vec<String>,
+        /// Each account event and each reset, in the order handed.
+        account: Vec<String>,
     }
 
     /// Places a limit on every quote, under whatever strategy it is told.
@@ -669,6 +753,16 @@ mod tests {
                 .unwrap()
                 .refused
                 .push(format!("{id}: {reason}"));
+        }
+        fn on_account(&mut self, _ctx: &mut Ctx, envelope: &Envelope) {
+            if let Event::StateSet(set) = &envelope.event {
+                let seen = format!("positions:{}", set.rows.len());
+                self.seen.lock().unwrap().account.push(seen);
+            }
+        }
+        fn on_resync(&mut self, _ctx: &mut Ctx, instrument: &Instrument, book: &Book) {
+            let seen = format!("reset:{}:{}", instrument.ticker, book.positions().len());
+            self.seen.lock().unwrap().account.push(seen);
         }
     }
 
@@ -837,6 +931,209 @@ mod tests {
             *steps.lock().unwrap(),
             vec![Some(n("0.001")), Some(n("0.01"))]
         );
+    }
+
+    /// What an algo reads of its costs on each quote, and each market event
+    /// it was handed, by kind.
+    #[derive(Default)]
+    struct CostsSeen {
+        fees: Vec<Option<crate::costs::FeeRule>>,
+        undeclared_fees: Vec<Option<crate::costs::FeeRule>>,
+        funding: Vec<Option<crate::costs::Funding>>,
+        handed: Vec<Kind>,
+    }
+
+    /// Declares quotes alone of its scope, and reads its first instrument's
+    /// fees and funding on each.
+    struct Costs(Arc<Mutex<CostsSeen>>);
+
+    impl Algo for Costs {
+        fn declare(&self, scope: &Scope) -> Declared {
+            Declared::market(scope.instruments(), [Kind::Quotes])
+        }
+        fn on_start(&mut self, _ctx: &mut Ctx, _book: &Book) {}
+        fn on_market(&mut self, ctx: &mut Ctx, envelope: &Envelope) {
+            let (venue, ticker) = (
+                envelope.venue().unwrap().as_str().to_string(),
+                envelope.ticker().unwrap().as_str().to_string(),
+            );
+            let mut seen = self.0.lock().unwrap();
+            seen.handed.push(envelope.kind());
+            seen.fees.push(ctx.fees(&venue, &ticker));
+            seen.undeclared_fees.push(ctx.fees(&venue, "ETH"));
+            seen.funding.push(ctx.funding(&venue, &ticker));
+        }
+    }
+
+    /// A funding message as capture normalises one: the rate, no payment
+    /// time, at the venue's time where it states one.
+    fn funding(venue: &str, ticker: &str, rate: &str, at: Option<i64>, recv: i64) -> Input {
+        Input::Market(Envelope::new(
+            Venue::new(venue).unwrap(),
+            Ticker::new(ticker).unwrap(),
+            at,
+            recv,
+            Event::Funding(galata_wire::Funding {
+                rate: n(rate),
+                next_micros: None,
+                premium: None,
+            }),
+        ))
+    }
+
+    fn costs_of(venue: &str, ticker: &str) -> (Core, Arc<Mutex<CostsSeen>>) {
+        let seen = Arc::new(Mutex::new(CostsSeen::default()));
+        let ids = Ids::new("a1", 1_795_900_000_000_000).unwrap();
+        let scope = Scope::new([Instrument::new(venue, ticker)]);
+        let mut core = Core::new(Box::new(Costs(seen.clone())), ids, scope);
+        core.handle(Input::Record(Some(record(true))), 0).unwrap();
+        core.handle(Input::Book(Book::default()), 0).unwrap();
+        (core, seen)
+    }
+
+    const HOUR: i64 = 3_600_000_000;
+
+    #[test]
+    fn a_declared_instruments_fee_rule_is_read_and_an_undeclared_ones_is_not() {
+        let (mut core, seen) = costs_of("hyperliquid", "BTC");
+        core.handle(Input::Market(quote("hyperliquid", "BTC")), 1)
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        // The venue's base maker and taker rates, named as the base rule.
+        let rule = seen.fees[0].expect("a declared perpetual has its venue's rule");
+        assert_eq!(
+            (rule.fees.taker, rule.fees.maker, rule.name),
+            (n("0.00045"), n("0.00015"), "base")
+        );
+        // An instrument outside what it declared reads none.
+        assert_eq!(seen.undeclared_fees[0], None);
+    }
+
+    #[test]
+    fn a_venue_with_no_fee_rule_reads_none_and_the_runner_runs_on() {
+        let (mut core, seen) = costs_of("elsewhere", "BTC");
+        let outs = core.handle(Input::Market(quote("elsewhere", "BTC")), 1);
+        assert!(outs.is_ok(), "no failure for want of a rule");
+        assert_eq!(seen.lock().unwrap().fees, vec![None]);
+        assert_eq!(core.phase(), Phase::Running);
+    }
+
+    #[test]
+    fn funding_is_read_without_declaring_it_and_no_funding_event_is_handed() {
+        let (mut core, seen) = costs_of("hyperliquid", "BTC");
+        // Before the first: none.
+        core.handle(Input::Market(quote("hyperliquid", "BTC")), 10)
+            .unwrap();
+        // The venue states the perpetual's funding, half an hour into hour 5.
+        let stated = 5 * HOUR + HOUR / 2;
+        let handed = core
+            .handle(
+                funding("hyperliquid", "BTC", "0.0000125", None, stated),
+                stated,
+            )
+            .unwrap();
+        assert!(handed.is_empty());
+        core.handle(Input::Market(quote("hyperliquid", "BTC")), stated + 1)
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        // It declared quotes alone: the funding event never reached on_market.
+        assert_eq!(seen.handed, vec![Kind::Quotes, Kind::Quotes]);
+        assert_eq!(seen.funding[0], None);
+        assert_eq!(
+            seen.funding[1],
+            Some(crate::costs::Funding {
+                rate: n("0.0000125"),
+                interval_micros: HOUR,
+                // Paid on the hour: the end of the hour now running.
+                next_micros: Some(6 * HOUR),
+                stated_micros: stated,
+            })
+        );
+    }
+
+    #[test]
+    fn funding_stated_while_disabled_is_there_at_the_start() {
+        let seen = Arc::new(Mutex::new(CostsSeen::default()));
+        let ids = Ids::new("a1", 1_795_900_000_000_000).unwrap();
+        let mut core = Core::new(Box::new(Costs(seen.clone())), ids, btc());
+        core.handle(funding("hyperliquid", "BTC", "0.00001", None, 7), 7)
+            .unwrap();
+        core.handle(Input::Record(Some(record(true))), 8).unwrap();
+        core.handle(Input::Book(Book::default()), 8).unwrap();
+        core.handle(Input::Market(quote("hyperliquid", "BTC")), 9)
+            .unwrap();
+        assert_eq!(
+            seen.lock().unwrap().funding[0].map(|f| f.rate),
+            Some(n("0.00001"))
+        );
+    }
+
+    #[test]
+    fn a_venue_that_settles_continuously_states_a_rate_and_no_payment_time() {
+        let (mut core, seen) = costs_of("derive-xyz", "BTC-PERP");
+        // Derive's ticker carries the venue's own time.
+        core.handle(
+            funding(
+                "derive-xyz",
+                "BTC-PERP",
+                "0.00002",
+                Some(HOUR + 5),
+                HOUR + 9,
+            ),
+            HOUR + 9,
+        )
+        .unwrap();
+        core.handle(Input::Market(quote("derive-xyz", "BTC-PERP")), HOUR + 10)
+            .unwrap();
+        assert_eq!(
+            seen.lock().unwrap().funding[0],
+            Some(crate::costs::Funding {
+                rate: n("0.00002"),
+                interval_micros: HOUR,
+                next_micros: None,
+                stated_micros: HOUR + 5,
+            })
+        );
+    }
+
+    #[test]
+    fn a_newer_statement_replaces_the_rate_and_an_older_one_does_not() {
+        let (mut core, seen) = costs_of("hyperliquid", "BTC");
+        core.handle(funding("hyperliquid", "BTC", "0.00001", None, HOUR), HOUR)
+            .unwrap();
+        core.handle(
+            funding("hyperliquid", "BTC", "0.00003", None, 2 * HOUR),
+            2 * HOUR,
+        )
+        .unwrap();
+        // A row of walked history, about an hour long past, received now.
+        core.handle(
+            funding(
+                "hyperliquid",
+                "BTC",
+                "0.00009",
+                Some(HOUR / 2),
+                2 * HOUR + 1,
+            ),
+            2 * HOUR + 1,
+        )
+        .unwrap();
+        core.handle(Input::Market(quote("hyperliquid", "BTC")), 2 * HOUR + 2)
+            .unwrap();
+        let read = seen.lock().unwrap().funding[0].unwrap();
+        assert_eq!((read.rate, read.stated_micros), (n("0.00003"), 2 * HOUR));
+        // The payment now due is the next hour's.
+        assert_eq!(read.next_micros, Some(3 * HOUR));
+    }
+
+    #[test]
+    fn a_venue_with_no_funding_rule_reads_none() {
+        let (mut core, seen) = costs_of("elsewhere", "BTC");
+        core.handle(funding("elsewhere", "BTC", "0.00001", None, 5), 5)
+            .unwrap();
+        core.handle(Input::Market(quote("elsewhere", "BTC")), 6)
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().funding, vec![None]);
     }
 
     fn record(enabled: bool) -> Record {
@@ -1698,5 +1995,116 @@ mod tests {
             .unwrap_err();
         assert_eq!(failure.callback, "on_market");
         assert!(failure.message.contains("a bug in the algo"), "{failure}");
+    }
+
+    // --- A resynced instrument (`resync-algo-to-venue`).
+
+    fn gold() -> Instrument {
+        Instrument::new("hyperliquid", "GOLD")
+    }
+
+    /// Its strategy's position set on a real account, flat.
+    fn flat_positions() -> Envelope {
+        let set = galata_wire::exec::window::Positions {
+            as_of_ms: 1,
+            positions: Vec::new(),
+            resynced: Default::default(),
+        };
+        crate::real::positions("hyperliquid", "acct_s1", &set).unwrap()
+    }
+
+    /// A core started from a book whose positions state `resynced`.
+    fn running_from(resynced: &[(Instrument, u64)]) -> (Core, Arc<Mutex<Seen>>) {
+        let (mut core, seen) = core(None, false);
+        core.handle(Input::Record(Some(record(true))), 0).unwrap();
+        let book = Book {
+            resynced: resynced.iter().cloned().collect(),
+            ..Book::default()
+        };
+        core.handle(Input::Book(book), 0).unwrap();
+        (core, seen)
+    }
+
+    fn resynced(at_ms: u64) -> Input {
+        Input::Resynced {
+            instrument: gold(),
+            at_ms,
+        }
+    }
+
+    #[test]
+    fn a_resync_while_running_is_handed_after_its_position_set_and_once() {
+        let (mut core, seen) = running_from(&[]);
+        core.handle(Input::Account(flat_positions()), 5).unwrap();
+        let out = core.handle(resynced(700), 5).unwrap();
+        assert!(
+            out.is_empty(),
+            "the runner sends and cancels nothing of its own"
+        );
+        assert_eq!(
+            seen.lock().unwrap().account,
+            ["positions:0", "reset:GOLD:0"]
+        );
+        assert_eq!(core.last_reset(), Some(&(gold(), 700)));
+        // Every later set names the same resync: it is handed no more.
+        core.handle(Input::Account(flat_positions()), 6).unwrap();
+        core.handle(resynced(700), 6).unwrap();
+        assert_eq!(
+            seen.lock().unwrap().account,
+            ["positions:0", "reset:GOLD:0", "positions:0"]
+        );
+        // A newer one is.
+        core.handle(resynced(701), 7).unwrap();
+        assert_eq!(seen.lock().unwrap().account.last().unwrap(), "reset:GOLD:0");
+        assert_eq!(core.last_reset(), Some(&(gold(), 701)));
+    }
+
+    #[test]
+    fn a_resync_from_before_the_start_is_in_the_books_positions_and_hands_no_reset() {
+        let (mut core, seen) = running_from(&[(gold(), 700)]);
+        core.handle(resynced(700), 5).unwrap();
+        assert!(seen.lock().unwrap().account.is_empty());
+        assert_eq!(core.last_reset(), None);
+        core.handle(resynced(900), 6).unwrap();
+        assert_eq!(seen.lock().unwrap().account, ["reset:GOLD:0"]);
+    }
+
+    #[test]
+    fn a_disabled_algo_is_handed_no_reset_and_starts_from_its_book() {
+        let (mut core, seen) = core(None, false);
+        core.handle(Input::Record(Some(record(false))), 0).unwrap();
+        core.handle(resynced(700), 1).unwrap();
+        assert!(seen.lock().unwrap().account.is_empty());
+        // Enabled: the book it starts from holds that resync already.
+        core.handle(Input::Record(Some(record(true))), 2).unwrap();
+        let book = Book {
+            resynced: [(gold(), 700)].into_iter().collect(),
+            ..Book::default()
+        };
+        core.handle(Input::Book(book), 2).unwrap();
+        core.handle(resynced(700), 3).unwrap();
+        assert!(seen.lock().unwrap().account.is_empty());
+        // Disabled again and enabled later: what was handed before does not
+        // outlive the start.
+        core.handle(resynced(800), 4).unwrap();
+        core.handle(Input::Record(Some(record(false))), 5).unwrap();
+        core.handle(Input::Record(Some(record(true))), 6).unwrap();
+        core.handle(Input::Book(Book::default()), 6).unwrap();
+        core.handle(resynced(800), 7).unwrap();
+        assert_eq!(
+            seen.lock().unwrap().account,
+            ["reset:GOLD:0", "reset:GOLD:0"]
+        );
+    }
+
+    #[test]
+    fn an_algo_that_handles_no_reset_runs_on_with_no_failure() {
+        let ids = Ids::new("a1", 1_795_900_000_000_000).unwrap();
+        let mut core = Core::new(Box::new(Closer), ids, btc());
+        core.handle(Input::Record(Some(record(true))), 0).unwrap();
+        core.handle(Input::Book(Book::default()), 0).unwrap();
+        let out = core.handle(resynced(700), 1).expect("no failure");
+        assert!(out.is_empty());
+        assert_eq!(core.phase(), Phase::Running);
     }
 }

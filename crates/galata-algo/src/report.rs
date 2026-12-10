@@ -69,6 +69,10 @@ pub struct Report {
     pub last_order: Option<LastOrder>,
     /// Its last failure.
     pub last_failure: Option<LastFailure>,
+    /// **The last reset it was handed** (`resync-algo-to-venue`): the
+    /// instrument whose position was resynced to the venue's, and when.
+    /// Never a size or a price.
+    pub last_reset: Option<LastReset>,
     /// Each counter the algo declared, with its count since the run began.
     pub counters: BTreeMap<String, u64>,
     /// **Its params** (`add-algo-params`): what it declared and the value of
@@ -77,6 +81,15 @@ pub struct Report {
     pub params: Params,
     /// When the report was written.
     pub written_at_micros: i64,
+}
+
+/// The last reset handed to the algo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LastReset {
+    /// The instrument, as `<venue>:<ticker>`.
+    pub instrument: String,
+    /// When its position was resynced.
+    pub at_micros: i64,
 }
 
 /// **Where the report goes, and whether it has changed since written.**
@@ -102,6 +115,7 @@ impl Writer {
                 last_market_micros: None,
                 last_order: None,
                 last_failure: None,
+                last_reset: None,
                 counters: BTreeMap::new(),
                 params: Params::default(),
                 written_at_micros: 0,
@@ -174,11 +188,19 @@ mod tests {
                 client_order_id: "a1-r7-3".into(),
                 status: "accepted".into(),
             });
+            r.last_reset = Some(LastReset {
+                instrument: "hyperliquid:GOLD".into(),
+                at_micros: 7,
+            });
         });
         writer.flush(10, false).unwrap();
         let text = std::fs::read_to_string(dir.path().join("algo-a1.json")).unwrap();
         let written: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(written["last_order"]["client_order_id"], "a1-r7-3");
+        assert_eq!(
+            written["last_reset"],
+            serde_json::json!({"instrument": "hyperliquid:GOLD", "at_micros": 7})
+        );
         assert_eq!(written["enabled"], true);
         assert_eq!(written["paused"], false);
         assert_eq!(written["counters"]["stops"], 2);
