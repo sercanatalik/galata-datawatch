@@ -43,6 +43,10 @@ pub struct State {
     pub now_s: u64,
     /// Why every `private/replace` is refused, where it is.
     pub refuse_replace: Option<String>,
+    /// Why every `private/order` is refused, where it is.
+    pub refuse_order: Option<String>,
+    /// Each instrument's ticker, as `public/get_ticker` answers it.
+    pub tickers: BTreeMap<String, Value>,
 }
 
 impl State {
@@ -73,6 +77,38 @@ impl State {
         }
     }
 
+    /// An order an earlier run left resting on `subaccount`, with `label`.
+    pub fn rest(&mut self, subaccount: u64, instrument: &str, label: &str) {
+        let order = json!({
+            "order_id": format!("order-{}", self.orders.len() + 1),
+            "subaccount_id": subaccount,
+            "instrument_name": instrument,
+            "direction": "buy",
+            "label": label,
+            "signature_expiry_sec": self.now_s + 120,
+            "mmp": true,
+            "order_status": "open",
+        });
+        self.orders.push(order);
+    }
+
+    /// The open orders on `subaccount`.
+    pub fn open_on(&self, subaccount: u64) -> Vec<Value> {
+        self.orders
+            .iter()
+            .filter(|o| o["order_status"] == "open" && o["subaccount_id"] == subaccount)
+            .cloned()
+            .collect()
+    }
+
+    /// How many orders and replacements were sent: what was signed.
+    pub fn signed(&self) -> usize {
+        self.asked
+            .iter()
+            .filter(|m| matches!(**m, "private/order" | "private/replace"))
+            .count()
+    }
+
     /// The open orders with `label`.
     pub fn open_with(&self, label: &str) -> Vec<Value> {
         self.orders
@@ -90,6 +126,8 @@ impl State {
             "instrument_name": params["instrument_name"],
             "direction": params["direction"],
             "label": params["label"],
+            "amount": params["amount"],
+            "limit_price": params["limit_price"],
             "time_in_force": params["time_in_force"],
             "signature_expiry_sec": params["signature_expiry_sec"],
             "nonce": params["nonce"],
@@ -209,7 +247,58 @@ impl DeriveVenue for DeriveStandin {
                             .collect(),
                     ))
                 }
-                "private/order" => Ok(json!({ "order": s.placed(&params) })),
+                "private/order" => match &s.refuse_order {
+                    Some(why) => Err(VenueError {
+                        what: method.into(),
+                        why: why.clone(),
+                    }),
+                    None => Ok(json!({ "order": s.placed(&params) })),
+                },
+                "private/cancel" => {
+                    let id = params["order_id"].clone();
+                    match s
+                        .orders
+                        .iter_mut()
+                        .find(|o| o["order_id"] == id && o["order_status"] == "open")
+                    {
+                        Some(o) => {
+                            o["order_status"] = json!("cancelled");
+                            Ok(o.clone())
+                        }
+                        None => Err(VenueError {
+                            what: method.into(),
+                            why: "code 11006: Does not exist".into(),
+                        }),
+                    }
+                }
+                "private/cancel_all" => {
+                    let id = params["subaccount_id"].clone();
+                    for o in s.orders.iter_mut() {
+                        if o["order_status"] == "open" && o["subaccount_id"] == id {
+                            o["order_status"] = json!("cancelled");
+                        }
+                    }
+                    Ok(json!("ok"))
+                }
+                "private/get_order_history" => {
+                    // A cancelled or expired MMP order leaves no record
+                    // (measured 2026-12-09).
+                    let id = params["subaccount_id"].clone();
+                    let kept: Vec<Value> = s
+                        .orders
+                        .iter()
+                        .filter(|o| {
+                            o["subaccount_id"] == id
+                                && !(o["mmp"] == true
+                                    && matches!(
+                                        o["order_status"].as_str(),
+                                        Some("cancelled" | "expired")
+                                    ))
+                        })
+                        .cloned()
+                        .collect();
+                    Ok(json!({ "orders": kept }))
+                }
                 "private/get_open_orders" => {
                     let id = params["subaccount_id"].clone();
                     let open: Vec<Value> = s
@@ -258,12 +347,27 @@ impl DeriveVenue for DeriveStandin {
                 "public/get_instrument" => {
                     let name = params["instrument_name"].as_str().unwrap_or_default();
                     match s.instruments.get(name) {
-                        Some(u) => Ok(json!({"instrument_name": name, "risk_universe_id": u})),
+                        Some(u) => Ok(json!({
+                            "instrument_name": name,
+                            "risk_universe_id": u,
+                            "base_asset_address": "0x3333333333333333333333333333333333333333",
+                            "base_asset_sub_id": "0",
+                            "tick_size": "0.01",
+                            "minimum_amount": "0.1",
+                            "amount_step": "0.01",
+                        })),
                         None => Err(VenueError {
                             what: method.into(),
                             why: "code -32602: Invalid params".into(),
                         }),
                     }
+                }
+                "public/get_ticker" => {
+                    let name = params["instrument_name"].as_str().unwrap_or_default();
+                    s.tickers.get(name).cloned().ok_or_else(|| VenueError {
+                        what: method.into(),
+                        why: "code -32602: Invalid params".into(),
+                    })
                 }
                 other => Err(VenueError {
                     what: other.into(),

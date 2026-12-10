@@ -23,6 +23,7 @@ pub mod accounts;
 pub mod bus;
 pub mod config;
 pub mod derive;
+pub mod derive_exec;
 pub mod derive_mmp;
 pub mod derive_order;
 pub mod derive_pace;
@@ -36,3 +37,6 @@ pub mod sign;
 pub mod standin;
 pub mod venue;
 pub mod window;
+
+#[cfg(test)]
+mod both_venues;
