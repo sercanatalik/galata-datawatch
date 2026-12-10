@@ -26,6 +26,17 @@ break.
 
 ### Added
 
+**`galata-algo`: order handling for every algo** (`add-algo-order-tracking`).
+Four new modules, each plain state that acts only inside a call the algo
+makes: `tracked`, one order followed from sent to ended, with the stuck
+checks (never acknowledged, cancel unconfirmed, crossed and not filled) and
+one rule for an order's end on paper and on a real account; `slot`, one
+wanted order kept in place, replaced only once its cancel is confirmed;
+`target` and `exits`, a position brought to a size by immediate orders, and
+the stop, take-profit, trailing stop and time limit that say when to close;
+`sizing`, valid prices, sizes on the step, ladders of levels and an advisory
+check against the limits in force. No existing type or behaviour changes.
+
 **Health states a resync of an algo's position** (`alert-on-algo-resync`).
 The newest resync galata-exec reports for each algo's coin is a finding of
 kind `resynced`, `exec:<venue>/resynced/<alias>/<coin>/<time in ms>`, that
