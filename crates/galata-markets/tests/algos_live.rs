@@ -1935,6 +1935,104 @@ async fn real_orders_come_from_their_algo_alone_and_pass_the_checks() {
     assert_eq!(after.last().unwrap()["strategy"], "s1");
 }
 
+/// `keep-last-status-read`: galata-exec's report and the ledger's, missing for
+/// a moment as a report being replaced is to another container, refuse no
+/// order: the order is checked against the reports as last read. Reports that
+/// stay unreadable refuse as before, a kept copy still states its mismatch,
+/// and a cancel is sent in every case.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_missing_for_a_moment_refuses_no_order_and_one_that_stays_missing_does() {
+    let rig = rig().await;
+    rig.account("p1").await;
+    reports(&rig, &[], now_ms());
+    let (status, body) = rig
+        .op(
+            "PUT",
+            "/v1/algos/a1",
+            Some(json!({
+                "strategy": "s1", "venue": "hyperliquid", "alias": "acct_s2",
+                "token_sha256": digest(A1.as_bytes()),
+                "scope": [{"venue": "hyperliquid", "ticker": "BTC"}],
+                "limits": {"order_usd": "1000", "instrument_usd": "5000", "gross_usd": "8000"},
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = rig.switch("a1", true, Who::Client("controlboard")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let path = "/v1/exec/hyperliquid/acct_s2/orders";
+    let place = |id: &str| {
+        let body = real_order(id, "buy", "1", "100", json!({}));
+        let rig = &rig;
+        async move { rig.ask("POST", path, Who::Token(A1), Some(body)).await }
+    };
+    let cancel = |id: &str| {
+        let at = format!("{path}/{id}");
+        let rig = &rig;
+        async move { rig.ask("DELETE", &at, Who::Token(A1), None).await }
+    };
+    let status_dir = rig._dir.path().join("status");
+    let gone = || {
+        for name in ["exec-hyperliquid.json", "ledger-hyperliquid.json"] {
+            let _ = std::fs::remove_file(status_dir.join(name));
+        }
+    };
+
+    // Read once, as every order reads them.
+    let (status, body) = place("a1-r1-1").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    // Missing for a moment: checked against the reports as last read.
+    gone();
+    let (status, body) = place("a1-r1-2").await;
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "not refused as unbuilt: {body}"
+    );
+    let (status, body) = cancel("a1-r1-1").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    // A kept copy does not hide a mismatch.
+    reports(&rig, &["BTC"], now_ms());
+    let (_, body) = place("a1-r1-3").await;
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("BTC is mismatched"),
+        "{body}"
+    );
+    gone();
+    let (status, body) = place("a1-r1-4").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("BTC is mismatched"),
+        "the kept copy states it: {body}"
+    );
+    let published = commands(&rig).await.len();
+
+    // Still missing once the copy is too old: refused, as with no report.
+    rig.markets.status_files.keep_for(Duration::from_millis(50));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let (status, body) = place("a1-r1-5").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("not rebuilt since galata-exec started"),
+        "{body}"
+    );
+    assert_eq!(commands(&rig).await.len(), published, "nothing published");
+    // A cancel is sent whatever the reports read.
+    let (status, body) = cancel("a1-r1-2").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+}
+
 /// `add-controlroom-algos`, on a real account: a pause cancels each adding
 /// order by its own cancel and leaves the reducing one; a paused algo's
 /// adding order is refused and published nowhere, its reducing one placed.

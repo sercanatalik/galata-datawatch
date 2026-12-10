@@ -1029,6 +1029,20 @@ take tens of seconds.
 
 ### Fixed
 
+**A report missing for a moment refuses no order and makes no finding**
+(`galata-markets`, `keep-last-status-read`)
+
+- A service replaces its report in the status folder by renaming a new file
+  over it. Read from another container, the name is missing for about 200 ms
+  at each replacement. An order checked at that instant was refused as "the
+  strategy window is not rebuilt since galata-exec started", and health asked
+  at that instant could read a running service as not reporting.
+- galata-markets now keeps the last copy of each status document it read, and
+  uses it for 10 seconds where the file is missing or not valid. The file is
+  still read every time, and the copy is judged by the heartbeat inside it, so
+  a stopped service is seen no later.
+- `galata_markets::Markets` gains the public field `status_files`.
+
 **An algo's own fill is no longer kept from it when the venue is silent**
 (`galata-exec`, `galata-datawatch`, `reattribute-unanswered-algo-fills`)
 
