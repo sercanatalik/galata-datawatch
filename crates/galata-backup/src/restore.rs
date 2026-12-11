@@ -13,7 +13,8 @@
 //! Each step's outcome goes into `restore-test.json`; the first failure ends
 //! the run and is named as its step. The scratch folder is removed whatever
 //! happened. **The report holds counts and step names only**: no path from the
-//! record, no key, no value.
+//! record, no key, no value. What a failed rebuild wrote to standard error
+//! goes to this job's own log instead, its last lines only.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -374,16 +375,56 @@ async fn steps(
                 format!("galata-tape-rebuild could not be run: {e}"),
             )
         })?;
-    match rebuilt.status.code() {
-        Some(0) => ok(step, format!("{venue} {day}")),
-        code => {
-            return Err((
-                step.into(),
-                format!("galata-tape-rebuild {venue} {day} exited {code:?}"),
-            ));
+    if !rebuilt.status.success() {
+        // Its own words go to this job's log, never into the report: they
+        // may name a path or a key, and the report holds neither.
+        let said = last_lines(&rebuilt.stderr);
+        if !said.is_empty() {
+            eprintln!(
+                "galata-restore-test: galata-tape-rebuild {venue} {day} said, at the end:\n{said}"
+            );
         }
+        return Err((
+            step.into(),
+            format!(
+                "galata-tape-rebuild {venue} {day} {}",
+                how_it_ended(rebuilt.status)
+            ),
+        ));
     }
+    ok(step, format!("{venue} {day}"));
     Ok(())
+}
+
+/// How many of a failed child's last lines the job's log is given.
+const LAST_LINES: usize = 20;
+
+/// How a child that did not succeed ended, for the report: its exit code, or
+/// the signal that killed it.
+///
+/// **A signal is not an exit code.** A child killed by one has none, and
+/// "exited None" was all this said of a rebuild the kernel had killed for its
+/// memory: the one fact that named the cause was dropped. Signal 9 is said to
+/// be what it almost always is here, a container over its limit.
+fn how_it_ended(status: std::process::ExitStatus) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    match (status.code(), status.signal()) {
+        (Some(code), _) => format!("exited {code}"),
+        (None, Some(9)) => "was killed by signal 9: out of memory, most likely \
+             (the job's limit is its line in var/containers.conf)"
+            .into(),
+        (None, Some(signal)) => format!("was killed by signal {signal}"),
+        (None, None) => "ended with no exit code and no signal".into(),
+    }
+}
+
+/// The last [`LAST_LINES`] lines a child wrote to standard error, for this
+/// job's own log. Blank lines are dropped, and bytes that are not UTF-8 are
+/// replaced, since a child killed mid-write may leave half a character.
+fn last_lines(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines[lines.len().saturating_sub(LAST_LINES)..].join("\n")
 }
 
 /// Write the report whole.
@@ -402,6 +443,36 @@ mod tests {
     fn yesterday_is_the_day_before_in_utc() {
         // 2026-12-02T10:00:00Z.
         assert_eq!(yesterday(1_796_205_600_000_000), "2026-12-01");
+    }
+
+    #[test]
+    fn a_killed_child_is_named_by_its_signal_and_an_exit_by_its_code() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::ExitStatus;
+        // A wait status: the signal in the low seven bits, the code above.
+        let killed = how_it_ended(ExitStatus::from_raw(9));
+        assert!(killed.contains("signal 9") && killed.contains("out of memory"));
+        assert_eq!(
+            how_it_ended(ExitStatus::from_raw(6)),
+            "was killed by signal 6"
+        );
+        assert_eq!(how_it_ended(ExitStatus::from_raw(1 << 8)), "exited 1");
+    }
+
+    #[test]
+    fn only_the_last_lines_of_standard_error_are_kept() {
+        assert_eq!(last_lines(b""), "");
+        assert_eq!(last_lines(b"one\n\n  \ntwo\n"), "one\ntwo");
+        let long: String = (1..=LAST_LINES + 5)
+            .map(|n| format!("line {n}\n"))
+            .collect();
+        let kept = last_lines(long.as_bytes());
+        assert_eq!(kept.lines().count(), LAST_LINES);
+        assert!(
+            kept.starts_with("line 6\n") && kept.ends_with(&format!("line {}", LAST_LINES + 5))
+        );
+        // Half a character, as a child killed mid-write leaves it.
+        assert_eq!(last_lines(b"caf\xc3"), "caf\u{fffd}");
     }
 
     #[test]
