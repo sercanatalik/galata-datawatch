@@ -241,6 +241,13 @@ FLOWS_IMAGE="$(service_image flows)"
 MARKETS_IMAGE="$(service_image markets)"
 # Where galata-markets is published on the tailnet address.
 MARKETS_PORT="${GALATA_MARKETS_PORT:-8780}"
+# Where galata-markets' listener admitted by tailnet login is published, on
+# this Mac's LOOPBACK alone (tailnet-admission): Tailscale Serve proxies only
+# to its own machine, so it is the one port of a reached service that is not
+# on the tailnet address. Unset, as it is by default: no such port is
+# published, and `[markets.admitted]` must not be declared. Set, it is the
+# port `[markets.admitted] listen` names inside the container.
+MARKETS_ADMITTED_PORT="${GALATA_MARKETS_ADMITTED_PORT:-}"
 CONTAINER_RUN=()
 # deployment_line <n>: line n of this machine's role and leaf settings
 # (scripts/lib/deployment.py: role, leaf listen, leaf remote, tape source);
@@ -619,8 +626,18 @@ case "$service" in
         # blocking thread left its arena at that answer's peak, and with
         # fourteen arenas of 64 MiB resident the container crept from 1.0 to
         # 1.4 GiB between answers and was killed at 2G (2026-12-07).
+        # The listener admitted by tailnet login, where this machine sets its
+        # port: on loopback and nowhere else, for Tailscale Serve to front. A
+        # value that is not a port is refused, never published as written.
+        admitted_publish=()
+        if [[ -n "$MARKETS_ADMITTED_PORT" ]]; then
+            [[ "$MARKETS_ADMITTED_PORT" =~ ^[0-9]{2,5}$ && "$MARKETS_ADMITTED_PORT" != "$MARKETS_PORT" ]] \
+                || refuse "GALATA_MARKETS_ADMITTED_PORT is '$MARKETS_ADMITTED_PORT' — a port of its own, not galata-markets' token port"
+            admitted_publish=(--publish "127.0.0.1:$MARKETS_ADMITTED_PORT:$MARKETS_ADMITTED_PORT")
+        fi
         in_container markets "$MARKETS_IMAGE" -i "${mounts[@]}" "${CONFIG_MOUNT[@]}" \
-            -e MALLOC_ARENA_MAX=2 --publish "$tailnet:$MARKETS_PORT:8780"
+            -e MALLOC_ARENA_MAX=2 --publish "$tailnet:$MARKETS_PORT:8780" \
+            "${admitted_publish[@]+"${admitted_publish[@]}"}"
         from_vault markets "${only[@]}" -- \
             /bin/bash "$ROOT/scripts/lib/hand-secrets.sh" "${secrets[@]}" -- \
             "${CONTAINER_RUN[@]}" with-secrets "${secrets[@]}" -- galata-markets

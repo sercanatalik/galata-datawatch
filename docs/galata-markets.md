@@ -746,6 +746,26 @@ already reads the vault. A container on the host cannot reach it, by the
 tailnet name, the container network's gateway or loopback, and a check at each
 deploy holds that.
 
+**Setting it up on a host**, once, and the check after every deploy:
+
+```sh
+# This machine's settings: the loopback port the container publishes, and
+# [markets.admitted] in its overlay (config/datawatch.toml describes it).
+export GALATA_MARKETS_ADMITTED_PORT=<port>
+# The Serve entry, tailnet-only. The same HTTPS port on every host, so a desk
+# finds each environment by one rule.
+tailscale serve --bg --https=<serve port> http://127.0.0.1:<port>
+# Serve fronts it tailnet-only, it answers, and no container reaches it.
+scripts/admitted-listener-check.sh <serve port>
+```
+
+`scripts/admitted-listener-check.sh` exits non-zero when a container on the
+host reaches the listener, through Serve or round it, or when the Serve entry
+is open to the internet. A deploy it fails is stopped: with the Serve entry
+removed, the listener answers nobody. Run it again after any update of
+Tailscale or of `container`: that a container cannot reach Serve is how the
+two behave, not something either promises.
+
 Each refusal, and each write taken, is recorded in the service's log: the login
 stated, the tailnet address Serve stated, the method and the path. Never a
 query, a body or a header.

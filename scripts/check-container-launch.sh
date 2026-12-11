@@ -681,6 +681,25 @@ else
     has "source=$scratch/var/archive,target=/app/var/archive,readonly" "it is given the archive read-only: it serves the record and must not be able to change it"
     has "source=$scratch/var/tape,target=/app/var/tape,readonly" "it is given the tape read-only"
     has " --publish 100.64.0.7:8780:8780 " "its port is published on the tailnet address"
+    # The listener admitted by tailnet login (tailnet-admission) is published
+    # only where this machine sets its port: by default there is none.
+    [[ "$line" == *"127.0.0.1"* ]] \
+        && say "galata-markets publishes a loopback port though GALATA_MARKETS_ADMITTED_PORT is not set"
+    admitted="$(GALATA_MARKETS_ADMITTED_PORT=8781 GALATA_VAULT_BIN="$scratch/vault-bin" GALATA_CONTAINER_BIN="$stubs/up/container" \
+            GALATA_CONTAINERS_CONF="$scratch/containers.conf" GALATA_TAILSCALE_BIN="$stubs/ts-up/tailscale" \
+            /bin/bash "$scratch/scripts/run-service.sh" --check markets 2>&1 || true)"
+    [[ "$admitted" == ready:*" --publish 100.64.0.7:8780:8780 --publish 127.0.0.1:8781:8781 "* ]] \
+        || say "with GALATA_MARKETS_ADMITTED_PORT set, galata-markets does not publish the admitted listener on loopback beside its token port: $admitted"
+    # On loopback and nowhere else: never the tailnet address, never every address.
+    [[ "$admitted" == *"100.64.0.7:8781"* || "$admitted" == *"0.0.0.0:8781"* || "$admitted" == *"--publish 8781"* ]] \
+        && say "the admitted listener is published somewhere other than loopback: $admitted"
+    for wrong in 8780 "127.0.0.1:9" "x"; do
+        refused="$(GALATA_MARKETS_ADMITTED_PORT="$wrong" GALATA_VAULT_BIN="$scratch/vault-bin" GALATA_CONTAINER_BIN="$stubs/up/container" \
+                GALATA_CONTAINERS_CONF="$scratch/containers.conf" GALATA_TAILSCALE_BIN="$stubs/ts-up/tailscale" \
+                /bin/bash "$scratch/scripts/run-service.sh" --check markets 2>&1 || true)"
+        [[ "$refused" == *"REFUSED"*"GALATA_MARKETS_ADMITTED_PORT"* ]] \
+            || say "GALATA_MARKETS_ADMITTED_PORT='$wrong' is not refused naming it: $refused"
+    done
     has "hand-secrets.sh $markets_names -- " "its bus password and its clients' tokens are handed over standard input, by name"
     has " with-secrets $markets_names -- galata-markets" "the entrypoint receives every name, then becomes galata-markets"
     [[ "$line" == *" -v $scratch/var/archive"* || "$line" == *" -v $scratch/var/tape"* ]] \
