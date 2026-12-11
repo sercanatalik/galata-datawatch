@@ -56,13 +56,21 @@ async fn linked() -> (Broker, Broker) {
 /// Whether `subject` published on `from` is heard on `on` within a second.
 async fn crosses(from: &Broker, on: &Broker, subject: &str) -> bool {
     let listener = connect(on, TEST_ANY).await;
-    let mut heard = listener.subscribe(subject.to_string()).await.expect("subscribe");
+    let mut heard = listener
+        .subscribe(subject.to_string())
+        .await
+        .expect("subscribe");
     listener.flush().await.expect("flush");
     tokio::time::sleep(Duration::from_millis(500)).await;
     let speaker = connect(from, TEST_ANY).await;
-    speaker.publish(subject.to_string(), "x".into()).await.expect("publish");
+    speaker
+        .publish(subject.to_string(), "x".into())
+        .await
+        .expect("publish");
     speaker.flush().await.expect("flush");
-    tokio::time::timeout(Duration::from_secs(1), heard.next()).await.is_ok()
+    tokio::time::timeout(Duration::from_secs(1), heard.next())
+        .await
+        .is_ok()
 }
 
 #[tokio::test]
@@ -77,7 +85,14 @@ async fn production_market_data_reaches_development() {
 async fn production_s_other_status_stays_on_production() {
     let (production, development) = linked().await;
     assert!(!crosses(&production, &development, "status.exec-hyperliquid").await);
-    assert!(!crosses(&production, &development, "accounts.hyperliquid.main.positions").await);
+    assert!(
+        !crosses(
+            &production,
+            &development,
+            "accounts.hyperliquid.main.positions"
+        )
+        .await
+    );
 }
 
 #[tokio::test]
@@ -114,7 +129,10 @@ async fn development_stores_production_s_prices_in_its_own_window() {
         .await
         .expect("development's market window");
     let info = window.info().await.expect("its info");
-    assert_eq!(info.state.messages, 1, "development's window holds production's mark");
+    assert_eq!(
+        info.state.messages, 1,
+        "development's window holds production's mark"
+    );
 }
 
 #[tokio::test]
@@ -127,7 +145,10 @@ async fn neither_jetstream_is_reachable_across_the_link() {
             "".into(),
         )
         .await;
-    assert!(asked.is_err(), "development reached production's stream API: {asked:?}");
+    assert!(
+        asked.is_err(),
+        "development reached production's stream API: {asked:?}"
+    );
     let client = connect(&production, TEST_ANY).await;
     let asked = client
         .request(
@@ -135,7 +156,10 @@ async fn neither_jetstream_is_reachable_across_the_link() {
             "".into(),
         )
         .await;
-    assert!(asked.is_err(), "production reached development's stream API: {asked:?}");
+    assert!(
+        asked.is_err(),
+        "production reached development's stream API: {asked:?}"
+    );
 }
 
 #[tokio::test]
@@ -145,5 +169,8 @@ async fn the_leaf_identity_cannot_connect_as_a_client() {
         .user_and_password(DEV_FEED.to_string(), password(DEV_FEED))
         .connect(production.url())
         .await;
-    assert!(refused.is_err(), "dev-feed connected to production as a client");
+    assert!(
+        refused.is_err(),
+        "dev-feed connected to production as a client"
+    );
 }

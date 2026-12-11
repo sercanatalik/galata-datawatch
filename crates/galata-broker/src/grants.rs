@@ -678,7 +678,10 @@ mod tests {
                 assert!(!grant.publish.is_empty(), "{}", grant.identity);
             }
         }
-        assert!(cfg.contains("publish: { deny: [\">\"] }"), "the leaf identity's nothing, as a denial");
+        assert!(
+            cfg.contains("publish: { deny: [\">\"] }"),
+            "the leaf identity's nothing, as a denial"
+        );
     }
 
     #[test]
@@ -1193,13 +1196,24 @@ mod tests {
         let grant = dev_feed(&["hyperliquid", "derive-xyz"]);
         assert_eq!(grant.identity, "dev-feed");
         assert!(grant.leaf_only, "admitted on the leaf port alone");
-        assert!(grant.publish.is_empty(), "the leaf publishes nothing into production");
+        assert!(
+            grant.publish.is_empty(),
+            "the leaf publishes nothing into production"
+        );
         assert_eq!(
             grant.subscribe,
-            vec!["markets.>", "listings.>", "status.hyperliquid", "status.derive-xyz"]
+            vec![
+                "markets.>",
+                "listings.>",
+                "status.hyperliquid",
+                "status.derive-xyz"
+            ]
         );
         assert!(
-            grant.subscribe.iter().all(|s| !s.starts_with("$JS") && !s.starts_with("$KV") && s != ">"),
+            grant
+                .subscribe
+                .iter()
+                .all(|s| !s.starts_with("$JS") && !s.starts_with("$KV") && s != ">"),
             "no stream API and no wildcard of everything"
         );
     }
@@ -1224,7 +1238,11 @@ mod tests {
     #[test]
     fn no_other_identity_is_leaf_only() {
         let table = table(&["hyperliquid"], &["hyperliquid"]);
-        let leaf: Vec<&str> = table.iter().filter(|g| g.leaf_only).map(|g| g.identity.as_str()).collect();
+        let leaf: Vec<&str> = table
+            .iter()
+            .filter(|g| g.leaf_only)
+            .map(|g| g.identity.as_str())
+            .collect();
         assert_eq!(leaf, vec!["dev-feed"]);
     }
 }
