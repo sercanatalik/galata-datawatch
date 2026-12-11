@@ -349,7 +349,9 @@ fn writes(method: &Method) -> bool {
 /// The layer every route of the admitted listener but `/health` is behind:
 /// an admitted login is served as `desk`, anything else refused.
 ///
-/// **Each refusal, and each write taken, is recorded**: the login stated, the
+/// **Each refusal, and each write an admitted login asks for, is recorded**
+/// (before its grant is checked, so one the route then refuses is in the
+/// record too): the login stated, the
 /// address Serve stated, the method and the path. Never the query, a body or
 /// a header: an order's size and price are in none of what is written.
 pub async fn require_login(
@@ -367,7 +369,7 @@ pub async fn require_login(
                     from,
                     method = %request.method(),
                     route = request.uri().path(),
-                    "a write taken from an admitted login"
+                    "a write asked by an admitted login"
                 );
             }
             request.extensions_mut().insert(Client::named(DESK));
