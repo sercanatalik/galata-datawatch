@@ -134,6 +134,24 @@ prove "check-grant-coverage (a subject root granted to nobody)" \
     "$ROOT/crates/galata-broker/src/grants.rs" \
     own
 
+# The leaf identity (feed-dev-from-production-markets): granted a publish,
+# granted a subject outside market data, and admitted as a client.
+prove "check-grant-coverage (the leaf identity may publish)" \
+    "$ROOT/scripts/check-grant-coverage.sh" \
+    "$ROOT/config/nats-authorization.conf" replace \
+    'publish: { deny: [">"] }' 'publish: { allow: ["paper.orders.>"] }'
+
+prove "check-grant-coverage (the leaf identity may receive accounts)" \
+    "$ROOT/scripts/check-grant-coverage.sh" \
+    "$ROOT/config/nats-authorization.conf" replace \
+    '"status.derive-xyz"] }' '"status.derive-xyz", "accounts.>"] }'
+
+prove "check-grant-coverage (the leaf identity is not leaf-only)" \
+    "$ROOT/scripts/check-grant-coverage.sh" \
+    "$ROOT/config/nats-authorization.conf" replace \
+    '      allowed_connection_types: ["LEAFNODE"]
+' ''
+
 prove "check-no-transport (the pure half reaches for the runtime)" \
     "$ROOT/scripts/check-no-transport.sh" \
     "$ROOT/crates/galata-datawatch/src/calendar.rs" \

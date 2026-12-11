@@ -22,9 +22,21 @@ exists so the four above take no vault dependency.
 struct literal written against 0.1.0, `VenueConfig::candle` changes type, and
 both `ConnectionPolicy` variants gain `reply_secs`. `galata_wire::Fill`,
 `Order` and `Margin` gain public fields for paper trading, the same kind of
-break.
+break. `galata_broker::grants::Grant` gains `leaf_only`, the same again.
 
 ### Added
+
+**`galata-broker`: a development broker fed from production's**
+(`feed-dev-from-production-markets`). The grant table gains `dev-feed`
+(`grants::dev_feed`, `grants::DEV_FEED`), the identity a development broker
+dials production's as a NATS leaf node. It may receive `markets.>`,
+`listings.>` and each venue's `status.<venue>`, may publish nothing, and is
+admitted on the leaf port alone: `Grant::leaf_only` renders
+`allowed_connection_types: ["LEAFNODE"]`. A leaf-node `authorization {}`
+block takes no permissions, so the leaf's grant is a user of the main table.
+`tests/dev_feed_leaf_live.rs` proves each direction on two running brokers.
+The deployment side (`var/deployment.toml`, the `tape-copy` job) is in
+`docs/operations.md`, "Production and development".
 
 **`galata-algo`: order handling for every algo** (`add-algo-order-tracking`).
 Four new modules, each plain state that acts only inside a call the algo

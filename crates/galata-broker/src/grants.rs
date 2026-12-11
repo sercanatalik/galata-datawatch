@@ -77,6 +77,12 @@ pub struct Grant {
     /// a subscribe restriction and nothing else; a table that enumerates
     /// publish and leaves subscribe open has written down the easy half.
     pub subscribe: Vec<String>,
+    /// **Admitted on the leaf port alone** (`feed-dev-from-production-markets`):
+    /// rendered as `allowed_connection_types: ["LEAFNODE"]`, so the identity
+    /// can never connect as a client. The server applies its publish and
+    /// subscribe to the leaf connection: subscribe is what this broker
+    /// delivers to the leaf, publish what the leaf may send in.
+    pub leaf_only: bool,
 }
 
 /// The whole table.
@@ -145,6 +151,7 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
             publish,
             // Its own inbox alone, where the watchlist's deliveries arrive.
             subscribe: vec![format!("{}.>", capture_inbox(venue))],
+            leaf_only: false,
         });
     }
     for venue in ledgers {
@@ -152,6 +159,7 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
             identity: ledger_identity(venue),
             publish: vec![format!("accounts.{venue}.>")],
             subscribe: vec![format!("{}.>", ledger_inbox(venue))],
+            leaf_only: false,
         });
     }
     // **galata-risk** (`add-risk-controls`, design D1): it publishes the
@@ -162,6 +170,7 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
         identity: GALATA_RISK.into(),
         publish: vec!["risk.>".into()],
         subscribe: vec![format!("{GALATA_RISK_INBOX}.>")],
+        leaf_only: false,
     });
     // **galata-paper** (`add-paper-trading`, design D1): it publishes paper
     // accounts under `accounts.paper.>` and nothing else, and reads two
@@ -184,6 +193,7 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
         identity: GALATA_PAPER.into(),
         publish: paper,
         subscribe: vec![format!("{GALATA_PAPER_INBOX}.>")],
+        leaf_only: false,
     });
     // **The one identity that administers streams**, used only by the broker's
     // own start (`galata-bus`) to apply `streams::table`. It may create, update
@@ -211,6 +221,7 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
         identity: BUS_ADMIN.into(),
         publish: admin,
         subscribe: vec![format!("{BUS_ADMIN_INBOX}.>")],
+        leaf_only: false,
     });
     // **galata-markets, the one consumer of the windows** (`add-galata-markets`).
     // It serves every client, so no client holds a bus password: this one
@@ -321,6 +332,7 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
         identity: GALATA_MARKETS.into(),
         publish: markets,
         subscribe: vec![format!("{GALATA_MARKETS_INBOX}.>")],
+        leaf_only: false,
     });
     // **Every algo runner, one shared identity that only reads**
     // (`add-algo-runner`, design D6). It consumes the market window, the
@@ -334,6 +346,7 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
         identity: GALATA_ALGOS.into(),
         publish: algos_reads(),
         subscribe: vec![format!("{GALATA_ALGOS_INBOX}.>")],
+        leaf_only: false,
     });
     // **galata-exec, the one holder of a trading key**
     // (`add-hyperliquid-algo-execution`). It reads the real algo orders,
@@ -371,6 +384,7 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
         identity: GALATA_EXEC.into(),
         publish: exec,
         subscribe: vec![format!("{GALATA_EXEC_INBOX}.>")],
+        leaf_only: false,
     });
     // **The backup host** (`add-state-backup`, design D3): it fetches from
     // and acknowledges the durable consumers the broker's start made for it,
@@ -384,10 +398,15 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
         backup.push(format!("$JS.API.CONSUMER.MSG.NEXT.{stream}.{consumer}"));
         backup.push(format!("$JS.ACK.{stream}.{consumer}.>"));
     }
+    // **The development feed** (`feed-dev-from-production-markets`): a
+    // development broker's leaf connection, admitted on the leaf port alone.
+    // On a broker with no leaf listener it admits nothing.
+    grants.push(dev_feed(venues));
     grants.push(Grant {
         identity: GALATA_BACKUP.into(),
         publish: backup,
         subscribe: vec![format!("{GALATA_BACKUP_INBOX}.>")],
+        leaf_only: false,
     });
     Grants(grants)
 }
@@ -564,10 +583,42 @@ pub fn to_nats_config(grants: &Grants) -> String {
         let _ = writeln!(out, "        publish: {}", rule(&grant.publish));
         let _ = writeln!(out, "        subscribe: {}", rule(&grant.subscribe));
         let _ = writeln!(out, "      }}");
+        if grant.leaf_only {
+            let _ = writeln!(out, "      allowed_connection_types: [\"LEAFNODE\"]");
+        }
         let _ = writeln!(out, "    }},");
     }
     out.push_str("  ]\n}\n");
     out
+}
+
+/// **The leaf identity** (`feed-dev-from-production-markets`): a
+/// development broker connects to production's as a leaf node under this
+/// name, to receive production's market data without subscribing to any
+/// venue itself.
+pub const DEV_FEED: &str = "dev-feed";
+
+/// What a development broker may receive from production's, and nothing it
+/// may send. It is a user of the main table, admitted on the leaf port alone
+/// ([`Grant::leaf_only`]): a leaf-node `authorization {}` block takes no
+/// permissions (`nats-server` refuses the field), so the main table is where
+/// a leaf's permissions live. In a leaf connection the hub's grant for the
+/// leaf's user bounds both directions: **subscribe** is what the hub delivers to the leaf, and
+/// **publish** is what the leaf may send into the hub. So publish is empty,
+/// a denial of every subject, and subscribe names the market window, the
+/// listings and each venue's own capture status, and no other status, so
+/// production's exec and algo reports never reach development. No `$JS.`
+/// subject is granted either way: neither broker's streams are reachable
+/// across the link.
+pub fn dev_feed(venues: &[&str]) -> Grant {
+    let mut subscribe = vec!["markets.>".to_string(), "listings.>".to_string()];
+    subscribe.extend(venues.iter().map(|venue| format!("status.{venue}")));
+    Grant {
+        identity: DEV_FEED.into(),
+        publish: Vec::new(),
+        subscribe,
+        leaf_only: true,
+    }
 }
 
 /// One permission rule — and the empty case is **not** an empty allow-list.
@@ -615,12 +666,22 @@ mod tests {
         assert_eq!(rule(&[]), "{ deny: [\">\"] }");
         let cfg = rendered();
         assert!(!cfg.contains("allow: []"), "the inverted rule was rendered");
-        // Every identity now subscribes to its own inbox at least, so the
-        // denial is rendered only for one granted nothing — and none is.
+        // Every identity subscribes to something, so no subscribe is a
+        // denial. Every client identity publishes something too; the one
+        // granted no publish at all is the leaf identity, whose nothing must
+        // render as the denial, never as an empty allowance.
         for grant in table(&["hyperliquid", "rh-chain"], &["hyperliquid", "derive-xyz"]).iter() {
             assert!(!grant.subscribe.is_empty(), "{}", grant.identity);
-            assert!(!grant.publish.is_empty(), "{}", grant.identity);
+            if grant.leaf_only {
+                assert!(grant.publish.is_empty(), "{}", grant.identity);
+            } else {
+                assert!(!grant.publish.is_empty(), "{}", grant.identity);
+            }
         }
+        assert!(
+            cfg.contains("publish: { deny: [\">\"] }"),
+            "the leaf identity's nothing, as a denial"
+        );
     }
 
     #[test]
@@ -1128,5 +1189,60 @@ mod tests {
                 grant.identity
             );
         }
+    }
+
+    #[test]
+    fn the_leaf_identity_receives_three_kinds_and_sends_nothing() {
+        let grant = dev_feed(&["hyperliquid", "derive-xyz"]);
+        assert_eq!(grant.identity, "dev-feed");
+        assert!(grant.leaf_only, "admitted on the leaf port alone");
+        assert!(
+            grant.publish.is_empty(),
+            "the leaf publishes nothing into production"
+        );
+        assert_eq!(
+            grant.subscribe,
+            vec![
+                "markets.>",
+                "listings.>",
+                "status.hyperliquid",
+                "status.derive-xyz"
+            ]
+        );
+        assert!(
+            grant
+                .subscribe
+                .iter()
+                .all(|s| !s.starts_with("$JS") && !s.starts_with("$KV") && s != ">"),
+            "no stream API and no wildcard of everything"
+        );
+    }
+
+    #[test]
+    fn the_leaf_identity_is_rendered_leaf_only_with_a_denial() {
+        let cfg = rendered();
+        let block: Vec<&str> = directives(&cfg)
+            .skip_while(|l| *l != "      user: dev-feed")
+            .take(7)
+            .collect();
+        assert_eq!(block[0], "      user: dev-feed");
+        assert_eq!(block[1], "      password: $GALATA_BROKER_PASSWORD_DEV_FEED");
+        assert_eq!(block[3], "        publish: { deny: [\">\"] }");
+        assert_eq!(
+            block[4],
+            "        subscribe: { allow: [\"markets.>\", \"listings.>\", \"status.hyperliquid\", \"status.rh-chain\"] }"
+        );
+        assert_eq!(block[6], "      allowed_connection_types: [\"LEAFNODE\"]");
+    }
+
+    #[test]
+    fn no_other_identity_is_leaf_only() {
+        let table = table(&["hyperliquid"], &["hyperliquid"]);
+        let leaf: Vec<&str> = table
+            .iter()
+            .filter(|g| g.leaf_only)
+            .map(|g| g.identity.as_str())
+            .collect();
+        assert_eq!(leaf, vec!["dev-feed"]);
     }
 }

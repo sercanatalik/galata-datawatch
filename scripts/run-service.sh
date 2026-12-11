@@ -242,6 +242,24 @@ MARKETS_IMAGE="$(service_image markets)"
 # Where galata-markets is published on the tailnet address.
 MARKETS_PORT="${GALATA_MARKETS_PORT:-8780}"
 CONTAINER_RUN=()
+# deployment_line <n>: line n of this machine's role and leaf settings
+# (scripts/lib/deployment.py: role, leaf listen, leaf remote, tape source);
+# a malformed var/deployment.toml refuses every service.
+deployment_line() {
+    local said
+    said="$(python3 "$ROOT/scripts/lib/deployment.py" "$ROOT" 2>&1)" || refuse "${said#deployment: }"
+    sed -n "${1}p" <<<"$said"
+}
+
+# A development deployment takes its market data from production
+# (feed-dev-from-production-markets): it subscribes to no venue, and its tape
+# is production's, copied. So it starts no capture and no flows.
+refuse_on_development() {
+    [[ "$(deployment_line 1)" == development ]] \
+        && refuse "$1 does not run on a development deployment: it takes its market data from production's broker and its tape from production's (var/deployment.toml)"
+    return 0
+}
+
 in_container() {
     local spec="$1" image="$2"; shift 2
     local tool said limits cpus memory name
@@ -393,10 +411,41 @@ case "$service" in
         # authorization file it includes, which names each password as a
         # variable and holds none. The streams' store: a volume of the
         # broker's own, and nothing of var/.
+        # **The deployment's role and leaf** (feed-dev-from-production-markets,
+        # design D4), from var/deployment.toml, absent = production with no
+        # leaf, which starts exactly as before this change. A production
+        # broker may listen for development's leaf; a development broker dials
+        # production's as dev-feed and receives its market data, one way.
+        deployment="$(python3 "$ROOT/scripts/lib/deployment.py" "$ROOT" 2>&1)" || refuse "${deployment#deployment: }"
+        role="$(sed -n 1p <<<"$deployment")"
+        leaf_listen="$(sed -n 2p <<<"$deployment")"
+        leaf_remote="$(sed -n 3p <<<"$deployment")"
+        nats_config="$ROOT/config"
+        leaf_publish=()
+        start=(galata-bus -- nats-server -c /etc/galata/nats-server.conf -a 0.0.0.0 -p 4222)
+        if [[ "$leaf_listen" == yes || -n "$leaf_remote" ]]; then
+            # A configuration folder of the run's own: the committed server
+            # configuration and authorization, the JetStream domain of the
+            # role inside its block, and the leaf block beside them. Written
+            # whole at every start; config/ itself is never edited.
+            nats_config="$ROOT/var/run/nats-config"
+            python3 "$ROOT/scripts/lib/nats_config.py" "$ROOT" "$role" "$leaf_listen" "$nats_config" \
+                || refuse "could not build the broker's configuration for the $role role"
+            if [[ "$leaf_listen" == yes ]]; then
+                # Published on the tailnet address alone, as every reached
+                # port is (host-service-addressing).
+                leaf_publish=(--publish "$tailnet:7422:7422")
+            else
+                # The remote's URL carries dev-feed's password, which exists
+                # only in the container's environment: built there, and only
+                # from letters and digits, so nothing in it needs escaping.
+                start=(/bin/sh -c 'case "$GALATA_BROKER_PASSWORD_DEV_FEED" in ""|*[!A-Za-z0-9]*) echo "run-service: dev-feed'"'"'s password must be letters and digits alone, to go into the leaf URL unescaped" >&2; exit 2;; esac; export GALATA_DEV_FEED_URL="nats-leaf://dev-feed:${GALATA_BROKER_PASSWORD_DEV_FEED}@'"$leaf_remote"':7422"; exec galata-bus -- nats-server -c /etc/galata/nats-server.conf -a 0.0.0.0 -p 4222')
+            fi
+        fi
         in_container nats "$NATS_IMAGE" -i \
-            --mount "type=bind,source=$ROOT/config,target=/etc/galata,readonly" \
+            --mount "type=bind,source=$nats_config,target=/etc/galata,readonly" \
             -v "$NATS_STORE:/data" \
-            --publish "$tailnet:4222:4222"
+            --publish "$tailnet:4222:4222" "${leaf_publish[@]+"${leaf_publish[@]}"}"
         if (( ! CHECK )); then own_volume "$NATS_STORE" "$NATS_IMAGE"; fi
         # galata-bus applies the stream table once the server answers, and
         # becomes the server meanwhile (exec), so launchd's stop reaches it
@@ -405,11 +454,12 @@ case "$service" in
         from_vault nats "${only[@]}" -- \
             /bin/bash "$ROOT/scripts/lib/hand-secrets.sh" "${secrets[@]}" -- \
             "${CONTAINER_RUN[@]}" with-secrets "${secrets[@]}" -- \
-            galata-bus -- nats-server -c /etc/galata/nats-server.conf -a 0.0.0.0 -p 4222
+            "${start[@]}"
         ;;
     capture)
         venue="${2:-}"
         [[ -n "$venue" ]] || refuse "usage: run-service.sh capture <venue> [--import <dir>]"
+        refuse_on_development "capture:$venue"
         use_config
         # An import reads a folder of rescued pages, which no container is
         # given: it is a one-off, run by hand, beside a stopped service.
@@ -481,6 +531,7 @@ case "$service" in
         refuse "the vault is no longer a service of this deployment: start the hosted vault (galata-vault: deploy/apple-container/gv-container up), and remove the old agent with scripts/install-services.sh --uninstall vault"
         ;;
     flows)
+        refuse_on_development flows
         # The archive and the tape, which its tools maintain; the status
         # folder, where the record's judge writes its report
         # (add-service-health-monitoring, design D7); its own state; the
@@ -761,7 +812,57 @@ case "$service" in
             "${CONTAINER_RUN[@]}" with-secrets "${secrets[@]}" -- \
             galata-backup-run "$repo" --root /app --status /app/var/status
         ;;
+    tape-copy)
+        # **Development's tape is production's** (feed-dev-from-production-
+        # markets, design D5): copied hourly over ssh into the configured
+        # tape, after production's projection (:40) and signals (:45). Files
+        # change only once the whole transfer has arrived (--delay-updates,
+        # --delete-after), so a copy that fails leaves the tape as it was. Its
+        # outcome goes to the status folder. Native: no container, no secret.
+        [[ "$(deployment_line 1)" == development ]] \
+            || refuse "tape-copy runs on a development deployment alone: production writes its own tape (var/deployment.toml)"
+        source="$(deployment_line 4)"
+        [[ -n "$source" ]] || refuse "no [tape] source in var/deployment.toml: production's tape as <host>:<path>"
+        use_config
+        tape_line="$(python3 "$ROOT/scripts/lib/config_roots.py" "$GALATA_CONFIG" "$ROOT" paths.tape)" \
+            || refuse "$GALATA_CONFIG does not say where paths.tape is"
+        tape="${tape_line%%$'\t'*}"
+        status_line="$(python3 "$ROOT/scripts/lib/config_roots.py" "$GALATA_CONFIG" "$ROOT" paths.status)" \
+            || refuse "$GALATA_CONFIG does not say where paths.status is"
+        status="${status_line%%$'\t'*}/tape-copy.json"
+        if (( CHECK )); then
+            echo "ready: tape-copy from $source into $tape, reported in $status"
+            exit 0
+        fi
+        mkdir -p "$tape"
+        began="$(python3 -c 'import time; print(int(time.time() * 1e6))')"
+        if said="$(rsync -a --delete-after --delay-updates --rsh="ssh -o BatchMode=yes -o ConnectTimeout=20" \
+                "${source%/}/" "$tape/" 2>&1)"; then
+            outcome=ok
+        else
+            outcome="$(tail -1 <<<"$said")"
+        fi
+        python3 - "$status" "$began" "$outcome" "$source" <<'PY'
+import json, os, sys, time
+path, began, outcome, source = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+try:
+    report = json.load(open(path))
+except (OSError, ValueError):
+    report = {}
+report.update(service="tape-copy", source=source, written_micros=int(time.time() * 1e6))
+if outcome == "ok":
+    report.update(last_success_micros=began, last_failure=None)
+else:
+    report.update(last_failure=outcome[:300], last_failure_micros=began)
+tmp = path + ".tmp"
+os.makedirs(os.path.dirname(path), exist_ok=True)
+json.dump(report, open(tmp, "w"), indent=2)
+os.replace(tmp, path)
+PY
+        [[ "$outcome" == ok ]] || refuse "the tape copy from $source failed, and the tape is as it was: $outcome"
+        exit 0
+        ;;
     *)
-        refuse "usage: run-service.sh [--check] nats | capture <venue> | ledger <venue> | flows | markets | risk | paper | algo <name> | exec <venue> | exec-guard <venue> | backup <records|market|reference|restore-test>"
+        refuse "usage: run-service.sh [--check] nats | capture <venue> | ledger <venue> | flows | markets | risk | paper | algo <name> | exec <venue> | exec-guard <venue> | backup <records|market|reference|restore-test> | tape-copy"
         ;;
 esac

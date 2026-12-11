@@ -39,6 +39,10 @@ pub const LEDGERS: [&str; 2] = ["hyperliquid", "derive-xyz"];
 pub const TEST_CONSUMER: &str = "test-consumer";
 /// See [`TEST_CONSUMER`].
 pub const TEST_LEDGER: &str = "test-ledger";
+/// `test-any` may publish and subscribe to every subject: the leaf tests
+/// (`feed-dev-from-production-markets`) publish on both sides of a link and
+/// watch what crosses, which no deployment identity is allowed to do.
+pub const TEST_ANY: &str = "test-any";
 
 fn with_test_identities(generated: &str) -> String {
     let close = "  ]\n}\n";
@@ -50,9 +54,12 @@ fn with_test_identities(generated: &str) -> String {
         "    {{\n      user: {TEST_CONSUMER}\n      password: \"{}\"\n      permissions: {{\n        \
          publish: {{ allow: [\"$JS.API.>\"] }}\n        subscribe: {{ allow: [\"_INBOX.>\"] }}\n      }}\n    }},\n\
          \x20   {{\n      user: {TEST_LEDGER}\n      password: \"{}\"\n      permissions: {{\n        \
-         publish: {{ allow: [\"accounts.>\"] }}\n        subscribe: {{ allow: [\"_INBOX.>\"] }}\n      }}\n    }},\n",
+         publish: {{ allow: [\"accounts.>\"] }}\n        subscribe: {{ allow: [\"_INBOX.>\"] }}\n      }}\n    }},\n\
+         \x20   {{\n      user: {TEST_ANY}\n      password: \"{}\"\n      permissions: {{\n        \
+         publish: {{ allow: [\">\"] }}\n        subscribe: {{ allow: [\">\"] }}\n      }}\n    }},\n",
         password(TEST_CONSUMER),
-        password(TEST_LEDGER)
+        password(TEST_LEDGER),
+        password(TEST_ANY)
     );
     format!(
         "{}{users}{close}",
@@ -91,7 +98,7 @@ fn nats_server() -> PathBuf {
     })
 }
 
-fn free_port() -> u16 {
+pub fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .and_then(|l| l.local_addr())
         .map(|a| a.port())
@@ -126,10 +133,32 @@ impl Broker {
     }
 
     fn start_on(dir: &Path, port: u16) -> Broker {
+        Broker::start_full(dir, port, "", "", &[])
+    }
+
+    /// A broker on a fresh scratch store with more of the server's settings:
+    /// `in_jetstream` inside its `jetstream {}` block (a domain, say), `extra`
+    /// after the authorization (a `leafnodes {}` block), and `env` beside the
+    /// table's passwords. The leaf tests start two of these.
+    pub fn start_with(in_jetstream: &str, extra: &str, env: &[(String, String)]) -> Broker {
+        let scratch = tempfile::tempdir().expect("a scratch folder");
+        let dir = scratch.path().to_path_buf();
+        let mut broker = Broker::start_full(&dir, free_port(), in_jetstream, extra, env);
+        broker._scratch = Some(scratch);
+        broker
+    }
+
+    fn start_full(
+        dir: &Path,
+        port: u16,
+        in_jetstream: &str,
+        extra: &str,
+        env: &[(String, String)],
+    ) -> Broker {
         let store = dir.join("jetstream");
         let config = format!(
             "listen: 127.0.0.1:{port}\n\
-             jetstream {{\n  store_dir: \"{}\"\n  max_memory_store: 0\n  max_file_store: 4GB\n}}\n{}",
+             jetstream {{\n  store_dir: \"{}\"\n  max_memory_store: 0\n  max_file_store: 4GB\n{in_jetstream}\n}}\n{}\n{extra}\n",
             store.display(),
             with_test_identities(&grants::to_nats_config(&grants::table(&VENUES, &LEDGERS)))
         );
@@ -147,6 +176,9 @@ impl Broker {
                 grants::password_var(&grant.identity),
                 password(&grant.identity),
             );
+        }
+        for (name, value) in env {
+            command.env(name, value);
         }
         let child = command.spawn().expect("nats-server starts");
         let broker = Broker {
