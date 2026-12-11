@@ -442,9 +442,13 @@ scripts/install-services.sh --status                     # CONTAINER: state, ima
 - **The lane runs every flow in its container, the signals lane among them**
   (`containerise-the-signals-lane`). `derive-the-signals` and
   `update-the-reference` need galata-research, which is private and pinned
-  by commit in `py/signals`: `build-images.sh flows` bundles that commit from
-  the local checkout (refused if the checkout lacks it), the image installs
-  it where the lock looks, and keeps only the installed package. The
+  by commit in `py/signals`, from its repository and not from a path on
+  this machine: `build-images.sh flows` fetches that commit with your own git
+  credentials into `var/cache/galata-research.git` (once: a commit it holds
+  is not fetched again) and bundles it, and the image installs it from the
+  bundle and keeps only the installed package, so no credential enters a
+  build. `GALATA_RESEARCH=<checkout>` takes the commit from a local checkout
+  instead; a pin neither holds is refused. The
   reference store and `var/signals-state` are mounted read-write, so a
   restart loses neither; `reference.local.toml`, beside the deployment's
   configuration, is copied beside the lane's copy of it and nowhere else.
