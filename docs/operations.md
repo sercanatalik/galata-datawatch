@@ -276,6 +276,14 @@ scripts/mint-service-tokens.sh               # var/tokens/<service>.gvt, mode 06
 scripts/carry-secrets.sh --from … --to … NAME …   # what lives nowhere but another vault: a ledger's addresses and fingerprint key
 ```
 
+**Carrying between two projects of one name**, such as a deployment's project
+and its copy on another machine: the keychain names an owner key by project
+and environment, not by `GV_HOME`, so only one of the two can keep its key
+there. Recover the other into a home of its own with `GV_CREDENTIAL_STORE=file`
+and name that side's store (`--from-store file` or `--to-store file`).
+`carry-secrets.sh` refuses two homes of one project that would both use the
+keychain.
+
 - **Each service reads only its own secrets**, through a token minted for it
   alone: `run-service.sh` execs `gv run --only NAME -- <command>` with that
   token's file. No secret goes into a plist, since launchd leaves plists

@@ -2,8 +2,8 @@
 #
 # Carry named secrets from one vault to another, as their owner, value by value.
 #
-#   carry-secrets.sh --from <project/env> [--from-home DIR]
-#                    --to <project/env>   [--to-home DIR]
+#   carry-secrets.sh --from <project/env> [--from-home DIR] [--from-store keychain|file]
+#                    --to <project/env>   [--to-home DIR]   [--to-store keychain|file]
 #                    [--pause] NAME [NAME ...]
 #
 # For the secrets that live nowhere but a vault. The broker's passwords are
@@ -31,6 +31,16 @@
 # provisioned under a home of its own first:
 #
 #   GV_HOME=~/.config/gv-hosted scripts/provision-vault.sh <vault address>
+#
+# **Two homes, one project name, one keychain.** The keychain names an owner
+# key by project and environment, not by home, so two projects of one name
+# cannot both keep their key there. Put one side's in a credentials file:
+#
+#   # a project from another vault, recovered here only for the carry
+#   GV_HOME=~/.config/gv-carry GV_CREDENTIAL_STORE=file gv recover <its kit>
+#   carry-secrets.sh --from galata-datawatch/mainnet --from-home ~/.config/gv-carry \
+#       --from-store file --to galata-datawatch/mainnet NAME ...
+#   rm -rf ~/.config/gv-carry        # its key goes with its home
 #
 # **The source keeps everything.** Nothing is removed from it, here or
 # anywhere: retiring a vault is a separate act.
