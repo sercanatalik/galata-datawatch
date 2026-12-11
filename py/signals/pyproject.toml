@@ -7,10 +7,13 @@
 # `galata-signals-commit` (Rust) checks and writes. This project never names a
 # segment and never writes the tape.
 #
-# **galata-research is pinned by commit**, from the local repository, so a
-# dirty working tree there never reaches a signal; the commit is written on
+# **galata-research is pinned by commit**, from its repository and never from
+# a checkout on this machine, so a dirty working tree never reaches a signal
+# and no machine's path is in the pin or the lock; the commit is written on
 # every row as `code` (PEP 610's direct_url.json). Moving the pin is a change,
-# not an update.
+# not an update. The repository is private: `uv sync` here fetches it with
+# your own git credentials, and the flows image is built from a bundle of the
+# commit (scripts/build-images.sh), so no credential enters a build.
 
 [project]
 name = "galata-signals"
@@ -41,7 +44,7 @@ build-backend = "hatchling.build"
 packages = ["_src/galata_signals"]
 
 [tool.uv.sources]
-galata-research = { git = "file:///Users/sercan/codebase/trading-works/galata-research", rev = "187c56b" }
+galata-research = { git = "ssh://git@github.com/sercanatalik/galata-research.git", rev = "187c56b" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

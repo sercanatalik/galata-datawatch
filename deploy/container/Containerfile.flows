@@ -13,9 +13,10 @@
 #
 # **Eight flows** (containerise-the-signals-lane). `derive-the-signals` and
 # `update-the-reference` run here with py/signals' environment, which pins
-# galata-research by commit. galata-research is private, so it is not fetched:
-# build-images.sh bundles that commit from the local checkout into build/, the
-# `signals` stage below clones it where py/signals' lock looks for it, and the
+# galata-research by commit, from its repository. galata-research is private,
+# so this build does not fetch it: build-images.sh fetches that commit with the
+# operator's credentials and bundles it into build/, the `signals` stage below
+# clones the bundle and has git answer the lock's address from it, and the
 # image keeps only the installed package (no history, no bundle, no token).
 # The EWMA covariance stays `derive-the-covariance`'s, in Rust (add-galata-quant):
 # derive-the-signals runs neither `varcov` nor `backtest`. A flow that is not in
@@ -69,14 +70,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends build-essential
 ENV PATH=/root/.cargo/bin:$PATH \
     UV_PYTHON_DOWNLOADS=never \
     UV_PYTHON=/usr/local/bin/python3.12
-ARG RESEARCH_PATH
+ARG RESEARCH_URL
 ARG RESEARCH_COMMIT
-# The pinned commit, from the bundle, where the lock names it; refused if absent.
+# The pinned commit, from the bundle, answering at the address the lock names
+# (with and without `.git`); refused if either argument is absent. Nothing
+# here reaches the repository itself.
 COPY build/galata-research.bundle /tmp/galata-research.bundle
-RUN test -n "$RESEARCH_PATH" && test -n "$RESEARCH_COMMIT" \
- && git init -q "$RESEARCH_PATH" \
- && git -C "$RESEARCH_PATH" fetch -q /tmp/galata-research.bundle 'refs/galata-build/*:refs/galata-build/*' \
- && git -C "$RESEARCH_PATH" -c advice.detachedHead=false checkout -q "$RESEARCH_COMMIT"
+RUN test -n "$RESEARCH_URL" && test -n "$RESEARCH_COMMIT" \
+ && git init -q /opt/galata-research \
+ && git -C /opt/galata-research fetch -q /tmp/galata-research.bundle 'refs/galata-build/*:refs/galata-build/*' \
+ && git -C /opt/galata-research -c advice.detachedHead=false checkout -q "$RESEARCH_COMMIT" \
+ && git config --global url."file:///opt/galata-research".insteadOf "$RESEARCH_URL" \
+ && git config --global --add url."file:///opt/galata-research".insteadOf "${RESEARCH_URL%.git}"
 WORKDIR /app/py/signals
 COPY py/signals/pyproject.toml py/signals/uv.lock ./
 COPY py/signals/_src ./_src

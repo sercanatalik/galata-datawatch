@@ -58,35 +58,53 @@ if [[ -n "$(git status --porcelain 2>/dev/null)" ]]; then
 fi
 
 # **galata-research enters the flows image at the commit py/signals pins**
-# (containerise-the-signals-lane D1). It is private, so it is not fetched: the
-# commit is bundled from the local checkout the pin names, into build/, which
-# git ignores (the tree stays clean for its label) and the build context keeps.
-# The image's build stage clones it where the lock looks, and keeps only the
-# installed package. A pin this checkout does not hold is refused here.
+# (containerise-the-signals-lane D1). The pin names its repository, never a
+# path on this machine. The repository is private, so the image build does
+# not fetch it: the commit is fetched here, with the operator's own git
+# credentials, into a bare copy under var/cache (ignored by git and by the
+# build context), and bundled into build/, which git ignores (the tree stays
+# clean for its label) and the build context keeps. The image's build stage
+# clones the bundle and points the pin's address at it, and keeps only the
+# installed package: no credential, history or bundle. A commit the copy
+# already holds is not fetched again, so a rebuild needs no network for it.
+# GALATA_RESEARCH names a local checkout to take the commit from instead; a
+# pin neither holds is refused here.
 research_bundle() {
-    local pin path rev full ref
+    local pin url rev from full ref said
     pin="$(python3 - "$ROOT/py/signals/pyproject.toml" <<'PY'
 import sys, tomllib
 source = tomllib.load(open(sys.argv[1], "rb"))["tool"]["uv"]["sources"]["galata-research"]
 url = source["git"]
-if not url.startswith("file://"):
-    sys.exit(f"py/signals pins galata-research at {url}, not a local checkout")
-print(url[len("file://"):], source["rev"], sep="\t")
+if url.startswith("file:") or url.startswith("/"):
+    sys.exit(f"py/signals pins galata-research at {url}, a path on one machine: pin its repository")
+print(url, source["rev"], sep="\t")
 PY
 )" || refuse "cannot read py/signals' galata-research pin: $pin"
-    path="${pin%%$'\t'*}"; rev="${pin#*$'\t'}"
-    full="$(git -C "$path" rev-parse --verify --quiet "$rev^{commit}" 2>/dev/null)" \
-        || refuse "py/signals pins galata-research $rev, and $path does not hold that commit"
+    url="${pin%%$'\t'*}"; rev="${pin#*$'\t'}"
+    if [[ -n "${GALATA_RESEARCH:-}" ]]; then
+        from="$GALATA_RESEARCH"
+        full="$(git -C "$from" rev-parse --verify --quiet "$rev^{commit}" 2>/dev/null)" \
+            || refuse "py/signals pins galata-research $rev, and GALATA_RESEARCH=$from does not hold that commit"
+    else
+        from="$ROOT/var/cache/galata-research.git"
+        [[ -d "$from" ]] || git init -q --bare "$from" || refuse "could not make $from"
+        if ! full="$(git -C "$from" rev-parse --verify --quiet "$rev^{commit}" 2>/dev/null)"; then
+            said="$(git -C "$from" fetch -q --no-tags "$url" '+refs/heads/*:refs/remotes/origin/*' 2>&1)" \
+                || refuse "could not fetch galata-research from $url: $(tail -n 1 <<<"$said") — or name a checkout that holds $rev in GALATA_RESEARCH"
+            full="$(git -C "$from" rev-parse --verify --quiet "$rev^{commit}" 2>/dev/null)" \
+                || refuse "py/signals pins galata-research $rev, and $url does not hold that commit on any branch"
+        fi
+    fi
     mkdir -p "$ROOT/build"
     ref="refs/galata-build/pin-$$"
-    git -C "$path" update-ref "$ref" "$full" || refuse "could not name $full in $path"
-    if ! git -C "$path" bundle create "$ROOT/build/galata-research.bundle" "$ref" >/dev/null 2>&1; then
-        git -C "$path" update-ref -d "$ref"
+    git -C "$from" update-ref "$ref" "$full" || refuse "could not name $full in $from"
+    if ! git -C "$from" bundle create "$ROOT/build/galata-research.bundle" "$ref" >/dev/null 2>&1; then
+        git -C "$from" update-ref -d "$ref"
         refuse "could not bundle galata-research $full"
     fi
-    git -C "$path" update-ref -d "$ref"
-    RESEARCH_ARGS=(--build-arg "RESEARCH_PATH=$path" --build-arg "RESEARCH_COMMIT=$full")
-    echo "galata-research $full from $path, bundled"
+    git -C "$from" update-ref -d "$ref"
+    RESEARCH_ARGS=(--build-arg "RESEARCH_URL=$url" --build-arg "RESEARCH_COMMIT=$full")
+    echo "galata-research $full from $from, bundled"
 }
 
 cpus="${GALATA_BUILDER_CPUS:-8}"
