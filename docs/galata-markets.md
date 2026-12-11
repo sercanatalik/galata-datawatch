@@ -25,6 +25,7 @@ granted (`crates/galata-markets/src/access.rs`):
 | `operator` | the owner's scripts | reads | reads, writes | both | records, switches | halts and resumes; reads client orders |
 | `risk` | galata-risk | reads | reads | adds to the watchlist | none | none |
 | `mcp` | galata-mcp (`add-exec-shared-accounts`) | reads | reads, writes | none | none | places on the shared accounts named for it, and reads its own ([below](#real-orders-by-hand-a-client-on-a-shared-account)) |
+| `desk` | the desk app, by tailnet login and no token ([below](#the-listener-admitted-by-tailnet-login)) | reads | reads, writes | both | switches | places on the shared accounts named for it, and reads its own; halts, and does not resume |
 
 | Route | Answers | As |
 |---|---|---|
@@ -540,6 +541,7 @@ through the routes an algo uses on its own account
 it; galata-exec checks it again, signs it, and reports what became of it.
 
 ```text
+GET    /v1/exec/accounts                                    where and within what it may trade
 POST   /v1/exec/{venue}/{alias}/orders                      place    {client_order_id, ticker, dex?, side,
                                                                       size, price, time_in_force?,
                                                                       reduce_only?, strategy?, type?}
@@ -682,6 +684,92 @@ other client is `403`.
   the id it was placed under), `cloid`, `order_id`, `coin`, `side`,
   `remaining` and `price`.
 - No answer holds an address.
+
+### Where and within what a client may trade
+
+`GET /v1/exec/accounts` answers a client granted real orders with every
+execution account the deployment declares:
+
+| Field | Says |
+|---|---|
+| `venue`, `alias` | The account. |
+| `kind` | `shared`, or `algo`: only its algos place there. |
+| `named` | Whether the configuration names it for the caller. |
+| `halted` | galata-exec's own statement, from its report. `null` where the report cannot be read: unknown, never "not halted". |
+| `limits` | Only where `named`: the caller's `order_usd`, `instrument_usd` and `price_band_pct` as decimal text, `orders_per_minute`, and `missing`, the limits not stated. While one is missing the client places nothing. |
+
+These are the figures an order is refused by. A client is told its own limits
+and nobody else's; a client not granted real orders is refused as forbidden.
+
+## The listener admitted by tailnet login
+
+The desk app holds no token. galata-markets serves a **second listener**
+beside the token port (`tailnet-admission`, `crates/galata-markets/src/admit.rs`),
+declared by `[markets.admitted]`. Tailscale Serve fronts it at the host's
+tailnet name over HTTPS, and states for each request the login of the device
+that made it. A login the configuration lists is served as the client `desk`,
+whichever device it comes from. With no `[markets.admitted]` there is no second
+listener, and nothing here applies.
+
+```text
+a device on the tailnet --HTTPS--> Tailscale Serve --loopback--> the admitted listener
+                                   (states the login)            (admits, or refuses)
+```
+
+**Who is refused**, each told why and none told which logins are admitted:
+
+| The request | Refused as |
+|---|---|
+| Did not come through Serve | answered only through Serve |
+| Names another address, or states another origin | misdirected; a page of another origin |
+| Presents a token | a token is not taken here |
+| States no login: a tagged device | no login was stated |
+| States a login that is not listed: another user, a shared-in device | this login is not admitted |
+
+The token port reads no login: a request there with the owner's login and no
+token is unauthorised, and one with a token is its token's client whatever
+login is written beside it.
+
+**Its `/health` is open and states the environment**, so that a desk can list
+the deployments on the tailnet before it is admitted. Three fields and no
+more: `service` (`galata-markets`), `environment` (the name `[markets.environment]`
+gives, or `null`), and `trades_real_accounts`. The last is not a setting: it is
+true whenever `[exec]` declares an execution account on a venue's main network,
+whatever the environment is called. The token port's `/health` still answers
+`ok`. `/v1/health`, open on the token port, is behind the login here.
+
+**What a caller on the host itself is.** The container publishes this listener
+on the host's loopback alone, the one port that is: Serve proxies only to its
+own machine. A process run under the host's own account can reach it, could
+write the login header itself, and is treated as the owner; that account
+already reads the vault. A container on the host cannot reach it, by the
+tailnet name, the container network's gateway or loopback, and a check at each
+deploy holds that.
+
+**Setting it up on a host**, once, and the check after every deploy:
+
+```sh
+# This machine's overlay declares [markets.admitted] (config/datawatch.toml
+# describes it), with listen = "0.0.0.0:8781". The launcher publishes that
+# port on loopback, from the same document the service reads; restart
+# galata-markets for it.
+# The Serve entry, tailnet-only. The same HTTPS port on every host, 8445, so
+# a desk finds each environment by one rule.
+tailscale serve --bg --https=8445 http://127.0.0.1:8781
+# Serve fronts it tailnet-only, it answers, and no container reaches it.
+scripts/admitted-listener-check.sh 8445
+```
+
+`scripts/admitted-listener-check.sh` exits non-zero when a container on the
+host reaches the listener, through Serve or round it, or when the Serve entry
+is open to the internet. A deploy it fails is stopped: with the Serve entry
+removed, the listener answers nobody. Run it again after any update of
+Tailscale or of `container`: that a container cannot reach Serve is how the
+two behave, not something either promises.
+
+Each refusal, and each write taken, is recorded in the service's log: the login
+stated, the tailnet address Serve stated, the method and the path. Never a
+query, a body or a header.
 
 ## Algos
 

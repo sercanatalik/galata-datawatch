@@ -619,8 +619,24 @@ case "$service" in
         # blocking thread left its arena at that answer's peak, and with
         # fourteen arenas of 64 MiB resident the container crept from 1.0 to
         # 1.4 GiB between answers and was killed at 2G (2026-12-07).
+        # The listener admitted by tailnet login (tailnet-admission), where
+        # this machine's configuration declares one: published on this Mac's
+        # LOOPBACK and nowhere else, for Tailscale Serve to front. Serve
+        # proxies only to its own machine, so it is the one port of a reached
+        # service that is not on the tailnet address. The port is the one
+        # `[markets.admitted] listen` names, read from the document the
+        # service itself reads. No such table: no such port.
+        admitted_publish=()
+        admitted_port="$(python3 "$ROOT/scripts/lib/admitted_port.py" "$GALATA_CONFIG" 2>&1)" \
+            || refuse "$admitted_port"
+        if [[ -n "$admitted_port" ]]; then
+            [[ "$admitted_port" != 8780 ]] \
+                || refuse "[markets.admitted] listen names port 8780, which is galata-markets' token port inside the container"
+            admitted_publish=(--publish "127.0.0.1:$admitted_port:$admitted_port")
+        fi
         in_container markets "$MARKETS_IMAGE" -i "${mounts[@]}" "${CONFIG_MOUNT[@]}" \
-            -e MALLOC_ARENA_MAX=2 --publish "$tailnet:$MARKETS_PORT:8780"
+            -e MALLOC_ARENA_MAX=2 --publish "$tailnet:$MARKETS_PORT:8780" \
+            "${admitted_publish[@]+"${admitted_publish[@]}"}"
         from_vault markets "${only[@]}" -- \
             /bin/bash "$ROOT/scripts/lib/hand-secrets.sh" "${secrets[@]}" -- \
             "${CONTAINER_RUN[@]}" with-secrets "${secrets[@]}" -- galata-markets

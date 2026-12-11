@@ -37,7 +37,7 @@ use async_nats::jetstream;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{patch, post};
+use axum::routing::{get, patch, post};
 use axum::{Extension, Json, Router};
 use galata_broker::streams::{
     EXEC_BUCKET, STRATEGY_WINDOW_STREAM, exec_orders_subject, strategy_subject,
@@ -64,9 +64,15 @@ pub(crate) const EXEC_STALE_MS: u64 = 60_000;
 /// The clients that halt and resume an execution account.
 pub const HALT_CLIENTS: [&str; 1] = ["operator"];
 
+/// The clients that halt an execution account and do not resume one
+/// (`tailnet-admission`): the desk stops trading from wherever the owner is,
+/// and starting it again stays the operator's, at the host.
+pub const HALT_ONLY_CLIENTS: [&str; 1] = ["desk"];
+
 /// The routes.
 pub fn routes(markets: Shared) -> Router {
     Router::new()
+        .route("/v1/exec/accounts", get(accounts_route))
         .route(
             "/v1/exec/{venue}/{alias}/orders",
             post(place_route)
@@ -788,6 +794,17 @@ pub async fn open_orders_route(
     }
 }
 
+/// `GET /v1/exec/accounts`: where and within what a client granted real
+/// orders may trade.
+pub async fn accounts_route(
+    State(markets): State<Shared>,
+    Extension(who): Extension<Client>,
+) -> Response {
+    match crate::exec_client::accounts(&markets, &who) {
+        Ok(r) | Err(r) => r,
+    }
+}
+
 /// `GET /v1/exec/{venue}/{alias}/orders/{client_order_id}`: what became of
 /// one client order, to the client that placed it and to the operator.
 pub async fn order_route(
@@ -970,6 +987,13 @@ pub async fn cancel_over_limits(
     Ok((cancelled, unacknowledged))
 }
 
+/// Whether `who` may halt (`halted`) or resume an execution account:
+/// [`HALT_CLIENTS`] do both, [`HALT_ONLY_CLIENTS`] halt and never resume.
+pub(crate) fn may_halt(who: &Client, halted: bool) -> bool {
+    crate::access::granted(&HALT_CLIENTS, who)
+        || (halted && crate::access::granted(&HALT_ONLY_CLIENTS, who))
+}
+
 async fn set_halt(
     markets: &Shared,
     who: &Client,
@@ -977,7 +1001,7 @@ async fn set_halt(
     alias: &str,
     halted: bool,
 ) -> Result<Response, Response> {
-    if !crate::access::granted(&HALT_CLIENTS, who) {
+    if !may_halt(who, halted) {
         return Err(refuse(
             StatusCode::FORBIDDEN,
             "this client is not granted halts",

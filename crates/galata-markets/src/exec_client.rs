@@ -853,6 +853,88 @@ fn readable(
         .collect())
 }
 
+/// `GET /v1/exec/accounts`: **where and within what a client may trade**
+/// (`shared-account-orders`, "A granted client reads where and within what it
+/// may trade").
+///
+/// Every execution account the deployment declares, by venue: whether it is
+/// shared or an algo account, whether it is named for the caller, and whether
+/// it is halted. Where it is named for the caller, the caller's own limits
+/// there, as the configuration states them and as an order is refused by
+/// them, with any that is not stated named in `missing`.
+///
+/// `halted` is galata-exec's own statement, from its report. Where that
+/// report cannot be read it is `null`: unknown, never "not halted".
+///
+/// Another client's limits are stated to nobody, and a client not granted
+/// real orders is refused.
+pub(crate) fn accounts(markets: &Shared, who: &Client) -> Result<Response, Response> {
+    let Some((client, _)) = access::order_client(who) else {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            "this client is not granted real orders",
+        ));
+    };
+    let venues: std::collections::BTreeSet<&String> = markets
+        .exec_accounts
+        .keys()
+        .chain(markets.exec_shared.keys())
+        .collect();
+    let mut listed = Vec::new();
+    for venue in venues {
+        let report = status_report(markets, &format!("exec-{venue}.json"));
+        let halted = |alias: &str| -> Value {
+            report
+                .as_ref()
+                .and_then(|r| r["accounts"][alias]["halted"].as_bool())
+                .map_or(Value::Null, Value::Bool)
+        };
+        for alias in markets.exec_accounts.get(venue).into_iter().flatten() {
+            listed.push(json!({
+                "venue": venue,
+                "alias": alias,
+                "kind": "algo",
+                "named": false,
+                "halted": halted(alias),
+            }));
+        }
+        let Some(shared) = markets.exec_shared.get(venue) else {
+            continue;
+        };
+        for alias in &shared.accounts {
+            let mut account = json!({
+                "venue": venue,
+                "alias": alias,
+                "kind": "shared",
+                "named": false,
+                "halted": halted(alias),
+            });
+            if let Some(rules) = shared.rules(client, alias) {
+                let mut missing = Vec::new();
+                let mut usd = |name: &'static str, limit: Option<Num>| match limit {
+                    Some(limit) => Value::String(limit.to_string()),
+                    None => {
+                        missing.push(name);
+                        Value::Null
+                    }
+                };
+                let order_usd = usd("order_usd", rules.limits.order_usd);
+                let instrument_usd = usd("instrument_usd", rules.limits.instrument_usd);
+                account["named"] = Value::Bool(true);
+                account["limits"] = json!({
+                    "order_usd": order_usd,
+                    "instrument_usd": instrument_usd,
+                    "price_band_pct": rules.price_band_pct.to_string(),
+                    "orders_per_minute": rules.orders_per_minute,
+                    "missing": missing,
+                });
+            }
+            listed.push(account);
+        }
+    }
+    Ok(Json(json!({ "client": client, "accounts": listed })).into_response())
+}
+
 /// `GET /v1/exec/{venue}/{alias}/orders/{client_order_id}`: what became of
 /// one client order.
 pub(crate) async fn one(
@@ -967,6 +1049,143 @@ mod tests {
             by: by.into(),
             reason: reason.into(),
             at_ms: 9,
+        }
+    }
+
+    /// A deployment with the algo account `acct_s2` (halted), the shared
+    /// `acct` named for `desk` and for `mcp` with different limits, and the
+    /// shared `acct_s3` named for nobody. Every figure is synthetic.
+    fn where_clients_trade(desk_instrument_usd: Option<&str>) -> (tempfile::TempDir, Shared) {
+        use galata_wire::shared::{ClientTable, Written};
+        let table = |order: &str, instrument: Option<&str>, per_minute| ClientTable {
+            accounts: vec!["acct".into()],
+            order_usd: Some(order.into()),
+            instrument_usd: instrument.map(str::to_string),
+            price_band_pct: Written::Whole(5),
+            orders_per_minute: per_minute,
+        };
+        let clients = BTreeMap::from([
+            ("desk".to_string(), table("1000", desk_instrument_usd, 30)),
+            ("mcp".to_string(), table("77", Some("777"), 7)),
+        ]);
+        let shared = galata_wire::shared::Shared::resolve(
+            "hyperliquid",
+            &["acct_s2".to_string()],
+            &["acct".to_string(), "acct_s3".to_string()],
+            &clients,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("exec-hyperliquid.json"),
+            json!({"accounts": {
+                "acct": {"halted": false},
+                "acct_s2": {"halted": true},
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let mut markets = crate::Markets::over(dir.path().to_path_buf());
+        markets.health.status = dir.path().to_path_buf();
+        markets.exec_accounts = BTreeMap::from([(
+            "hyperliquid".to_string(),
+            std::collections::BTreeSet::from(["acct_s2".to_string()]),
+        )]);
+        markets.exec_shared = BTreeMap::from([("hyperliquid".to_string(), shared)]);
+        (dir, Arc::new(markets))
+    }
+
+    async fn stated(response: Response) -> (StatusCode, Value) {
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    fn account<'a>(body: &'a Value, alias: &str) -> &'a Value {
+        body["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["alias"] == alias)
+            .unwrap_or_else(|| panic!("{alias} is not listed: {body}"))
+    }
+
+    #[tokio::test]
+    async fn a_granted_client_reads_where_and_within_what_it_may_trade() {
+        let (_dir, markets) = where_clients_trade(Some("5000"));
+        let (status, body) = stated(accounts(&markets, &Client::named("desk")).unwrap()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["client"], "desk");
+        assert_eq!(body["accounts"].as_array().unwrap().len(), 3);
+
+        // Shared, named for it, not halted, with its four limits.
+        let acct = account(&body, "acct");
+        assert_eq!(acct["venue"], "hyperliquid");
+        assert_eq!(acct["kind"], "shared");
+        assert_eq!(acct["named"], true);
+        assert_eq!(acct["halted"], false);
+        let limits = &acct["limits"];
+        let figure = |name: &str| n(limits[name].as_str().unwrap());
+        assert_eq!(figure("order_usd"), n("1000"));
+        assert_eq!(figure("instrument_usd"), n("5000"));
+        assert_eq!(figure("price_band_pct"), n("5"));
+        assert_eq!(limits["orders_per_minute"], 30);
+        assert_eq!(limits["missing"], json!([]));
+
+        // Shared and not named for it: no limits.
+        let s3 = account(&body, "acct_s3");
+        assert_eq!(
+            (&s3["kind"], &s3["named"]),
+            (&json!("shared"), &json!(false))
+        );
+        assert!(s3.get("limits").is_none(), "{s3}");
+        // No report of it: unknown, never "not halted".
+        assert_eq!(s3["halted"], Value::Null);
+
+        // An algo account, halted, and never named for a client.
+        let s2 = account(&body, "acct_s2");
+        assert_eq!((&s2["kind"], &s2["named"]), (&json!("algo"), &json!(false)));
+        assert_eq!(s2["halted"], true);
+        assert!(s2.get("limits").is_none(), "{s2}");
+
+        // The limits it states are the ones an order is refused by.
+        let rules = markets.client_rules("hyperliquid", "acct", "desk").unwrap();
+        assert_eq!(rules.limits.order_usd, Some(figure("order_usd")));
+        assert_eq!(rules.limits.instrument_usd, Some(figure("instrument_usd")));
+        assert_eq!(rules.price_band_pct, figure("price_band_pct"));
+    }
+
+    #[tokio::test]
+    async fn a_limit_not_stated_is_named_as_missing() {
+        let (_dir, markets) = where_clients_trade(None);
+        let (_, body) = stated(accounts(&markets, &Client::named("desk")).unwrap()).await;
+        let limits = &account(&body, "acct")["limits"];
+        assert_eq!(limits["instrument_usd"], Value::Null);
+        assert_eq!(limits["missing"], json!(["instrument_usd"]));
+    }
+
+    #[tokio::test]
+    async fn each_client_is_told_its_own_limits_and_nobody_elses() {
+        let (_dir, markets) = where_clients_trade(Some("5000"));
+        let (_, desk) = stated(accounts(&markets, &Client::named("desk")).unwrap()).await;
+        let (_, mcp) = stated(accounts(&markets, &Client::named("mcp")).unwrap()).await;
+        // mcp's figures are 77, 777 and 7; none is in the desk's answer.
+        let desk = desk.to_string();
+        assert!(!desk.contains("77"), "{desk}");
+        assert!(!desk.contains("mcp"), "{desk}");
+        assert_eq!(mcp["client"], "mcp");
+        assert_eq!(account(&mcp, "acct")["limits"]["orders_per_minute"], 7);
+        assert!(!mcp.to_string().contains("5000"), "{mcp}");
+    }
+
+    #[tokio::test]
+    async fn a_client_not_granted_real_orders_is_refused() {
+        let (_dir, markets) = where_clients_trade(Some("5000"));
+        for other in ["watcher", "controlboard", "operator", "risk", "algo:a1"] {
+            let refused = accounts(&markets, &Client::named(other)).unwrap_err();
+            assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{other}");
         }
     }
 

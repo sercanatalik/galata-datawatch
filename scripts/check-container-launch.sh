@@ -681,6 +681,32 @@ else
     has "source=$scratch/var/archive,target=/app/var/archive,readonly" "it is given the archive read-only: it serves the record and must not be able to change it"
     has "source=$scratch/var/tape,target=/app/var/tape,readonly" "it is given the tape read-only"
     has " --publish 100.64.0.7:8780:8780 " "its port is published on the tailnet address"
+    # The listener admitted by tailnet login (tailnet-admission) is published
+    # only where this machine's configuration declares it: by default none.
+    [[ "$line" == *"127.0.0.1"* ]] \
+        && say "galata-markets publishes a loopback port though no [markets.admitted] is declared"
+    cp "$scratch/var/datawatch.overlay.toml" "$scratch/var/datawatch.overlay.toml.before-admitted"
+    admitted_with() {
+        cp "$scratch/var/datawatch.overlay.toml.before-admitted" "$scratch/var/datawatch.overlay.toml"
+        printf '\n[markets.admitted]\nlisten = "%s"\naddress = "host.example.ts.net:8445"\n' "$1" \
+            >> "$scratch/var/datawatch.overlay.toml"
+        GALATA_VAULT_BIN="$scratch/vault-bin" GALATA_CONTAINER_BIN="$stubs/up/container" \
+            GALATA_CONTAINERS_CONF="$scratch/containers.conf" GALATA_TAILSCALE_BIN="$stubs/ts-up/tailscale" \
+            /bin/bash "$scratch/scripts/run-service.sh" --check markets 2>&1 || true
+    }
+    admitted="$(admitted_with 0.0.0.0:8781)"
+    [[ "$admitted" == ready:*" --publish 100.64.0.7:8780:8780 --publish 127.0.0.1:8781:8781 "* ]] \
+        || say "with [markets.admitted] declared, galata-markets does not publish the listener on loopback beside its token port: $admitted"
+    # On loopback and nowhere else: never the tailnet address, never every address.
+    [[ "$admitted" == *"100.64.0.7:8781"* || "$admitted" == *"0.0.0.0:8781:"* || "$admitted" == *"--publish 8781"* ]] \
+        && say "the admitted listener is published somewhere other than loopback: $admitted"
+    refused="$(admitted_with 0.0.0.0:8780)"
+    [[ "$refused" == *"REFUSED"*"8780"*"token port"* ]] \
+        || say "an admitted listener on the token port's own port is not refused naming it: $refused"
+    refused="$(admitted_with nowhere)"
+    [[ "$refused" == *"REFUSED"*"[markets.admitted] listen"* ]] \
+        || say "an admitted listener whose listen names no port is not refused naming it: $refused"
+    mv "$scratch/var/datawatch.overlay.toml.before-admitted" "$scratch/var/datawatch.overlay.toml"
     has "hand-secrets.sh $markets_names -- " "its bus password and its clients' tokens are handed over standard input, by name"
     has " with-secrets $markets_names -- galata-markets" "the entrypoint receives every name, then becomes galata-markets"
     [[ "$line" == *" -v $scratch/var/archive"* || "$line" == *" -v $scratch/var/tape"* ]] \

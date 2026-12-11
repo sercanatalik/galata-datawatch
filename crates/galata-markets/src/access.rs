@@ -6,10 +6,14 @@
 //! `Authorization: Bearer <token>`; a request without one, or with one not
 //! issued, is refused alike, and the refusal names no client.
 //!
-//! **The token is the only identity.** A port published on the Mac's tailnet
-//! address sees every caller as the container gateway, so no address tells
-//! callers apart. `/health` alone is open, and says nothing but that the
-//! service answers.
+//! **The token is the only identity** on the token port. A port published on
+//! the Mac's tailnet address sees every caller as the container gateway, so
+//! no address tells callers apart, and no header that states a login is read
+//! here. `/health` alone is open, and says nothing but that the service
+//! answers.
+//!
+//! The one other way in is the listener admitted by tailnet login
+//! ([`crate::admit`]), which serves the client `desk` and takes no token.
 
 use std::sync::Arc;
 
@@ -24,6 +28,15 @@ use galata_datawatch::config::{ConfigError, Secret, SecretSource};
 /// is the one client granted real orders ([`ORDER_CLIENTS`]).
 pub const CLIENTS: [&str; 5] = ["controlboard", "watcher", "operator", "risk", "mcp"];
 
+/// **The clients admitted by tailnet login** (`tailnet-admission`), which
+/// hold no token: `desk`, the owner's desk app. No token names one of them,
+/// and none is in [`CLIENTS`], so the vault, the launcher and token minting
+/// never hear of it. A grant list names it as it names any client.
+pub const LOGIN_CLIENTS: [&str; 1] = ["desk"];
+
+/// The client the desk is served as.
+pub const DESK: &str = "desk";
+
 /// **The clients granted real orders** (`shared-account-orders`): they place,
 /// amend and cancel by hand on the shared accounts the deployment's
 /// configuration names for them, within the limits it states, and nowhere
@@ -31,7 +44,7 @@ pub const CLIENTS: [&str; 5] = ["controlboard", "watcher", "operator", "risk", "
 /// that marks its orders' venue client ids, fixed in
 /// [`galata_wire::client_id::ORDER_CLIENTS`] and never reused; a test holds
 /// the two lists the same.
-pub const ORDER_CLIENTS: [&str; 1] = ["mcp"];
+pub const ORDER_CLIENTS: [&str; 2] = ["mcp", "desk"];
 
 /// The client granted real orders that `client` is, with the number its
 /// orders' client ids carry; `None` for every other client, an algo included.
@@ -51,14 +64,16 @@ pub fn order_client(client: &Client) -> Option<(&'static str, u16)> {
 /// galata-risk is granted it too (`add-risk-controls`): it measures the book
 /// from the positions.
 /// `mcp` reads them for the owner (`add-exec-shared-accounts`).
-pub const ACCOUNT_CLIENTS: [&str; 5] = ["watcher", "controlboard", "operator", "risk", "mcp"];
+/// `desk` holds every grant controlboard holds (`tailnet-admission`).
+pub const ACCOUNT_CLIENTS: [&str; 6] =
+    ["watcher", "controlboard", "operator", "risk", "mcp", "desk"];
 
 /// **The clients granted risk data** (`add-risk-controls`, `risk-data-access`):
 /// the book's figures and limit states, which say how large the book is. The
 /// watcher alerts on them, controlboard shows them, and galata-risk reads its
 /// own last states back at its start.
 /// `mcp` reads them for the owner (`add-exec-shared-accounts`).
-pub const RISK_CLIENTS: [&str; 5] = ["watcher", "controlboard", "operator", "risk", "mcp"];
+pub const RISK_CLIENTS: [&str; 6] = ["watcher", "controlboard", "operator", "risk", "mcp", "desk"];
 
 /// The clients a risk route answers: [`RISK_CLIENTS`] on the service, a
 /// narrower list in a test that needs a client without the grant.
@@ -92,12 +107,12 @@ pub async fn require_risk_grant(
 /// operator, and galata-risk (`risk`), which adds every option the book holds
 /// so capture follows it (`option-risk`) and never removes one; the watcher
 /// only reads it.
-pub const WATCHLIST_CLIENTS: [&str; 3] = ["controlboard", "operator", "risk"];
+pub const WATCHLIST_CLIENTS: [&str; 4] = ["controlboard", "operator", "risk", "desk"];
 
 /// **The clients granted strategy writes** (`add-strategy-attribution`):
 /// moving an order to another strategy, renaming one, clearing an override.
 /// Reading the drill-down needs only the account (and paper) grant.
-pub const STRATEGY_CLIENTS: [&str; 2] = ["controlboard", "operator"];
+pub const STRATEGY_CLIENTS: [&str; 3] = ["controlboard", "operator", "desk"];
 
 /// **The clients granted paper reads** (`add-paper-trading`, design D10;
 /// `add-strategy-risk`, design D3): they see paper accounts. galata-risk reads
@@ -106,12 +121,13 @@ pub const STRATEGY_CLIENTS: [&str; 2] = ["controlboard", "operator"];
 /// (`add-algo-trade-alerts`), and alerts on no other paper account. To every
 /// other client a paper account does not exist. `mcp` reads them, and
 /// writes them, for the owner (`add-exec-shared-accounts`).
-pub const PAPER_READ_CLIENTS: [&str; 5] = ["controlboard", "operator", "risk", "watcher", "mcp"];
+pub const PAPER_READ_CLIENTS: [&str; 6] =
+    ["controlboard", "operator", "risk", "watcher", "mcp", "desk"];
 
 /// **The clients granted paper writes**: they create and reset paper
 /// accounts, and place, amend and cancel paper orders. A paper read is not a
 /// paper write: galata-risk reads and never writes.
-pub const PAPER_WRITE_CLIENTS: [&str; 3] = ["controlboard", "operator", "mcp"];
+pub const PAPER_WRITE_CLIENTS: [&str; 4] = ["controlboard", "operator", "mcp", "desk"];
 
 /// The clients a watchlist write answers: [`WATCHLIST_CLIENTS`] on the
 /// service, a narrower list in a test.
@@ -416,7 +432,10 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(numbered, ORDER_CLIENTS);
         for client in ORDER_CLIENTS {
-            assert!(CLIENTS.contains(&client), "{client} has no token");
+            assert!(
+                CLIENTS.contains(&client) || LOGIN_CLIENTS.contains(&client),
+                "{client} is no client"
+            );
             let (name, number) = order_client(&Client::named(client)).unwrap();
             assert_eq!(name, client);
             assert_eq!(galata_wire::client_id::name_of(number), Some(client));
@@ -425,6 +444,74 @@ pub(crate) mod tests {
         for other in ["controlboard", "operator", "watcher", "risk", "algo:mcp"] {
             assert_eq!(order_client(&Client::named(other)), None, "{other}");
         }
+    }
+
+    #[test]
+    fn desk_holds_every_grant_controlboard_holds_and_real_orders() {
+        // tailnet-admission: "desk holds the control room's grants, real
+        // orders and halt".
+        let lists: [(&str, &[&str]); 10] = [
+            ("account", &ACCOUNT_CLIENTS),
+            ("risk", &RISK_CLIENTS),
+            ("watchlist", &WATCHLIST_CLIENTS),
+            ("strategy", &STRATEGY_CLIENTS),
+            ("paper read", &PAPER_READ_CLIENTS),
+            ("paper write", &PAPER_WRITE_CLIENTS),
+            ("order", &ORDER_CLIENTS),
+            ("algo record", &crate::algos::RECORD_CLIENTS),
+            ("algo switch", &crate::algos::SWITCH_CLIENTS),
+            ("halt and resume", &crate::exec::HALT_CLIENTS),
+        ];
+        for (grant, list) in lists {
+            if list.contains(&"controlboard") {
+                assert!(list.contains(&DESK), "desk lacks the {grant} grant");
+            }
+        }
+        assert!(ORDER_CLIENTS.contains(&DESK));
+        // It halts and does not resume: resuming stays the operator's.
+        assert!(crate::exec::HALT_ONLY_CLIENTS.contains(&DESK));
+        assert!(!crate::exec::HALT_CLIENTS.contains(&DESK));
+        let desk = Client::named(DESK);
+        assert!(crate::exec::may_halt(&desk, true));
+        assert!(!crate::exec::may_halt(&desk, false));
+        // The operator does both, as before; nobody else does either.
+        let operator = Client::named("operator");
+        assert!(crate::exec::may_halt(&operator, true));
+        assert!(crate::exec::may_halt(&operator, false));
+        for other in ["controlboard", "mcp", "watcher", "risk", "algo:desk"] {
+            assert!(
+                !crate::exec::may_halt(&Client::named(other), true),
+                "{other}"
+            );
+            assert!(
+                !crate::exec::may_halt(&Client::named(other), false),
+                "{other}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_token_names_a_client_admitted_by_login() {
+        // A login client has no token: none is read for it at start, and
+        // nothing presented on the token port is served as it.
+        for client in LOGIN_CLIENTS {
+            assert!(
+                !CLIENTS.contains(&client),
+                "{client} would be given a token"
+            );
+        }
+        let tokens = stand_in();
+        assert_eq!(tokens.client_of(b"stand-in-token-for-desk"), None);
+        assert_eq!(tokens.named(b"desk"), None);
+        assert_eq!(tokens.named(b""), None);
+        // A vault that holds a token under the desk's name is not read for it.
+        let mut held: BTreeMap<String, String> = CLIENTS
+            .iter()
+            .map(|c| (token_var(c), format!("stand-in-token-for-{c}")))
+            .collect();
+        held.insert(token_var(DESK), "a-token-nobody-should-honour".into());
+        let tokens = Tokens::from_source(&Stand(held)).unwrap();
+        assert_eq!(tokens.named(b"a-token-nobody-should-honour"), None);
     }
 
     #[test]
@@ -455,7 +542,10 @@ pub(crate) mod tests {
     #[test]
     fn every_client_granted_account_data_is_a_client() {
         for client in ACCOUNT_CLIENTS {
-            assert!(CLIENTS.contains(&client), "{client} has no token");
+            assert!(
+                CLIENTS.contains(&client) || LOGIN_CLIENTS.contains(&client),
+                "{client} is no client"
+            );
         }
         assert!(
             ACCOUNT_CLIENTS.contains(&"watcher"),
