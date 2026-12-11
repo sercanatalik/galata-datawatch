@@ -480,3 +480,66 @@ scripts/install-services.sh --status                     # CONTAINER: state, ima
   a `reserve` line, which starts nothing. `--status` shows the totals.
 - **A check starts nothing.** `scripts/check-container-launch.sh` holds the
   rules above against the launcher's own text and the lines it would start.
+
+## Production and development
+
+A deployment is **production** or **development**, stated in an untracked
+file of the machine's own, `var/deployment.toml`. With no such file a
+deployment is production, as every deployment was before roles existed. The
+launchers alone read it: no service's configuration carries a role.
+
+```toml
+[deployment]
+role = "development"                          # or "production"
+
+[leaf]
+remote = "<production's tailnet name>"        # development: receive production's market data
+# listen = true                               # production: accept development's leaf
+
+[tape]
+source = "<production's host>:<path to its var/tape>"   # development: copy production's tape
+```
+
+**A development deployment subscribes to no venue.** It takes its market data
+from production, over a NATS leaf connection, and never draws on a venue's
+per-address data limits itself:
+
+- **Production listens.** With `[leaf] listen = true`, its broker opens a
+  leaf port, 7422, published on its tailnet address alone, and runs in the
+  JetStream domain `production`.
+- **Development dials.** With `[leaf] remote`, its broker connects to
+  production's as the identity `dev-feed`, in the JetStream domain
+  `development`. `dev-feed`'s password, `GALATA_BROKER_PASSWORD_DEV_FEED`, is
+  in both vaults: production checks it, development connects with it. It
+  must be letters and digits alone, since it goes into the leaf URL
+  unescaped.
+- **What crosses is one way.** `dev-feed` is a user of the generated table
+  (`config/nats-authorization.conf`), admitted on the leaf port alone. It may
+  receive `markets.>`, `listings.>` and each venue's `status.<venue>`, and
+  may publish nothing into production. Production's other status, its
+  accounts, orders and records never reach development. Nothing development
+  publishes reaches production, and neither side's streams can be read or
+  changed from the other. `check-grant-coverage.sh` holds those grants, and
+  `crates/galata-broker/tests/dev_feed_leaf_live.rs` proves each direction
+  on two running brokers.
+- **Development stores what arrives in its own streams**: production's prices
+  land in development's MARKETS window, as if its own captures had published
+  them.
+
+**Development's tape is production's.** Development runs no flows. Its
+`tape-copy` job copies production's tape hourly at :55, after production's
+projection (:40) and signals (:45), with `rsync` over ssh. Files change only
+once a whole transfer has arrived, so a copy that fails leaves the tape as it
+was. Each run reports to `var/status/tape-copy.json`: its last success, or
+the failure and its cause.
+
+```sh
+scripts/run-service.sh --check tape-copy      # where it copies from and to; copies nothing
+scripts/install-services.sh tape-copy         # development only
+```
+
+**The launchers hold the roles.** On development, `install-services.sh`
+and `run-service.sh` refuse `capture:*` and `flows`, naming the role. On
+production they refuse `tape-copy`. A malformed `var/deployment.toml` refuses
+every service: an unknown role, a development role with no `[leaf] remote`,
+or a remote with a scheme or a port.

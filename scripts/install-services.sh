@@ -471,11 +471,26 @@ for spec in "${services[@]}"; do
                 [[ "$arg" =~ ^[a-z0-9-]+$ ]] || refuse "venue must be a token, got '$arg'" ;;
         exec-guard:*) service=exec-guard; arg="${spec#exec-guard:}"
                 [[ "$arg" =~ ^[a-z0-9-]+$ ]] || refuse "venue must be a token, got '$arg'" ;;
+        tape-copy) service=tape-copy; arg="" ;;
         backup:*) service=backup; arg="${spec#backup:}"
                   [[ "$arg" == records || "$arg" == market || "$arg" == reference || "$arg" == restore-test ]] \
                       || refuse "a backup is records, market, reference or restore-test, got '$arg'" ;;
-        *) refuse "unknown service '$spec' (nats, capture:<venue>, ledger:<venue>, flows, markets, risk, paper, algo:<name>, exec:<venue>, exec-guard:<venue>, backup:<records|market|reference|restore-test>, tailnet)" ;;
+        *) refuse "unknown service '$spec' (nats, capture:<venue>, ledger:<venue>, flows, markets, risk, paper, algo:<name>, exec:<venue>, exec-guard:<venue>, backup:<records|market|reference|restore-test>, tape-copy, tailnet)" ;;
     esac
+    # **The deployment's role** (feed-dev-from-production-markets): a
+    # development deployment takes its market data and its tape from
+    # production, so it installs no capture and no flows; only it copies the
+    # tape. Removing any service is allowed on either role.
+    if (( ! UNINSTALL )); then
+        role="$(python3 "$ROOT/scripts/lib/deployment.py" "$ROOT" 2>&1)" || refuse "${role#deployment: }"
+        role="$(sed -n 1p <<<"$role")"
+        if [[ "$role" == development && ( "$service" == capture || "$service" == flows ) ]]; then
+            refuse "$spec is not installed on a development deployment: it takes its market data from production's broker and its tape from production's (var/deployment.toml)"
+        fi
+        if [[ "$role" != development && "$service" == tape-copy ]]; then
+            refuse "tape-copy is installed on a development deployment alone: production writes its own tape (var/deployment.toml)"
+        fi
+    fi
     # The label --status looks the job up by: one rule, in one place.
     label="$(label_of "$spec")"
     plist="$AGENTS/$label.plist"
@@ -525,6 +540,14 @@ for spec in "${services[@]}"; do
         said="$("$ROOT/scripts/tailnet-up.sh" --check 2>&1)" || refuse "${said#tailnet-up: REFUSED — }"
         sed -e "s|@LABEL@|$label|g" -e "s|@REPO@|$ROOT|g" -e "s|@SCRIPT@|tailnet-up.sh|g" \
             -e "s|@LOG@|$log|g" -e "s|@INTERVAL@|$TAILNET_EVERY|g" "$WATCH_TEMPLATE" > "$plist"
+    elif [[ "$service" == tape-copy ]]; then
+        # Hourly at :55, after production's projection (:40) and its signals
+        # (:45), so each copy carries the hour's tape (design D5).
+        said="$("$ROOT/scripts/run-service.sh" --check tape-copy 2>&1)" || refuse "${said#run-service: REFUSED — }"
+        schedule='    <dict><key>Minute</key><integer>55</integer></dict>'
+        [[ -f "$JOB_TEMPLATE" ]] || refuse "no template at $JOB_TEMPLATE"
+        sed -e "s|@LABEL@|$label|g" -e "s|@REPO@|$ROOT|g" -e "s|@SERVICE@|$service|g" \
+            -e "s|@ARG@|$arg|g" -e "s|@LOG@|$log|g" -e "s|@SCHEDULE@|$schedule|" "$JOB_TEMPLATE" > "$plist"
     elif [[ "$service" == backup ]]; then
         # Its schedule (design D4): the records and the archive hourly, apart
         # so they never run together; the reference store daily.

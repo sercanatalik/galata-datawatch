@@ -92,6 +92,49 @@ for forbidden in ("no_auth_user", "allow_all"):
             f"unlimited authority the table exists to remove"
         )
 
+# The leaf identity (feed-dev-from-production-markets). A development
+# broker's leaf connection receives production's market data and must never
+# send anything in: every leaf-only user publishes nothing, and subscribes to
+# the market window, the listings and single venue statuses, and nothing
+# else; and `dev-feed` itself must be leaf-only, never a client.
+users = re.split(r"\n\s*\{\s*\n", "\n".join(directives))
+allowed_sub = re.compile(r"^(markets\.>|listings\.>|status\.[A-Za-z0-9_-]+)$")
+seen_dev_feed = False
+for block in users:
+    name = re.search(r"^\s*user:\s*(\S+)", block, re.M)
+    if not name:
+        continue
+    name = name.group(1)
+    leaf_only = re.search(r'allowed_connection_types:\s*\[\s*"LEAFNODE"\s*\]', block) is not None
+    if name == "dev-feed":
+        seen_dev_feed = True
+        if not leaf_only:
+            problems.append(
+                "dev-feed is not leaf-only: without allowed_connection_types "
+                "[\"LEAFNODE\"] it could connect to production as a client"
+            )
+    if not leaf_only:
+        continue
+    publish = re.search(r"^\s*publish:\s*(.*)$", block, re.M)
+    if not publish or publish.group(1).strip() != '{ deny: [">"] }':
+        problems.append(
+            f"{name} is a leaf identity and is granted a publish "
+            f"({publish.group(1).strip() if publish else 'none stated'}): a leaf "
+            f"must send nothing into this broker"
+        )
+    subscribe = re.search(r"^\s*subscribe:\s*\{\s*allow:\s*\[(.*)\]\s*\}", block, re.M)
+    subjects = re.findall(r'"([^"]+)"', subscribe.group(1)) if subscribe else []
+    if not subjects:
+        problems.append(f"{name} is a leaf identity with no subscribe allow-list")
+    for subject in subjects:
+        if not allowed_sub.match(subject):
+            problems.append(
+                f"{name} is a leaf identity and may receive {subject}: only "
+                f"markets.>, listings.> and a venue's status.<venue> may cross"
+            )
+if not seen_dev_feed:
+    problems.append("the table has no dev-feed identity: regenerate it from the grants")
+
 if problems:
     for p in problems:
         print(f"check-grant-coverage: {p}", file=sys.stderr)
