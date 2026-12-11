@@ -14,6 +14,7 @@
 
 pub mod access;
 pub mod accounts;
+pub mod admit;
 pub mod algo_activity;
 pub mod algo_params;
 pub mod algo_status;
@@ -504,6 +505,37 @@ pub fn app(tokens: access::Tokens, guarded: Router) -> Router {
         )))
 }
 
+/// **The service as the admitted listener serves it** (`tailnet-admission`):
+/// the same routes, each behind an admitted login in place of a token, and
+/// served as the client `desk`. `/health` alone is open, and states the
+/// environment. `/v1/health`, open on the token port, is behind the login
+/// here: its findings are the deployment's, and this listener tells a caller
+/// it has not admitted nothing but which environment it is.
+pub fn admitted_service(
+    admitted: Arc<admit::Admitted>,
+    environment: &admit::Environment,
+    markets: Shared,
+) -> Router {
+    let stated = environment.stated();
+    let guarded = routes(markets.clone()).merge(
+        Router::new()
+            .route("/v1/health", get(health::health_route))
+            .with_state(markets),
+    );
+    Router::new()
+        .route(
+            "/health",
+            get(move || {
+                let stated = stated.clone();
+                async move { axum::Json(stated) }
+            }),
+        )
+        .merge(guarded.layer(axum::middleware::from_fn_with_state(
+            admitted,
+            admit::require_login,
+        )))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -731,6 +763,186 @@ orders_per_minute = 10
             ask_as(with.clone(), "algo-token-a1").await,
             StatusCode::OK,
             "its record makes the token algo:a1, with no restart"
+        );
+    }
+
+    /// One request to the admitted listener, as Serve forwards it from a
+    /// device signed in as `login`, with whatever else `more` adds.
+    async fn ask_admitted(
+        markets: Shared,
+        request: axum::http::request::Builder,
+        login: Option<&str>,
+    ) -> (StatusCode, String) {
+        let mut request = request.body(Body::empty()).unwrap();
+        for (name, value) in admit::tests::through_serve(login).iter() {
+            if !request.headers().contains_key(name) {
+                request.headers_mut().insert(name, value.clone());
+            }
+        }
+        let app = admitted_service(
+            Arc::new(admit::tests::stand_in()),
+            &admit::Environment {
+                name: Some("development".into()),
+                trades_real_accounts: false,
+            },
+            markets,
+        );
+        let response = app.oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    #[tokio::test]
+    async fn an_admitted_login_is_served_the_same_routes_with_no_token() {
+        let root = tempfile::tempdir().unwrap();
+        let markets: Shared = Arc::new(Markets::over(root.path().to_path_buf()));
+        let (status, body) = ask_admitted(
+            markets.clone(),
+            Request::get("/v1/venues"),
+            Some(admit::tests::OWNER),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // The same question on the token port, with a token.
+        let by_token = service(access::tests::stand_in(), markets.clone())
+            .oneshot(
+                Request::get("/v1/venues")
+                    .header("Authorization", "Bearer stand-in-token-for-operator")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let by_token = axum::body::to_bytes(by_token.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(body.as_bytes(), &by_token[..]);
+        // And it is served as desk: a route only an order client reaches
+        // does not turn it away as it turns the watcher away.
+        let (status, body) = ask_admitted(
+            markets,
+            Request::get("/v1/exec/hyperliquid/acct/orders"),
+            Some(admit::tests::OWNER),
+        )
+        .await;
+        assert_ne!(status, StatusCode::UNAUTHORIZED, "{body}");
+        assert_ne!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+
+    #[tokio::test]
+    async fn the_admitted_listener_refuses_every_other_caller() {
+        let root = tempfile::tempdir().unwrap();
+        let markets: Shared = Arc::new(Markets::over(root.path().to_path_buf()));
+        // A tagged device, and another user's.
+        for (login, says) in [
+            (None, "no login"),
+            (Some("other@example.com"), "not admitted"),
+        ] {
+            let (status, body) =
+                ask_admitted(markets.clone(), Request::get("/v1/venues"), login).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert!(body.contains(says), "{body}");
+            assert!(!body.contains(admit::tests::OWNER), "{body}");
+        }
+        // A token, from an admitted login.
+        let (status, body) = ask_admitted(
+            markets.clone(),
+            Request::get("/v1/venues")
+                .header("Authorization", "Bearer stand-in-token-for-operator"),
+            Some(admit::tests::OWNER),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(body.contains("a token is not taken here"), "{body}");
+        // The deployment's health findings too: only /health is open.
+        let (status, _) = ask_admitted(markets.clone(), Request::get("/v1/health"), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // Straight to the listener, with the login header written by hand.
+        let app = admitted_service(
+            Arc::new(admit::tests::stand_in()),
+            &admit::Environment::default(),
+            markets,
+        );
+        let response = app
+            .oneshot(
+                Request::get("/v1/venues")
+                    .header("host", admit::tests::ADDRESS)
+                    .header("tailscale-user-login", admit::tests::OWNER)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn the_admitted_health_check_states_the_environment_to_anyone() {
+        let root = tempfile::tempdir().unwrap();
+        let markets: Shared = Arc::new(Markets::over(root.path().to_path_buf()));
+        // A tagged device, before any admission.
+        let (status, body) = ask_admitted(markets.clone(), Request::get("/health"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let stated: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            stated,
+            serde_json::json!({
+                "service": "galata-markets",
+                "environment": "development",
+                "trades_real_accounts": false,
+            })
+        );
+        // The token port's health check is what it was.
+        let response = service(access::tests::stand_in(), markets)
+            .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"ok\n");
+    }
+
+    #[tokio::test]
+    async fn the_token_port_reads_no_login() {
+        let root = tempfile::tempdir().unwrap();
+        let markets: Shared = Arc::new(Markets::over(root.path().to_path_buf()));
+        let ask = |request: axum::http::request::Builder| {
+            let markets = markets.clone();
+            async move {
+                let mut request = request.body(Body::empty()).unwrap();
+                for (name, value) in admit::tests::through_serve(Some(admit::tests::OWNER)).iter() {
+                    request.headers_mut().insert(name, value.clone());
+                }
+                service(access::tests::stand_in(), markets)
+                    .oneshot(request)
+                    .await
+                    .unwrap()
+                    .status()
+            }
+        };
+        // The owner's login and no token: unauthorised, as with no header.
+        assert_eq!(
+            ask(Request::get("/v1/venues")).await,
+            StatusCode::UNAUTHORIZED
+        );
+        // A token is served as its own client, whatever login is written
+        // beside it: the watcher is not granted orders, and the login does
+        // not make it the desk.
+        assert_eq!(
+            ask(Request::get("/v1/venues")
+                .header("Authorization", "Bearer stand-in-token-for-watcher"))
+            .await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            ask(Request::get("/v1/exec/hyperliquid/acct/orders")
+                .header("Authorization", "Bearer stand-in-token-for-watcher"))
+            .await,
+            StatusCode::FORBIDDEN
         );
     }
 

@@ -78,7 +78,7 @@ pub const CLIENT_PREFIX: &str = "algo:";
 pub const RECORD_CLIENTS: [&str; 1] = ["operator"];
 
 /// The clients that enable and disable an algo.
-pub const SWITCH_CLIENTS: [&str; 2] = ["controlboard", "operator"];
+pub const SWITCH_CLIENTS: [&str; 3] = ["controlboard", "operator", "desk"];
 
 /// The longest name an algo may have: its order ids are
 /// `<name>-<run>-<seq>`, and a galata token is at most 64 characters.

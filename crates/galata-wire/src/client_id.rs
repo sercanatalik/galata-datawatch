@@ -28,7 +28,9 @@ pub const MARK: [u8; 2] = *b"gc";
 /// **The clients granted real orders, each with its number.** Fixed here, in
 /// the one crate galata-markets and galata-exec both link. A number is never
 /// reused: an order at the venue names its client by it for good.
-pub const ORDER_CLIENTS: [(&str, u16); 1] = [("mcp", 1)];
+/// `desk` is the owner's desk app, admitted by tailnet login
+/// (`admit-desk-by-tailnet-login`).
+pub const ORDER_CLIENTS: [(&str, u16); 2] = [("mcp", 1), ("desk", 2)];
 
 /// The number of the client `name`, where it is granted real orders.
 pub fn number_of(name: &str) -> Option<u16> {
@@ -224,8 +226,11 @@ mod tests {
         // Pinned: an order at the venue names `mcp` by 1 for good.
         assert_eq!(number_of("mcp"), Some(1));
         assert_eq!(name_of(1), Some("mcp"));
+        // And `desk` by 2 (admit-desk-by-tailnet-login).
+        assert_eq!(number_of("desk"), Some(2));
+        assert_eq!(name_of(2), Some("desk"));
         assert_eq!(number_of("operator"), None);
-        assert_eq!(name_of(2), None);
+        assert_eq!(name_of(3), None);
     }
 
     #[test]

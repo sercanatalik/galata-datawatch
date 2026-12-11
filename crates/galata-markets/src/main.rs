@@ -115,6 +115,11 @@ async fn serve(listen: &str) -> Result<(), String> {
         .and_then(|source| Config::load(&source, &Resolver))
         .map_err(|e| e.to_string())?;
     let tokens = Tokens::from_source(&EnvSecrets).map_err(|e| e.to_string())?;
+    let admitted = galata_markets::admit::Admitted::from_config(config.markets.as_ref())?;
+    let environment = galata_markets::admit::Environment::from_config(
+        config.markets.as_ref(),
+        config.exec.as_ref(),
+    )?;
     let normalisers = Normalisers::from_config(&config)?;
 
     let mut markets = Markets::over(config.paths.tape.clone());
@@ -228,15 +233,51 @@ async fn serve(listen: &str) -> Result<(), String> {
         markets.clone(),
         galata_markets::algo_activity::SAMPLE_EVERY,
     ));
+    // The listener admitted by tailnet login (tailnet-admission), where
+    // `[markets.admitted]` declares one: bound before anything is served, so
+    // a deployment that declares it and cannot have it does not start.
+    let admitted = match admitted {
+        Some(admitted) => {
+            let at = admitted.listen;
+            let listener = tokio::net::TcpListener::bind(at)
+                .await
+                .map_err(|e| format!("could not listen on {at} for admitted logins: {e}"))?;
+            tracing::info!(
+                addr = %at,
+                logins = admitted.logins.len(),
+                environment = environment.name.as_deref().unwrap_or("unnamed"),
+                trades_real_accounts = environment.trades_real_accounts,
+                "galata-markets serving admitted logins"
+            );
+            let app =
+                galata_markets::admitted_service(Arc::new(admitted), &environment, markets.clone());
+            Some((listener, app))
+        }
+        None => None,
+    };
     let app = service(tokens, markets);
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| format!("could not listen on {addr}: {e}"))?;
     tracing::info!(%addr, "galata-markets serving");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(stopped())
-        .await
-        .map_err(|e| e.to_string())?;
+    let by_token = async {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(stopped())
+            .await
+            .map_err(|e| e.to_string())
+    };
+    match admitted {
+        Some((listener, app)) => {
+            let by_login = async {
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(stopped())
+                    .await
+                    .map_err(|e| e.to_string())
+            };
+            tokio::try_join!(by_token, by_login)?;
+        }
+        None => by_token.await?,
+    }
     tracing::info!("asked to stop; stopped cleanly");
     Ok(())
 }
