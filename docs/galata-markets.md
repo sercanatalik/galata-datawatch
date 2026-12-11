@@ -749,9 +749,10 @@ deploy holds that.
 **Setting it up on a host**, once, and the check after every deploy:
 
 ```sh
-# This machine's settings: the loopback port the container publishes, and
-# [markets.admitted] in its overlay (config/datawatch.toml describes it).
-export GALATA_MARKETS_ADMITTED_PORT=8781
+# This machine's overlay declares [markets.admitted] (config/datawatch.toml
+# describes it), with listen = "0.0.0.0:8781". The launcher publishes that
+# port on loopback, from the same document the service reads; restart
+# galata-markets for it.
 # The Serve entry, tailnet-only. The same HTTPS port on every host, 8445, so
 # a desk finds each environment by one rule.
 tailscale serve --bg --https=8445 http://127.0.0.1:8781

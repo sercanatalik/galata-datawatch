@@ -7,7 +7,8 @@
 #   admitted-listener-check.sh <serve port>
 #
 #   <serve port>   the HTTPS port Tailscale Serve fronts the listener on
-#   GALATA_MARKETS_ADMITTED_PORT   the loopback port the container publishes
+#   the loopback port is read from this machine's configuration:
+#   `[markets.admitted] listen`
 #
 # **Why it exists.** A request that reaches that listener through Tailscale
 # Serve is served as the client `desk`, which is granted real orders. Two
@@ -54,7 +55,13 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT/scripts/lib/container-tools.sh"
 
 SERVE_PORT="${1:-}"
-ADMITTED_PORT="${GALATA_MARKETS_ADMITTED_PORT:-}"
+# The document the services read: the composition, where this machine has an
+# overlay, else the committed file.
+CONFIG="${GALATA_CONFIG:-}"
+if [[ -z "$CONFIG" ]]; then
+    CONFIG="$ROOT/var/datawatch.local.toml"
+    [[ -f "$CONFIG" ]] || CONFIG="$ROOT/config/datawatch.toml"
+fi
 MARKETS_PORT="${GALATA_MARKETS_PORT:-8780}"
 CURL="${GALATA_CURL_BIN:-/usr/bin/curl}"
 # How long, in seconds, one connection may take before it counts as not made.
@@ -65,8 +72,9 @@ unable() { printf 'admitted-listener-check: could not run: %s\n' "$1" >&2; exit 
 
 [[ "$SERVE_PORT" =~ ^[0-9]{2,5}$ ]] \
     || unable "usage: admitted-listener-check.sh <serve port>   (the HTTPS port Tailscale Serve fronts the listener on)"
-[[ "$ADMITTED_PORT" =~ ^[0-9]{2,5}$ ]] \
-    || unable "GALATA_MARKETS_ADMITTED_PORT is not set to a port: the loopback port the container publishes"
+ADMITTED_PORT="$(python3 "$ROOT/scripts/lib/admitted_port.py" "$CONFIG" 2>&1)" || unable "$ADMITTED_PORT"
+[[ -n "$ADMITTED_PORT" ]] \
+    || unable "$CONFIG declares no [markets.admitted]: there is no admitted listener to check"
 
 ts="$(tailnet_tool 2>&1)" || unable "$ts"
 tool="$(container_tool 2>&1)" || unable "$tool"
