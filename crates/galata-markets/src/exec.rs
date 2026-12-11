@@ -37,7 +37,7 @@ use async_nats::jetstream;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{patch, post};
+use axum::routing::{get, patch, post};
 use axum::{Extension, Json, Router};
 use galata_broker::streams::{
     EXEC_BUCKET, STRATEGY_WINDOW_STREAM, exec_orders_subject, strategy_subject,
@@ -72,6 +72,7 @@ pub const HALT_ONLY_CLIENTS: [&str; 1] = ["desk"];
 /// The routes.
 pub fn routes(markets: Shared) -> Router {
     Router::new()
+        .route("/v1/exec/accounts", get(accounts_route))
         .route(
             "/v1/exec/{venue}/{alias}/orders",
             post(place_route)
@@ -789,6 +790,17 @@ pub async fn open_orders_route(
     Path((venue, alias)): Path<(String, String)>,
 ) -> Response {
     match crate::exec_client::open(&markets, &who, &venue, &alias).await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+/// `GET /v1/exec/accounts`: where and within what a client granted real
+/// orders may trade.
+pub async fn accounts_route(
+    State(markets): State<Shared>,
+    Extension(who): Extension<Client>,
+) -> Response {
+    match crate::exec_client::accounts(&markets, &who) {
         Ok(r) | Err(r) => r,
     }
 }

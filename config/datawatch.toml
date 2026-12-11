@@ -536,3 +536,38 @@ aliases = { UBTC = "BTC", UETH = "ETH", USOL = "SOL" }
 #   # cache reads the tape's new signal segments, in seconds.
 #   signals_lookback_days = 7
 #   signals_refresh_secs = 30
+#
+#   # WHICH ENVIRONMENT THIS IS (tailnet-admission). The name the admitted
+#   # listener's open health check states, so that a desk can tell one
+#   # deployment from another before it is admitted: up to 32 letters,
+#   # digits, - and _. Optional: absent, it states itself unnamed. Whether
+#   # the environment trades real accounts is not set here: it is read from
+#   # [exec], and is true whenever an execution account is declared on a
+#   # venue's main network, whatever the environment is called.
+#   [markets.environment]
+#   name = "development"
+#
+#   # THE LISTENER ADMITTED BY TAILNET LOGIN (tailnet-admission). A second
+#   # listener beside the token port. Tailscale Serve fronts it at the host's
+#   # tailnet name over HTTPS and states the login of the device asking; a
+#   # login listed here is served as the client `desk`, with no token.
+#   # Everyone else is refused: a tagged device, another login, a token, and
+#   # a request that did not come through Serve. Optional: absent, there is
+#   # no second listener and nothing changes.
+#   #
+#   # The container publishes `listen` on the host's LOOPBACK alone, the one
+#   # port that is (host-service-addressing): Serve proxies only to its own
+#   # machine. A process run under the host's own account can reach it and is
+#   # treated as the owner; a container on the host cannot, and a check at
+#   # each deploy holds that.
+#   #
+#   # These are this machine's, in its overlay, never here: the address
+#   # names the host and the logins name people.
+#   [markets.admitted]
+#   listen = "0.0.0.0:<port>"                 # inside the container
+#   address = "<host's tailnet name>:<port>"  # what Serve is asked under
+#   logins = ["<login>"]                      # empty or absent: nobody
+#
+#   # The desk's own accounts and limits are a client's, as mcp's are:
+#   # [exec.<venue>.clients.desk], above. It reads them back, with which
+#   # accounts are shared, algo or halted, at GET /v1/exec/accounts.

@@ -420,11 +420,16 @@ pub fn settings_of(table: Option<&toml::Table>) -> Result<Settings, String> {
                         format!("[markets] state must be a folder's path, not {value}")
                     })?;
             }
+            // The listener admitted by tailnet login and the environment's
+            // name, each a table of its own with a strict reader of its own
+            // ([`admit::Admitted::from_config`], [`admit::Environment::from_config`]).
+            "admitted" | "environment" => {}
             other => {
                 return Err(format!(
                     "[markets] {other} is not a setting galata-markets reads; it reads \
                      algo_orders_per_minute, algo_report_allowance_secs, \
-                     signals_lookback_days, signals_refresh_secs and state"
+                     signals_lookback_days, signals_refresh_secs, state, and the tables \
+                     admitted and environment"
                 ));
             }
         }
@@ -793,6 +798,35 @@ orders_per_minute = 10
             .await
             .unwrap();
         (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    #[test]
+    fn the_markets_table_holds_the_admitted_listener_and_the_environment() {
+        // settings_of refuses a key it does not know; the two tables are
+        // read by admit's own strict readers, and a wrong key inside one is
+        // refused there.
+        let table: toml::Table = toml::from_str(
+            "algo_orders_per_minute = 60\n\
+             [environment]\nname = \"development\"\n\
+             [admitted]\nlisten = \"0.0.0.0:9000\"\naddress = \"host.example.ts.net:8443\"\n\
+             logins = [\"owner@example.com\"]\n",
+        )
+        .unwrap();
+        assert!(settings_of(Some(&table)).is_ok());
+        assert!(
+            admit::Admitted::from_config(Some(&table))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            admit::Environment::from_config(Some(&table), None)
+                .unwrap()
+                .name
+                .as_deref(),
+            Some("development")
+        );
+        let unknown: toml::Table = toml::from_str("admited = 1\n").unwrap();
+        assert!(settings_of(Some(&unknown)).unwrap_err().contains("admited"));
     }
 
     #[tokio::test]
