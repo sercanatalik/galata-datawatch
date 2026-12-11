@@ -564,8 +564,11 @@ aliases = { UBTC = "BTC", UETH = "ETH", USOL = "SOL" }
 #   # These are this machine's, in its overlay, never here: the address
 #   # names the host and the logins name people.
 #   [markets.admitted]
-#   listen = "0.0.0.0:<port>"                 # inside the container
-#   address = "<host's tailnet name>:<port>"  # what Serve is asked under
+#   # By convention 8781 inside the container and on loopback
+#   # (GALATA_MARKETS_ADMITTED_PORT), and 8445 for Serve's HTTPS port: the
+#   # same on every host, so a desk finds each environment by one rule.
+#   listen = "0.0.0.0:8781"                   # inside the container
+#   address = "<host's tailnet name>:8445"    # what Serve is asked under
 #   logins = ["<login>"]                      # empty or absent: nobody
 #
 #   # The desk's own accounts and limits are a client's, as mcp's are:

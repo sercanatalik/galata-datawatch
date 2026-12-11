@@ -246,7 +246,8 @@ MARKETS_PORT="${GALATA_MARKETS_PORT:-8780}"
 # to its own machine, so it is the one port of a reached service that is not
 # on the tailnet address. Unset, as it is by default: no such port is
 # published, and `[markets.admitted]` must not be declared. Set, it is the
-# port `[markets.admitted] listen` names inside the container.
+# port `[markets.admitted] listen` names inside the container: 8781 by
+# convention, with Serve's HTTPS port 8445 in front of it.
 MARKETS_ADMITTED_PORT="${GALATA_MARKETS_ADMITTED_PORT:-}"
 CONTAINER_RUN=()
 # deployment_line <n>: line n of this machine's role and leaf settings

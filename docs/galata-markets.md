@@ -751,12 +751,12 @@ deploy holds that.
 ```sh
 # This machine's settings: the loopback port the container publishes, and
 # [markets.admitted] in its overlay (config/datawatch.toml describes it).
-export GALATA_MARKETS_ADMITTED_PORT=<port>
-# The Serve entry, tailnet-only. The same HTTPS port on every host, so a desk
-# finds each environment by one rule.
-tailscale serve --bg --https=<serve port> http://127.0.0.1:<port>
+export GALATA_MARKETS_ADMITTED_PORT=8781
+# The Serve entry, tailnet-only. The same HTTPS port on every host, 8445, so
+# a desk finds each environment by one rule.
+tailscale serve --bg --https=8445 http://127.0.0.1:8781
 # Serve fronts it tailnet-only, it answers, and no container reaches it.
-scripts/admitted-listener-check.sh <serve port>
+scripts/admitted-listener-check.sh 8445
 ```
 
 `scripts/admitted-listener-check.sh` exits non-zero when a container on the
