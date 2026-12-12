@@ -786,6 +786,15 @@ trades by hand** (`galata-wire`, `galata-exec`, `galata-markets`,
 
 ### Changed
 
+**`galata-exec`: a held loop no longer ends it** (`keep-exec-up`). A missed
+heartbeat on the order reader after a turn of the loop that took 20 s or more
+(a venue request waiting on `exec_share`, most of all) is put down to the loop
+and the reader goes on; three missed within 150 s with the loop free end
+galata-exec as one did before. A strategy's cancel-all received before its
+last one began, with nothing placed or amended since, is answered as already
+done without reading the open orders. galata-exec and its guard log at `info`
+when `RUST_LOG` is unset, not errors alone.
+
 **`galata-exec`: a command that waited adds no order, and is sent at most
 once** (`drop-stale-exec-commands`). A placement or an amendment taken more
 than 30 s after galata-markets received it is refused unsigned, with the wait
