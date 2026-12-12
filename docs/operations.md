@@ -108,7 +108,7 @@ whose flows only call the release binaries as subprocesses.
 | `judge-the-record` | `galata-watch`, which writes its report to `var/status/watch.json` | hourly at :05 |
 | `rebuild-one-day` | `galata-tape-rebuild --replace <venue> <date>` | on demand, for backfills |
 | `derive-the-covariance` | `galata-quant-signals varcov`: the EWMA covariance, computed and committed in Rust | :15 and :45 |
-| `derive-the-signals` | `galata-signals carry`, `jumps`, `liquidity`, `basis`, `flow`, `moments`, `cascade`, `leadlag`, `activity`, `realvol`, `macro` and `jump_risk`, each then `galata-signals-commit` when it wrote rows; not `varcov`, whose writer is `derive-the-covariance`, nor `backtest`, which reads `varcov`'s horizons | :15 and :45 |
+| `derive-the-signals` | `galata-signals carry`, `jumps`, `liquidity`, `basis`, `flow`, `moments`, `cascade`, `leadlag`, `activity`, `realvol` and `macro`, each then `galata-signals-commit` when it wrote rows; not `varcov`, whose writer is `derive-the-covariance`, nor `backtest`, which reads `varcov`'s horizons | :15 and :45 |
 
 **The record's judge reports where its report can be read.** On every run,
 `galata-watch` writes `watch.json` to the status folder:
@@ -158,18 +158,6 @@ cd py && CEREYAN_HOME=~/.cereyan-galata uv run cereyan serve . --no-open
   rate as a nowcast. It says when settlements have stopped.
   `galata-signals jumps` flags each instrument's 5m jumps (Lee–Mykland) and
   states the last day's jump share (Huang–Tauchen) and jump intensity.
-  `galata-signals jump_risk` forecasts, for BTC and ETH, the probability of a
-  jump in each of the next 72 hours (`h` = 1..72): `p_jump_clock` from the
-  clock alone (New York's release slots, the US cash open and close, Globex's
-  weekly open and close, 00:00/08:00/16:00 UTC) and `p_jump` with the sourced
-  CPI, jobs and FOMC releases. Each row's `params` names the hour's events, so
-  the 72 hours read as a calendar of no-trade zones. It is galata-research's
-  registered forecast (`planning/preregistered/jump-risk.md`), declared only
-  as its verdict allowed: no size, no state term, no xyz perp. The target is a
-  jump on Binance's 5m bars; the level runs about 25% high on BTC. Fitted
-  monthly from galata-research's reference store, which the signals job is
-  given; with the event calendar older than 7 days, `p_jump` is absent and
-  says so.
   `galata-signals liquidity` measures each hour's time-weighted quoted spread
   and touch depth, the effective spread and 5 s impact, and Amihud.
   `galata-signals basis` measures each hour's premium over the oracle
@@ -218,6 +206,9 @@ cd py && CEREYAN_HOME=~/.cereyan-galata uv run cereyan serve . --no-open
   its correlation), and `galata-watch` reconciles it against `derive`'s equal-weight ρ over
   the same window when `[watch] max_correlation_target_gap` is declared: a
   Python defect shows up against Rust.
+- **The lane fetches no history.** No signal reads data from outside the
+  record. Published history is fetched by hand with `galata-history` (its own
+  repository; data in `~/marketdata`), never on a schedule.
 
 - **Comparing two writers of a signal.** A calculator moves from
   `py/signals` to `crates/galata-signals` only after both are shown to write
@@ -419,7 +410,7 @@ scripts/install-services.sh --status                     # CONTAINER: state, ima
 | `capture:<venue>` | `galata-datawatch` | the archive and the status folder; where `[capture] staging` is stated, its staging volume `galata-capture-<venue>-staging` too | nowhere |
 | `ledger:<venue>` | `galata-datawatch` | its record, its projection and the status folder | nowhere |
 | `nats` | `galata-nats` | its server configuration, the generated authorization file and a volume of its own | this Mac's tailnet name, port 4222 |
-| `flows` | `galata-flows` | the archive, the tape, the status folder (the record judge's report), galata-research's reference store and the signals' state (`var/signals-state`), and a volume of its own; the operator's bls.gov contact beside its copied configuration | nowhere |
+| `flows` | `galata-flows` | the archive, the tape, the status folder (the record judge's report) and the signals' state (`var/signals-state`), and a volume of its own | nowhere |
 | `markets` | `galata-markets` | the archive, the tape, the status folder and the ledger's projection, **read-only**; never the ledger's record | this Mac's tailnet name, port 8780 |
 | `risk` | `galata-markets` (it builds `galata-risk`) | the composed configuration only; the book is read from galata-markets | none |
 | `algo:<name>` | named on this Mac alone (`GALATA_ALGOS_IMAGE`, or `var/algos.image`); built in the algo's own repository | the composed configuration and the status folder, for its report; nothing of the record | none |
@@ -513,18 +504,16 @@ scripts/install-services.sh --status                     # CONTAINER: state, ima
   them, and a copy of the configuration taken at each start. A root that
   does not exist is refused, never created.
 - **The lane runs every flow in its container, the signals lane among them**
-  (`containerise-the-signals-lane`). `derive-the-signals` and
-  `update-the-reference` need galata-research, which is private and pinned
+  (`containerise-the-signals-lane`). `derive-the-signals` needs
+  galata-research, which is private and pinned
   by commit in `py/signals`, from its repository and not from a path on
   this machine: `build-images.sh flows` fetches that commit with your own git
   credentials into `var/cache/galata-research.git` (once: a commit it holds
   is not fetched again) and bundles it, and the image installs it from the
   bundle and keeps only the installed package, so no credential enters a
   build. `GALATA_RESEARCH=<checkout>` takes the commit from a local checkout
-  instead; a pin neither holds is refused. The
-  reference store and `var/signals-state` are mounted read-write, so a
-  restart loses neither; `reference.local.toml`, beside the deployment's
-  configuration, is copied beside the lane's copy of it and nowhere else.
+  instead; a pin neither holds is refused. `var/signals-state` is mounted
+  read-write; no reference store is mounted.
   `container exec galata-flows cereyan runs ls` looks at the lane.
 - **Images are built from a tree someone can name.** `build-images.sh`
   refuses uncommitted work, labels each image with `git describe`, and
