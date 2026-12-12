@@ -42,6 +42,12 @@ pub struct Resting {
     pub cloid: Option<String>,
     /// Its asset.
     pub asset: u32,
+    /// Whether the listing says it is a trigger order; `None` where the
+    /// listing does not say.
+    pub is_trigger: Option<bool>,
+    /// Whether the listing says it is reduce-only; `None` where it does not
+    /// say.
+    pub reduce_only: Option<bool>,
 }
 
 /// What the stand-in holds.
@@ -114,10 +120,38 @@ impl Standin {
     /// places with no client id. To galata-exec it is an open order like any
     /// other, and never one of its own.
     pub fn rest_stop(&self, sub: &str) -> u64 {
-        self.rest_on(sub, None, 0)
+        self.rest_as(sub, None, 0, Some(true), Some(true))
+    }
+
+    /// **Rest a reduce-only trigger bearing `cloid`**: a take-profit or a
+    /// stop-loss as the venue lists one placed with a client id.
+    pub fn rest_trigger(&self, sub: &str, cloid: &str) -> u64 {
+        self.rest_as(sub, Some(cloid), 0, Some(true), Some(true))
+    }
+
+    /// The same, on the `xyz` dex.
+    pub fn rest_trigger_xyz(&self, sub: &str, cloid: &str) -> u64 {
+        self.rest_as(sub, Some(cloid), 110_000, Some(true), Some(true))
+    }
+
+    /// **Rest an order whose kind the listing does not state**: neither
+    /// whether it is a trigger nor whether it is reduce-only.
+    pub fn rest_unstated(&self, sub: &str, cloid: &str) -> u64 {
+        self.rest_as(sub, Some(cloid), 0, None, None)
     }
 
     fn rest_on(&self, sub: &str, cloid: Option<&str>, asset: u32) -> u64 {
+        self.rest_as(sub, cloid, asset, Some(false), Some(false))
+    }
+
+    fn rest_as(
+        &self,
+        sub: &str,
+        cloid: Option<&str>,
+        asset: u32,
+        is_trigger: Option<bool>,
+        reduce_only: Option<bool>,
+    ) -> u64 {
         self.with(|s| {
             s.next_oid += 1;
             let oid = 1_000 + s.next_oid;
@@ -125,6 +159,8 @@ impl Standin {
                 oid,
                 cloid: cloid.map(str::to_string),
                 asset,
+                is_trigger,
+                reduce_only,
             });
             oid
         })
@@ -166,16 +202,31 @@ impl Venue for Standin {
                     .map(|(a, n, until)| json!({"address": a, "name": n, "validUntil": until}))
                     .collect(),
             ),
-            "openOrders" => {
+            // The fuller listing states each order's kind; the plain one
+            // does not.
+            kind @ ("openOrders" | "frontendOpenOrders") => {
                 // As the venue answers: one dex, the main one unless named.
                 let dex = body["dex"].as_str().unwrap_or_default();
+                let fuller = kind == "frontendOpenOrders";
                 Value::Array(
                     s.open
                         .get(&user)
                         .into_iter()
                         .flatten()
                         .filter(|o| dex_of(coin_of(o.asset)) == dex)
-                        .map(|o| json!({"oid": o.oid, "cloid": o.cloid, "coin": coin_of(o.asset)}))
+                        .map(|o| {
+                            let mut row = json!({
+                                "oid": o.oid, "cloid": o.cloid, "coin": coin_of(o.asset)});
+                            if fuller {
+                                if let Some(is) = o.is_trigger {
+                                    row["isTrigger"] = json!(is);
+                                }
+                                if let Some(is) = o.reduce_only {
+                                    row["reduceOnly"] = json!(is);
+                                }
+                            }
+                            row
+                        })
                         .collect(),
                 )
             }
@@ -296,6 +347,8 @@ impl Venue for Standin {
                             oid,
                             cloid: order["c"].as_str().map(str::to_string),
                             asset: order["a"].as_u64().unwrap_or(0) as u32,
+                            is_trigger: Some(order["t"].get("trigger").is_some()),
+                            reduce_only: Some(order["r"] == true),
                         };
                         if s.filling {
                             s.filled.entry(vault.clone()).or_default().push(made);

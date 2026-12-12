@@ -74,15 +74,70 @@ impl Outcome {
     }
 }
 
+/// The venue's listing of open orders that the cancels read.
+pub const OPEN_ORDERS: &str = "frontendOpenOrders";
+
+/// **Whether an open order, as the venue lists it, is protective**
+/// (`protective-orders`): it bears a client's mark and the venue's own row
+/// says it is a trigger and reduce-only. The one function galata-exec's
+/// start cancel, a halt and the guard all ask, so they cannot disagree.
+pub fn protective(o: &Value) -> bool {
+    client_id::is_protective(
+        o["cloid"].as_str(),
+        o["isTrigger"].as_bool(),
+        o["reduceOnly"].as_bool(),
+        |n| client_id::name_of(n).is_some(),
+    )
+}
+
+/// Whether an open order bears a client's mark and its row does not state
+/// whether it is a trigger or reduce-only: it is then not protective, is
+/// cancelled with the rest, and the read is reported as incomplete.
+pub fn kind_unread(o: &Value) -> bool {
+    matches!(
+        Placed::of(o["cloid"].as_str()),
+        Placed::Client(id) if client_id::name_of(id.number).is_some()
+    ) && (o["isTrigger"].as_bool().is_none() || o["reduceOnly"].as_bool().is_none())
+}
+
+/// **A shared account's protective orders, as last read from the venue**
+/// (`execution-gateway`, "galata-exec reports its state"): how many, when,
+/// and whether that read could state every client order's kind. No size and
+/// no price.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Protective {
+    /// How many protective orders the venue listed.
+    pub count: usize,
+    /// When it was read, in ms.
+    pub read_ms: u64,
+    /// Whether every client order's kind could be read. Where not, the ones
+    /// it could not read are not counted and are cancelled as limit orders.
+    pub every_kind_read: bool,
+}
+
+impl Protective {
+    /// What one read of an account's open orders says.
+    pub fn of(open: &[Value], read_ms: u64) -> Protective {
+        Protective {
+            count: open.iter().filter(|o| protective(o)).count(),
+            read_ms,
+            every_kind_read: !open.iter().any(kind_unread),
+        }
+    }
+}
+
 /// **A venue's instruments**: asset number and size decimals, by the coin
 /// name the venue uses (`BTC`, `xyz:XYZ100`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Assets(pub BTreeMap<String, (u32, u32)>);
 
-/// **Every open order on `sub`, on every dex `assets` lists.** Hyperliquid
-/// answers `openOrders` for the main dex alone unless asked for another by
-/// name, so each is asked: on 2026-12-03 every cancel, the halt's included,
-/// missed an algo's `xyz` orders, which rested until cancelled by hand.
+/// **Every open order on `sub`, on every dex `assets` lists**, from the
+/// venue's fuller listing (`frontendOpenOrders`), which states of each order
+/// whether it is a trigger and whether it is reduce-only: what decides
+/// whether it is protective (`protective-orders`, design D1). Hyperliquid
+/// answers for the main dex alone unless asked for another by name, so each
+/// is asked: on 2026-12-03 every cancel, the halt's included, missed an
+/// algo's `xyz` orders, which rested until cancelled by hand.
 pub async fn open_orders<V: Venue>(
     venue: &V,
     sub: crate::sign::Address,
@@ -90,7 +145,7 @@ pub async fn open_orders<V: Venue>(
 ) -> Result<Vec<Value>, String> {
     let mut all = Vec::new();
     for dex in assets.dexes() {
-        let mut ask = json!({"type": "openOrders", "user": sub.text()});
+        let mut ask = json!({"type": OPEN_ORDERS, "user": sub.text()});
         if !dex.is_empty() {
             ask["dex"] = json!(dex);
         }
@@ -390,6 +445,10 @@ pub struct AccountReport {
     pub actions_today: u64,
     /// The venue's daily cap, where it has one.
     pub daily_cap: Option<u64>,
+    /// A shared account's protective orders as last read; never stated for
+    /// an algo account, which holds none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protective: Option<Protective>,
     /// Whether the start cancel found nothing left open.
     pub started_clean: bool,
     /// Whether the strategy window was rebuilt since the start.
@@ -1115,10 +1174,16 @@ impl<V: Venue> Exec<V> {
             Command::CancelStrategy | Command::CancelStrategyProtective => {
                 // A client's cancel-all: its own client orders, and no order
                 // placed by hand or by another client.
+                // Its protective orders rest unless it asked for them too
+                // (design D7).
                 if let Some((_, number)) = client {
+                    let all = matches!(m.command, Command::CancelStrategyProtective);
                     return self
-                        .cancel_open(alias, move |cloid| {
-                            matches!(Placed::of(cloid), Placed::Client(id) if id.number == number)
+                        .cancel_open(alias, move |o| {
+                            matches!(
+                                Placed::of(o["cloid"].as_str()),
+                                Placed::Client(id) if id.number == number
+                            ) && (all || !protective(o))
                         })
                         .await;
                 }
@@ -1145,8 +1210,9 @@ impl<V: Venue> Exec<V> {
                 }
                 let began = now_ms();
                 let outcome = self
-                    .cancel_open(alias, |cloid| {
-                        cloid
+                    .cancel_open(alias, |o| {
+                        o["cloid"]
+                            .as_str()
                             .and_then(AlgoId::decode)
                             .is_some_and(|id| id.number == number)
                     })
@@ -1198,9 +1264,56 @@ impl<V: Venue> Exec<V> {
         open_orders(&self.venue, sub, &self.assets).await
     }
 
+    /// **What a read of `alias`'s open orders says of its protective
+    /// orders**, kept for the report where the account is shared. A client
+    /// order whose kind the venue did not state is a failure, said once per
+    /// read (`protective-orders`, "The venue's listing does not say").
+    fn note_protective(&mut self, alias: &str, open: &[Value]) {
+        if !self.shared.is_shared(alias) {
+            return;
+        }
+        let read = Protective::of(open, now_ms());
+        if !read.every_kind_read {
+            self.fail(format!(
+                "{alias}: the venue did not state the kind of every client order: \
+                 the ones it did not are cancelled as limit orders"
+            ));
+        }
+        self.account(alias).protective = Some(read);
+    }
+
+    /// **Read each shared account's protective orders** for the report: what
+    /// keeps the count true between cancels, as triggers are placed, fire
+    /// and are cancelled.
+    pub async fn read_protective(&mut self) {
+        let aliases: Vec<String> = self.accounts.0.keys().cloned().collect();
+        for alias in aliases {
+            if !self.shared.is_shared(&alias) {
+                continue;
+            }
+            let Some(sub) = self.sub(&alias) else {
+                continue;
+            };
+            match self.open_on(sub).await {
+                Ok(open) => self.note_protective(&alias, &open),
+                Err(why) => self.fail(format!("{alias}: its open orders were not read: {why}")),
+            }
+        }
+    }
+
+    /// **What galata-exec cancels on `alias` without being asked for that
+    /// order**: at its start and on a halt. Every open order on an algo
+    /// account; on a shared account each one bearing a galata mark, except a
+    /// protective one, and no order placed by hand.
+    fn swept(&self, alias: &str) -> impl Fn(&Value) -> bool + use<V> {
+        let shared = self.shared.is_shared(alias);
+        let galatas = self.galatas();
+        move |o| !shared || (galatas(o["cloid"].as_str()) && !protective(o))
+    }
+
     /// **Cancel each open order on `alias` that `which` picks**, by its
     /// client id where it has one; how many, as the venue answered.
-    async fn cancel_open(&mut self, alias: &str, which: impl Fn(Option<&str>) -> bool) -> Outcome {
+    async fn cancel_open(&mut self, alias: &str, which: impl Fn(&Value) -> bool) -> Outcome {
         let Some(sub) = self.sub(alias) else {
             return Outcome::Refused(format!("`{alias}` is not an execution account"));
         };
@@ -1208,9 +1321,10 @@ impl<V: Venue> Exec<V> {
             Ok(open) => open,
             Err(e) => return Outcome::Failed(e),
         };
+        self.note_protective(alias, &open);
         let mut cancels = Vec::new();
         for o in &open {
-            if !which(o["cloid"].as_str()) {
+            if !which(o) {
                 continue;
             }
             let (Some(coin), Some(oid)) = (o["coin"].as_str(), o["oid"].as_u64()) else {
@@ -1235,21 +1349,21 @@ impl<V: Venue> Exec<V> {
 
     /// **The start cancel** (`execution-gateway`): every open order on every
     /// algo account cancelled, and on every shared account each open order
-    /// bearing a galata mark and no other; asked again until none of those is
-    /// open. Nothing new is sent before this returns `Ok`.
+    /// bearing a galata mark, except a protective one, and no other; asked
+    /// again until none of those is open. Nothing new is sent before this
+    /// returns `Ok`.
     pub async fn start_cancel(&mut self) -> Result<(), String> {
         let aliases: Vec<String> = self.accounts.0.keys().cloned().collect();
         for alias in aliases {
             let sub = self.sub(&alias).expect("listed");
-            // On a shared account, what was placed by hand is left resting
-            // and is not waited for.
-            let shared = self.shared.is_shared(&alias);
-            let galatas = self.galatas();
-            let mine = |cloid: Option<&str>| !shared || galatas(cloid);
+            // On a shared account, what was placed by hand and what is
+            // protective is left resting and is not waited for.
+            let mine = self.swept(&alias);
             let mut clean = false;
             for _ in 0..5 {
                 let open = self.open_on(sub).await?;
-                if !open.iter().any(|o| mine(o["cloid"].as_str())) {
+                if !open.iter().any(&mine) {
+                    self.note_protective(&alias, &open);
                     clean = true;
                     break;
                 }
@@ -1360,18 +1474,16 @@ impl<V: Venue> Exec<V> {
 
     /// **A halt or a resume** (`execution-gateway`): a halt cancels every open
     /// order on an algo account, on a shared account each one bearing a
-    /// galata mark and no other, and refuses new ones until resumed.
+    /// galata mark, except a protective one, and no other, and refuses new
+    /// ones until resumed.
     pub async fn set_halt(&mut self, alias: &str, halted: bool) -> Option<Outcome> {
         self.sub(alias)?;
         self.account(alias).halted = halted;
         if halted {
             let first = self.halted.insert(alias.to_string());
             if first {
-                if self.shared.is_shared(alias) {
-                    let mine = self.galatas();
-                    return Some(self.cancel_open(alias, mine).await);
-                }
-                return Some(self.cancel_open(alias, |_| true).await);
+                let mine = self.swept(alias);
+                return Some(self.cancel_open(alias, mine).await);
             }
         } else {
             self.halted.remove(alias);
@@ -1581,7 +1693,7 @@ mod tests {
     //     (`keep-exec-up`).
 
     fn reads_of_open_orders(v: &Standin) -> usize {
-        v.with(|s| s.asked.iter().filter(|k| *k == "openOrders").count())
+        v.with(|s| s.asked.iter().filter(|k| *k == OPEN_ORDERS).count())
     }
 
     fn now_micros() -> i64 {
@@ -2030,6 +2142,11 @@ mod tests {
         v.rest_xyz(SUB, Some(&cloid(8, 4)));
         e.set_halt("acct_s1", true).await;
         assert!(v.open_on(SUB).is_empty(), "the halt, on both dexes");
+        // Every read was of the fuller listing, which states each order's
+        // kind, and never of the plain one (`protective-orders`, design D1).
+        let asked = v.with(|s| s.asked.clone());
+        assert!(asked.iter().any(|k| k == OPEN_ORDERS));
+        assert!(!asked.iter().any(|k| k == "openOrders"), "{asked:?}");
     }
 
     #[tokio::test]
@@ -3401,6 +3518,233 @@ mod tests {
             e.set_halt("acct", true).await;
             let why = refused(e.handle(&from_client("acct", moved), false).await);
             assert!(why.contains("halted"), "{why}");
+        }
+
+        // --- A protective order is left resting by every automatic cancel
+        //     (`protective-orders`; `execution-gateway`)
+
+        #[test]
+        fn what_is_protective_is_read_from_the_venues_row_alone() {
+            let client = mine("a-stop");
+            // A client's mark, a trigger, reduce-only: protective.
+            assert!(protective(
+                &json!({"cloid": client, "isTrigger": true, "reduceOnly": true})
+            ));
+            // A client's limit order; a trigger that is not reduce-only; a
+            // row that does not say: none is.
+            for row in [
+                json!({"cloid": client, "isTrigger": false, "reduceOnly": false}),
+                json!({"cloid": client, "isTrigger": true, "reduceOnly": false}),
+                json!({"cloid": client, "isTrigger": true}),
+                json!({"cloid": client, "reduceOnly": true}),
+                json!({"cloid": client}),
+                // An algo's mark is never protective, whatever the row says.
+                json!({"cloid": cloid(7, 1), "isTrigger": true, "reduceOnly": true}),
+                // Nor an order placed by hand: it is not galata's at all.
+                json!({"cloid": DESK, "isTrigger": true, "reduceOnly": true}),
+                json!({"isTrigger": true, "reduceOnly": true}),
+            ] {
+                assert!(!protective(&row), "{row}");
+            }
+            // A client order's missing flag is a failed read; a hand order's
+            // is nothing of galata's to read.
+            assert!(kind_unread(&json!({"cloid": client, "isTrigger": true})));
+            assert!(kind_unread(&json!({"cloid": client})));
+            assert!(!kind_unread(
+                &json!({"cloid": client, "isTrigger": false, "reduceOnly": false})
+            ));
+            assert!(!kind_unread(&json!({"cloid": DESK})));
+            assert!(!kind_unread(&json!({})));
+        }
+
+        #[tokio::test]
+        async fn the_start_cancel_takes_a_clients_limit_and_leaves_its_stop() {
+            let v = Standin::default();
+            let limit = v.rest(MASTER, Some(&mine("o-1")));
+            let stop = v.rest_trigger(MASTER, &mine("a-stop"));
+            let mut e = exec(&v).await;
+            e.start_cancel().await.unwrap();
+            let left: Vec<u64> = v.open_on(MASTER).iter().map(|o| o.oid).collect();
+            assert_eq!(left, vec![stop], "the stop-loss still rests");
+            assert!(!left.contains(&limit));
+            // A protective order left resting does not hold the start back,
+            // and new client orders are then taken.
+            assert!(e.report.accounts["acct"].started_clean);
+            let m = from_client("acct", buy(&mine("o-2")));
+            assert_eq!(e.handle(&m, false).await, Outcome::Sent("resting".into()));
+        }
+
+        #[tokio::test]
+        async fn an_algo_account_loses_everything_whatever_the_venue_says_of_it() {
+            let v = Standin::default();
+            // A reduce-only trigger bearing a client's mark, one bearing an
+            // algo's, and one placed by hand: on an algo account every order
+            // is galata-exec's, and none is protective.
+            v.rest_trigger(SUB, &mine("a-stop"));
+            v.rest_trigger(SUB, &cloid(7, 1));
+            v.rest_stop(SUB);
+            v.rest(SUB, Some(&cloid(7, 2)));
+            // An algo's mark on the shared account is galata's and never
+            // protective either.
+            v.rest_trigger(MASTER, &cloid(7, 3));
+            let mut e = exec(&v).await;
+            e.start_cancel().await.unwrap();
+            assert!(v.open_on(SUB).is_empty(), "cleared whole");
+            assert!(v.open_on(MASTER).is_empty(), "an algo's mark is cancelled");
+            assert!(e.report.accounts["acct_s1"].protective.is_none());
+        }
+
+        #[tokio::test]
+        async fn an_order_whose_kind_the_venue_does_not_state_is_cancelled_and_reported() {
+            let v = Standin::default();
+            v.rest_unstated(MASTER, &mine("who-knows"));
+            let stop = v.rest_trigger(MASTER, &mine("a-stop"));
+            let mut e = exec(&v).await;
+            e.start_cancel().await.unwrap();
+            let left: Vec<u64> = v.open_on(MASTER).iter().map(|o| o.oid).collect();
+            assert_eq!(left, vec![stop], "the unknown one is not left resting");
+            let (_, why) = e.report.last_failure.clone().expect("reported");
+            assert!(
+                why.contains("did not state the kind of every client order"),
+                "{why}"
+            );
+            // The read that found it said so; the one after the cancel reads
+            // every kind again.
+            assert!(e.report.accounts["acct"].started_clean);
+            let read = e.report.accounts["acct"].protective.unwrap();
+            assert_eq!((read.count, read.every_kind_read), (1, true));
+        }
+
+        #[tokio::test]
+        async fn a_read_that_cannot_state_a_kind_says_so_in_the_report() {
+            let v = Standin::default();
+            let mut e = exec(&v).await;
+            e.start_cancel().await.unwrap();
+            v.rest_unstated(MASTER, &mine("who-knows"));
+            v.rest_trigger(MASTER, &mine("a-stop"));
+            e.read_protective().await;
+            let read = e.report.accounts["acct"].protective.unwrap();
+            assert_eq!(read.count, 1, "the unknown one is not counted");
+            assert!(!read.every_kind_read);
+            // A read for the report cancels nothing.
+            assert_eq!(v.open_on(MASTER).len(), 2);
+            assert!(sent(&v).is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_halt_takes_a_clients_limits_and_leaves_its_stop() {
+            let v = Standin::default();
+            let mut e = exec(&v).await;
+            e.start_cancel().await.unwrap();
+            v.rest(MASTER, Some(&mine("o-1")));
+            v.rest_xyz(MASTER, Some(&mine("o-2")));
+            let stop = v.rest_trigger(MASTER, &mine("a-stop"));
+            let far = v.rest_trigger_xyz(MASTER, &mine("b-stop"));
+            let desk_stop = v.rest_stop(MASTER);
+            assert_eq!(
+                e.set_halt("acct", true).await,
+                Some(Outcome::Sent("2 cancelled".into()))
+            );
+            let left: Vec<u64> = v.open_on(MASTER).iter().map(|o| o.oid).collect();
+            assert_eq!(left, vec![stop, far, desk_stop], "on both dexes");
+            let why = refused(
+                e.handle(&from_client("acct", buy(&mine("o-3"))), false)
+                    .await,
+            );
+            assert!(why.contains("acct is halted"), "{why}");
+            // The client still removes its own stop while halted.
+            let cancel = Command::Cancel {
+                cloid: mine("a-stop"),
+                ticker: Ticker::new("BTC").unwrap(),
+                dex: None,
+            };
+            let outcome = e.handle(&from_client("acct", cancel), false).await;
+            assert!(matches!(outcome, Outcome::Sent(_)), "{outcome:?}");
+            let left: Vec<u64> = v.open_on(MASTER).iter().map(|o| o.oid).collect();
+            assert_eq!(left, vec![far, desk_stop]);
+        }
+
+        #[tokio::test]
+        async fn a_clients_cancel_all_leaves_its_stops_unless_it_asks_for_them() {
+            let v = Standin::default();
+            let mut e = exec(&v).await;
+            v.rest(MASTER, Some(&mine("o-1")));
+            let stop = v.rest_trigger(MASTER, &mine("a-stop"));
+            let desk_stop = v.rest_stop(MASTER);
+            // Another client's stop is never this client's to cancel.
+            let other = ClientId::derive(2, "its-stop").unwrap().to_cloid();
+            let others = v.rest_trigger(MASTER, &other);
+            let all = from_client("acct", Command::CancelStrategy);
+            assert_eq!(
+                e.handle(&all, false).await,
+                Outcome::Sent("1 cancelled".into())
+            );
+            let left: Vec<u64> = v.open_on(MASTER).iter().map(|o| o.oid).collect();
+            assert_eq!(left, vec![stop, desk_stop, others]);
+            // Asked for: its own stop goes, and nobody else's.
+            let all = from_client("acct", Command::CancelStrategyProtective);
+            assert_eq!(
+                e.handle(&all, false).await,
+                Outcome::Sent("1 cancelled".into())
+            );
+            let left: Vec<u64> = v.open_on(MASTER).iter().map(|o| o.oid).collect();
+            assert_eq!(left, vec![desk_stop, others]);
+        }
+
+        #[tokio::test]
+        async fn protective_orders_after_a_restart_are_counted_with_no_size_or_price() {
+            let v = Standin::default();
+            v.rest_trigger(MASTER, &mine("a-stop"));
+            v.rest_trigger_xyz(MASTER, &mine("b-stop"));
+            // Not counted: the desk's stop, and a client's limit order, which
+            // the start cancels.
+            v.rest_stop(MASTER);
+            v.rest(MASTER, Some(&mine("o-1")));
+            let before = now_ms();
+            let mut e = exec(&v).await;
+            e.start_cancel().await.unwrap();
+            e.beat();
+            let report = serde_json::to_value(&e.report).unwrap();
+            let read = &report["accounts"]["acct"]["protective"];
+            assert_eq!(read["count"], 2);
+            assert_eq!(read["every_kind_read"], true);
+            assert!(read["read_ms"].as_u64().unwrap() >= before);
+            // Exactly those three facts: no size, no price, no id.
+            assert_eq!(read.as_object().unwrap().len(), 3);
+            // An algo account states none.
+            assert!(report["accounts"]["acct_s1"].get("protective").is_none());
+
+            // The count follows the venue: one fires, the next read says one.
+            v.with(|s| {
+                s.open
+                    .get_mut(MASTER)
+                    .unwrap()
+                    .retain(|o| o.asset != 0 || o.cloid.is_none())
+            });
+            e.read_protective().await;
+            assert_eq!(e.report.accounts["acct"].protective.unwrap().count, 1);
+        }
+
+        #[tokio::test]
+        async fn a_partly_filled_entry_cancelled_at_the_start_leaves_its_children() {
+            let v = Standin::default();
+            // An entry of mcp's with a part still resting, and the children
+            // it carried, which the venue rests once any of it has filled:
+            // reduce-only triggers under the ids derived from the entry's.
+            let entry = ClientId::derive(1, "o-1").unwrap();
+            let resting = v.rest(MASTER, Some(&entry.to_cloid()));
+            let tp = v.rest_trigger(MASTER, &entry.child(TriggerKind::TakeProfit).to_cloid());
+            let sl = v.rest_trigger(MASTER, &entry.child(TriggerKind::StopLoss).to_cloid());
+            let mut e = exec(&v).await;
+            e.start_cancel().await.unwrap();
+            let left: Vec<u64> = v.open_on(MASTER).iter().map(|o| o.oid).collect();
+            assert_eq!(left, vec![tp, sl], "they protect the part that filled");
+            assert!(!left.contains(&resting));
+            assert_eq!(e.report.accounts["acct"].protective.unwrap().count, 2);
+            // One cancel, of the entry alone.
+            let all = sent(&v);
+            assert_eq!(all.len(), 1);
+            assert_eq!(all[0]["action"]["cancels"].as_array().unwrap().len(), 1);
         }
     }
 }

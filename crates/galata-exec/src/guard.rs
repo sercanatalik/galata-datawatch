@@ -16,10 +16,10 @@
 use serde::Serialize;
 use serde_json::Value;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::accounts::Resolved;
-use crate::exec::{Assets, galatas};
+use crate::exec::{Assets, Protective, galatas, protective};
 use crate::sign::{Action, CancelOne};
 use crate::venue::{Signer, Signing, Venue, signing_of};
 
@@ -60,6 +60,11 @@ pub struct GuardReport {
     pub last_cancelled: Option<(u64, usize)>,
     /// Its last failure, with its time.
     pub last_failure: Option<(u64, String)>,
+    /// Each shared account's protective orders, as the guard last read them
+    /// while galata-exec was stopped: what it left resting. No size, no
+    /// price.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub protective: BTreeMap<String, Protective>,
 }
 
 /// **The guard of one venue's accounts.**
@@ -113,7 +118,9 @@ impl<V: Venue> Guard<V> {
     /// **One check at `now_ms`** with galata-exec's heartbeat as read (`None`
     /// where its report could not be read): while stale, every open order on
     /// every algo account is cancelled, and on every shared account each one
-    /// bearing a galata mark and no other. How many were.
+    /// bearing a galata mark, except a protective one, and no other. What is
+    /// protective is read from the venue then, by the function galata-exec
+    /// asks (`protective-orders`). How many were cancelled.
     pub async fn check(&mut self, heartbeat_ms: Option<u64>, now_ms: u64) -> usize {
         self.report.checked_ms = now_ms;
         self.report.exec_heartbeat_ms = heartbeat_ms;
@@ -132,13 +139,27 @@ impl<V: Venue> Guard<V> {
                     continue;
                 }
             };
-            // On a shared account, what was placed by hand still rests.
+            // On a shared account, what was placed by hand still rests, and
+            // so does a client's take-profit or stop-loss.
             let shared = self.shared.contains(&alias);
+            if shared {
+                let read = Protective::of(&open, now_ms);
+                if !read.every_kind_read {
+                    self.report.last_failure = Some((
+                        now_ms,
+                        format!(
+                            "{alias}: the venue did not state the kind of every client \
+                             order: the ones it did not are cancelled as limit orders"
+                        ),
+                    ));
+                }
+                self.report.protective.insert(alias.clone(), read);
+            }
             let galatas = galatas(BTreeSet::new());
-            let mine = |cloid: Option<&str>| !shared || galatas(cloid);
+            let mine = |o: &Value| !shared || (galatas(o["cloid"].as_str()) && !protective(o));
             let cancels: Vec<CancelOne> = open
                 .iter()
-                .filter(|o| mine(o["cloid"].as_str()))
+                .filter(|o| mine(o))
                 .filter_map(|o| {
                     let (a, _) = self.assets.of(o["coin"].as_str()?)?;
                     Some(CancelOne {
@@ -251,7 +272,7 @@ mod tests {
             ("acct_s1".to_string(), Address::parse(SUB).unwrap()),
             ("acct".to_string(), Address::parse(MASTER).unwrap()),
         ]));
-        let assets = Assets::load(v, &[]).await.unwrap();
+        let assets = Assets::load(v, &["xyz".to_string()]).await.unwrap();
         let signer = Signer::new(ApiKey::parse(&"cd".repeat(32)).unwrap(), Network::Mainnet);
         let mut g = Guard::new(
             "hyperliquid",
@@ -355,5 +376,67 @@ mod tests {
         v.rest(SUB, None);
         let mut g = guard(&v).await;
         assert_eq!(g.check(None, 1).await, 1);
+    }
+
+    // --- A client's take-profit or stop-loss outlives galata-exec
+    //     (`execution-gateway`, "galata-exec is hung with a client's stop")
+
+    #[tokio::test]
+    async fn a_stale_heartbeat_cancels_the_clients_limit_and_leaves_its_stop() {
+        let v = Standin::default();
+        let limit = v.rest(MASTER, Some(&client_cloid("o-1")));
+        let stop = v.rest_trigger(MASTER, &client_cloid("a-stop"));
+        let far = v.rest_trigger_xyz(MASTER, &client_cloid("b-stop"));
+        // On the algo account nothing is protective, whatever it looks like.
+        v.rest_trigger(SUB, &client_cloid("c-stop"));
+        let mut g = guard_of_both(&v).await;
+        assert_eq!(g.check(Some(100_000), 121_000).await, 2, "one on each");
+        let left: Vec<u64> = v.open_on(MASTER).iter().map(|o| o.oid).collect();
+        assert_eq!(left, vec![stop, far], "both stops still rest");
+        assert!(!left.contains(&limit));
+        assert!(v.open_on(SUB).is_empty());
+
+        // What it left is in its own report: a count, the time of the read,
+        // and that every kind could be read. No size, no price.
+        let report = serde_json::to_value(&g.report).unwrap();
+        let read = &report["protective"]["acct"];
+        assert_eq!(read["count"], 2);
+        assert_eq!(read["read_ms"], 121_000);
+        assert_eq!(read["every_kind_read"], true);
+        assert_eq!(read.as_object().unwrap().len(), 3);
+        assert!(report["protective"].get("acct_s1").is_none());
+
+        // Still stale, checked again: the stops are never touched.
+        assert_eq!(g.check(Some(100_000), 122_000).await, 0);
+        assert_eq!(v.open_on(MASTER).len(), 2);
+        // And through all of it the guard signed cancels alone.
+        let sent = v.with(|s| s.sent.clone());
+        assert!(!sent.is_empty());
+        assert!(sent.iter().all(|b| b["action"]["type"] == "cancel"));
+    }
+
+    #[tokio::test]
+    async fn the_guard_cancels_a_client_order_whose_kind_the_venue_does_not_state() {
+        let v = Standin::default();
+        v.rest_unstated(MASTER, &client_cloid("who-knows"));
+        let stop = v.rest_trigger(MASTER, &client_cloid("a-stop"));
+        let mut g = guard_of_both(&v).await;
+        assert_eq!(g.check(None, 5).await, 1);
+        let left: Vec<u64> = v.open_on(MASTER).iter().map(|o| o.oid).collect();
+        assert_eq!(left, vec![stop]);
+        assert!(!g.report.protective["acct"].every_kind_read);
+        let (_, why) = g.report.last_failure.clone().expect("reported");
+        assert!(why.contains("did not state the kind"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn the_guard_and_galata_exec_ask_the_same_listing() {
+        let v = Standin::default();
+        v.rest(SUB, None);
+        let mut g = guard(&v).await;
+        g.check(None, 1).await;
+        let asked = v.with(|s| s.asked.clone());
+        assert!(asked.iter().any(|k| k == crate::exec::OPEN_ORDERS));
+        assert!(!asked.iter().any(|k| k == "openOrders"), "{asked:?}");
     }
 }

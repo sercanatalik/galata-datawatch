@@ -423,18 +423,38 @@ async fn record_shared<V: Venue>(
             Some("A") => Side::Ask,
             _ => Side::Bid,
         };
+        // A waiting take-profit or stop-loss is stated as one, at its
+        // trigger price, on the venue's own word (`protective-orders`).
+        let kind = o["orderType"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let trigger = match o["isTrigger"].as_bool() {
+            Some(true) if kind.contains("take profit") => Some(TriggerKind::TakeProfit),
+            Some(true) if kind.contains("stop") => Some(TriggerKind::StopLoss),
+            _ => None,
+        };
+        let price = match trigger {
+            Some(_) => &o["triggerPx"],
+            None => &o["limitPx"],
+        };
         by.entry(name).or_default().push(OpenOrder {
             coin: coin.to_string(),
             side,
             cloid: cloid.to_string(),
             order_id: oid.to_string(),
             remaining: o["sz"].as_str().and_then(|s| s.parse().ok()),
-            price: o["limitPx"].as_str().and_then(|s| s.parse().ok()),
-            trigger: None,
+            price: price.as_str().and_then(|s| s.parse().ok()),
+            trigger,
         });
     }
     Ok((held, at_ms, by))
 }
+
+/// How often a shared account's protective orders are read for the report,
+/// in minutes: the listing weighs as the plain one does, once per dex, so
+/// this is a small part of galata-exec's share of the venue's budget.
+pub const PROTECTIVE_EVERY_MINUTES: u64 = 5;
 
 /// What galata-exec did with a client's command, as an order update; `None`
 /// where it named no order or was refused, which a refusal states instead.
@@ -907,6 +927,7 @@ pub async fn serve<V: Venue>(
     let mut renew = tokio::time::interval(DEADLINE_RENEW);
     let mut daily = tokio::time::interval(DAILY);
     let mut minute = tokio::time::interval(Duration::from_secs(60));
+    let mut minutes: u64 = 0;
     let mut asks = tokio::time::interval(ASK_EVERY);
     asks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tokio::pin!(stop);
@@ -1243,6 +1264,14 @@ pub async fn serve<V: Venue>(
                 }
                 _ = minute.tick() => {
                     exec.margins().await;
+                    // Each shared account's protective orders, for the
+                    // report: one read of the listing per dex, every
+                    // `PROTECTIVE_EVERY_MINUTES`.
+                    // (The first tick is the start, which has just read it.)
+                    minutes += 1;
+                    if minutes.is_multiple_of(PROTECTIVE_EVERY_MINUTES) {
+                        exec.read_protective().await;
+                    }
                     // A shared account whose position could not be recorded
                     // at start is asked again: until it is, it takes no order.
                     for (alias, window) in windows.iter_mut() {

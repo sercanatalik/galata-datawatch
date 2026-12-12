@@ -470,7 +470,9 @@ instruments = []
 #   # SHARED ACCOUNTS: the master or its sub-accounts, which the owner also
 #   # trades by hand. galata-exec touches only the orders it placed there,
 #   # takes them from the clients named below and never from an algo, and
-#   # asks the venue for no cancel deadline. An alias is under `accounts` or
+#   # asks the venue for no cancel deadline. A client's take-profit or
+#   # stop-loss there is left resting by the start cancel, the guard and a
+#   # halt (docs/execution.md). An alias is under `accounts` or
 #   # under `shared`, never both. Optional: absent, none.
 #   shared = ["example"]
 #   agent_key_var = "GALATA_EXEC_HL_AGENT_KEY"
