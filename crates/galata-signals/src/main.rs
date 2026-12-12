@@ -29,7 +29,7 @@ use std::process::ExitCode;
 use galata_signals::calc::{self, Fail, Outcome};
 use galata_signals::{
     CODE, activity, bars, basis, carry, cascade, declared, flow, jumps, leadlag, liquidity,
-    macro_signal, moments, store, varcov,
+    macro_signal, moments, realvol, store, varcov,
 };
 
 const DONE: u8 = 0;
@@ -48,6 +48,7 @@ const PERIODS: &[(&str, &str)] = &[
     (flow::SIGNAL, "1h"),
     (leadlag::SIGNAL, "1h"),
     (moments::SIGNAL, "1d"),
+    (realvol::SIGNAL, realvol::HORIZON),
     (jumps::SIGNAL, jumps::HORIZON),
 ];
 /// The signals that follow their bars' closes and take no named period.
@@ -209,6 +210,7 @@ fn calculator(signal: &str, text: &str) -> Result<Calculator, String> {
         flow::SIGNAL => Box::new(flow::compute),
         leadlag::SIGNAL => Box::new(leadlag::compute),
         jumps::SIGNAL => Box::new(jumps::compute),
+        realvol::SIGNAL => Box::new(realvol::compute),
         other => return Err(format!("{other} has no calculator here")),
     })
 }

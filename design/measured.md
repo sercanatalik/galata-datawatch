@@ -7752,3 +7752,77 @@ the day that closed at the previous midnight, which is what the settle
 fetches while capture runs. The read runs before the stream connects. The
 weight of a boot before and after the change is measured once it is deployed
 (the change's task 4.3).
+
+## `realvol` in Rust, against `py/signals` — 2026-12-12
+
+`port-realvol-to-rust`: `galata-quant-signals realvol` computes the last
+signal `py/signals` wrote. The arithmetic is galata-quant 0.7.0
+(`realized`, `matrix::least_squares`, `har`); `py/signals` at galata-research
+187c56b (the pin). Compared a day at a time with `galata-signals-compare`
+(`scripts/compare-signal-span.sh`) on a scratch copy of the development
+Mac's tape; neither writer commits in a comparison.
+
+**The span.** Seven day ends, 2026-11-30 to 12-06, each computed at
+2026-12-12 12:00 UTC. 30 instruments and 210 rows a day, 1,470 rows in all:
+on the last day 23 instruments with every measure, 2 with too few whole days
+(all seven absent, with the count) and 5 whose day to the asof is not whole
+(all seven absent). The three cases of design D4 are on the tape as it is.
+No row of the span carries a filtered forecast on either side, and `params`
+agreed on every row, so there was no row whose `filtered` differed.
+
+**How well the regressions are determined**
+(`cargo run --release -p galata-signals --example realvol_condition`).
+19,520 designs were fitted over the seven days (61 origins at two horizons
+for each instrument with enough days). The largest condition number:
+
+| | Largest |
+|---|---|
+| The design as it is | 6.98e7 |
+| Each column scaled to unit length | 18.5 |
+
+The unscaled number is units: an intercept of 1 beside a variance near 1e-4.
+By design D2 the fitted tolerance is 100 × 18.5 × 2.2e-16 = 4.1e-13, raised
+to its floor of **1e-12**.
+
+**What the two writers gave.**
+
+| Measures | Tolerance | Rows | Largest difference |
+|---|---|---|---|
+| `rv_sigma_1d`, `vol_term`, `qlike_naive`, `qlike_mean30`; every `n_eff` and `params` | 1e-12 | all agree | 6.6e-16 |
+| `sigma_1d`, `sigma_7d`, `qlike_harq` | 1e-12 | 16 of 630 differ | 3.7e-12 |
+| the same three | 1e-10 | all agree | 3.7e-12 |
+
+The 16 rows are `qlike_harq` of DYDX (4 days) and LTC (7 days) and
+`sigma_1d` of SP500 (5 days), between 1.0e-12 and 3.7e-12 apart.
+
+**Which writer the difference belongs to.** For each of the 16, the same
+regressions were solved in exact rational arithmetic from the same doubles
+(the normal equations over `fractions.Fraction`, the filter applied, the
+60-day mean summed without rounding):
+
+| | Furthest from the exact answer |
+|---|---|
+| Python (`numpy.linalg.lstsq`, an SVD of the design as it is) | 3.7e-12 |
+| Rust (pivoted Householder QR) | 2.6e-15 |
+
+The whole difference is the Python solver's rounding. An SVD's error follows
+the condition number of the matrix it is given, 6.98e7 here, and
+6.98e7 × 2.2e-16 = 1.5e-8 bounds it; a Householder QR's error does not
+depend on how the columns are scaled, which is why the scaled number
+describes the Rust side and not the pair. The scaled rule of D2 was fixed
+from galata-quant's synthetic fixtures, where the two differed by 5.5e-14;
+on the recorded tape Python's side is 70 times worse than that.
+
+**The cursor and a named day**, on a second copy, which commits:
+
+| Run | Said | Status |
+|---|---|---|
+| no `--asof` | 30 instruments for the day to 2026-12-12, 210 rows committed | 0 |
+| again an hour later | nothing new since 2026-12-12 | 3 |
+| `--asof 2026-12-10T10:00:00Z` | not the end of a 1440-minute period | 2 |
+| `--asof 2026-12-20T00:00:00Z` | after the latest period the tape holds whole | 2 |
+| `--asof 2026-12-05T00:00:00Z`, stored | nothing new | 3 |
+| the same with `--redo` | 210 rows committed beside the 168 stored on the day | 0 |
+
+**What a run costs**, on the development Mac (macOS, so the time only): one
+day in 5 s, most of it the read of every 1h candle since 2020.

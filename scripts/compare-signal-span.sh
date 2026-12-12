@@ -12,6 +12,10 @@
 #
 #   2026-12-05T09:00:00Z  agree    rows 20  largest 0e0  by floor 0
 #
+# With --fitted and --fitted-tolerance the line and the total also give the
+# largest difference among the fitted measures, which "largest" then leaves
+# out.
+#
 # Each comparison's own report is kept under --log (default
 # <root>/compare/span), named by its period end, so a line that says "differ"
 # can be read in full.
@@ -50,7 +54,7 @@ shift
 log="${log:-$var/compare/span}"
 mkdir -p "$log" || exit 2
 
-agreed=0 differed=0 nothing=0 rows=0 by_floor=0 largest="0e0"
+agreed=0 differed=0 nothing=0 rows=0 by_floor=0 largest="0e0" fitted_largest=""
 for asof in "$@"; do
     report="$log/$signal-$(printf '%s' "$asof" | tr -c 'A-Za-z0-9.-' '_').txt"
     "$compare" "$signal" "${pass[@]}" --asof "$asof" > "$report" 2>&1
@@ -72,13 +76,19 @@ for asof in "$@"; do
     by_floor=$((by_floor + ${floored:-0}))
     largest="$(awk -v a="$largest" -v b="${found:-0}" 'BEGIN{print (b+0 > a+0) ? b : a}')"
     line="$asof  $word  rows ${matched:-0}  largest ${found:--}  by floor ${floored:-0}"
+    # Measures held to a fitted tolerance (--fitted) are reported apart.
+    fit="$(awk '/^fitted tolerance: /{print $NF}' "$report")"
+    if [[ -n "$fit" ]]; then
+        fitted_largest="$(awk -v a="${fitted_largest:-0}" -v b="$fit" 'BEGIN{print (b+0 > a+0) ? b : a}')"
+        line="$line  fitted largest $fit"
+    fi
     if [[ "$word" == "differ" ]]; then
         line="$line  ($(grep -c -E '^(differs|missing from|duplicate)' "$report") lines; $(grep -m 1 -E '^(differs|missing from|duplicate)|did not|ended with|had nothing to do and' "$report" | cut -c1-160))"
     fi
     echo "$line"
 done
 
-echo "total: $# period(s): $agreed agreed, $differed differed, $nothing with nothing; rows matched $rows, largest $largest, by floor $by_floor"
+echo "total: $# period(s): $agreed agreed, $differed differed, $nothing with nothing; rows matched $rows, largest $largest, by floor $by_floor${fitted_largest:+, fitted largest $fitted_largest}"
 if [[ $differed -gt 0 ]]; then
     echo "the writers differ"
     exit 1
