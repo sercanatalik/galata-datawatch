@@ -746,6 +746,40 @@ already reads the vault. A container on the host cannot reach it, by the
 tailnet name, the container network's gateway or loopback, and a check at each
 deploy holds that.
 
+**The watcher and the voice service, through it.** Each takes one bearer
+token, and the desk holds none. So two prefixes on this listener pass the
+desk's requests on, with a token galata-markets reads from the vault for each,
+and hand the answer back as it came, a clip included:
+
+| Asked here | Passed to |
+|---|---|
+| `/v1/watcher/<path>` | `[markets.forward] watcher`, `<path>`, with `GALATA_MARKETS_UPSTREAM_WATCHER` |
+| `/v1/voice/<path>` | `[markets.forward] voice`, `<path>`, with `GALATA_MARKETS_UPSTREAM_VOICE` |
+
+- **For `desk` alone, and on this listener alone.** The token port answers
+  404 to both prefixes, whatever the token.
+- **What crosses is listed.** Of a request: method, path, query, a body of at
+  most 2 MiB, and `Accept`, `Content-Type`, `If-Match`, `If-None-Match`. Of an
+  answer: status, body, and `Content-Type`, `ETag`, `Cache-Control`. No login,
+  forwarding address or cookie reaches an upstream. `GET`, `PUT` and `POST`
+  are passed on; another method is 405.
+- **Which one is away is said.** Not declared, or declared with no token in
+  the environment: 503, `... is not configured in this environment`. No
+  connection in three seconds or no answer in eight: 502, `... is not
+  answering`. An upstream that answers 401 or 403 has refused
+  *galata-markets'* token, and that is what the desk is told, as a 502: it
+  presented none, so signing in again would change nothing. Every other
+  answer of an upstream, a refusal of its own included, is handed back
+  unchanged.
+- **Neither can hold galata-markets up.** The client is its own, nothing is
+  tried twice, and a request an upstream never answers leaves every other
+  route answering as before.
+- **The launcher hands a token only where its address is declared**, and then
+  requires it: a start with `[markets.forward] watcher` declared and no
+  `GALATA_MARKETS_UPSTREAM_WATCHER` in the vault is refused by name. After
+  declaring one, put the token in the vault and run
+  `scripts/mint-service-tokens.sh`, so galata-markets' vault token may read it.
+
 **Setting it up on a host**, once, and the check after every deploy:
 
 ```sh

@@ -79,6 +79,13 @@ required() {
     while read -r name; do
         [[ "$name" == GALATA_MARKETS_TOKEN_* ]] && printf 'markets\t%s\n' "$name"
     done < <(markets_secrets)
+    # The tokens galata-markets forwards the desk's watcher and voice requests
+    # with, where the configuration declares where those answer
+    # (scripts/lib/forward_vars.py). The committed configuration declares
+    # neither, so the template names neither.
+    while read -r name; do
+        [[ -n "$name" ]] && printf 'markets\t%s\n' "$name"
+    done < <(python3 "$ROOT/scripts/lib/forward_vars.py" "$CONFIG" 2>/dev/null || true)
     # galata-risk presents its own (add-risk-controls).
     printf 'risk\tGALATA_MARKETS_TOKEN_RISK\n'
     # Each algo this machine states (add-algo-runner): the shared `algos` bus

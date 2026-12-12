@@ -706,6 +706,19 @@ else
     refused="$(admitted_with nowhere)"
     [[ "$refused" == *"REFUSED"*"[markets.admitted] listen"* ]] \
         || say "an admitted listener whose listen names no port is not refused naming it: $refused"
+    # The tokens it forwards with are handed only where [markets.forward]
+    # declares where the watcher and the voice service answer.
+    [[ "$line" == *"GALATA_MARKETS_UPSTREAM_"* ]] \
+        && say "galata-markets is handed a forwarding token though no [markets.forward] is declared"
+    cp "$scratch/var/datawatch.overlay.toml.before-admitted" "$scratch/var/datawatch.overlay.toml"
+    printf '\n[markets.forward]\nwatcher = "http://host.example.ts.net:8790"\n' >> "$scratch/var/datawatch.overlay.toml"
+    forwarded="$(GALATA_VAULT_BIN="$scratch/vault-bin" GALATA_CONTAINER_BIN="$stubs/up/container" \
+        GALATA_CONTAINERS_CONF="$scratch/containers.conf" GALATA_TAILSCALE_BIN="$stubs/ts-up/tailscale" \
+        /bin/bash "$scratch/scripts/run-service.sh" --check markets 2>&1 || true)"
+    [[ "$forwarded" == ready:*"hand-secrets.sh $markets_names GALATA_MARKETS_UPSTREAM_WATCHER -- "*"with-secrets $markets_names GALATA_MARKETS_UPSTREAM_WATCHER -- galata-markets"* ]] \
+        || say "with [markets.forward] watcher declared, galata-markets is not handed the watcher's token beside its own: $forwarded"
+    [[ "$forwarded" == *"GALATA_MARKETS_UPSTREAM_VOICE"* ]] \
+        && say "galata-markets is handed the voice service's token though only the watcher is declared"
     mv "$scratch/var/datawatch.overlay.toml.before-admitted" "$scratch/var/datawatch.overlay.toml"
     has "hand-secrets.sh $markets_names -- " "its bus password and its clients' tokens are handed over standard input, by name"
     has " with-secrets $markets_names -- galata-markets" "the entrypoint receives every name, then becomes galata-markets"
