@@ -329,7 +329,10 @@ mod tests {
         let algo = "0x67610007000000010000000000000029";
         let known = |n: u16| name_of(n).is_some();
         // (what it is, client id, is a trigger, reduce-only, protective)
-        let cases: [(&str, Option<&str>, Option<bool>, Option<bool>, bool); 10] = [
+        /// What it is, its client id, the venue's two flags, and whether
+        /// it is protective.
+        type Case<'a> = (&'a str, Option<&'a str>, Option<bool>, Option<bool>, bool);
+        let cases: [Case; 10] = [
             (
                 "a client's stop or take-profit",
                 Some(&client),
