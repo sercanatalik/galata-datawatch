@@ -1,4 +1,4 @@
-//! **galata-backup-run `<records|market|reference>`**: one backup of this
+//! **galata-backup-run `<records|market>`**: one backup of this
 //! Mac to the backup host's append-only rest-server (`add-state-backup`).
 //!
 //! ```text
@@ -25,9 +25,7 @@ fn main() -> ExitCode {
             .cloned()
     };
     let Some(repo) = args.first().and_then(|a| Repo::parse(a)) else {
-        eprintln!(
-            "usage: galata-backup-run <records|market|reference> --root <dir> --status <dir>"
-        );
+        eprintln!("usage: galata-backup-run <records|market> --root <dir> --status <dir>");
         return ExitCode::from(2);
     };
     let (Some(root), Some(status)) = (value("--root"), value("--status")) else {

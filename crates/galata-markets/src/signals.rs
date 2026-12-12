@@ -8,7 +8,7 @@
 //! The tape's signals (`kind=signals/date=*/t-<computed>_…`) are folded into a
 //! cache of the newest row per signal, horizon, measure, instrument or pair,
 //! and step ahead `h`: the greatest `asof`, then the greatest `computed`. A
-//! forecast over several steps (`jump_risk` writes h = 1..72) answers one row
+//! forecast over several steps (h = 1..72, say) answers one row
 //! per step; `h=` asks for one. Each row carries its `params`, parsed. A
 //! signal that stops writing some `h` leaves its last rows answerable until
 //! they leave the lookback (`add-jump-risk-signal`, design D8). The cache reads
