@@ -652,6 +652,45 @@ venue made of it is read back by its id.
 - **Halting is the operator's**: `POST /v1/exec/{venue}/{alias}/halt` and
   `/resume` take a shared account as they take an algo account.
 
+**A take-profit or a stop-loss** is the one other order a granted client
+places (`protective-orders`). Each closes at market when the venue's mark
+reaches its trigger price, and is sent reduce-only. There are two shapes, and
+an algo is refused both as unsupported:
+
+| Shape | The request states | What reaches the venue |
+|---|---|---|
+| On a position the account holds | `type`: `take_profit` or `stop_loss`, `ticker`, `trigger_price`. No `size`, `price` or `time_in_force`; `side` may be left out. | One trigger covering the whole position, whatever its size when it triggers, on the side that closes it. |
+| Carried by a limit order | The limit order, with `take_profit`, `stop_loss` or both as trigger prices. | The entry and what it carries, in one request. They take effect once the entry fills, for the entry's size. |
+
+- **A trigger price is checked on its own terms.** A take-profit is on the
+  profitable side of its reference and a stop-loss on the losing side
+  (`409`, saying which side it must be on and of what). The reference is the
+  instrument's newest mid for a trigger on a held position, and the entry's
+  own limit price for one an entry carries. It is on the instrument's price
+  grid where the window holds the instrument's terms (`price_rules`). **The
+  price band is not applied to it**: a stop far from the mid is the point of
+  a stop. The entry's own price is still held to the band.
+- **Neither limit holds it**, since it can only make the position smaller:
+  a position larger than `order_usd` can still be protected, and a client
+  with a limit left out can still place one. It counts against the rate as a
+  placement, and its amendment as an amendment.
+- **On a held position it needs one**: with none in the instrument it is
+  refused as `no position to protect`, and with no mid younger than a minute
+  as `no_mid`.
+- **Its price is changed in place.** `PATCH` with the new trigger price as
+  `price` amends the venue's order, so the position is never without it. It
+  has no `size` to change. The new price is checked as a new one is.
+- **A halt refuses a new one and a moved one**, as it refuses every order and
+  amendment; a cancel is taken.
+- **Cancelling every order leaves them resting.** `DELETE .../orders` cancels
+  the client's limit orders and answers `protective_left`, how many
+  take-profits and stop-losses of its own still rest, as its window lists
+  them. `DELETE .../orders?protective=true` cancels those too.
+- **On the order stream a command bearing a trigger is written under schema
+  2**, which a galata-exec from before triggers refuses. It would otherwise
+  ignore the field and sign a plain limit order. Every other command is
+  written as it always was.
+
 **What became of an order** is read from the strategy window, where
 galata-exec publishes it under the client's reserved name
 (`strategies.<venue>.<alias>.client-<name>.*`, kept seven days), never from
@@ -662,7 +701,9 @@ other client is `403`.
 { "client": "mcp", "client_order_id": "o-2", "cloid": "0x6763…",
   "status": "filled", "order_id": "502", "coin": "BTC", "side": "ask",
   "size": "2", "price": "101", "remaining": null, "reduce_only": false,
+  "type": "limit", "trigger_price": null,
   "filled": "2", "average_price": "102",
+  "cancelled_by": null, "cancel_reason": null,
   "refused_by": null, "reason": null, "last_refusal": null, "updated_ms": 14 }
 ```
 
@@ -673,6 +714,13 @@ other client is `403`.
   the venue's own word follows through the ledger. A cancel of every order
   names none, so each such order reads `open` until the venue's word on it
   arrives, a moment later.
+- `type` is `limit`, `take_profit` or `stop_loss`. A take-profit or stop-loss
+  that rests reads `waiting`, not `open`, and states its `trigger_price`.
+  Once it triggers and fills it reads `filled`, with what filled and at what
+  average price.
+- A cancelled order says who cancelled it, `cancelled_by`: whoever
+  galata-exec says it cancelled it for, or `venue`, with the venue's own word
+  as `cancel_reason` (a stop whose position was closed elsewhere, for one).
 - `filled` is the sum of its fills and `average_price` their size-weighted
   price, `null` while nothing filled.
 - A refused order says who refused it, `refused_by`: `exec` (before it was
@@ -682,7 +730,8 @@ other client is `403`.
 - The list gives `as_of_ms`, the time of the ledger's complete set, and each
   open order's `client`, `client_order_id` (where galata-markets still holds
   the id it was placed under), `cloid`, `order_id`, `coin`, `side`,
-  `remaining` and `price`.
+  `remaining`, `price`, `type` and, for a waiting take-profit or stop-loss,
+  `trigger_price`.
 - No answer holds an address.
 
 ### Where and within what a client may trade

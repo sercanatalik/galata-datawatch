@@ -56,7 +56,7 @@ use galata_broker::streams::{STRATEGY_WINDOW_STREAM, strategy_subject};
 use galata_wire::client_id::{self, ClientId};
 use galata_wire::exec::checks::{self, ClientView};
 use galata_wire::exec::window::{OpenOrder, OpenOrders, OrderUpdate, Refusal, StrategyFill};
-use galata_wire::exec::{Command, Message, Place, SCHEMA, TimeInForce};
+use galata_wire::exec::{Attached, Command, Message, Place, TimeInForce, Trigger, TriggerKind};
 use galata_wire::shared::ClientRules;
 use galata_wire::{Account, Num, Side, Ticker, Venue};
 use serde_json::{Value, json};
@@ -176,17 +176,107 @@ fn cloid_of(number: u16, client_order_id: &str) -> Result<String, Response> {
         .map_err(|e| invalid(e.to_string()))
 }
 
-/// **A limit order, and no other** (`shared-account-orders`, "A client order
-/// is a limit order"): a market order is one that fills at once or not at
-/// all, at the worst price the client accepts.
-pub(crate) fn limit_only(order_type: Option<&str>) -> Result<(), Response> {
+/// What an order asks to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// A limit order, which may carry a take-profit, a stop-loss or both.
+    Limit,
+    /// A take-profit or stop-loss on a position the account holds.
+    OnPosition(TriggerKind),
+}
+
+/// **A limit order, a take-profit or a stop-loss, and no other**
+/// (`shared-account-orders`, "A client order is a limit order"): a market
+/// order is a limit order that fills at once or not at all, at the worst
+/// price the client accepts.
+pub(crate) fn kind_of(order_type: Option<&str>) -> Result<Kind, Response> {
     match order_type {
-        None | Some("limit") => Ok(()),
+        None | Some("limit") => Ok(Kind::Limit),
+        Some("take_profit") => Ok(Kind::OnPosition(TriggerKind::TakeProfit)),
+        Some("stop_loss") => Ok(Kind::OnPosition(TriggerKind::StopLoss)),
         Some(other) => Err(invalid(format!(
             "unsupported: `type` {other:?} is not taken. An order here is a limit order, \
-             `time_in_force` gtc, ioc or alo; a market order is `ioc` at its worst price"
+             `time_in_force` gtc, ioc or alo; a market order is `ioc` at its worst price. \
+             A client granted real orders may also place a `take_profit` or a `stop_loss`"
         ))),
     }
+}
+
+/// **An algo's order is a limit order and carries no trigger**
+/// (`protective-orders`, "An algo asks"): refused as unsupported, before
+/// anything is read of it.
+pub(crate) fn limit_alone(body: &PlaceBody) -> Result<(), Response> {
+    let asks = kind_of(body.order_type.as_deref())? != Kind::Limit
+        || body.trigger_price.is_some()
+        || body.take_profit.is_some()
+        || body.stop_loss.is_some();
+    if asks {
+        return Err(invalid(
+            "unsupported: a take-profit or stop-loss is taken from a client granted real \
+             orders, on a shared account; an algo's order is a limit order",
+        ));
+    }
+    Ok(())
+}
+
+/// The instrument's newest mid, where the market window holds a quote of it
+/// younger than a minute.
+async fn mid_of(markets: &Shared, venue: &str, ticker: &Ticker) -> Result<Num, Response> {
+    crate::paper::flowing_quote(markets, venue, ticker.as_str())
+        .await
+        .and_then(|q| Some((q.bid_px? + q.ask_px?) / Num::TWO))
+        .filter(|mid| *mid > Num::ZERO)
+        .ok_or_else(|| {
+            refused(format!(
+                "no_mid: no current mid of {ticker} is held: the market window's newest quote \
+                 is older than a minute, or it holds none"
+            ))
+        })
+}
+
+/// **A trigger price meets the instrument's price rules**
+/// (`protective-orders`, "A trigger price is checked on its own terms").
+/// Where the window holds no reference row of the instrument there is no
+/// rule to hold it to here, and the venue's own refusal is the answer.
+async fn on_the_grid(
+    markets: &Shared,
+    venue: &str,
+    ticker: &Ticker,
+    what: &str,
+    price: Num,
+) -> Result<(), Response> {
+    let Some(instrument) = crate::paper::instrument(markets, venue, ticker.as_str()).await else {
+        return Ok(());
+    };
+    off_the_grid(&instrument, what, price).map_or(Ok(()), |why| Err(refused(why)))
+}
+
+/// Why `price` is not one the instrument takes, where it is not.
+pub(crate) fn off_the_grid(
+    instrument: &galata_wire::Instrument,
+    what: &str,
+    price: Num,
+) -> Option<String> {
+    if instrument.price_is_valid(price) {
+        return None;
+    }
+    let figures = instrument
+        .price_figures
+        .map(|f| format!(" and at most {f} significant figures"))
+        .unwrap_or_default();
+    Some(format!(
+        "price_rules: the {what} {} is off the price grid: a multiple of {}{figures}",
+        price.normalize(),
+        instrument.tick_size.normalize()
+    ))
+}
+
+/// How many of a client's open orders are protective, as its window lists
+/// them: what a cancel-all that did not ask for them leaves resting.
+pub(crate) fn protective_in(open: Option<&OpenOrders>) -> usize {
+    open.map_or(0, |set| {
+        set.orders.iter().filter(|o| o.trigger.is_some()).count()
+    })
 }
 
 /// **The view a client's command is checked against**: the account's own
@@ -251,16 +341,7 @@ async fn within_band(
     price: Num,
     pct: Num,
 ) -> Result<(), Response> {
-    let mid = crate::paper::flowing_quote(markets, venue, ticker.as_str())
-        .await
-        .and_then(|q| Some((q.bid_px? + q.ask_px?) / Num::TWO))
-        .filter(|mid| *mid > Num::ZERO);
-    let Some(mid) = mid else {
-        return Err(refused(format!(
-            "no_mid: no current mid of {ticker} is held: the market window's newest quote \
-             is older than a minute, or it holds none"
-        )));
-    };
+    let mid = mid_of(markets, venue, ticker).await?;
     banded(side, price, mid, pct).map_err(refused)
 }
 
@@ -309,7 +390,9 @@ fn message(
     command: Command,
 ) -> Result<Message, Response> {
     Ok(Message {
-        schema: SCHEMA,
+        // A command bearing a trigger is written under a schema of its own,
+        // which a reader from before triggers refuses (design D4).
+        schema: command.schema(),
         venue: Venue::new(venue).map_err(|e| invalid(e.to_string()))?,
         alias: Account::new(alias).map_err(|e| invalid(e.to_string()))?,
         // No algo: the client is named instead, and galata-exec takes it on
@@ -427,6 +510,15 @@ pub(crate) struct Outcome {
     pub remaining: Option<Num>,
     /// Whether it was sent with the venue's reduce-only flag.
     pub reduce_only: bool,
+    /// The kind of trigger it is, where it is one: `price` is then its
+    /// trigger price.
+    pub trigger: Option<TriggerKind>,
+    /// Who cancelled it, where it is cancelled and the window says: `venue`,
+    /// or whoever galata-exec says it cancelled it for.
+    pub cancelled_by: Option<String>,
+    /// The reason given for the cancel: the venue's own word for one it
+    /// made.
+    pub cancel_reason: Option<String>,
     /// How much filled.
     pub filled: Num,
     /// The average price of what filled.
@@ -456,7 +548,16 @@ impl Outcome {
             "client": client,
             "client_order_id": client_order_id,
             "cloid": cloid,
-            "status": self.status,
+            // A trigger that rests is waiting for its price, not open to a
+            // fill as a limit order is.
+            "status": match (self.trigger, self.status.as_str()) {
+                (Some(_), "open") => "waiting",
+                (_, other) => other,
+            },
+            "type": self.trigger.map_or("limit", TriggerKind::word),
+            "trigger_price": self.trigger.and(self.price).map(|n| n.to_string()),
+            "cancelled_by": self.cancelled_by,
+            "cancel_reason": self.cancel_reason,
             "order_id": self.order_id,
             "coin": self.coin,
             "side": self.side,
@@ -525,6 +626,9 @@ impl Window {
                 price: None,
                 remaining: None,
                 reduce_only: false,
+                trigger: None,
+                cancelled_by: None,
+                cancel_reason: None,
                 filled: Num::ZERO,
                 average_price: None,
                 refusal: None,
@@ -550,6 +654,33 @@ impl Window {
             "open".to_string()
         } else {
             "unknown".to_string()
+        };
+        // Who cancelled it. The venue reports every cancel, its own and one
+        // galata-exec asked for, so galata-exec's word comes first: it says
+        // who it cancelled for. With none, the venue did it, and its status
+        // is its reason (a position closed elsewhere, margin, ...).
+        let (cancelled_by, cancel_reason) = if status == "cancelled" {
+            let ours = updates
+                .iter()
+                .rev()
+                .find(|u| u.by == "exec" && u.status == "cancelled");
+            let theirs = updates
+                .iter()
+                .rev()
+                .find(|u| u.by != "exec" && status_of(u) == "cancelled");
+            match (ours, theirs) {
+                (Some(u), _) => (
+                    Some(u.reason.clone().unwrap_or_else(|| "galata-exec".into())),
+                    None,
+                ),
+                (None, Some(u)) => (
+                    Some("venue".to_string()),
+                    Some(u.reason.clone().unwrap_or_else(|| u.status.clone())),
+                ),
+                (None, None) => (None, None),
+            }
+        } else {
+            (None, None)
         };
         let updated_ms = [
             last.map(|u| u.at_ms),
@@ -579,6 +710,11 @@ impl Window {
                 .or_else(|| stated.and_then(|u| u.price)),
             remaining: open.and_then(|o| o.remaining),
             reduce_only: stated.is_some_and(|u| u.reduce_only),
+            trigger: open
+                .and_then(|o| o.trigger)
+                .or_else(|| stated.and_then(|u| u.trigger)),
+            cancelled_by,
+            cancel_reason,
             filled,
             average_price: (!filled.is_zero()).then(|| (notional / filled).normalize()),
             refusal: refusal.cloned(),
@@ -615,12 +751,24 @@ pub(crate) async fn place(
     body: PlaceBody,
 ) -> Result<Response, Response> {
     let a = admitted(markets, who, venue, alias)?;
-    limit_only(body.order_type.as_deref())?;
+    let kind = kind_of(body.order_type.as_deref())?;
     let cloid = cloid_of(a.number, &body.client_order_id)?;
     let strategy = body.strategy.clone().unwrap_or_else(|| venue.to_string());
     crate::strategies::client_strategy(markets, &strategy)?;
     let ticker = Ticker::new(body.ticker.clone())
         .map_err(|_| invalid(format!("{:?} is not a ticker galata takes", body.ticker)))?;
+    if let Kind::OnPosition(kind) = kind {
+        return place_on_position(
+            markets, &a, venue, alias, &body, kind, cloid, strategy, ticker,
+        )
+        .await;
+    }
+    if body.trigger_price.is_some() {
+        return Err(invalid(
+            "`trigger_price` is a take_profit's or a stop_loss's: a limit order carries \
+             `take_profit`, `stop_loss` or both",
+        ));
+    }
     let side = match body.side.as_str() {
         "buy" | "bid" => Side::Bid,
         "sell" | "ask" => Side::Ask,
@@ -639,6 +787,15 @@ pub(crate) async fn place(
     let size = money("size", &body.size)?;
     let price = money("price", &body.price)?;
     let dex = body.dex.clone().filter(|d| !d.is_empty());
+    // The take-profit and stop-loss it carries, where it carries any.
+    let carried =
+        |field: &str, stated: &Option<String>| stated.as_ref().map(|p| money(field, p)).transpose();
+    let take_profit = carried("take_profit", &body.take_profit)?;
+    let stop_loss = carried("stop_loss", &body.stop_loss)?;
+    let attached = (take_profit.is_some() || stop_loss.is_some()).then_some(Attached {
+        take_profit,
+        stop_loss,
+    });
 
     // An id already placed places nothing again, however long ago: the
     // broker refuses a repeat for minutes, the window remembers for days.
@@ -659,14 +816,122 @@ pub(crate) async fn place(
         // A client's reduce-only is the account's, and the venue enforces it.
         venue_reduce_only: body.reduce_only,
         trigger: None,
-        attached: None,
+        attached,
     });
     let v = view(markets, venue, alias, a.client).await?;
+    // The entry is held to its limits and the band as any limit order is;
+    // the prices it carries to their side of its own price (the wire's
+    // check) and to the price grid, and to no band.
     checks::check_client(&command, &a.rules.limits, &v).map_err(refused)?;
     within_band(markets, venue, &ticker, side, price, a.rules.price_band_pct).await?;
+    if let Some(p) = take_profit {
+        on_the_grid(markets, venue, &ticker, "take-profit price", p).await?;
+    }
+    if let Some(p) = stop_loss {
+        on_the_grid(markets, venue, &ticker, "stop-loss price", p).await?;
+    }
     within_rate(markets, &a)?;
     // The strategy first, by the id the order will carry (design D8): an
     // order whose answer is lost is still attributed.
+    crate::strategies::name_client_order(
+        markets,
+        venue,
+        alias,
+        &cloid,
+        &body.client_order_id,
+        &strategy,
+        a.client,
+    )
+    .await?;
+    let m = message(venue, alias, a.client, &strategy, command)?;
+    let answer = publish_as(markets, &m, &m.message_id()).await?;
+    markets.routed.routed(&cloid, &ticker, dex.as_deref());
+    Ok(answer)
+}
+
+/// **A take-profit or stop-loss on a position the account holds**
+/// (`protective-orders`): it states its instrument, its kind and its trigger
+/// price, and nothing of a limit order. Its side is the one that closes the
+/// position, and it covers the whole position, so it states no size.
+#[allow(clippy::too_many_arguments)]
+async fn place_on_position(
+    markets: &Shared,
+    a: &Admitted,
+    venue: &str,
+    alias: &str,
+    body: &PlaceBody,
+    kind: TriggerKind,
+    cloid: String,
+    strategy: String,
+    ticker: Ticker,
+) -> Result<Response, Response> {
+    let word = kind.word();
+    for (field, stated) in [
+        ("size", !body.size.is_empty()),
+        ("price", !body.price.is_empty()),
+        ("time_in_force", body.time_in_force.is_some()),
+        ("take_profit", body.take_profit.is_some()),
+        ("stop_loss", body.stop_loss.is_some()),
+    ] {
+        if stated {
+            return Err(invalid(format!(
+                "a {word} states its `ticker` and its `trigger_price` and no `{field}`: it \
+                 closes the whole position at market when the mark reaches its trigger price"
+            )));
+        }
+    }
+    let Some(stated) = &body.trigger_price else {
+        return Err(invalid(format!("a {word} states its `trigger_price`")));
+    };
+    let price = money("trigger_price", stated)?;
+    let dex = body.dex.clone().filter(|d| !d.is_empty());
+
+    let seen = window(markets, venue, alias, a.client).await?;
+    if let Some(first) = seen.of(&cloid, markets.routed.of(&cloid).is_some()) {
+        return Ok(repeat(&cloid, &first));
+    }
+
+    let v = view(markets, venue, alias, a.client).await?;
+    let coin = checks::coin(ticker.as_str(), dex.as_deref());
+    let held = v.positions.get(&coin).copied().unwrap_or_default();
+    // The side that closes what is held; where nothing is held the wire's
+    // check below refuses, whichever side is written here.
+    let side = if held.is_sign_negative() {
+        Side::Bid
+    } else {
+        Side::Ask
+    };
+    match body.side.as_str() {
+        "" => {}
+        "buy" | "bid" if side == Side::Bid => {}
+        "sell" | "ask" if side == Side::Ask => {}
+        other => {
+            return Err(refused(format!(
+                "protective: `side` {other:?} would not close the account's position in \
+                 {coin}; leave it out and the closing side is used"
+            )));
+        }
+    }
+    let command = Command::Place(Place {
+        cloid: cloid.clone(),
+        ticker: ticker.clone(),
+        dex: dex.clone(),
+        side,
+        // No size of its own: the venue reads zero as the whole position.
+        size: Num::ZERO,
+        price,
+        time_in_force: TimeInForce::Gtc,
+        reduce_only: true,
+        venue_reduce_only: true,
+        trigger: Some(Trigger { kind, price }),
+        attached: None,
+    });
+    // The gates, the shape, and a position to close: no limit, no band.
+    checks::check_client(&command, &a.rules.limits, &v).map_err(refused)?;
+    let mid = mid_of(markets, venue, &ticker).await?;
+    checks::trigger_side(kind, held.is_sign_positive(), price, mid, "the mid").map_err(refused)?;
+    on_the_grid(markets, venue, &ticker, "trigger price", price).await?;
+    within_rate(markets, a)?;
     crate::strategies::name_client_order(
         markets,
         venue,
@@ -735,6 +1000,43 @@ pub(crate) async fn amend(
         )));
     };
     let (ticker, dex) = ticker_of(coin)?;
+    // A trigger's price is changed in place (`protective-orders`): the same
+    // venue order, held to what a new trigger is held to, and to no band.
+    if let Some(kind) = order.trigger {
+        if body.size.is_some() {
+            return Err(invalid(format!(
+                "a {} covers the whole position: it has no `size` to change",
+                kind.word()
+            )));
+        }
+        let Some(stated) = &body.price else {
+            return Err(invalid(format!(
+                "name the {}'s new trigger price as `price`",
+                kind.word()
+            )));
+        };
+        let price = money("price", stated)?;
+        let command = Command::Amend {
+            cloid: cloid.clone(),
+            ticker: ticker.clone(),
+            dex,
+            side,
+            price,
+            size: Num::ZERO,
+            venue_reduce_only: true,
+            trigger: Some(kind),
+        };
+        let v = view(markets, venue, alias, a.client).await?;
+        checks::check_client(&command, &a.rules.limits, &v).map_err(refused)?;
+        let mid = mid_of(markets, venue, &ticker).await?;
+        // It closes on `side`, so the position is long where it sells.
+        checks::trigger_side(kind, side == Side::Ask, price, mid, "the mid").map_err(refused)?;
+        on_the_grid(markets, venue, &ticker, "trigger price", price).await?;
+        within_rate(markets, &a)?;
+        let m = message(venue, alias, a.client, venue, command)?;
+        let id = format!("{}:{}", m.message_id(), m.received_micros);
+        return publish_as(markets, &m, &id).await;
+    }
     let price = match &body.price {
         Some(p) => money("price", p)?,
         None => order
@@ -758,6 +1060,7 @@ pub(crate) async fn amend(
         size,
         // The venue replaces the order: what it was placed with is kept.
         venue_reduce_only: order.reduce_only,
+        trigger: None,
     };
     let v = view(markets, venue, alias, a.client).await?;
     checks::check_client(&command, &a.rules.limits, &v).map_err(refused)?;
@@ -810,15 +1113,53 @@ pub(crate) async fn cancel(
 /// `DELETE /v1/exec/{venue}/{alias}/orders`, from a granted client: every
 /// resting order of its own on the account. galata-exec cancels the orders
 /// whose client ids carry the client's number, and no other.
+///
+/// **Its protective orders are left resting unless `protective` asks for
+/// them too** (`shared-account-orders`), and the answer says how many were
+/// left, as the client's window lists them: "cancel everything" is the
+/// request most likely to strip protection by accident.
 pub(crate) async fn cancel_all(
     markets: &Shared,
     who: &Client,
     venue: &str,
     alias: &str,
+    protective: bool,
 ) -> Result<Response, Response> {
     let a = admitted(markets, who, venue, alias)?;
-    let m = message(venue, alias, a.client, venue, Command::CancelStrategy)?;
-    publish_as(markets, &m, &m.message_id()).await
+    let command = if protective {
+        Command::CancelStrategyProtective
+    } else {
+        Command::CancelStrategy
+    };
+    let m = message(venue, alias, a.client, venue, command)?;
+    let stored = publish_as(markets, &m, &m.message_id()).await?;
+    let left = if protective {
+        0
+    } else {
+        let subject = strategy_subject(
+            venue,
+            alias,
+            &client_id::window_name(a.client),
+            "open_orders",
+        );
+        protective_in(newest::<OpenOrders>(markets, &subject).await.as_ref())
+    };
+    let repeat = stored.extensions().get::<crate::algos::Repeat>().is_some();
+    let mut answer = (
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "cloid": null,
+            "stored": true,
+            "repeat": repeat,
+            "protective_included": protective,
+            "protective_left": left,
+        })),
+    )
+        .into_response();
+    if repeat {
+        answer.extensions_mut().insert(crate::algos::Repeat);
+    }
+    Ok(answer)
 }
 
 /// **The clients whose orders on `venue`/`alias` this request may read**
@@ -992,6 +1333,10 @@ pub(crate) async fn open(
                 "side": o.side,
                 "remaining": o.remaining.map(|n| n.to_string()),
                 "price": o.price.map(|n| n.to_string()),
+                // A waiting take-profit or stop-loss is marked as one, and
+                // its price is its trigger price.
+                "type": o.trigger.map_or("limit", TriggerKind::word),
+                "trigger_price": o.trigger.and(o.price).map(|n| n.to_string()),
             }));
         }
     }
@@ -1027,6 +1372,8 @@ mod tests {
             remaining: None,
             price: Some(n("100")),
             reduce_only: false,
+            trigger: None,
+            reason: None,
             at_ms,
         }
     }
@@ -1234,17 +1581,77 @@ mod tests {
     }
 
     #[test]
-    fn only_a_limit_order_is_taken() {
-        assert!(limit_only(None).is_ok());
-        assert!(limit_only(Some("limit")).is_ok());
-        for other in ["market", "stop", "take_profit", "stop_loss", "trigger"] {
-            let refusal = limit_only(Some(other)).unwrap_err();
+    fn an_order_is_a_limit_a_take_profit_or_a_stop_loss_and_no_other() {
+        assert_eq!(kind_of(None).unwrap(), Kind::Limit);
+        assert_eq!(kind_of(Some("limit")).unwrap(), Kind::Limit);
+        assert_eq!(
+            kind_of(Some("take_profit")).unwrap(),
+            Kind::OnPosition(TriggerKind::TakeProfit)
+        );
+        assert_eq!(
+            kind_of(Some("stop_loss")).unwrap(),
+            Kind::OnPosition(TriggerKind::StopLoss)
+        );
+        for other in [
+            "market",
+            "stop",
+            "trigger",
+            "stop_limit",
+            "twap",
+            "Stop_Loss",
+        ] {
+            let refusal = kind_of(Some(other)).unwrap_err();
             assert_eq!(
                 refusal.status(),
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "{other}"
             );
         }
+    }
+
+    #[test]
+    fn a_trigger_price_off_the_instruments_grid_is_named() {
+        let instrument = galata_wire::Instrument {
+            tick_size: n("0.1"),
+            price_figures: Some(5),
+            ..crate::paper::tests::btc()
+        };
+        assert_eq!(off_the_grid(&instrument, "trigger price", n("95000")), None);
+        assert_eq!(
+            off_the_grid(&instrument, "trigger price", n("9500.5")),
+            None
+        );
+        let fine = off_the_grid(&instrument, "trigger price", n("95000.05")).unwrap();
+        assert!(
+            fine.contains("trigger price 95000.05 is off the price grid"),
+            "{fine}"
+        );
+        // Six figures and not a whole number.
+        assert!(off_the_grid(&instrument, "stop-loss price", n("95000.5")).is_some());
+        assert!(off_the_grid(&instrument, "trigger price", n("0")).is_some());
+    }
+
+    #[test]
+    fn the_protective_orders_a_cancel_all_leaves_are_counted_from_the_open_set() {
+        assert_eq!(protective_in(None), 0);
+        let order = |trigger| OpenOrder {
+            coin: "BTC".into(),
+            side: Side::Ask,
+            cloid: C.into(),
+            order_id: "1".into(),
+            remaining: None,
+            price: Some(n("80")),
+            trigger,
+        };
+        let set = OpenOrders {
+            as_of_ms: 1,
+            orders: vec![
+                order(None),
+                order(Some(TriggerKind::StopLoss)),
+                order(Some(TriggerKind::TakeProfit)),
+            ],
+        };
+        assert_eq!(protective_in(Some(&set)), 2);
     }
 
     #[test]
@@ -1393,6 +1800,7 @@ mod tests {
                     order_id: "78".into(),
                     remaining: Some(n("2.5")),
                     price: Some(n("101")),
+                    trigger: None,
                 }],
             }),
             ..Window::default()

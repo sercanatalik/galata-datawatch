@@ -627,6 +627,7 @@ mod derive_alone {
             price: Decimal::from(2010),
             size: Decimal::from_str("0.2").unwrap(),
             venue_reduce_only: false,
+            trigger: None,
         };
         assert_eq!(
             b.handle(&Dx::message("purse_s4", "s1", amend), false).await,

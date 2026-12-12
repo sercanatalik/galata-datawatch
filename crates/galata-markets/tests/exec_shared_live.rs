@@ -736,14 +736,14 @@ async fn a_refused_placement_stores_and_publishes_nothing() {
             StatusCode::UNPROCESSABLE_ENTITY,
             "reserved for a client's own orders",
         ),
-        // No other order type.
+        // No other order type: a limit order, a take-profit or a stop-loss.
         (
-            order("r-11", "sell", "1", "100", json!({"type": "stop_loss"})),
+            order("r-11", "sell", "1", "100", json!({"type": "market"})),
             StatusCode::UNPROCESSABLE_ENTITY,
             "unsupported",
         ),
         (
-            order("r-12", "sell", "1", "100", json!({"type": "take_profit"})),
+            order("r-12", "sell", "1", "100", json!({"type": "stop_limit"})),
             StatusCode::UNPROCESSABLE_ENTITY,
             "unsupported",
         ),
@@ -1779,4 +1779,416 @@ async fn every_request_the_documentation_shows_is_taken_as_it_says() {
     );
     assert_eq!(stored[1]["strategy"], "basis-carry");
     assert_eq!(stored[1]["time_in_force"], "ioc");
+}
+
+// ---- protective orders (add-exec-protective-orders) --------------------------------
+
+/// A take-profit or stop-loss on BTC at `price`, on the position held.
+fn protect(id: &str, kind: &str, price: &str) -> Value {
+    json!({"client_order_id": id, "ticker": "BTC", "type": kind, "trigger_price": price})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_granted_client_places_a_stop_and_a_take_profit_on_a_held_position() {
+    let rig = rig().await;
+    // 80 BTC at a mid of 100 is 8,000 USD: above the order limit of 1,000
+    // and the instrument limit of 5,000.
+    rig.positions(&[("BTC", "80")]).await;
+
+    // A stop 20% under the mid: far outside the 5% band, and not refused by
+    // it or by either limit.
+    let (status, body) = rig.place(protect("sl-1", "stop_loss", "80")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let (status, body) = rig.place(protect("tp-1", "take_profit", "120")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    let stored = rig.commands().await;
+    assert_eq!(stored.len(), 2);
+    let stop = &stored[0];
+    // Under the schema a reader from before triggers refuses.
+    assert_eq!(stop["schema"], 2);
+    assert_eq!(stop["command"], "place");
+    assert_eq!(stop["client"], "mcp");
+    assert_eq!(stop["cloid"], mine("sl-1"));
+    assert_eq!(stop["trigger"], json!({"kind": "stop_loss", "price": "80"}));
+    // The side that closes a long, no size of its own, reduce-only.
+    assert_eq!(stop["side"], "ask");
+    assert_eq!(stop["size"], "0");
+    assert_eq!(stop["venue_reduce_only"], true);
+    assert_eq!(
+        stored[1]["trigger"],
+        json!({"kind": "take_profit", "price": "120"})
+    );
+    // A plain order beside them is still written as it always was.
+    let (status, body) = rig.place(order("o-1", "sell", "1", "100", json!({}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let plain = &rig.commands().await[2];
+    assert_eq!(plain["schema"], 1);
+    assert!(plain.get("trigger").is_none() && plain.get("attached").is_none());
+
+    // Each on its own side of the mid.
+    let (status, body) = rig.place(protect("sl-2", "stop_loss", "101")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        error(&body).contains("a stop-loss on a long position must be below the mid of 100"),
+        "{body}"
+    );
+    let (status, body) = rig.place(protect("tp-2", "take_profit", "99")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(error(&body).contains("must be above the mid"), "{body}");
+
+    // It states no size, price or time in force, and needs its trigger price.
+    for (field, value) in [("size", "1"), ("price", "80"), ("time_in_force", "gtc")] {
+        let mut body = protect("sl-3", "stop_loss", "80");
+        body[field] = json!(value);
+        let (status, answer) = rig.place(body).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{field}: {answer}"
+        );
+        assert!(error(&answer).contains(field), "{answer}");
+    }
+    let (status, body) = rig
+        .place(json!({"client_order_id": "sl-4", "ticker": "BTC", "type": "stop_loss"}))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    // A side that would add to the position is refused; the closing side passes.
+    let mut wrong = protect("sl-5", "stop_loss", "80");
+    wrong["side"] = json!("buy");
+    let (status, body) = rig.place(wrong).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(error(&body).contains("would not close"), "{body}");
+
+    // A short: the stop is a buy, above the mid.
+    rig.positions(&[("BTC", "-3")]).await;
+    let (status, body) = rig.place(protect("sl-6", "stop_loss", "110")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(rig.commands().await.last().unwrap()["side"], "bid");
+    let (status, body) = rig.place(protect("sl-7", "stop_loss", "95")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        error(&body).contains("short position must be above"),
+        "{body}"
+    );
+
+    // Nothing refused was published.
+    assert_eq!(rig.commands().await.len(), 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trigger_needs_a_position_a_current_mid_and_an_account_not_halted() {
+    let rig = rig().await;
+    // Flat: nothing to protect.
+    let (status, body) = rig.place(protect("sl-1", "stop_loss", "80")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(error(&body).contains("no position to protect"), "{body}");
+
+    // ETH's newest quote is two minutes old.
+    rig.positions(&[("BTC", "2"), ("ETH", "1")]).await;
+    let (status, body) = rig
+        .place(json!({"client_order_id": "tp-1", "ticker": "ETH",
+                      "type": "take_profit", "trigger_price": "120"}))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(error(&body).contains("no_mid"), "{body}");
+
+    // A stop of the client's rests; then the account is halted.
+    rig.window(
+        "order_updates",
+        json!({"cloid": mine("sl-0"), "order_id": "601", "by": "exec", "status": "resting",
+               "coin": "BTC", "side": "ask", "size": "0", "price": "80",
+               "reduce_only": true, "trigger": "stop_loss", "at_ms": 10}),
+    )
+    .await;
+    rig.reports(Report {
+        halted: true,
+        ..Report::default()
+    });
+    // A new stop and a moved one are refused as halted.
+    let (status, body) = rig.place(protect("sl-2", "stop_loss", "80")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(error(&body).contains("halted"), "{body}");
+    let (status, body) = rig
+        .ask(
+            "PATCH",
+            &format!("{PATH}/sl-0"),
+            MCP,
+            Some(json!({"price": "85"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(error(&body).contains("halted"), "{body}");
+    assert!(rig.commands().await.is_empty());
+    // A cancel is taken.
+    let (status, body) = rig.ask("DELETE", &format!("{PATH}/sl-0"), MCP, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(rig.commands().await[0]["command"], "cancel");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_entry_carries_its_take_profit_and_stop_loss_in_one_command() {
+    let rig = rig().await;
+    let with = |id: &str, side: &str, extra: Value| order(id, side, "1", "100", extra);
+    let (status, body) = rig
+        .place(with(
+            "e-1",
+            "buy",
+            json!({"take_profit": "105", "stop_loss": "97"}),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let stored = rig.commands().await;
+    assert_eq!(
+        stored.len(),
+        1,
+        "one command, the entry and what it carries"
+    );
+    assert_eq!(stored[0]["schema"], 2);
+    assert_eq!(stored[0]["side"], "bid");
+    assert_eq!(stored[0]["size"], "1");
+    assert_eq!(
+        stored[0]["attached"],
+        json!({"take_profit": "105", "stop_loss": "97"})
+    );
+    assert!(stored[0].get("trigger").is_none());
+    // One alone.
+    let (status, body) = rig
+        .place(with("e-2", "sell", json!({"stop_loss": "103"})))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(
+        rig.commands().await[1]["attached"],
+        json!({"stop_loss": "103"})
+    );
+
+    // Each on its side of the entry's own price.
+    for (id, side, extra, says) in [
+        (
+            "e-3",
+            "buy",
+            json!({"take_profit": "99"}),
+            "must be above the entry's price of 100",
+        ),
+        (
+            "e-4",
+            "buy",
+            json!({"stop_loss": "101"}),
+            "must be below the entry's price of 100",
+        ),
+        (
+            "e-5",
+            "sell",
+            json!({"take_profit": "101"}),
+            "must be below the entry's price of 100",
+        ),
+    ] {
+        let (status, body) = rig.place(with(id, side, extra)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{id}: {body}");
+        assert!(error(&body).contains(says), "{id}: {body}");
+    }
+    // The entry is a limit order still: the band holds its own price.
+    let (status, body) = rig
+        .place(order(
+            "e-6",
+            "buy",
+            "1",
+            "110",
+            json!({"take_profit": "120"}),
+        ))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(error(&body).contains("price_band"), "{body}");
+    // A trigger price belongs to a take_profit or stop_loss, not to a limit.
+    let (status, body) = rig
+        .place(with("e-7", "buy", json!({"trigger_price": "105"})))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(rig.commands().await.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_triggers_price_is_amended_in_place_and_read_back() {
+    let rig = rig().await;
+    rig.positions(&[("BTC", "3")]).await;
+    let stop = |status: &str, price: &str, at: u64| {
+        json!({"cloid": mine("sl-1"), "order_id": "601", "by": "exec", "status": status,
+               "coin": "BTC", "side": "ask", "size": "0", "price": price,
+               "reduce_only": true, "trigger": "stop_loss", "at_ms": at})
+    };
+    rig.window("order_updates", stop("resting", "80", 10)).await;
+
+    let path = format!("{PATH}/sl-1");
+    let (status, body) = rig
+        .ask("PATCH", &path, MCP, Some(json!({"price": "85"})))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let stored = rig.commands().await;
+    assert_eq!(stored.len(), 1, "one amendment, and no cancel");
+    assert_eq!(stored[0]["command"], "amend");
+    assert_eq!(stored[0]["schema"], 2);
+    assert_eq!(stored[0]["trigger"], "stop_loss");
+    assert_eq!(stored[0]["price"], "85");
+    assert_eq!(stored[0]["size"], "0");
+    assert_eq!(stored[0]["venue_reduce_only"], true);
+
+    // As galata-exec reports the amendment, the order reads at its new price.
+    rig.window("order_updates", stop("amended", "85", 20)).await;
+    let (status, body) = rig.ask("GET", &path, MCP, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "waiting");
+    assert_eq!(body["type"], "stop_loss");
+    assert_eq!(body["trigger_price"], "85");
+
+    // To the wrong side of the mid, and with a size: refused.
+    let (status, body) = rig
+        .ask("PATCH", &path, MCP, Some(json!({"price": "101"})))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(error(&body).contains("must be below the mid"), "{body}");
+    let (status, body) = rig
+        .ask(
+            "PATCH",
+            &path,
+            MCP,
+            Some(json!({"price": "85", "size": "1"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(rig.commands().await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_all_leaves_the_clients_protective_orders_unless_asked() {
+    let rig = rig().await;
+    rig.window(
+        "open_orders",
+        json!({"as_of_ms": 20, "orders": [
+            {"coin": "BTC", "side": "bid", "cloid": mine("o-1"), "order_id": "501",
+             "remaining": "1", "price": "98"},
+            {"coin": "BTC", "side": "ask", "cloid": mine("sl-1"), "order_id": "601",
+             "price": "80", "trigger": "stop_loss"}]}),
+    )
+    .await;
+    let (status, body) = rig.ask("DELETE", PATH, MCP, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["protective_left"], 1);
+    assert_eq!(body["protective_included"], false);
+    let (status, body) = rig
+        .ask("DELETE", &format!("{PATH}?protective=true"), MCP, None)
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["protective_left"], 0);
+    assert_eq!(body["protective_included"], true);
+    let stored = rig.commands().await;
+    assert_eq!(stored[0]["command"], "cancel_strategy");
+    assert_eq!(stored[0]["schema"], 1);
+    assert_eq!(stored[1]["command"], "cancel_strategy_protective");
+    assert_eq!(stored[1]["schema"], 2);
+
+    // The open list marks the waiting stop as what it is.
+    let (status, body) = rig.ask("GET", PATH, MCP, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let listed = body["orders"].as_array().unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0]["type"], "limit");
+    assert_eq!(listed[1]["type"], "stop_loss");
+    assert_eq!(listed[1]["trigger_price"], "80");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_triggers_outcome_says_what_became_of_it_and_who_ended_it() {
+    let rig = rig().await;
+    let stop = |id: &str, oid: &str, by: &str, status: &str, at: u64| {
+        json!({"cloid": mine(id), "order_id": oid, "by": by, "status": status,
+               "coin": "BTC", "side": "ask", "size": "0", "price": "80",
+               "reduce_only": true, "trigger": "stop_loss", "at_ms": at})
+    };
+    let venue = |id: &str, oid: &str, status: &str, at: u64| {
+        json!({"cloid": mine(id), "order_id": oid, "by": "venue", "status": status,
+               "coin": "BTC", "side": "ask", "at_ms": at})
+    };
+    // Waiting.
+    rig.window("order_updates", stop("wait", "601", "exec", "resting", 10))
+        .await;
+    // Triggered, and filled at market.
+    rig.window("order_updates", stop("hit", "602", "exec", "resting", 11))
+        .await;
+    rig.window("order_updates", venue("hit", "602", "triggered", 12))
+        .await;
+    rig.window(
+        "fills",
+        json!({"coin": "BTC", "side": "ask", "size": "3", "price": "79.5",
+               "cloid": mine("hit"), "order_id": "602", "trade_id": "t1", "time_ms": 13}),
+    )
+    .await;
+    rig.window("order_updates", venue("hit", "602", "filled", 14))
+        .await;
+    // Cancelled by the client, through galata-exec; the venue reports it too.
+    rig.window("order_updates", stop("mine", "603", "exec", "resting", 15))
+        .await;
+    let mut cancelled = stop("mine", "603", "exec", "cancelled", 16);
+    cancelled["reason"] = json!("client");
+    rig.window("order_updates", cancelled).await;
+    rig.window("order_updates", venue("mine", "603", "canceled", 17))
+        .await;
+    // Cancelled by the venue, when the position closed elsewhere.
+    rig.window(
+        "order_updates",
+        stop("theirs", "604", "exec", "resting", 18),
+    )
+    .await;
+    rig.window(
+        "order_updates",
+        venue("theirs", "604", "reduceOnlyCanceled", 19),
+    )
+    .await;
+
+    let read = |id: &'static str| {
+        let rig = &rig;
+        async move {
+            let (status, body) = rig.ask("GET", &format!("{PATH}/{id}"), MCP, None).await;
+            assert_eq!(status, StatusCode::OK, "{id}: {body}");
+            body
+        }
+    };
+    let waiting = read("wait").await;
+    assert_eq!(waiting["status"], "waiting");
+    assert_eq!(waiting["type"], "stop_loss");
+    assert_eq!(waiting["trigger_price"], "80");
+    let hit = read("hit").await;
+    assert_eq!(hit["status"], "filled");
+    assert_eq!(hit["filled"], "3");
+    assert_eq!(hit["average_price"], "79.5");
+    let mine_ = read("mine").await;
+    assert_eq!(mine_["status"], "cancelled");
+    assert_eq!(mine_["cancelled_by"], "client");
+    let theirs = read("theirs").await;
+    assert_eq!(theirs["status"], "cancelled");
+    assert_eq!(theirs["cancelled_by"], "venue");
+    assert_eq!(theirs["cancel_reason"], "reduceOnlyCanceled");
+
+    // Another client reads none of it.
+    let (status, body) = rig
+        .ask("GET", &format!("{PATH}/wait"), Who::Client("watcher"), None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_algo_is_refused_a_trigger_as_unsupported_and_nothing_is_published() {
+    let rig = rig().await;
+    rig.algo().await;
+    let on = "/v1/exec/hyperliquid/acct_s2/orders";
+    for body in [
+        json!({"client_order_id": "a1-1-1", "ticker": "BTC",
+               "type": "stop_loss", "trigger_price": "80"}),
+        json!({"client_order_id": "a1-1-2", "ticker": "BTC", "side": "buy",
+               "size": "1", "price": "100", "take_profit": "105"}),
+    ] {
+        let (status, answer) = rig.ask("POST", on, Who::Token(A1), Some(body)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        assert!(error(&answer).contains("unsupported"), "{answer}");
+    }
+    assert!(rig.commands().await.is_empty());
 }

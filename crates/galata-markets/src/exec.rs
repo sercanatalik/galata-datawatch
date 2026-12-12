@@ -34,7 +34,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use async_nats::jetstream;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
@@ -469,11 +469,17 @@ pub struct PlaceBody {
     /// The dex, where not the main one.
     #[serde(default)]
     pub dex: Option<String>,
-    /// `buy` or `sell`.
+    /// `buy` or `sell`. Left out of a take-profit or stop-loss on a held
+    /// position, whose side is the one that closes it.
+    #[serde(default)]
     pub side: String,
-    /// The size.
+    /// The size. Left out of a take-profit or stop-loss on a held position,
+    /// which covers the whole position.
+    #[serde(default)]
     pub size: String,
     /// The limit price; a market order is a limit at its worst price, `ioc`.
+    /// Left out of a take-profit or stop-loss on a held position.
+    #[serde(default)]
     pub price: String,
     /// `gtc`, `ioc` or `alo`; `gtc` where absent.
     #[serde(default)]
@@ -485,9 +491,20 @@ pub struct PlaceBody {
     /// name where it names none.
     #[serde(default)]
     pub strategy: Option<String>,
-    /// `limit` where stated: no other order type is taken.
+    /// `limit` where absent. A granted client's may be `take_profit` or
+    /// `stop_loss` (`protective-orders`); every other type is refused.
     #[serde(default, rename = "type")]
     pub order_type: Option<String>,
+    /// The trigger price of a `take_profit` or `stop_loss` on a held
+    /// position.
+    #[serde(default)]
+    pub trigger_price: Option<String>,
+    /// A take-profit this limit order carries: its trigger price.
+    #[serde(default)]
+    pub take_profit: Option<String>,
+    /// A stop-loss this limit order carries: its trigger price.
+    #[serde(default)]
+    pub stop_loss: Option<String>,
 }
 
 /// `POST /v1/exec/{venue}/{alias}/orders`.
@@ -505,7 +522,8 @@ pub async fn place_route(
     }
     let placed = async {
         let (name, record) = admitted(&markets, &who, &venue, &alias)?;
-        crate::exec_client::limit_only(body.order_type.as_deref())?;
+        // An algo's order is a limit order, and carries no trigger.
+        crate::exec_client::limit_alone(&body)?;
         let strategy = algos::strategy_of(&record, body.strategy.as_deref())?;
         algos::in_scope(&markets, &record, &name, &venue, &body.ticker)?;
         let ticker = Ticker::new(body.ticker.clone())
@@ -692,6 +710,7 @@ pub async fn amend_route(
                     .ok_or_else(|| invalid("the order states no size left: name one"))?,
             },
             venue_reduce_only: false,
+            trigger: None,
         };
         let coin = checks::command_coin(&command);
         let v = view(&markets, &venue, &alias, &record.strategy, coin.as_deref()).await;
@@ -752,15 +771,27 @@ pub async fn cancel_route(
     }
 }
 
+/// What a cancel-all may ask for beside the orders it always cancels.
+#[derive(Debug, Default, Deserialize)]
+pub struct CancelAll {
+    /// A granted client's protective orders too (`shared-account-orders`):
+    /// left resting where absent or false. An algo has none.
+    #[serde(default)]
+    pub protective: bool,
+}
+
 /// `DELETE /v1/exec/{venue}/{alias}/orders`: every open order of the algo's
 /// own strategy.
 pub async fn cancel_all_route(
     State(markets): State<Shared>,
     Extension(who): Extension<Client>,
     Path((venue, alias)): Path<(String, String)>,
+    Query(asked): Query<CancelAll>,
 ) -> Response {
     if crate::access::order_client(&who).is_some() {
-        return match crate::exec_client::cancel_all(&markets, &who, &venue, &alias).await {
+        let cancelled =
+            crate::exec_client::cancel_all(&markets, &who, &venue, &alias, asked.protective).await;
+        return match cancelled {
             Ok(r) | Err(r) => r,
         };
     }
@@ -962,6 +993,7 @@ pub async fn cancel_over_limits(
             price,
             size: left,
             venue_reduce_only: false,
+            trigger: None,
         };
         if checks::check_algo(&probe, &record.strategy, Some(&in_force), &view).is_ok() {
             continue;

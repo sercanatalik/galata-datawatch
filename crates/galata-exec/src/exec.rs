@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use galata_wire::Side;
 use galata_wire::algo_id::AlgoId;
 use galata_wire::client_id::{self, Placed};
-use galata_wire::exec::{Command, Message, SCHEMA, TimeInForce, checks};
+use galata_wire::exec::{Command, Message, TimeInForce, checks};
 use galata_wire::shared::Shared;
 use rust_decimal::Decimal;
 use serde::Serialize;
@@ -406,11 +406,23 @@ pub type ClientOf = Option<(String, u16)>;
 /// the account's kind, and for one that adds an order the halt, the day's
 /// cap, the same checks galata-markets made, and the gate.
 pub fn admit(a: &impl Admits, m: &Message) -> Result<ClientOf, Outcome> {
-    if m.schema != SCHEMA {
-        return Err(Outcome::Refused(format!(
-            "schema {} is not {SCHEMA}",
-            m.schema
-        )));
+    // The schema its command is written under, and no other: a trigger under
+    // the plain schema is what a reader from before would have signed as a
+    // limit order (`protective-orders`, design D4).
+    if let Err(why) = m.schema_read() {
+        return Err(Outcome::Refused(why));
+    }
+    // Building and signing a trigger is not here yet: refused, by name,
+    // until it is. A cancel is never held back by this.
+    let bears_trigger = match &m.command {
+        Command::Place(p) => p.bears_trigger(),
+        Command::Amend { trigger, .. } => trigger.is_some(),
+        _ => false,
+    };
+    if bears_trigger {
+        return Err(Outcome::Refused(
+            "a take-profit or stop-loss is not signed by this galata-exec yet".into(),
+        ));
     }
     let alias = m.alias.as_str();
     let declared = a.declared();
@@ -867,6 +879,7 @@ impl<V: Venue> Exec<V> {
                 price,
                 size,
                 venue_reduce_only,
+                ..
             } => {
                 let coin = Assets::coin(ticker.as_str(), dex.as_deref());
                 let Some((asset, _)) = self.assets.of(&coin) else {
@@ -901,7 +914,7 @@ impl<V: Venue> Exec<V> {
                 };
                 self.answered(alias, &action).await
             }
-            Command::CancelStrategy => {
+            Command::CancelStrategy | Command::CancelStrategyProtective => {
                 // A client's cancel-all: its own client orders, and no order
                 // placed by hand or by another client.
                 if let Some((_, number)) = client {
@@ -1245,7 +1258,7 @@ mod tests {
 
     fn message(alias: &str, strategy: &str, command: Command) -> Message {
         Message {
-            schema: SCHEMA,
+            schema: command.schema(),
             venue: VenueName::new("hyperliquid").unwrap(),
             alias: Account::new(alias).unwrap(),
             algo: "a1".into(),
@@ -2302,6 +2315,7 @@ mod tests {
                 price: Decimal::from(101),
                 size: Decimal::from(200),
                 venue_reduce_only: reduce,
+                trigger: None,
             };
             assert!(matches!(
                 e.handle(&from_client("acct", amend(true)), false).await,
@@ -2445,6 +2459,41 @@ mod tests {
             );
             let left: Vec<u64> = v.open_on(MASTER).iter().map(|o| o.oid).collect();
             assert_eq!(left, vec![desk_limit, desk_stop]);
+        }
+
+        #[tokio::test]
+        async fn a_trigger_is_refused_by_name_until_it_can_be_signed_and_a_cancel_never_is() {
+            use galata_wire::exec::{SCHEMA, Trigger, TriggerKind};
+            let v = Standin::default();
+            v.rest(MASTER, Some(&mine("o-1")));
+            let mut e = exec(&v).await;
+            let stop = {
+                let Command::Place(mut p) = order(&mine("sl-1"), Side::Ask, "0", "80", true) else {
+                    unreachable!()
+                };
+                p.trigger = Some(Trigger {
+                    kind: TriggerKind::StopLoss,
+                    price: p.price,
+                });
+                Command::Place(p)
+            };
+            // Under its own schema: read, and refused by name. Nothing signed.
+            let why = refused(e.handle(&from_client("acct", stop.clone()), false).await);
+            assert!(why.contains("not signed by this galata-exec yet"), "{why}");
+            // Under the plain schema, where a reader from before would have
+            // signed a limit order: refused for the schema.
+            let mut mislabelled = from_client("acct", stop);
+            mislabelled.schema = SCHEMA;
+            let why = refused(e.handle(&mislabelled, false).await);
+            assert!(why.contains("schema 1 does not match"), "{why}");
+            assert!(sent(&v).is_empty());
+            // A cancel-all that asks for protective orders too is taken.
+            let all = from_client("acct", Command::CancelStrategyProtective);
+            assert_eq!(all.schema, 2);
+            assert_eq!(
+                e.handle(&all, false).await,
+                Outcome::Sent("1 cancelled".into())
+            );
         }
 
         #[tokio::test]

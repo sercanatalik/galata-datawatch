@@ -316,6 +316,7 @@ async fn record_shared<V: Venue>(
             order_id: oid.to_string(),
             remaining: o["sz"].as_str().and_then(|s| s.parse().ok()),
             price: o["limitPx"].as_str().and_then(|s| s.parse().ok()),
+            trigger: None,
         });
     }
     Ok((held, at_ms, by))
@@ -361,7 +362,7 @@ fn exec_update(command: &Command, outcome: &Outcome) -> Option<OrderUpdate> {
             None,
             false,
         ),
-        Command::CancelStrategy => return None,
+        Command::CancelStrategy | Command::CancelStrategyProtective => return None,
     };
     Some(OrderUpdate {
         cloid,
@@ -375,6 +376,8 @@ fn exec_update(command: &Command, outcome: &Outcome) -> Option<OrderUpdate> {
         price,
         reduce_only,
         at_ms: now_ms(),
+        trigger: None,
+        reason: None,
     })
 }
 
@@ -841,6 +844,8 @@ pub async fn serve<V: Venue>(
                                         price: o.limit_price,
                                         reduce_only: false,
                                         at_ms: happened_ms,
+                                        trigger: None,
+                                        reason: None,
                                     };
                                     send(&js, strategy_subject(venue_name, &alias, &name, "order_updates"), &update)
                                         .await;
@@ -902,6 +907,7 @@ pub async fn serve<V: Venue>(
                                         order_id: o.order_id.clone(),
                                         remaining: o.remaining,
                                         price: o.limit_price,
+                                        trigger: None,
                                     });
                                 }
                             }
@@ -934,6 +940,7 @@ pub async fn serve<V: Venue>(
                                         order_id: o.order_id.clone(),
                                         remaining: o.remaining,
                                         price: o.limit_price,
+                                        trigger: None,
                                     });
                                 }
                             }
