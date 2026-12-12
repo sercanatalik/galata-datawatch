@@ -933,8 +933,8 @@ one writer stays `derive-the-covariance`. The reference store and the signals'
 state are mounted read-write.
 
 **Jump risk — 2026-12-01, retired 2026-12-12** (`add-jump-risk-signal`). A
-calculator of `galata-signals`, at each new 5m close, for BTC and ETH and each of the next 72
-hours: `p_jump_clock` (model K) and `p_jump` (model E), galata-research's
+calculator of `galata-signals`, at each new 5m close, for BTC and ETH and
+each of the next 72 hours: `p_jump_clock` (model K) and `p_jump` (model E), galata-research's
 registered jump hazard (`forecast-jump-risk`), declared as its verdict allowed.
 C1 and C2 held on both (Holm p < 1e-11); C3 and the sizes did not; the xyz perps
 were not decidable. On a copy of the record its highest BTC hour was the
