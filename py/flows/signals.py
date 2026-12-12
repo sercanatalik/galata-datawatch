@@ -13,6 +13,10 @@ last — whichever tool writes each:
   (``port-ten-signals-to-rust``): one tool computes and commits, as
   ``derive-the-covariance``'s does, with no hand-off and no commit step.
 
+Every signal is in ``RUST`` since ``realvol`` moved (``port-realvol-to-rust``),
+so a run starts no Python calculator. ``PYTHON`` and its two steps stay until
+``py/signals`` leaves the image, so that reverting a move gives a signal back.
+
 A signal changes writer by moving from one list to the other, in a commit of
 its own, once the two writers agreed over its span (``design/measured.md``);
 reverting that commit gives it back. This only gives the tools a cadence.
@@ -48,9 +52,9 @@ CALCULATORS = ("carry", "jumps", "liquidity", "basis", "flow", "moments", "casca
 # Written by py/signals, each with its own hand-off inside the record's root.
 # A commit removes its hand-off; a commit that failed leaves it, and that
 # calculator's next run writes over it.
-PYTHON = ("realvol",)
+PYTHON: tuple[str, ...] = ()
 # Written by galata-quant-signals, which commits its own rows.
-RUST: tuple[str, ...] = ("macro", "carry", "basis", "cascade", "moments", "jumps", "activity", "liquidity", "flow", "leadlag")
+RUST: tuple[str, ...] = ("macro", "carry", "basis", "cascade", "moments", "jumps", "activity", "liquidity", "flow", "leadlag", "realvol")
 STAGING = _runner.REPO / "var" / "signals-staging"
 # The declared horizons, models and baselines: a committed file, named here
 # rather than found by the calculator relative to wherever it is installed.
