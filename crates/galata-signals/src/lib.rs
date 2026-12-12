@@ -18,9 +18,16 @@
 //! `computed_micros` down, so every rule is tested by setting it.
 
 pub mod bars;
+pub mod compare;
 pub mod declared;
+pub mod frontier;
+pub mod funding;
+pub mod marks;
+pub mod quotes;
+pub mod read;
 pub mod rows;
 pub mod store;
+pub mod trades;
 pub mod varcov;
 
 /// Which galata-quant computed a row: `galata-quant@<version>+<commit>`,

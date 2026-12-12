@@ -511,6 +511,13 @@ prove "check-algo-token-script (the token is shown as it is stored)" \
       'if ! printf '"'"'%s'"'"' "$token" | "$gv" set "$var" --env "$env" >/dev/null; then' \
       'if ! printf '"'"'%s'"'"' "$token" | tee /dev/stderr | "$gv" set "$var" --env "$env" >/dev/null; then'
 
+# A scratch root is never made inside the record (add-signal-tape-readers).
+prove "check-scratch-root-script (a destination inside the record is taken)" \
+      ./scripts/check-scratch-root-script.sh \
+      scripts/make-scratch-root.sh replace \
+      'if real_dest == real_record or real_record in real_dest.parents:' \
+      'if False:'
+
 # The floor that keeps an older gv, which reads through the owner key, away
 # from a service's token.
 prove "check-service-secrets (the version floor is lowered)" \

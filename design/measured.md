@@ -7448,3 +7448,80 @@ with no id, address, signature, price or size.
 - **MMP's trip is unproven.** A taker fill does not count toward it, so a
   hedge sent as a taker does not trip it either. galata's own net-delta and
   greek limits are the cap that does not depend on the venue.
+
+## The signal readers in Rust, against galata-research — 2026-12-12
+
+`add-signal-tape-readers`: `crates/galata-signals` reads trades, quotes,
+funding and marks by galata-research's rules, and is held to it with no
+tolerance. Measured on the development Mac, on scratch copies of its tape
+(`scripts/make-scratch-root.sh`), galata-research at 187c56b (the pin).
+
+**The conversion.** polars reads an 18-place decimal as the stored integer
+converted to a double, divided by 10^18. That is not always the nearest
+double: of 20,006 values of up to 27 digits, 5,330 differed from the nearest
+in the last bit, and none differed from integer-over-10^18. The Rust readers
+do the same, as `bars.rs` already did.
+
+**The readers, one whole day each** (quotes, funding and marks on
+2026-12-10, trades on 2026-11-18, the newest whole day of trades that tape
+holds). Equality is `tests/recorded.rs`, every double by its bits. Time and
+peak are `examples/read_day.rs`, one read per process, in the
+`rust:1.98.1-bookworm` image (arm64 Linux, 4 CPUs), the peak from `VmHWM`:
+
+| Read | Rows | Differing fields | Rust read | Peak |
+|---|---|---|---|---|
+| trades | 1,060,774 | none | 1.5 s | 0.51 GB |
+| quotes | 12,938,777 | none | 5.8 s | 5.19 GB |
+| settled funding | 513,019 | none | 0.8 s | 0.45 GB |
+| live funding | 2,328,550 | none | 0.5 s | 0.49 GB |
+| live funding, collapsed | 257,591 | none | 0.5 s | 0.40 GB |
+| marks | 2,328,550 | none | 1.1 s | 1.68 GB |
+| marks, collapsed | 1,577,649 | none | 1.1 s | 1.46 GB |
+
+**A whole day of quotes costs 5.2 GB to read**, about 400 bytes a row at the
+peak, where the day is now 12.9 million rows: ten times the 1.2 million of
+2026-09-25 that the readers' notes carried. A calculator that needs a day of
+quotes has to read it by the hour, or the reader has to hand rows on without
+holding them all; that is for the slice that ports such a calculator, and
+nothing reads quotes through this reader yet. On macOS the equality test,
+holding galata-research's rows beside its own, peaked at 8.1 GB as macOS
+reports it.
+
+**The two writers of the covariance** (`galata-signals-compare varcov
+--horizons 30m,1d,1w`, tolerance 1e-12 relative, each on a copy of the whole
+candle history ending with the day before the instant):
+
+| Candles through | Instant | Rows, Python / Rust | Matched | Largest difference | Verdict |
+|---|---|---|---|---|---|
+| 2026-12-04 | 2026-12-05 00:15 UTC | 2,001 / 2,001 | 2,001 | 1.7e-14 | agree |
+| 2026-12-04, with the stored signals | 2026-12-05 00:15 UTC | 1,035 / 1,035 | 1,035 | 1.7e-14 | agree |
+| 2026-12-10 | 2026-12-11 00:15 UTC | 2,001 / 1,999 | 1,932 | 9.1e-15 | differ, at 30m only |
+
+- **On 2026-12-04 they agree at all three horizons**: 30m for its seven
+  instruments and 1d for 30, both at 2026-12-05 00:00, and 1w absent for
+  the same reason word for word ("the first origin has 4 joint returns,
+  under the warm-up 33"). No row on one side only, no field outside the
+  tolerance. With the stored signals copied too, both said 1w had nothing
+  new since 2026-11-30 and the other two agreed again.
+- **A second run changes nothing.** On the copy with stored signals the
+  second report was byte for byte the first, and no file under the copy's
+  `kind=` folders was written: the only new files were the two hand-offs
+  under `compare/` and the empty `.compact.lock` a reader makes.
+- **On 2026-12-10 they differ at 30m, and it is the rule, not the
+  arithmetic.** CL did not trade in two of the last thirty minutes, so it
+  has no 30m bar closing at 00:00 and the joint sample ends at 23:30.
+  `galata-quant-signals` writes the horizon absent at 00:00, naming CL, as
+  `covariance-signals` requires. `py/signals` writes figures at 23:30
+  instead: 69 rows against 67 absent ones, and no key in common. 1d agreed
+  and 1w was the same refusal, word for word (1,932 rows). The same
+  comparison a second time gave the same report.
+- **So `py/signals`' `varcov` is an oracle for 30m only at an instant when
+  every instrument of its universe traded the whole newest half hour.** It
+  has not written these horizons since 2026-12-01 and never got the rule
+  for a half hour one of them missed. Of the last 20 days' final half hours,
+  five were whole for all seven (11-25, 11-27, 11-29, 12-01, 12-04).
+- **The instant must be later than the copy's last bar.**
+  `galata-quant-signals` reads to the end of the tape it is given, and
+  `--now` only stamps its rows. A first run at 2026-12-12 00:15 on a copy
+  reaching 03:30 that day compared a Rust run at 03:30 with a Python run at
+  20:00 the day before, and is not counted above.
