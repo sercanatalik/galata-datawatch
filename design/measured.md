@@ -7824,5 +7824,22 @@ on the recorded tape Python's side is 70 times worse than that.
 | `--asof 2026-12-05T00:00:00Z`, stored | nothing new | 3 |
 | the same with `--redo` | 210 rows committed beside the 168 stored on the day | 0 |
 
-**What a run costs**, on the development Mac (macOS, so the time only): one
-day in 5 s, most of it the read of every 1h candle since 2020.
+**What a run costs.** In the lane's image built from this branch
+(`galata-flows`, Linux, 4 CPUs, 20G declared), on a scratch copy mounted from
+the Mac, one day, three runs, one process each, `VmHWM` read from
+`/proc/<pid>/status`:
+
+| Run | Peak resident memory | Time |
+|---|---|---|
+| 1 | 150 MB | 30.1 s |
+| 2 | 151 MB | 27.1 s |
+| 3 | 150 MB | 28.1 s |
+
+The same run on macOS from the local disk takes 5 s: the time in the
+container is the read of every 1h candle since 2020 through the shared
+folder, not the 122 regressions an instrument is fitted.
+
+**The Python side's commit.** The comparison ran `py/signals` with
+galata-research 187c56b; this branch pins 3547006. Between the two,
+`timeseries.py` differs in the words of two error messages and
+`models/vol.py` not at all, so the oracle's arithmetic is the pin's.
