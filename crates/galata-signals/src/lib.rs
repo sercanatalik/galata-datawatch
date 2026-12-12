@@ -17,15 +17,23 @@
 //! Nothing here reads a clock: the binary reads it once and passes
 //! `computed_micros` down, so every rule is tested by setting it.
 
+pub mod activity;
 pub mod bars;
+pub mod basis;
 pub mod calc;
 pub mod carry;
+pub mod cascade;
 pub mod compare;
 pub mod declared;
+pub mod flow;
 pub mod frontier;
 pub mod funding;
+pub mod jumps;
+pub mod leadlag;
+pub mod liquidity;
 pub mod macro_signal;
 pub mod marks;
+pub mod moments;
 pub mod quotes;
 pub mod read;
 pub mod rows;

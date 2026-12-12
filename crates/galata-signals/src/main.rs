@@ -27,7 +27,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use galata_signals::calc::{self, Fail, Outcome};
-use galata_signals::{CODE, bars, carry, declared, macro_signal, store, varcov};
+use galata_signals::{
+    CODE, activity, bars, basis, carry, cascade, declared, flow, jumps, leadlag, liquidity,
+    macro_signal, moments, store, varcov,
+};
 
 const DONE: u8 = 0;
 const BROKEN: u8 = 1;
@@ -35,9 +38,20 @@ const BAD_ARGUMENT: u8 = 2;
 const NOTHING: u8 = 3;
 
 /// The period calculators: each signal's name and its one horizon.
-const PERIODS: &[(&str, &str)] = &[(macro_signal::SIGNAL, "3h"), (carry::SIGNAL, "1h")];
+const PERIODS: &[(&str, &str)] = &[
+    (macro_signal::SIGNAL, "3h"),
+    (carry::SIGNAL, "1h"),
+    (basis::SIGNAL, "1h"),
+    (cascade::SIGNAL, "1h"),
+    (activity::SIGNAL, "1h"),
+    (liquidity::SIGNAL, "1h"),
+    (flow::SIGNAL, "1h"),
+    (leadlag::SIGNAL, "1h"),
+    (moments::SIGNAL, "1d"),
+    (jumps::SIGNAL, jumps::HORIZON),
+];
 /// The signals that follow their bars' closes and take no named period.
-const FOLLOW_BARS: [&str; 1] = ["varcov"];
+const FOLLOW_BARS: [&str; 2] = ["varcov", jumps::SIGNAL];
 
 fn usage() -> ExitCode {
     let names: Vec<&str> = FOLLOW_BARS
@@ -178,6 +192,23 @@ fn calculator(signal: &str, text: &str) -> Result<Calculator, String> {
             let declared = declared::carry(text)?;
             Box::new(move |tape, run| carry::compute(&declared, tape, run))
         }
+        basis::SIGNAL => {
+            let declared = declared::carry(text)?;
+            Box::new(move |tape, run| basis::compute(&declared, tape, run))
+        }
+        cascade::SIGNAL => {
+            let declared = declared::carry(text)?;
+            Box::new(move |tape, run| cascade::compute(&declared, tape, run))
+        }
+        moments::SIGNAL => {
+            let declared = declared::carry(text)?;
+            Box::new(move |tape, run| moments::compute(&declared, tape, run))
+        }
+        activity::SIGNAL => Box::new(activity::compute),
+        liquidity::SIGNAL => Box::new(liquidity::compute),
+        flow::SIGNAL => Box::new(flow::compute),
+        leadlag::SIGNAL => Box::new(leadlag::compute),
+        jumps::SIGNAL => Box::new(jumps::compute),
         other => return Err(format!("{other} has no calculator here")),
     })
 }

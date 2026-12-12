@@ -222,16 +222,20 @@ fn a_declaration_that_cannot_be_computed_is_refused_before_the_tape_is_read() {
 }
 
 #[test]
-fn varcov_takes_no_named_period() {
+fn a_signal_that_follows_its_bars_takes_no_named_period() {
     let dir = var();
-    let ran = Command::new(env!("CARGO_BIN_EXE_galata-quant-signals"))
-        .args(["varcov", "--var"])
-        .arg(dir.path())
-        .arg("--config")
-        .arg(dir.path().join("signals.toml"))
-        .args(["--asof", "2026-12-06T06:00:00Z"])
-        .output()
-        .unwrap();
-    assert_eq!(ran.status.code(), Some(2), "{}", said(&ran));
-    assert!(said(&ran).contains("varcov follows its bars' closes and takes no --asof"));
+    for signal in ["varcov", "jumps"] {
+        let ran = Command::new(env!("CARGO_BIN_EXE_galata-quant-signals"))
+            .args([signal, "--var"])
+            .arg(dir.path())
+            .arg("--config")
+            .arg(dir.path().join("signals.toml"))
+            .args(["--asof", "2026-12-06T06:00:00Z"])
+            .output()
+            .unwrap();
+        assert_eq!(ran.status.code(), Some(2), "{}", said(&ran));
+        assert!(said(&ran).contains(&format!(
+            "{signal} follows its bars' closes and takes no --asof"
+        )));
+    }
 }
