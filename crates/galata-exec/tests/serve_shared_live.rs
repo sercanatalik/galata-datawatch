@@ -80,6 +80,8 @@ fn from_client(order: &str, size: &str) -> Message {
             time_in_force: TimeInForce::Gtc,
             reduce_only: false,
             venue_reduce_only: false,
+            trigger: None,
+            attached: None,
         }),
     }
 }
@@ -106,6 +108,8 @@ fn from_algo(seq: u64) -> Message {
             time_in_force: TimeInForce::Alo,
             reduce_only: false,
             venue_reduce_only: false,
+            trigger: None,
+            attached: None,
         }),
         ..from_client("unused", "0.001")
     }

@@ -658,6 +658,8 @@ pub(crate) async fn place(
         reduce_only: body.reduce_only,
         // A client's reduce-only is the account's, and the venue enforces it.
         venue_reduce_only: body.reduce_only,
+        trigger: None,
+        attached: None,
     });
     let v = view(markets, venue, alias, a.client).await?;
     checks::check_client(&command, &a.rules.limits, &v).map_err(refused)?;

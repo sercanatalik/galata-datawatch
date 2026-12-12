@@ -550,6 +550,8 @@ pub async fn place_route(
             reduce_only: body.reduce_only,
             // An algo's reduce-only is its strategy's, never the venue's.
             venue_reduce_only: false,
+            trigger: None,
+            attached: None,
         });
         let coin = checks::command_coin(&command);
         let v = view(&markets, &venue, &alias, &strategy, coin.as_deref()).await;

@@ -101,6 +101,8 @@ trait Bench: Sized {
             time_in_force: TimeInForce::Alo,
             reduce_only: false,
             venue_reduce_only: false,
+            trigger: None,
+            attached: None,
         })
     }
 
@@ -500,6 +502,8 @@ mod derive_alone {
             time_in_force: TimeInForce::Alo,
             reduce_only: false,
             venue_reduce_only: false,
+            trigger: None,
+            attached: None,
         })
     }
 

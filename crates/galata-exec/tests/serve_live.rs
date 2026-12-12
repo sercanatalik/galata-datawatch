@@ -70,6 +70,8 @@ fn place(seq: u64) -> Message {
             time_in_force: TimeInForce::Alo,
             reduce_only: false,
             venue_reduce_only: false,
+            trigger: None,
+            attached: None,
         }),
     }
 }

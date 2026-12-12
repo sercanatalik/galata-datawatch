@@ -18,6 +18,59 @@ use crate::{Account, Num, Side, Ticker, Venue};
 /// The schema of a command message. A reader refuses one it does not know.
 pub const SCHEMA: u32 = 1;
 
+/// **The schema of a placement that carries a trigger** (`protective-orders`,
+/// design D4): a take-profit or stop-loss on a held position, or an entry
+/// carrying trigger prices. A number of its own, because a reader from before
+/// triggers ignores a field it does not know and would sign such a command as
+/// a plain limit order. It refuses a schema it does not know instead, so the
+/// number is what keeps an old reader from misreading one. Every other
+/// command stays [`SCHEMA`], byte for byte.
+pub const SCHEMA_TRIGGER: u32 = 2;
+
+/// Which way a trigger closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerKind {
+    /// Closes once the price is on the profitable side of the trigger.
+    TakeProfit,
+    /// Closes once the price is on the losing side of the trigger.
+    StopLoss,
+}
+
+impl TriggerKind {
+    /// As a request and the venue's `tpsl` name it.
+    pub fn word(self) -> &'static str {
+        match self {
+            TriggerKind::TakeProfit => "take_profit",
+            TriggerKind::StopLoss => "stop_loss",
+        }
+    }
+}
+
+/// **A trigger on a held position**: closes the whole position at market
+/// once the price reaches it. The placement's `size` is zero, which the venue
+/// reads as "whatever the position is then", and its `price` is the trigger
+/// price.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Trigger {
+    /// Take-profit or stop-loss.
+    pub kind: TriggerKind,
+    /// The price that triggers it.
+    pub price: Num,
+}
+
+/// **Trigger prices an entry carries**: each becomes a reduce-only market
+/// trigger of the entry's size, taking effect when the entry fills.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attached {
+    /// The take-profit's trigger price.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take_profit: Option<Num>,
+    /// The stop-loss's trigger price.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_loss: Option<Num>,
+}
+
 /// How long an order may rest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -57,6 +110,23 @@ pub struct Place {
     /// the venue nets every strategy. Absent is `false`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub venue_reduce_only: bool,
+    /// **A trigger on a held position** (`protective-orders`): this is then
+    /// no limit order. Absent on every other placement, and on every one
+    /// stored before triggers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<Trigger>,
+    /// **Trigger prices this entry carries.** Absent on every other
+    /// placement, and on every one stored before triggers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attached: Option<Attached>,
+}
+
+impl Place {
+    /// Whether it carries a trigger of either shape: what
+    /// [`SCHEMA_TRIGGER`] marks.
+    pub fn bears_trigger(&self) -> bool {
+        self.trigger.is_some() || self.attached.is_some()
+    }
 }
 
 /// What serde leaves out: a flag that is not set.
@@ -113,6 +183,15 @@ impl Command {
         matches!(self, Command::Place(_) | Command::Amend { .. })
     }
 
+    /// The schema a message carrying it states: [`SCHEMA_TRIGGER`] for a
+    /// placement that bears a trigger, [`SCHEMA`] for everything else.
+    pub fn schema(&self) -> u32 {
+        match self {
+            Command::Place(p) if p.bears_trigger() => SCHEMA_TRIGGER,
+            _ => SCHEMA,
+        }
+    }
+
     /// The order it names, where it names one.
     pub fn cloid(&self) -> Option<&str> {
         match self {
@@ -149,6 +228,25 @@ pub struct Message {
 }
 
 impl Message {
+    /// **Whether a reader that knows triggers may read it**: the schema is
+    /// the one its command calls for. A trigger under [`SCHEMA`] would have
+    /// been signed as a limit order by a reader from before; a plain command
+    /// under [`SCHEMA_TRIGGER`] is one nothing here writes. Both are refused,
+    /// with the reason.
+    pub fn schema_read(&self) -> Result<(), String> {
+        let calls_for = self.command.schema();
+        match self.schema {
+            stated if stated == calls_for => Ok(()),
+            SCHEMA | SCHEMA_TRIGGER => Err(format!(
+                "schema {} does not match its command, which is written under {calls_for}",
+                self.schema
+            )),
+            other => Err(format!(
+                "schema {other} is not one this reader knows ({SCHEMA}, {SCHEMA_TRIGGER})"
+            )),
+        }
+    }
+
     /// The message id the stream refuses a repeat of: the account, the verb
     /// and the order, so a retried request is stored once.
     pub fn message_id(&self) -> String {
@@ -1165,6 +1263,8 @@ mod tests {
                 time_in_force: TimeInForce::Alo,
                 reduce_only: false,
                 venue_reduce_only: false,
+                trigger: None,
+                attached: None,
             }),
         }
     }
@@ -1196,6 +1296,170 @@ mod tests {
         // Byte for byte: an algo's command gains nothing on the stream.
         assert_eq!(serde_json::to_string(&read).unwrap(), STORED_BEFORE);
         assert_eq!(serde_json::to_string(&place()).unwrap(), STORED_BEFORE);
+    }
+
+    /// A stop on a held position, as a client's command carries it.
+    fn stop() -> Message {
+        let mut m = place();
+        m.algo = String::new();
+        m.client = Some("mcp".into());
+        let Command::Place(p) = &mut m.command else {
+            unreachable!()
+        };
+        p.side = Side::Ask;
+        p.size = Num::from_str("0").unwrap();
+        p.price = Num::from_str("80000").unwrap();
+        p.time_in_force = TimeInForce::Gtc;
+        p.reduce_only = true;
+        p.venue_reduce_only = true;
+        p.trigger = Some(Trigger {
+            kind: TriggerKind::StopLoss,
+            price: Num::from_str("80000").unwrap(),
+        });
+        m.schema = m.command.schema();
+        m
+    }
+
+    /// An entry carrying both trigger prices.
+    fn entry_with_both() -> Message {
+        let mut m = place();
+        m.algo = String::new();
+        m.client = Some("mcp".into());
+        let Command::Place(p) = &mut m.command else {
+            unreachable!()
+        };
+        p.attached = Some(Attached {
+            take_profit: Some(Num::from_str("99000").unwrap()),
+            stop_loss: Some(Num::from_str("85000").unwrap()),
+        });
+        m.schema = m.command.schema();
+        m
+    }
+
+    #[test]
+    fn each_trigger_shape_round_trips_under_its_own_schema() {
+        for (m, expect) in [
+            (stop(), r#""trigger":{"kind":"stop_loss","price":"80000"}"#),
+            (
+                entry_with_both(),
+                r#""attached":{"take_profit":"99000","stop_loss":"85000"}"#,
+            ),
+        ] {
+            assert_eq!(m.schema, SCHEMA_TRIGGER);
+            let text = serde_json::to_string(&m).unwrap();
+            assert!(text.contains(expect), "{text}");
+            assert!(text.contains(r#""schema":2"#), "{text}");
+            let read: Message = serde_json::from_str(&text).unwrap();
+            assert_eq!(read, m);
+            assert_eq!(read.schema_read(), Ok(()));
+        }
+        // One price alone is left as one: the other is not written.
+        let mut one = entry_with_both();
+        let Command::Place(p) = &mut one.command else {
+            unreachable!()
+        };
+        p.attached.as_mut().unwrap().take_profit = None;
+        let text = serde_json::to_string(&one).unwrap();
+        assert!(
+            text.contains(r#""attached":{"stop_loss":"85000"}"#),
+            "{text}"
+        );
+        // And a placement with neither is written as it always was.
+        let plain = serde_json::to_string(&place()).unwrap();
+        assert!(!plain.contains("trigger") && !plain.contains("attached"));
+        assert_eq!(place().command.schema(), SCHEMA);
+        assert_eq!(place().schema_read(), Ok(()));
+    }
+
+    /// `Place` and its message as they were before triggers: no trigger
+    /// field, unknown fields ignored, and the one schema it knew.
+    mod before_triggers {
+        use super::super::{Account, Num, Side, Ticker, TimeInForce, Venue};
+        use serde::Deserialize;
+
+        #[derive(Debug, Deserialize)]
+        pub struct Place {
+            pub cloid: String,
+            pub ticker: Ticker,
+            pub side: Side,
+            pub size: Num,
+            pub price: Num,
+            pub time_in_force: TimeInForce,
+            pub reduce_only: bool,
+        }
+
+        #[derive(Debug, Deserialize)]
+        #[serde(tag = "command", rename_all = "snake_case")]
+        pub enum Command {
+            Place(Place),
+        }
+
+        #[derive(Debug, Deserialize)]
+        pub struct Message {
+            pub schema: u32,
+            pub venue: Venue,
+            pub alias: Account,
+            #[serde(flatten)]
+            pub command: Command,
+        }
+
+        /// What every reader did, and does: a schema it does not know is not
+        /// read.
+        pub fn admit(text: &str) -> Result<Place, String> {
+            let m: Message = serde_json::from_str(text).map_err(|e| e.to_string())?;
+            if m.schema != 1 {
+                return Err(format!("schema {} is not 1", m.schema));
+            }
+            let _ = (&m.venue, &m.alias);
+            let Command::Place(place) = m.command;
+            Ok(place)
+        }
+    }
+
+    #[test]
+    fn a_reader_from_before_triggers_refuses_one_and_never_reads_a_limit_order() {
+        for m in [stop(), entry_with_both()] {
+            let text = serde_json::to_string(&m).unwrap();
+            let refusal = before_triggers::admit(&text).unwrap_err();
+            assert!(refusal.contains("schema 2"), "{refusal}");
+            // Why the number is what protects: under the old schema the same
+            // command reads there as a plain limit order, its trigger gone.
+            let mislabelled = text.replace(r#""schema":2"#, r#""schema":1"#);
+            let misread = before_triggers::admit(&mislabelled).unwrap();
+            assert_eq!(misread.cloid, "0x67610007000000010000000000000029");
+            let _ = (
+                &misread.ticker,
+                misread.side,
+                &misread.size,
+                &misread.price,
+                misread.time_in_force,
+                misread.reduce_only,
+            );
+        }
+        // A plain placement still reads there, as it always did.
+        assert!(before_triggers::admit(STORED_BEFORE).is_ok());
+    }
+
+    #[test]
+    fn a_schema_that_does_not_match_its_command_is_refused() {
+        // A trigger written under the plain schema: what an old reader would
+        // have signed as a limit order.
+        let mut mislabelled = stop();
+        mislabelled.schema = SCHEMA;
+        assert!(
+            mislabelled
+                .schema_read()
+                .unwrap_err()
+                .contains("written under 2")
+        );
+        // A plain command under the trigger schema: nothing here writes one.
+        let mut plain = place();
+        plain.schema = SCHEMA_TRIGGER;
+        assert!(plain.schema_read().unwrap_err().contains("written under 1"));
+        // And a number nobody knows.
+        let mut unknown = place();
+        unknown.schema = 3;
+        assert!(unknown.schema_read().unwrap_err().contains("schema 3"));
     }
 
     #[test]
@@ -1277,6 +1541,8 @@ mod tests {
                 time_in_force: tif,
                 reduce_only: reduce,
                 venue_reduce_only: false,
+                trigger: None,
+                attached: None,
             })
         }
 
@@ -1408,6 +1674,8 @@ mod tests {
                 time_in_force: TimeInForce::Gtc,
                 reduce_only: false,
                 venue_reduce_only: false,
+                trigger: None,
+                attached: None,
             })
         }
 
@@ -1840,6 +2108,8 @@ mod tests {
                 time_in_force: TimeInForce::Gtc,
                 reduce_only: reduce,
                 venue_reduce_only: reduce,
+                trigger: None,
+                attached: None,
             })
         }
 

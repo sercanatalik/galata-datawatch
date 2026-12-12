@@ -1267,6 +1267,8 @@ mod tests {
             time_in_force: TimeInForce::Alo,
             reduce_only: false,
             venue_reduce_only: false,
+            trigger: None,
+            attached: None,
         })
     }
 
@@ -1542,6 +1544,8 @@ mod tests {
             time_in_force: TimeInForce::Alo,
             reduce_only: true,
             venue_reduce_only: false,
+            trigger: None,
+            attached: None,
         });
         match e.handle(&message("acct_s1", "s1", reduce), false).await {
             Outcome::Refused(why) => assert!(why.contains("reduce"), "{why}"),
@@ -1952,6 +1956,8 @@ mod tests {
                 time_in_force: TimeInForce::Gtc,
                 reduce_only: reduce,
                 venue_reduce_only: reduce,
+                trigger: None,
+                attached: None,
             })
         }
 
