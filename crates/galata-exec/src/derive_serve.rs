@@ -481,15 +481,25 @@ pub async fn serve<V: DeriveVenue>(
             Some(message) = orders.next() => {
                 let message = message.map_err(|e| format!("the order stream ended: {e}"))?;
                 let redelivered = message.info().map(|i| i.delivered > 1).unwrap_or(false);
+                // Acknowledged as it is taken, before the venue is asked: a
+                // command is sent at most once, and a queue being worked off
+                // is not handed over again meanwhile.
+                let _ = message.ack().await;
                 match serde_json::from_slice::<Message>(&message.payload) {
                     Ok(command) => {
                         let (kind, instrument) = paced(&command.command);
-                        let outcome = match turn(&mut pacer, &mut exec, kind, &instrument, now_ms).await {
-                            Ok(renewed) => {
-                                learn_renewed(&mut windows, &exec, &renewed);
-                                exec.handle(&command, redelivered).await
-                            }
-                            Err(why) => Outcome::Refused(why.to_string()),
+                        let now_micros = i64::try_from(now_ms()).unwrap_or(i64::MAX).saturating_mul(1000);
+                        let outcome = match crate::exec::too_old(&command, now_micros) {
+                            // Before its turn is waited for: a command that
+                            // will not be sent holds nobody up.
+                            Some(refused) => refused,
+                            None => match turn(&mut pacer, &mut exec, kind, &instrument, now_ms).await {
+                                Ok(renewed) => {
+                                    learn_renewed(&mut windows, &exec, &renewed);
+                                    exec.handle(&command, redelivered).await
+                                }
+                                Err(why) => Outcome::Refused(why.to_string()),
+                            },
                         };
                         let refusal = match &outcome {
                             Outcome::Sent(_) | Outcome::Repeat => None,
@@ -514,7 +524,6 @@ pub async fn serve<V: DeriveVenue>(
                     }
                     Err(e) => tracing::warn!(error = %e, "a command that is not one was acknowledged and dropped"),
                 }
-                let _ = message.ack().await;
                 exec.refresh_report();
                 write(&exec);
             }
