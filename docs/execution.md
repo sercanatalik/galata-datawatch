@@ -139,6 +139,29 @@ long it took. **While a turn holds the loop nothing else runs**: no heartbeat
 is written, so the guard cancels the algos' orders once it is 20 s stale, and
 a halt waits. Placements that waited through it are refused as above.
 
+**A spent budget refuses, it does not hold the loop**
+(`bound-exec-venue-waits`). Once galata-exec is taking orders, a request that
+would wait more than 2 s for `exec_share` fails at once with "the venue
+budget is spent": a placement is refused by `venue` with that reason within
+seconds, where before it waited up to a minute with the whole loop. Three
+tenths of the share is kept for what removes risk (a cancel, the cancel
+deadline, and the read of open orders a cancel-all or a halt needs); every
+other request, a placement included, fits in the other seven. Requests before
+it takes orders (the start checks, the start cancel, the window rebuild) wait
+as before. The report's `budget_refused` counts them since the start: more
+than a few means `exec_share` is too small for what the algos send.
+galata-exec's loop and its commands now meter against one budget; before,
+each had the whole share.
+
+**The guard** asks the venue only while galata-exec's heartbeat is stale. Its
+share is one read of the open orders on every declared dex of every account,
+half as much again, a minute (0.1 for two accounts on two dexes; it was a
+fixed 0.02, three minutes to look over those once), and it is not in the sum
+the configuration checks: leave it room. It reads first the dexes galata-exec
+last reported open orders on (`open_dexes` in the report), and a dex it
+cannot read does not keep an algo account's orders on the others from being
+cancelled.
+
 **A queue of cancel-alls costs one read.** A strategy's cancel-all reads the
 open orders on every declared dex, 20 of the budget each. One received before
 the strategy's last cancel-all began, with nothing placed or amended for it

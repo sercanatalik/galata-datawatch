@@ -145,14 +145,23 @@ pub async fn open_orders<V: Venue>(
 ) -> Result<Vec<Value>, String> {
     let mut all = Vec::new();
     for dex in assets.dexes() {
-        let mut ask = json!({"type": OPEN_ORDERS, "user": sub.text()});
-        if !dex.is_empty() {
-            ask["dex"] = json!(dex);
-        }
-        let open = venue.info(ask).await.map_err(|e| e.to_string())?;
-        all.extend(open.as_array().into_iter().flatten().cloned());
+        all.extend(open_orders_on(venue, sub, &dex).await?);
     }
     Ok(all)
+}
+
+/// The open orders on `sub` on one dex; `""` is the main one.
+pub async fn open_orders_on<V: Venue>(
+    venue: &V,
+    sub: crate::sign::Address,
+    dex: &str,
+) -> Result<Vec<Value>, String> {
+    let mut ask = json!({"type": OPEN_ORDERS, "user": sub.text()});
+    if !dex.is_empty() {
+        ask["dex"] = json!(dex);
+    }
+    let open = venue.info(ask).await.map_err(|e| e.to_string())?;
+    Ok(open.as_array().into_iter().flatten().cloned().collect())
 }
 
 impl Assets {
@@ -461,6 +470,10 @@ pub struct AccountReport {
     pub no_algo_fills: BTreeMap<String, u64>,
     /// When the account window last delivered.
     pub account_frame_ms: Option<u64>,
+    /// The dexes its strategies' or clients' open orders are on, the main
+    /// one as `""`: what the guard reads first once the heartbeat is stale.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_dexes: Vec<String>,
     /// Coins in which the hand holds a position on an algo account: what
     /// the venue holds beyond the strategies'
     /// (`adopt-hand-positions-on-algo-accounts`). Never its size.
@@ -550,6 +563,10 @@ pub struct Report {
     pub last_failure: Option<(u64, String)>,
     /// When galata-exec last said it was alive: what the guard reads.
     pub heartbeat_ms: u64,
+    /// How many venue requests it failed, since it started, because its
+    /// share of the venue budget was spent.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub budget_refused: u64,
     /// **Derive's alone**: when the session key expires, ms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_expiry_ms: Option<u64>,
@@ -616,6 +633,10 @@ pub trait Admits {
 
 /// A client's command on a shared account: the client's name and number.
 pub type ClientOf = Option<(String, u16)>;
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
 
 /// How much later than a cancel-all was received the next one must have
 /// begun for the earlier to count as done by it: more than any difference
@@ -1048,6 +1069,22 @@ impl<V: Venue> Exec<V> {
     /// Say it is alive, as of now.
     pub fn beat(&mut self) {
         self.report.heartbeat_ms = now_ms();
+        self.report.budget_refused = self.venue.budget_refused();
+        for (alias, account) in &mut self.report.accounts {
+            let dexes: BTreeSet<String> = self
+                .books
+                .get(alias)
+                .into_iter()
+                .flat_map(|book| book.open_orders.values().flatten())
+                .map(|o| {
+                    o.coin
+                        .split_once(':')
+                        .map_or("", |(dex, _)| dex)
+                        .to_string()
+                })
+                .collect();
+            account.open_dexes = dexes.into_iter().collect();
+        }
     }
 
     fn sub(&self, alias: &str) -> Option<Address> {
@@ -1764,6 +1801,37 @@ mod tests {
                 None
             );
         }
+    }
+
+    // --- The report names the dexes with open orders (`bound-exec-venue-waits`).
+
+    #[tokio::test]
+    async fn a_beat_reports_the_dexes_its_open_orders_are_on() {
+        let v = Standin::default();
+        let mut e = exec(&v).await;
+        e.beat();
+        assert!(e.report.accounts["acct_s1"].open_dexes.is_empty());
+        let on = |coin: &str| galata_wire::exec::window::OpenOrder {
+            coin: coin.into(),
+            side: Side::Bid,
+            cloid: cloid(7, 1),
+            order_id: "1".into(),
+            remaining: None,
+            price: None,
+            trigger: None,
+        };
+        e.book_mut("acct_s1")
+            .open_orders
+            .insert("s1".into(), vec![on("BTC"), on("xyz:XYZ100")]);
+        e.book_mut("acct_s1")
+            .open_orders
+            .insert("s2".into(), vec![on("xyz:XYZ100")]);
+        e.beat();
+        assert_eq!(
+            e.report.accounts["acct_s1"].open_dexes,
+            vec!["".to_string(), "xyz".to_string()]
+        );
+        assert_eq!(e.report.budget_refused, 0);
     }
 
     // --- A cancel-all that waited behind another is already done

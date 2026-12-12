@@ -937,6 +937,9 @@ pub async fn serve<V: Venue>(
     asks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tokio::pin!(stop);
     let mut polled = Polled::new(std::time::Instant::now());
+    // From here a request that would wait long for the venue budget fails
+    // in place of holding the loop (`run::Metered`).
+    venue.serving();
     loop {
         let took = polled.back(std::time::Instant::now());
         if took >= HELD_LONG {

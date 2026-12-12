@@ -113,6 +113,17 @@ async fn start(
     venue: &Standin,
     status: &std::path::Path,
 ) -> tokio::sync::oneshot::Sender<()> {
+    start_through(broker, venue, venue.clone(), status).await
+}
+
+/// The same, reaching the stand-in `venue` through `through`: itself, or it
+/// behind a meter.
+async fn start_through<V: galata_exec::venue::Venue + Clone + 'static>(
+    broker: &Broker,
+    venue: &Standin,
+    through: V,
+    status: &std::path::Path,
+) -> tokio::sync::oneshot::Sender<()> {
     let accounts = Resolved(BTreeMap::from([(
         "acct_s1".to_string(),
         Address::parse(SUB).unwrap(),
@@ -127,7 +138,14 @@ async fn start(
             now_ms() + 86_400_000 * 100,
         )]
     });
-    let exec = Exec::new("hyperliquid", venue.clone(), signer, accounts, assets, 0.9);
+    let exec = Exec::new(
+        "hyperliquid",
+        through.clone(),
+        signer,
+        accounts,
+        assets,
+        0.9,
+    );
     // The ledger's account stream is up, and its fills are not lost.
     std::fs::write(
         status.join("ledger-hyperliquid.json"),
@@ -138,7 +156,7 @@ async fn start(
     .unwrap();
     let client = as_identity(broker, GALATA_EXEC, GALATA_EXEC_INBOX).await;
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let (venue, status) = (venue.clone(), status.to_path_buf());
+    let (venue, status) = (through, status.to_path_buf());
     tokio::spawn(async move {
         let result = serve(
             exec,
@@ -308,6 +326,75 @@ async fn a_queue_from_before_the_start_is_worked_off_placing_nothing() {
         cancels_by_id, 0,
         "a cancel from before the start asks the venue nothing"
     );
+    let _ = stop.send(());
+}
+
+/// **A spent budget does not hold the loop** (`execution-gateway`, "Its
+/// share of the venue budget is declared", "A part of the share is kept for
+/// cancels"): with every routine request refused for the budget a placement
+/// is refused within seconds, the heartbeat goes on, and a cancel of
+/// everything still reads the open orders and cancels them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spent_budget_refuses_a_placement_at_once_and_still_cancels() {
+    use galata_exec::run::{BUDGET_SPENT, Metered};
+    use galata_exec::venue::Venue as _;
+
+    let broker = Broker::start();
+    let admin = as_identity(&broker, BUS_ADMIN, BUS_ADMIN_INBOX).await;
+    streams::apply(&admin).await;
+    let markets = as_identity(&broker, GALATA_MARKETS, GALATA_MARKETS_INBOX).await;
+    record(&markets, "a1", "s1", 7).await;
+    let status = tempfile::tempdir().unwrap();
+    let venue = Standin::default();
+    let metered = Metered::new(venue.clone(), 1.0);
+
+    let stop = start_through(&broker, &venue, metered.clone(), status.path()).await;
+    until("serving", || {
+        galata_exec::run::heartbeat(status.path(), "hyperliquid").is_some()
+    })
+    .await;
+    publish(&markets, &place(1), "acct_s1:place:1").await;
+    until("the placement", || placed(&venue) == 1).await;
+
+    // Something else spends the routine part of the share.
+    // To the last unit: heavy reads, light ones, then an action the venue
+    // does not know, which weighs what a placement does.
+    for read in ["userFillsByTime", "orderStatus"] {
+        while metered
+            .info(serde_json::json!({"type": read}))
+            .await
+            .is_ok()
+        {}
+    }
+    while metered
+        .exchange(serde_json::json!({"action": {"type": "noop"}}))
+        .await
+        .is_ok()
+    {}
+
+    let asked = std::time::Instant::now();
+    publish(&markets, &place(2), "acct_s1:place:2").await;
+    until_async("the refusal for the budget", || async {
+        newest(&broker, "s1", "refusals").await.is_some_and(|r| {
+            r["reason"]
+                .as_str()
+                .is_some_and(|w| w.contains(BUDGET_SPENT))
+        })
+    })
+    .await;
+    assert!(
+        asked.elapsed() < Duration::from_secs(4),
+        "it did not wait for the minute"
+    );
+    assert_eq!(placed(&venue), 1, "nothing was sent for it");
+
+    let mut all = place(3);
+    all.command = Command::CancelStrategy;
+    publish(&markets, &all, "acct_s1:cancel-all:1").await;
+    until("the cancel of everything", || venue.open_on(SUB).is_empty()).await;
+
+    let beat = galata_exec::run::heartbeat(status.path(), "hyperliquid").expect("a heartbeat");
+    assert!(now_ms() - beat < 10_000, "the loop went on throughout");
     let _ = stop.send(());
 }
 
