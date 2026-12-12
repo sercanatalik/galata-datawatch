@@ -114,6 +114,17 @@ when galata-exec started, one placement rested on the real account until the
 guard cancelled it, and galata-exec ended each run within minutes with "the
 order stream ended: missed idle heartbeat".
 
+**Nothing from before a start is sent** (`skip-commands-before-start`). On
+an algo account galata-exec does not execute a command galata-markets
+received before this start began: its start cancel removed every order
+there, so a cancel or a cancel-all from before it is answered as already
+done, asking the venue nothing, and a placement or an amendment from before
+it is refused by `exec`, saying so. A queue left by a run that fell behind is
+then worked off in seconds. A shared account's commands from before a start
+are executed as ever, since its start cancel leaves the owner's orders.
+On Hyperliquid; Derive's loop is unchanged. On 2026-12-12 such a queue, some
+tens of thousands of commands, was being executed at about 120 a minute.
+
 **A turn that held the loop does not end it** (`keep-exec-up`). galata-exec
 meters its venue requests to `exec_share` of the venue's budget, and a
 request that does not fit waits, inside the loop, for up to a minute. The

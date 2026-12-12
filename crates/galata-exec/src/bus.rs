@@ -690,6 +690,11 @@ pub async fn serve<V: Venue>(
         exec.set_numbers(numbers_of(&records_of(&algos).await));
     }
     // Then everything an earlier run left resting.
+    // Taken before the start cancel begins: what an algo account received
+    // before this has nothing left on the venue (`exec::before_start`).
+    let started_micros = i64::try_from(now_ms())
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1000);
     exec.start_cancel().await?;
     exec.margins().await;
     exec.deadline().await;
@@ -853,8 +858,11 @@ pub async fn serve<V: Venue>(
                     match serde_json::from_slice::<Message>(&message.payload) {
                         Ok(command) => {
                             let now_micros = i64::try_from(now_ms()).unwrap_or(i64::MAX).saturating_mul(1000);
-                            let outcome = match crate::exec::too_old(&command, now_micros) {
-                                Some(refused) => refused,
+                            let shared = exec.is_shared(command.alias.as_str());
+                            let unsent = crate::exec::before_start(&command, started_micros, shared)
+                                .or_else(|| crate::exec::too_old(&command, now_micros));
+                            let outcome = match unsent {
+                                Some(unsent) => unsent,
                                 None => exec.handle(&command, redelivered).await,
                             };
                             let refusal = match &outcome {

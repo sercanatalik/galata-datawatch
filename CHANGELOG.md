@@ -786,6 +786,13 @@ trades by hand** (`galata-wire`, `galata-exec`, `galata-markets`,
 
 ### Changed
 
+**`galata-exec`: nothing from before a start is sent**
+(`skip-commands-before-start`). On an algo account on Hyperliquid, a command
+galata-markets received before galata-exec's start began is not executed: a
+cancel is answered as already done without asking the venue, since the start
+cancel removed every order, and a placement or an amendment is refused
+unsigned, saying so. A shared account's are executed as before.
+
 **`galata-exec`: a held loop no longer ends it** (`keep-exec-up`). A missed
 heartbeat on the order reader after a turn of the loop that took 20 s or more
 (a venue request waiting on `exec_share`, most of all) is put down to the loop
