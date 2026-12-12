@@ -78,7 +78,7 @@ whose flows only call the release binaries as subprocesses.
 | `judge-the-record` | `galata-watch`, which writes its report to `var/status/watch.json` | hourly at :05 |
 | `rebuild-one-day` | `galata-tape-rebuild --replace <venue> <date>` | on demand, for backfills |
 | `derive-the-covariance` | `galata-quant-signals varcov`: the EWMA covariance, computed and committed in Rust | :15 and :45 |
-| `derive-the-signals` | `galata-signals carry`, `jumps`, `liquidity`, `basis`, `flow`, `moments`, `cascade`, `leadlag`, `activity`, `realvol`, `macro` and `jump_risk`, each then `galata-signals-commit` when it wrote rows; not `varcov`, whose writer is `derive-the-covariance`, nor `backtest`, which reads `varcov`'s horizons | :15 and :45 |
+| `derive-the-signals` | `carry`, `jumps`, `liquidity`, `basis`, `flow`, `moments`, `cascade`, `leadlag`, `activity`, `realvol`, `macro` and `jump_risk`, in that order, each by its one writer: `galata-quant-signals <signal>`, which computes and commits, for a signal in `RUST` (`py/flows/signals.py`); `galata-signals <signal>` and then `galata-signals-commit` when it wrote rows for one in `PYTHON`; not `varcov`, whose writer is `derive-the-covariance`, nor `backtest`, which reads `varcov`'s horizons | :15 and :45 |
 
 **The record's judge reports where its report can be read.** On every run,
 `galata-watch` writes `watch.json` to the status folder:
@@ -228,14 +228,68 @@ cd py && CEREYAN_HOME=~/.cereyan-galata uv run cereyan serve . --no-open
   writer states the horizon absent, as specified, and the Python one writes
   the half hour before.
 
+  **A signal with periods is compared a period at a time, over a span**
+  (`port-ten-signals-to-rust`). `--asof <period end>` names the period for
+  both writers, so one scratch root serves many, and
+  `scripts/compare-signal-span.sh` runs a list of them and totals the
+  result: one line a period, each report kept under `--log`.
+
+  ```sh
+  scripts/compare-signal-span.sh basis --var ~/scratch/compare \
+      --config py/signals/signals.toml --now 2026-12-12T12:00:00Z \
+      --compare target/debug/galata-signals-compare --record var \
+      -- 2026-12-05T08:00:00Z 2026-12-05T09:00:00Z 2026-12-05T10:00:00Z
+  ```
+
+  `--floor <f>` (at most 1e-9, zero unless given) lets two numbers within
+  `f` of each other agree whatever their ratio, for a figure that sits at
+  zero; the report counts the pairs that agreed only by it. `jumps`, like
+  `varcov`, takes no `--asof`: it is compared on a copy ending the day
+  before the instant.
+
   It is not in the flows image: it needs `py/signals`' environment
   (`py/signals/.venv/bin/galata-signals`, or `--python`), and it goes when
   `py/signals` does.
 
-- **Repairing a period stored short.** `galata-signals <signal> --asof
-  <period end> --redo` computes that period again from the tape and hands it
-  to `galata-signals-commit`, which appends it beside the short row. The hours
-  stored before `wait-for-the-tape` and `hold-the-tape`:
+- **The session calendar's closures file.** `basis` and `moments` judge an
+  instrument of a session dex only in Globex's external session. The hours
+  are a rule in `crates/galata-signals/src/sessions.rs`; the days the
+  exchange is closed are `crates/galata-signals/data/globex-closures.toml`,
+  generated from galata-research's exchange calendar and built into the
+  binary. A time outside the file's first and last dates is refused, never
+  guessed. `scripts/check-globex-closures.sh` fails once the file ends
+  within 90 days. To extend it, run galata-research's generator with
+  `py/signals`' own interpreter, which holds galata-research at the commit
+  the signals are pinned to (two runs write the same bytes):
+
+  ```sh
+  py/signals/.venv/bin/python ../galata-research/scripts/write_globex_closures.py \
+      crates/galata-signals/data/globex-closures.toml --first 2025-01-01 --last 2031-12-31
+  py/signals/.venv/bin/python py/signals/tests/write_session_fixture.py
+  cargo test -j 4 -p galata-signals
+  ```
+
+  The second command rewrites the hours the Rust rule is tested against.
+  Then rebuild the image: the file is read when the binary is built.
+
+- **Repairing a period stored short.** The signal's writer computes that
+  period again from the tape with `--asof <period end> --redo` and the rows
+  are appended beside the short ones; a reader takes the newest computation.
+  Which writer is the signal's is in `py/flows/signals.py`. A signal in
+  `RUST` is repaired by one command, which commits:
+
+  ```sh
+  # from the repository's root
+  target/release/galata-quant-signals carry --var var --config py/signals/signals.toml \
+      --asof 2026-12-05T09:00:00Z --redo
+  ```
+
+  Without `--redo` a period already stored is left alone (status 3), and a
+  time that is not a period's end, or a period the tape does not yet hold
+  whole, is refused (status 2). `jumps` and `varcov` follow their bars'
+  closes and take no `--asof`. A signal in `PYTHON` is computed by
+  `galata-signals` and handed to `galata-signals-commit`. The hours stored
+  before `wait-for-the-tape` and `hold-the-tape` were repaired so:
 
   ```sh
   # from the repository's root, with the deployment's configuration

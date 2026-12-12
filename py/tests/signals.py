@@ -1,4 +1,4 @@
-"""The signal flow: two tools in order, and the second only when the first wrote."""
+"""The signal flow: each signal by its one writer, in order; a Python calculator's commit only when it wrote."""
 
 from __future__ import annotations
 
@@ -74,3 +74,71 @@ def the_calculators_are_given_the_reference_store(tools, config):
     calls = tools.calls("galata-signals")
     assert calls and all(c["env"]["GALATA_REFERENCE"] == str(REFERENCE.resolve()) for c in calls)
     assert all("GALATA_CONTACT" not in c["env"] for c in calls)
+
+
+TEN = ("carry", "jumps", "liquidity", "basis", "flow", "moments", "cascade", "leadlag", "activity", "macro")
+
+
+def writers(monkeypatch, rust: tuple[str, ...]) -> None:
+    monkeypatch.setattr(signals, "RUST", rust)
+    monkeypatch.setattr(signals, "PYTHON", tuple(s for s in signals.CALCULATORS if s not in rust))
+
+
+def a_signal_that_changed_writer_is_computed_and_committed_by_one_tool(tools, config, monkeypatch):
+    writers(monkeypatch, ("carry", "macro"))
+    tools.exits("galata-signals", 0)
+    tools.exits("galata-signals-commit", 0)
+    tools.exits("galata-quant-signals", 0, 3)  # carry wrote, macro had nothing new
+    said = derive_the_signals(str(config))
+    rust = tools.calls("galata-quant-signals")
+    assert [c["argv"][0] for c in rust] == ["carry", "macro"]
+    assert rust[0]["argv"][1:] == ["--var", str(_runner.REPO / "var"), "--config", str(signals.DECLARED)]
+    # No Python calculator, no hand-off and no commit step for either.
+    asked = [c["argv"][0] for c in tools.calls("galata-signals")]
+    assert "carry" not in asked and "macro" not in asked
+    committed = [c["argv"][0] for c in tools.calls("galata-signals-commit")]
+    assert str(signals.STAGING / "carry.arrow") not in committed and str(signals.STAGING / "macro.arrow") not in committed
+    assert "carry commit" not in said and "macro commit" not in said
+    # Its status is read as the covariance's is: 3 is nothing to do, not a failure.
+    assert said["carry"].startswith("galata-quant-signals said its piece")
+    assert said["macro"].startswith("nothing to do")
+
+
+def the_order_of_a_run_does_not_follow_the_writer(tools, config, monkeypatch):
+    writers(monkeypatch, ("liquidity", "macro"))
+    for tool in ("galata-signals", "galata-signals-commit", "galata-quant-signals"):
+        tools.exits(tool, 0)
+    said = derive_the_signals(str(config))
+    assert [s for s in said if not s.endswith(" commit")] == list(signals.CALCULATORS)
+    assert [c["argv"][0] for c in tools.calls("galata-signals")] == [s for s in signals.CALCULATORS if s not in ("liquidity", "macro")]
+
+
+def a_broken_rust_calculator_does_not_cost_the_next(tools, config, monkeypatch):
+    writers(monkeypatch, ("carry",))
+    tools.exits("galata-quant-signals", 1)
+    tools.exits("galata-signals", 0)
+    tools.exits("galata-signals-commit", 0)
+    with pytest.raises(_runner.Broken, match="carry: galata-quant-signals exited 1"):
+        derive_the_signals(str(config))
+    assert [c["argv"][0] for c in tools.calls("galata-signals")][0] == "jumps"
+
+
+def once_all_ten_changed_writer_python_runs_two(tools, config, monkeypatch):
+    writers(monkeypatch, TEN)
+    for tool in ("galata-signals", "galata-signals-commit", "galata-quant-signals"):
+        tools.exits(tool, 0)
+    derive_the_signals(str(config))
+    assert [c["argv"][0] for c in tools.calls("galata-signals")] == ["realvol", "jump_risk"]
+    assert [c["argv"][0] for c in tools.calls("galata-quant-signals")] == [s for s in signals.CALCULATORS if s in TEN]
+    assert "varcov" not in [c["argv"][0] for c in tools.calls("galata-quant-signals")]
+
+
+def a_signal_with_no_writer_or_two_is_refused(tools, config, monkeypatch):
+    monkeypatch.setattr(signals, "RUST", ("carry",))  # and still in PYTHON
+    with pytest.raises(_runner.Broken, match="each signal needs one writer"):
+        derive_the_signals(str(config))
+    assert tools.calls("galata-signals") == [] and tools.calls("galata-quant-signals") == []
+
+
+def the_lists_as_committed_give_each_signal_one_writer():
+    assert sorted(signals.PYTHON + signals.RUST) == sorted(signals.CALCULATORS)
