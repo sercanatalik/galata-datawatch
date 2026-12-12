@@ -63,6 +63,36 @@ depends on how the broker answers:
 - **A connection that drops after it was made** is reconnected by the client,
   with capture archiving throughout.
 
+## What capture spends at the venue
+
+A venue's request budget is shared by every process behind one public
+address. Capture's status file (`var/status/datawatch-<venue>.json`, and
+`status.<venue>` on the bus) states its own draw under `requests`
+(`capture-request-weight`):
+
+| Field | What it states |
+|---|---|
+| `weight_last_minute` | the weight spent in the last full minute of the clock; 0 where nothing was asked |
+| `weight_since_start` | the weight spent since this process started |
+| `by_purpose` | the same, split: `walk` (the boot walk), `history` (declared widths and depths, filled after the subscription), `gap` (gaps published while running), `settle`, `reference` (reference and listing reads); they sum to `weight_since_start` |
+| `allowance_per_minute` | the venue's stated weight a minute times `[capture] walk_share`; absent where capture fetches nothing |
+| `refusals` | requests the venue refused for pace (HTTP 429) since start |
+| `last_refusal_micros` | when the last refusal was; absent while there has been none |
+
+A request is weighed when it is answered, by the venue's own rule and the
+rows the answer carried: on Hyperliquid a page of bars is 20 plus one per 60
+rows, so 5,000 bars is 104 and a settle of one bar is 21. A venue that counts
+requests reads in requests. A refused or failed request is not weighed.
+
+Read `weight_last_minute` against `allowance_per_minute`. A minute over the
+allowance is not itself a fault, since the pace is planned from the expected
+rows of each request. `refusals` rising is: another process behind the same
+address is spending the budget, or the shares in `datawatch.toml` sum to more
+than the venue allows.
+
+The status's `walked` lists what the boot asked of each `walk_candles` width,
+per instrument (see `docs/capture.md`).
+
 ## Scheduled maintenance
 
 Capture writes the archive, and four one-shot tools maintain it. **The tape
@@ -78,7 +108,7 @@ whose flows only call the release binaries as subprocesses.
 | `judge-the-record` | `galata-watch`, which writes its report to `var/status/watch.json` | hourly at :05 |
 | `rebuild-one-day` | `galata-tape-rebuild --replace <venue> <date>` | on demand, for backfills |
 | `derive-the-covariance` | `galata-quant-signals varcov`: the EWMA covariance, computed and committed in Rust | :15 and :45 |
-| `derive-the-signals` | `galata-signals carry`, `jumps`, `liquidity`, `basis`, `flow`, `moments`, `cascade`, `leadlag`, `activity`, `realvol`, `macro` and `jump_risk`, each then `galata-signals-commit` when it wrote rows; not `varcov`, whose writer is `derive-the-covariance`, nor `backtest`, which reads `varcov`'s horizons | :15 and :45 |
+| `derive-the-signals` | `carry`, `jumps`, `liquidity`, `basis`, `flow`, `moments`, `cascade`, `leadlag`, `activity`, `realvol` and `macro`, in that order, each by its one writer: `galata-quant-signals <signal>`, which computes and commits, for a signal in `RUST` (`py/flows/signals.py`); `galata-signals <signal>` and then `galata-signals-commit` when it wrote rows for one in `PYTHON`; not `varcov`, whose writer is `derive-the-covariance`, nor `backtest`, which reads `varcov`'s horizons | :15 and :45 |
 
 **The record's judge reports where its report can be read.** On every run,
 `galata-watch` writes `watch.json` to the status folder:
@@ -128,18 +158,6 @@ cd py && CEREYAN_HOME=~/.cereyan-galata uv run cereyan serve . --no-open
   rate as a nowcast. It says when settlements have stopped.
   `galata-signals jumps` flags each instrument's 5m jumps (Lee–Mykland) and
   states the last day's jump share (Huang–Tauchen) and jump intensity.
-  `galata-signals jump_risk` forecasts, for BTC and ETH, the probability of a
-  jump in each of the next 72 hours (`h` = 1..72): `p_jump_clock` from the
-  clock alone (New York's release slots, the US cash open and close, Globex's
-  weekly open and close, 00:00/08:00/16:00 UTC) and `p_jump` with the sourced
-  CPI, jobs and FOMC releases. Each row's `params` names the hour's events, so
-  the 72 hours read as a calendar of no-trade zones. It is galata-research's
-  registered forecast (`planning/preregistered/jump-risk.md`), declared only
-  as its verdict allowed: no size, no state term, no xyz perp. The target is a
-  jump on Binance's 5m bars; the level runs about 25% high on BTC. Fitted
-  monthly from galata-research's reference store, which the signals job is
-  given; with the event calendar older than 7 days, `p_jump` is absent and
-  says so.
   `galata-signals liquidity` measures each hour's time-weighted quoted spread
   and touch depth, the effective spread and 5 s impact, and Amihud.
   `galata-signals basis` measures each hour's premium over the oracle
@@ -188,11 +206,111 @@ cd py && CEREYAN_HOME=~/.cereyan-galata uv run cereyan serve . --no-open
   its correlation), and `galata-watch` reconciles it against `derive`'s equal-weight ρ over
   the same window when `[watch] max_correlation_target_gap` is declared: a
   Python defect shows up against Rust.
+- **The lane fetches no history.** No signal reads data from outside the
+  record. Published history is fetched by hand with `galata-history` (its own
+  repository; data in `~/marketdata`), never on a schedule.
 
-- **Repairing a period stored short.** `galata-signals <signal> --asof
-  <period end> --redo` computes that period again from the tape and hands it
-  to `galata-signals-commit`, which appends it beside the short row. The hours
-  stored before `wait-for-the-tape` and `hold-the-tape`:
+- **Comparing two writers of a signal.** A calculator moves from
+  `py/signals` to `crates/galata-signals` only after both are shown to write
+  the same rows (`move-signals-to-rust`). `galata-signals-compare` runs both
+  for one signal at one instant and compares their rows field for field:
+  `value` and `n_eff` within a relative tolerance (1e-12 unless given),
+  `params` as parsed JSON, `code` not at all, everything else exactly. A
+  figure against a refusal is a difference whatever the tolerance.
+
+  **On the development Mac, on a scratch root, never on the record.** It
+  refuses a root without the `SCRATCH` marker, a root named as the record
+  (`--record`, or `GALATA_VAR`), and a tape a writer holds. Neither
+  calculator commits, so the same comparison can be run again.
+
+  ```sh
+  # A copy ending the day before the instant; a covariance needs its whole candle history.
+  scripts/make-scratch-root.sh ~/scratch/compare --record var \
+      --from 2019-01-01 --to 2026-12-04 --kinds candles,signals
+  cargo build -j 4 -p galata-signals
+  target/debug/galata-signals-compare varcov --var ~/scratch/compare \
+      --config py/signals/signals.toml --now 2026-12-05T00:15:00Z --horizons 30m,1d,1w --record var
+  ```
+
+  It prints what each calculator said, the rows from each, those matched and
+  left out, the tolerance and the largest difference found, then every
+  difference with its key, its field and both values. Status 0: the writers
+  agree; 1: they differ, or one did not run; 2: a bad argument or a refusal;
+  3: both had nothing to do, and no rows were compared. The scratch root is
+  never made inside the record's root: that is the folder the containers
+  share.
+
+  Two things decide whether a difference means anything
+  (`design/measured.md`, 2026-12-12). **The instant must be later than the
+  copy's last bar**: `galata-quant-signals` reads to the end of the tape,
+  and `--now` only stamps its rows, so end the copy the day before. And
+  **`py/signals`' `varcov` is an oracle for 30m only when every instrument
+  of that universe traded the whole newest half hour**: otherwise the Rust
+  writer states the horizon absent, as specified, and the Python one writes
+  the half hour before.
+
+  **A signal with periods is compared a period at a time, over a span**
+  (`port-ten-signals-to-rust`). `--asof <period end>` names the period for
+  both writers, so one scratch root serves many, and
+  `scripts/compare-signal-span.sh` runs a list of them and totals the
+  result: one line a period, each report kept under `--log`.
+
+  ```sh
+  scripts/compare-signal-span.sh basis --var ~/scratch/compare \
+      --config py/signals/signals.toml --now 2026-12-12T12:00:00Z \
+      --compare target/debug/galata-signals-compare --record var \
+      -- 2026-12-05T08:00:00Z 2026-12-05T09:00:00Z 2026-12-05T10:00:00Z
+  ```
+
+  `--floor <f>` (at most 1e-9, zero unless given) lets two numbers within
+  `f` of each other agree whatever their ratio, for a figure that sits at
+  zero; the report counts the pairs that agreed only by it. `jumps`, like
+  `varcov`, takes no `--asof`: it is compared on a copy ending the day
+  before the instant.
+
+  It is not in the flows image: it needs `py/signals`' environment
+  (`py/signals/.venv/bin/galata-signals`, or `--python`), and it goes when
+  `py/signals` does.
+
+- **The session calendar's closures file.** `basis` and `moments` judge an
+  instrument of a session dex only in Globex's external session. The hours
+  are a rule in `crates/galata-signals/src/sessions.rs`; the days the
+  exchange is closed are `crates/galata-signals/data/globex-closures.toml`,
+  generated from galata-research's exchange calendar and built into the
+  binary. A time outside the file's first and last dates is refused, never
+  guessed. `scripts/check-globex-closures.sh` fails once the file ends
+  within 90 days. To extend it, run galata-research's generator with
+  `py/signals`' own interpreter, which holds galata-research at the commit
+  the signals are pinned to (two runs write the same bytes):
+
+  ```sh
+  py/signals/.venv/bin/python ../galata-research/scripts/write_globex_closures.py \
+      crates/galata-signals/data/globex-closures.toml --first 2025-01-01 --last 2031-12-31
+  py/signals/.venv/bin/python py/signals/tests/write_session_fixture.py
+  cargo test -j 4 -p galata-signals
+  ```
+
+  The second command rewrites the hours the Rust rule is tested against.
+  Then rebuild the image: the file is read when the binary is built.
+
+- **Repairing a period stored short.** The signal's writer computes that
+  period again from the tape with `--asof <period end> --redo` and the rows
+  are appended beside the short ones; a reader takes the newest computation.
+  Which writer is the signal's is in `py/flows/signals.py`. A signal in
+  `RUST` is repaired by one command, which commits:
+
+  ```sh
+  # from the repository's root
+  target/release/galata-quant-signals carry --var var --config py/signals/signals.toml \
+      --asof 2026-12-05T09:00:00Z --redo
+  ```
+
+  Without `--redo` a period already stored is left alone (status 3), and a
+  time that is not a period's end, or a period the tape does not yet hold
+  whole, is refused (status 2). `jumps` and `varcov` follow their bars'
+  closes and take no `--asof`. A signal in `PYTHON` is computed by
+  `galata-signals` and handed to `galata-signals-commit`. The hours stored
+  before `wait-for-the-tape` and `hold-the-tape` were repaired so:
 
   ```sh
   # from the repository's root, with the deployment's configuration
@@ -346,7 +464,7 @@ scripts/install-services.sh --status                     # CONTAINER: state, ima
 | `capture:<venue>` | `galata-datawatch` | the archive and the status folder; where `[capture] staging` is stated, its staging volume `galata-capture-<venue>-staging` too | nowhere |
 | `ledger:<venue>` | `galata-datawatch` | its record, its projection and the status folder | nowhere |
 | `nats` | `galata-nats` | its server configuration, the generated authorization file and a volume of its own | this Mac's tailnet name, port 4222 |
-| `flows` | `galata-flows` | the archive, the tape, the status folder (the record judge's report), galata-research's reference store and the signals' state (`var/signals-state`), and a volume of its own; the operator's bls.gov contact beside its copied configuration | nowhere |
+| `flows` | `galata-flows` | the archive, the tape, the status folder (the record judge's report) and the signals' state (`var/signals-state`), and a volume of its own | nowhere |
 | `markets` | `galata-markets` | the archive, the tape, the status folder and the ledger's projection, **read-only**; never the ledger's record | this Mac's tailnet name, port 8780; and, where `[markets.admitted]` is declared, this Mac's loopback at the port it names, for Tailscale Serve |
 | `risk` | `galata-markets` (it builds `galata-risk`) | the composed configuration only; the book is read from galata-markets | none |
 | `algo:<name>` | named on this Mac alone (`GALATA_ALGOS_IMAGE`, or `var/algos.image`); built in the algo's own repository | the composed configuration and the status folder, for its report; nothing of the record | none |
@@ -453,18 +571,16 @@ scripts/install-services.sh --status                     # CONTAINER: state, ima
   them, and a copy of the configuration taken at each start. A root that
   does not exist is refused, never created.
 - **The lane runs every flow in its container, the signals lane among them**
-  (`containerise-the-signals-lane`). `derive-the-signals` and
-  `update-the-reference` need galata-research, which is private and pinned
+  (`containerise-the-signals-lane`). `derive-the-signals` needs
+  galata-research, which is private and pinned
   by commit in `py/signals`, from its repository and not from a path on
   this machine: `build-images.sh flows` fetches that commit with your own git
   credentials into `var/cache/galata-research.git` (once: a commit it holds
   is not fetched again) and bundles it, and the image installs it from the
   bundle and keeps only the installed package, so no credential enters a
   build. `GALATA_RESEARCH=<checkout>` takes the commit from a local checkout
-  instead; a pin neither holds is refused. The
-  reference store and `var/signals-state` are mounted read-write, so a
-  restart loses neither; `reference.local.toml`, beside the deployment's
-  configuration, is copied beside the lane's copy of it and nowhere else.
+  instead; a pin neither holds is refused. `var/signals-state` is mounted
+  read-write; no reference store is mounted.
   `container exec galata-flows cereyan runs ls` looks at the lane.
 - **Images are built from a tree someone can name.** `build-images.sh`
   refuses uncommitted work, labels each image with `git describe`, and

@@ -11,8 +11,8 @@
 # /app/target/release and /app/config are where a checkout has them, and the
 # runner is not taught that it is in a container.
 #
-# **Eight flows** (containerise-the-signals-lane). `derive-the-signals` and
-# `update-the-reference` run here with py/signals' environment, which pins
+# **Seven flows** (containerise-the-signals-lane). `derive-the-signals` runs
+# here with py/signals' environment, which pins
 # galata-research by commit, from its repository. galata-research is private,
 # so this build does not fetch it: build-images.sh fetches that commit with the
 # operator's credentials and bundles it into build/, the `signals` stage below
@@ -106,11 +106,10 @@ RUN uv sync --frozen --no-dev
 # who reaches the lane can start.
 COPY py/flows/__init__.py py/flows/_runner.py py/flows/compact.py \
      py/flows/project.py py/flows/rebuild.py py/flows/retain.py \
-     py/flows/watch.py py/flows/covariance.py py/flows/signals.py \
-     py/flows/reference.py ./flows/
+     py/flows/watch.py py/flows/covariance.py py/flows/signals.py ./flows/
 # The declared horizons and models, which derive-the-covariance and
 # derive-the-signals read; and py/signals' environment, where _runner finds
-# galata-signals and galata-fetch. Only the environment: not galata-research's
+# galata-signals. Only the environment: not galata-research's
 # source, history or bundle.
 COPY py/signals/signals.toml ./signals/signals.toml
 COPY --from=signals --chown=galata /app/py/signals/.venv ./signals/.venv

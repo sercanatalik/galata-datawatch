@@ -242,6 +242,7 @@ pub fn open_by_strategy(
             order_id: label.to_string(),
             remaining: num("amount").map(|a: Decimal| a - num("filled_amount").unwrap_or_default()),
             price: num("limit_price"),
+            trigger: None,
         });
     }
     by
@@ -315,7 +316,9 @@ fn paced(command: &Command) -> (Paced, String) {
         Command::Place(p) => (Paced::New, p.ticker.as_str().to_string()),
         Command::Amend { ticker, .. } => (Paced::Renewal, ticker.as_str().to_string()),
         Command::Cancel { ticker, .. } => (Paced::Cancel, ticker.as_str().to_string()),
-        Command::CancelStrategy => (Paced::Cancel, String::new()),
+        Command::CancelStrategy | Command::CancelStrategyProtective => {
+            (Paced::Cancel, String::new())
+        }
     }
 }
 
@@ -475,21 +478,39 @@ pub async fn serve<V: DeriveVenue>(
     let mut checks = tokio::time::interval(serving.key_check);
     checks.tick().await;
     tokio::pin!(stop);
+    let mut polled = crate::bus::Polled::new(std::time::Instant::now());
     loop {
+        let took = polled.back(std::time::Instant::now());
+        if took >= crate::bus::HELD_LONG {
+            tracing::warn!(
+                secs = took.as_secs(),
+                "a turn held the loop: the venue budget is spent or the venue is slow"
+            );
+        }
         tokio::select! {
             () = &mut stop => return Ok(()),
             Some(message) = orders.next() => {
-                let message = message.map_err(|e| format!("the order stream ended: {e}"))?;
+                let Some(message) = crate::bus::order_read(&mut polled, message)? else { continue };
                 let redelivered = message.info().map(|i| i.delivered > 1).unwrap_or(false);
+                // Acknowledged as it is taken, before the venue is asked: a
+                // command is sent at most once, and a queue being worked off
+                // is not handed over again meanwhile.
+                let _ = message.ack().await;
                 match serde_json::from_slice::<Message>(&message.payload) {
                     Ok(command) => {
                         let (kind, instrument) = paced(&command.command);
-                        let outcome = match turn(&mut pacer, &mut exec, kind, &instrument, now_ms).await {
-                            Ok(renewed) => {
-                                learn_renewed(&mut windows, &exec, &renewed);
-                                exec.handle(&command, redelivered).await
-                            }
-                            Err(why) => Outcome::Refused(why.to_string()),
+                        let now_micros = i64::try_from(now_ms()).unwrap_or(i64::MAX).saturating_mul(1000);
+                        let outcome = match crate::exec::too_old(&command, now_micros) {
+                            // Before its turn is waited for: a command that
+                            // will not be sent holds nobody up.
+                            Some(refused) => refused,
+                            None => match turn(&mut pacer, &mut exec, kind, &instrument, now_ms).await {
+                                Ok(renewed) => {
+                                    learn_renewed(&mut windows, &exec, &renewed);
+                                    exec.handle(&command, redelivered).await
+                                }
+                                Err(why) => Outcome::Refused(why.to_string()),
+                            },
                         };
                         let refusal = match &outcome {
                             Outcome::Sent(_) | Outcome::Repeat => None,
@@ -514,7 +535,6 @@ pub async fn serve<V: DeriveVenue>(
                     }
                     Err(e) => tracing::warn!(error = %e, "a command that is not one was acknowledged and dropped"),
                 }
-                let _ = message.ack().await;
                 exec.refresh_report();
                 write(&exec);
             }

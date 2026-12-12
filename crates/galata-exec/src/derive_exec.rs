@@ -436,6 +436,11 @@ impl<V: DeriveVenue> DeriveExec<V> {
                 self.cancel_where(sub, |label| label == Some(cloid.as_str()))
                     .await
             }
+            // No trigger is taken on Derive (`protective-orders`, non-goals), so
+            // there is no protective order here to ask for.
+            Command::CancelStrategyProtective => {
+                Outcome::Refused("protective orders are not taken on Derive".into())
+            }
             Command::CancelStrategy => {
                 let Some(number) = self.numbers.get(&m.strategy).copied() else {
                     return Outcome::Refused(format!(

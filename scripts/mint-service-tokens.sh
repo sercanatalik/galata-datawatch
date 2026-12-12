@@ -163,6 +163,11 @@ done
 # galata-markets: its bus password and its clients' tokens.
 markets_names=()
 while read -r name; do markets_names+=("$name"); done < <(markets_secrets)
+# And the tokens it forwards the desk's requests with, where declared
+# (scripts/lib/forward_vars.py).
+while read -r name; do
+    [[ -n "$name" ]] && markets_names+=("$name")
+done < <(python3 "$ROOT/scripts/lib/forward_vars.py" "$CONFIG" 2>/dev/null || true)
 mint markets "${markets_names[@]}"
 # galata-risk: its broker password and its galata-markets token
 # (add-risk-controls).
@@ -181,7 +186,6 @@ for job in $backups; do
     case "$job" in
         restore-test) mint "backup-$job" GALATA_BACKUP_RESTIC_PASSWORD \
                           GALATA_BACKUP_REST_RECORDS GALATA_BACKUP_REST_MARKET ;;
-        reference) mint "backup-$job" GALATA_BACKUP_RESTIC_PASSWORD GALATA_BACKUP_REST_MARKET ;;
         *) mint "backup-$job" GALATA_BACKUP_RESTIC_PASSWORD \
                "GALATA_BACKUP_REST_$(printf '%s' "$job" | tr '[:lower:]' '[:upper:]')" ;;
     esac

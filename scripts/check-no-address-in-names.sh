@@ -64,6 +64,7 @@ allowed() {
         galata-datawatch/src/bin/galata-bus.rs)               ;; # bus-admin's password, to the connection
         galata-markets/src/main.rs)                           ;; # galata-markets' bus password, to the connection
         galata-markets/src/access.rs)                         ;; # a client's token, compared with what a request presents
+        galata-markets/src/forward.rs)                        ;; # the watcher's and the voice service's tokens, to the requests forwarded for the desk (admit-desk-by-tailnet-login)
         galata-risk/src/main.rs)                              ;; # galata-risk's bus password and markets token, to the connections (add-risk-controls)
         galata-paper/src/main.rs)                             ;; # galata-paper's bus password, to the connection (add-paper-trading)
         galata-algo/src/run.rs)                               ;; # an algo's bus password and markets token, to the connections (add-algo-runner)

@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, BooleanArray, Float64Array, Int64Array, StringArray};
+use arrow::array::{Array, ArrayRef, BooleanArray, Float64Array, Int64Array, StringArray};
 use arrow::record_batch::RecordBatch;
 use galata_datawatch::signals;
 
@@ -84,6 +84,88 @@ pub fn batch(rows: &[Row]) -> Result<RecordBatch, String> {
         ],
     )
     .map_err(|e| format!("the rows do not make a signals batch: {e}"))
+}
+
+/// The rows of one batch of the signals schema.
+pub fn from_batch(batch: &RecordBatch) -> Result<Vec<Row>, String> {
+    fn col<'a, T: 'static>(b: &'a RecordBatch, name: &str) -> Result<&'a T, String> {
+        b.column_by_name(name)
+            .and_then(|c| c.as_any().downcast_ref::<T>())
+            .ok_or_else(|| format!("not the signals schema: no {name} of the expected type"))
+    }
+    let s = |name: &str| col::<StringArray>(batch, name);
+    let i = |name: &str| col::<Int64Array>(batch, name);
+    let f = |name: &str| col::<Float64Array>(batch, name);
+    let b = |name: &str| col::<BooleanArray>(batch, name);
+    let (signal, horizon, measure) = (s("signal")?, s("horizon")?, s("measure")?);
+    let (ticker_i, ticker_j, absent) = (s("ticker_i")?, s("ticker_j")?, s("absent")?);
+    let (model, params, code, run_id) = (s("model")?, s("params")?, s("code")?, s("run_id")?);
+    let (h, asof, target, computed) = (
+        i("h")?,
+        i("asof_micros")?,
+        i("target_micros")?,
+        i("computed_micros")?,
+    );
+    let (through, from) = (i("fitted_through_micros")?, i("fit_from_micros")?);
+    let (value, n_eff) = (f("value")?, f("n_eff")?);
+    let (fitted, after_gap) = (b("fitted")?, b("after_gap")?);
+    let text = |a: &StringArray, k: usize| (!a.is_null(k)).then(|| a.value(k).to_string());
+    let int = |a: &Int64Array, k: usize| (!a.is_null(k)).then(|| a.value(k));
+    let float = |a: &Float64Array, k: usize| (!a.is_null(k)).then(|| a.value(k));
+    Ok((0..batch.num_rows())
+        .map(|k| Row {
+            signal: signal.value(k).to_string(),
+            horizon: horizon.value(k).to_string(),
+            measure: measure.value(k).to_string(),
+            ticker_i: ticker_i.value(k).to_string(),
+            ticker_j: text(ticker_j, k),
+            h: h.value(k),
+            value: float(value, k),
+            absent: text(absent, k),
+            n_eff: float(n_eff, k),
+            asof_micros: asof.value(k),
+            target_micros: target.value(k),
+            computed_micros: computed.value(k),
+            fitted_through_micros: int(through, k),
+            fit_from_micros: int(from, k),
+            model: model.value(k).to_string(),
+            params: params.value(k).to_string(),
+            fitted: fitted.value(k),
+            after_gap: after_gap.value(k),
+            code: code.value(k).to_string(),
+            run_id: run_id.value(k).to_string(),
+        })
+        .collect())
+}
+
+/// Write one run's rows as the Arrow IPC hand-off `galata-signals-commit`
+/// reads, through a temporary and a rename, as `py/signals` writes its own.
+pub fn hand_off(rows: &[Row], path: &std::path::Path) -> Result<(), String> {
+    let at = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let batch = batch(rows)?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| at(&e))?;
+    }
+    let name = path.file_name().ok_or_else(|| at(&"not a file name"))?;
+    let temp = path.with_file_name(format!(".{}.writing", name.to_string_lossy()));
+    let file = std::fs::File::create(&temp).map_err(|e| at(&e))?;
+    let mut writer =
+        arrow::ipc::writer::FileWriter::try_new(file, &signals::schema()).map_err(|e| at(&e))?;
+    writer.write(&batch).map_err(|e| at(&e))?;
+    writer.finish().map_err(|e| at(&e))?;
+    std::fs::rename(&temp, path).map_err(|e| at(&e))
+}
+
+/// The rows of a hand-off, whichever calculator wrote it.
+pub fn read_hand_off(path: &std::path::Path) -> Result<Vec<Row>, String> {
+    let at = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let file = std::fs::File::open(path).map_err(|e| at(&e))?;
+    let reader = arrow::ipc::reader::FileReader::try_new(file, None).map_err(|e| at(&e))?;
+    let mut out = Vec::new();
+    for batch in reader {
+        out.extend(from_batch(&batch.map_err(|e| at(&e))?).map_err(|e| at(&e))?);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

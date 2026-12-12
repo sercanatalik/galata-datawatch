@@ -132,12 +132,9 @@ pub const RESTORE_TEST_ALLOWANCE_SECS: i64 = 8 * 86_400;
 pub const RESTORE_TEST_REPORT: &str = "restore-test.json";
 
 /// A backup's cadence, in seconds, by its job's name: the archive and the
-/// records hourly, the reference store daily.
-pub fn backup_cadence_secs(repo: &str) -> i64 {
-    match repo {
-        "reference" => 86_400,
-        _ => 3_600,
-    }
+/// records hourly.
+pub fn backup_cadence_secs(_repo: &str) -> i64 {
+    3_600
 }
 
 /// One venue's galata-exec and guard reports.
@@ -2864,10 +2861,6 @@ mod tests {
         // Two hours: within twice the cadence plus an hour.
         reports.backups[0]["last_success_micros"] = json!(T - 2 * 3_600 * S);
         assert!(ids_of(&judge(&reports, T), "backup:records").is_empty());
-        // The reference store is daily: a day old is well.
-        reports.backups[0]["repo"] = json!("reference");
-        reports.backups[0]["last_success_micros"] = json!(T - 86_400 * S);
-        assert!(ids_of(&judge(&reports, T), "backup:reference").is_empty());
     }
 
     #[test]

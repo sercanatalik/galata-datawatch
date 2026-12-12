@@ -16,10 +16,10 @@
 use serde::Serialize;
 use serde_json::Value;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::accounts::Resolved;
-use crate::exec::{Assets, galatas};
+use crate::exec::{Assets, Protective, galatas, protective};
 use crate::sign::{Action, CancelOne};
 use crate::venue::{Signer, Signing, Venue, signing_of};
 
@@ -60,6 +60,11 @@ pub struct GuardReport {
     pub last_cancelled: Option<(u64, usize)>,
     /// Its last failure, with its time.
     pub last_failure: Option<(u64, String)>,
+    /// Each shared account's protective orders, as the guard last read them
+    /// while galata-exec was stopped: what it left resting. No size, no
+    /// price.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub protective: BTreeMap<String, Protective>,
 }
 
 /// **The guard of one venue's accounts.**
@@ -73,6 +78,9 @@ pub struct Guard<V: Venue> {
     shared: BTreeSet<String>,
     /// The master's alias, where it is declared shared.
     master: Option<String>,
+    /// The dexes galata-exec last reported each account's orders on: read
+    /// first. Every declared dex is read whatever this holds.
+    known: BTreeMap<String, Vec<String>>,
     /// What it reports.
     pub report: GuardReport,
 }
@@ -95,6 +103,7 @@ impl<V: Venue> Guard<V> {
             stale_ms: stale_secs * 1_000,
             shared: BTreeSet::new(),
             master: None,
+            known: BTreeMap::new(),
             report: GuardReport {
                 venue: venue_name.into(),
                 ..GuardReport::default()
@@ -110,10 +119,30 @@ impl<V: Venue> Guard<V> {
         self.shared = shared;
     }
 
+    /// **Where galata-exec last reported open orders**, by account
+    /// (`run::open_dexes`): those dexes are asked for first, so that with a
+    /// budget that does not cover every dex at once the orders known of are
+    /// the first cancelled.
+    pub fn set_known(&mut self, known: BTreeMap<String, Vec<String>>) {
+        self.known = known;
+    }
+
+    /// The declared dexes in the order `alias` is asked for them.
+    fn dexes_first_known(&self, alias: &str) -> Vec<String> {
+        let declared = self.assets.dexes();
+        let known = self.known.get(alias).map(Vec::as_slice).unwrap_or_default();
+        let (mut first, rest): (Vec<String>, Vec<String>) =
+            declared.into_iter().partition(|dex| known.contains(dex));
+        first.extend(rest);
+        first
+    }
+
     /// **One check at `now_ms`** with galata-exec's heartbeat as read (`None`
     /// where its report could not be read): while stale, every open order on
     /// every algo account is cancelled, and on every shared account each one
-    /// bearing a galata mark and no other. How many were.
+    /// bearing a galata mark, except a protective one, and no other. What is
+    /// protective is read from the venue then, by the function galata-exec
+    /// asks (`protective-orders`). How many were cancelled.
     pub async fn check(&mut self, heartbeat_ms: Option<u64>, now_ms: u64) -> usize {
         self.report.checked_ms = now_ms;
         self.report.exec_heartbeat_ms = heartbeat_ms;
@@ -124,21 +153,47 @@ impl<V: Venue> Guard<V> {
         }
         let mut cancelled = 0;
         for (alias, sub) in self.accounts.0.clone() {
-            // On every dex the account trades, not the main one alone.
-            let open = match crate::exec::open_orders(&self.venue, sub, &self.assets).await {
-                Ok(open) => open,
-                Err(e) => {
-                    self.report.last_failure = Some((now_ms, e));
+            // On every dex the account trades, not the main one alone: the
+            // ones galata-exec last reported orders on first. A dex that
+            // cannot be read (the budget spent, the venue silent) does not
+            // keep an algo account's orders on the others from being
+            // cancelled; a shared account is left whole until all are read,
+            // since which orders are protective is judged across them.
+            let shared = self.shared.contains(&alias);
+            let mut open = Vec::new();
+            let mut unread = None;
+            for dex in self.dexes_first_known(&alias) {
+                match crate::exec::open_orders_on(&self.venue, sub, &dex).await {
+                    Ok(on_dex) => open.extend(on_dex),
+                    Err(e) => unread = Some(e),
+                }
+            }
+            if let Some(e) = unread {
+                self.report.last_failure = Some((now_ms, e));
+                if shared {
                     continue;
                 }
-            };
-            // On a shared account, what was placed by hand still rests.
-            let shared = self.shared.contains(&alias);
+            }
+            // On a shared account, what was placed by hand still rests, and
+            // so does a client's take-profit or stop-loss.
+            if shared {
+                let read = Protective::of(&open, now_ms);
+                if !read.every_kind_read {
+                    self.report.last_failure = Some((
+                        now_ms,
+                        format!(
+                            "{alias}: the venue did not state the kind of every client \
+                             order: the ones it did not are cancelled as limit orders"
+                        ),
+                    ));
+                }
+                self.report.protective.insert(alias.clone(), read);
+            }
             let galatas = galatas(BTreeSet::new());
-            let mine = |cloid: Option<&str>| !shared || galatas(cloid);
+            let mine = |o: &Value| !shared || (galatas(o["cloid"].as_str()) && !protective(o));
             let cancels: Vec<CancelOne> = open
                 .iter()
-                .filter(|o| mine(o["cloid"].as_str()))
+                .filter(|o| mine(o))
                 .filter_map(|o| {
                     let (a, _) = self.assets.of(o["coin"].as_str()?)?;
                     Some(CancelOne {
@@ -198,6 +253,77 @@ mod tests {
         )
     }
 
+    // --- The dexes with known orders are read first, and one that cannot
+    //     be read does not keep the others' orders (`bound-exec-venue-waits`).
+
+    async fn metered_guard(v: &Standin, share: f64) -> Guard<crate::run::Metered<Standin>> {
+        let accounts = Resolved(BTreeMap::from([(
+            "acct_s1".to_string(),
+            Address::parse(SUB).unwrap(),
+        )]));
+        let assets = Assets::load(v, &["xyz".to_string()]).await.unwrap();
+        let signer = Signer::new(ApiKey::parse(&"cd".repeat(32)).unwrap(), Network::Mainnet);
+        let metered = crate::run::Metered::new(v.clone(), share);
+        metered.serving();
+        Guard::new(
+            "hyperliquid",
+            metered,
+            Canceller::new(signer),
+            accounts,
+            assets,
+            20,
+        )
+    }
+
+    #[tokio::test]
+    async fn with_a_budget_for_one_dex_the_one_with_known_orders_is_cancelled_first() {
+        let v = Standin::default();
+        v.rest(SUB, Some("0x67610007000000010000000000000001"));
+        v.rest_xyz(SUB, Some("0x67610007000000010000000000000002"));
+        // 24 a minute: one read of the open orders, and its cancel.
+        let mut g = metered_guard(&v, 0.02).await;
+        g.set_known(BTreeMap::from([(
+            "acct_s1".to_string(),
+            vec!["xyz".to_string()],
+        )]));
+        assert_eq!(g.check(None, 1_000_000).await, 1);
+        let left: Vec<_> = v.open_on(SUB).into_iter().filter_map(|o| o.cloid).collect();
+        assert_eq!(
+            left,
+            vec!["0x67610007000000010000000000000001".to_string()],
+            "the main dex was not read"
+        );
+        let (_, why) = g
+            .report
+            .last_failure
+            .clone()
+            .expect("the dex not read is reported");
+        assert!(why.contains(crate::run::BUDGET_SPENT), "{why}");
+    }
+
+    #[tokio::test]
+    async fn with_nothing_known_the_declared_order_stands_and_a_full_budget_reads_all() {
+        let v = Standin::default();
+        v.rest(SUB, Some("0x67610007000000010000000000000001"));
+        v.rest_xyz(SUB, Some("0x67610007000000010000000000000002"));
+        let mut g = metered_guard(&v, 0.02).await;
+        assert_eq!(g.check(None, 1_000_000).await, 1);
+        let left: Vec<_> = v.open_on(SUB).into_iter().filter_map(|o| o.cloid).collect();
+        assert_eq!(
+            left,
+            vec!["0x67610007000000010000000000000002".to_string()],
+            "the main dex is first"
+        );
+
+        let v = Standin::default();
+        v.rest(SUB, None);
+        v.rest_xyz(SUB, None);
+        let mut g = metered_guard(&v, crate::run::guard_share(1, 2)).await;
+        assert_eq!(g.check(None, 1_000_000).await, 2);
+        assert!(v.open_on(SUB).is_empty());
+        assert_eq!(g.report.last_failure, None);
+    }
+
     #[tokio::test]
     async fn a_live_heartbeat_leaves_orders_and_a_stale_one_cancels_them_all() {
         let v = Standin::default();
@@ -251,7 +377,7 @@ mod tests {
             ("acct_s1".to_string(), Address::parse(SUB).unwrap()),
             ("acct".to_string(), Address::parse(MASTER).unwrap()),
         ]));
-        let assets = Assets::load(v, &[]).await.unwrap();
+        let assets = Assets::load(v, &["xyz".to_string()]).await.unwrap();
         let signer = Signer::new(ApiKey::parse(&"cd".repeat(32)).unwrap(), Network::Mainnet);
         let mut g = Guard::new(
             "hyperliquid",
@@ -355,5 +481,67 @@ mod tests {
         v.rest(SUB, None);
         let mut g = guard(&v).await;
         assert_eq!(g.check(None, 1).await, 1);
+    }
+
+    // --- A client's take-profit or stop-loss outlives galata-exec
+    //     (`execution-gateway`, "galata-exec is hung with a client's stop")
+
+    #[tokio::test]
+    async fn a_stale_heartbeat_cancels_the_clients_limit_and_leaves_its_stop() {
+        let v = Standin::default();
+        let limit = v.rest(MASTER, Some(&client_cloid("o-1")));
+        let stop = v.rest_trigger(MASTER, &client_cloid("a-stop"));
+        let far = v.rest_trigger_xyz(MASTER, &client_cloid("b-stop"));
+        // On the algo account nothing is protective, whatever it looks like.
+        v.rest_trigger(SUB, &client_cloid("c-stop"));
+        let mut g = guard_of_both(&v).await;
+        assert_eq!(g.check(Some(100_000), 121_000).await, 2, "one on each");
+        let left: Vec<u64> = v.open_on(MASTER).iter().map(|o| o.oid).collect();
+        assert_eq!(left, vec![stop, far], "both stops still rest");
+        assert!(!left.contains(&limit));
+        assert!(v.open_on(SUB).is_empty());
+
+        // What it left is in its own report: a count, the time of the read,
+        // and that every kind could be read. No size, no price.
+        let report = serde_json::to_value(&g.report).unwrap();
+        let read = &report["protective"]["acct"];
+        assert_eq!(read["count"], 2);
+        assert_eq!(read["read_ms"], 121_000);
+        assert_eq!(read["every_kind_read"], true);
+        assert_eq!(read.as_object().unwrap().len(), 3);
+        assert!(report["protective"].get("acct_s1").is_none());
+
+        // Still stale, checked again: the stops are never touched.
+        assert_eq!(g.check(Some(100_000), 122_000).await, 0);
+        assert_eq!(v.open_on(MASTER).len(), 2);
+        // And through all of it the guard signed cancels alone.
+        let sent = v.with(|s| s.sent.clone());
+        assert!(!sent.is_empty());
+        assert!(sent.iter().all(|b| b["action"]["type"] == "cancel"));
+    }
+
+    #[tokio::test]
+    async fn the_guard_cancels_a_client_order_whose_kind_the_venue_does_not_state() {
+        let v = Standin::default();
+        v.rest_unstated(MASTER, &client_cloid("who-knows"));
+        let stop = v.rest_trigger(MASTER, &client_cloid("a-stop"));
+        let mut g = guard_of_both(&v).await;
+        assert_eq!(g.check(None, 5).await, 1);
+        let left: Vec<u64> = v.open_on(MASTER).iter().map(|o| o.oid).collect();
+        assert_eq!(left, vec![stop]);
+        assert!(!g.report.protective["acct"].every_kind_read);
+        let (_, why) = g.report.last_failure.clone().expect("reported");
+        assert!(why.contains("did not state the kind"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn the_guard_and_galata_exec_ask_the_same_listing() {
+        let v = Standin::default();
+        v.rest(SUB, None);
+        let mut g = guard(&v).await;
+        g.check(None, 1).await;
+        let asked = v.with(|s| s.asked.clone());
+        assert!(asked.iter().any(|k| k == crate::exec::OPEN_ORDERS));
+        assert!(!asked.iter().any(|k| k == "openOrders"), "{asked:?}");
     }
 }

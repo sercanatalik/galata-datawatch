@@ -130,6 +130,10 @@ EXPOSE_ALLOWED = {
     # (`access.rs`). Added 2026-11-26 with `add-galata-markets`.
     "crates/galata-markets/src/main.rs",
     "crates/galata-markets/src/access.rs",
+    # galata-markets: the watcher's and the voice service's tokens, to the
+    # requests it forwards for the desk (`forward.rs`). Added 2026-12-12 with
+    # `admit-desk-by-tailnet-login`.
+    "crates/galata-markets/src/forward.rs",
     # galata-risk: its bus password, to the connection, and its galata-markets
     # token, to the requests it makes (`main.rs`). Added 2026-11-28 with
     # `add-risk-controls`.

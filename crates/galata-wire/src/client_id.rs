@@ -48,6 +48,32 @@ pub fn name_of(number: u16) -> Option<&'static str> {
         .map(|(name, _)| *name)
 }
 
+/// **Whether an open order is protective** (`protective-orders`, design D1
+/// and D2): a client's take-profit or stop-loss, which the start cancel, a
+/// halt and the guard leave resting on a shared account.
+///
+/// It is so on the venue's word, never on galata's label: the order bears a
+/// client's mark with a number galata gave a client, AND the venue's own
+/// listing says it is a trigger AND reduce-only. Such an order can only
+/// shrink a position, so leaving it while nobody watches adds no risk.
+///
+/// **A flag the listing did not state is not a yes.** An order whose kind
+/// could not be read is not protective and is cancelled with the rest: an
+/// unknown order left resting may be a limit order, and a limit order left
+/// unattended is what the three cancels exist to stop.
+///
+/// One function, so galata-exec and its guard cannot disagree.
+pub fn is_protective(
+    cloid: Option<&str>,
+    is_trigger: Option<bool>,
+    reduce_only: Option<bool>,
+    is_client: impl Fn(u16) -> bool,
+) -> bool {
+    matches!(Placed::of(cloid), Placed::Client(id) if is_client(id.number))
+        && is_trigger == Some(true)
+        && reduce_only == Some(true)
+}
+
 /// What a client's name on the strategy window starts with: `client-<name>`.
 /// Reserved: refused as a strategy's name wherever one is named, so a
 /// client's orders are never read as a strategy's.
@@ -143,6 +169,25 @@ impl ClientId {
         })
     }
 
+    /// **The id of the take-profit or stop-loss an entry carries**
+    /// (`protective-orders`): the same client, and a tail that is a function
+    /// of the entry's own id and the kind alone. So galata-exec, which signs
+    /// the child, and anything that later reads it derive the same id with
+    /// no stored table, and a child bears its client's mark as the entry
+    /// does: that mark is half of what makes it protective.
+    pub fn child(self, kind: crate::exec::TriggerKind) -> ClientId {
+        let mut bytes = Vec::with_capacity(12 + 12);
+        bytes.extend_from_slice(&self.tail);
+        bytes.extend_from_slice(match kind {
+            crate::exec::TriggerKind::TakeProfit => b"/take_profit",
+            crate::exec::TriggerKind::StopLoss => b"/stop_loss",
+        });
+        ClientId {
+            number: self.number,
+            tail: fold(fnv1a_128(&bytes)),
+        }
+    }
+
     /// The 16 bytes.
     pub fn to_bytes(self) -> [u8; 16] {
         let mut b = [0u8; 16];
@@ -216,6 +261,10 @@ fn fold(hash: u128) -> [u8; 12] {
 mod tests {
     use super::*;
 
+    /// The ids `mcp`'s entry `o-1` gives its take-profit and its stop-loss.
+    const PINNED_TP: &str = "0x67630001291eac5edc203a0c14425ad9";
+    const PINNED_SL: &str = "0x6763000176d7b62f96213b30103b820b";
+
     #[test]
     fn every_order_client_has_a_number_of_its_own() {
         let mut numbers: Vec<u16> = ORDER_CLIENTS.iter().map(|(_, n)| *n).collect();
@@ -271,6 +320,119 @@ mod tests {
     fn a_missing_number_or_order_id_is_refused() {
         assert_eq!(ClientId::derive(0, "o-1"), Err(ClientIdError::NoNumber));
         assert_eq!(ClientId::derive(1, ""), Err(ClientIdError::NoOrderId));
+    }
+
+    #[test]
+    fn protective_is_a_clients_reduce_only_trigger_on_the_venues_word() {
+        let client = ClientId::derive(1, "a-stop").unwrap().to_cloid();
+        let unknown_client = ClientId::derive(900, "a-stop").unwrap().to_cloid();
+        let algo = "0x67610007000000010000000000000029";
+        let known = |n: u16| name_of(n).is_some();
+        // (what it is, client id, is a trigger, reduce-only, protective)
+        /// What it is, its client id, the venue's two flags, and whether
+        /// it is protective.
+        type Case<'a> = (&'a str, Option<&'a str>, Option<bool>, Option<bool>, bool);
+        let cases: [Case; 10] = [
+            (
+                "a client's stop or take-profit",
+                Some(&client),
+                Some(true),
+                Some(true),
+                true,
+            ),
+            (
+                "a client's limit order",
+                Some(&client),
+                Some(false),
+                Some(false),
+                false,
+            ),
+            (
+                "a client's reduce-only limit",
+                Some(&client),
+                Some(false),
+                Some(true),
+                false,
+            ),
+            (
+                "a client's trigger that may open",
+                Some(&client),
+                Some(true),
+                Some(false),
+                false,
+            ),
+            (
+                "an algo's order, whatever it says",
+                Some(algo),
+                Some(true),
+                Some(true),
+                false,
+            ),
+            (
+                "an order with no mark",
+                Some("0x00000000000000000000000000000001"),
+                Some(true),
+                Some(true),
+                false,
+            ),
+            (
+                "an order with no client id",
+                None,
+                Some(true),
+                Some(true),
+                false,
+            ),
+            (
+                "a mark with a number given to no client",
+                Some(&unknown_client),
+                Some(true),
+                Some(true),
+                false,
+            ),
+            (
+                "a listing that does not say trigger",
+                Some(&client),
+                None,
+                Some(true),
+                false,
+            ),
+            (
+                "a listing that does not say reduce-only",
+                Some(&client),
+                Some(true),
+                None,
+                false,
+            ),
+        ];
+        for (what, cloid, is_trigger, reduce_only, expected) in cases {
+            assert_eq!(
+                is_protective(cloid, is_trigger, reduce_only, known),
+                expected,
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_entrys_children_are_its_clients_and_each_has_an_id_of_its_own() {
+        use crate::exec::TriggerKind;
+        let entry = ClientId::derive(1, "o-1").unwrap();
+        let (tp, sl) = (
+            entry.child(TriggerKind::TakeProfit),
+            entry.child(TriggerKind::StopLoss),
+        );
+        assert_eq!((tp.number, sl.number), (1, 1), "the entry's client");
+        assert!(tp != sl && tp != entry && sl != entry);
+        // The same entry always derives the same children.
+        assert_eq!(tp, entry.child(TriggerKind::TakeProfit));
+        // Another entry's are others.
+        let other = ClientId::derive(1, "o-2").unwrap();
+        assert_ne!(tp, other.child(TriggerKind::TakeProfit));
+        // A child decodes as a client's order, as the venue hands it back.
+        assert_eq!(ClientId::decode(&sl.to_cloid()), Some(sl));
+        // Pinned: an id already at the venue must derive the same for good.
+        assert_eq!(tp.to_cloid(), PINNED_TP);
+        assert_eq!(sl.to_cloid(), PINNED_SL);
     }
 
     #[test]

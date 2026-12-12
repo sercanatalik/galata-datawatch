@@ -1614,6 +1614,7 @@ dependencies = [
  "galata-segments",
  "galata-wire",
  "http-body-util",
+ "hyper-util",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -1654,17 +1655,18 @@ dependencies = [
 
 [[package]]
 name = "galata-quant"
-version = "0.1.0"
-source = "git+https://github.com/sercanatalik/galata-quant?tag=v0.1.0#f1c95f8cfdd1c0e2fc392b72d03f542ef52acba7"
+version = "0.5.0"
+source = "git+https://github.com/sercanatalik/galata-quant?tag=v0.5.0#569fb46fdc86acce1268a82dbee18c81e4af6033"
 dependencies = [
+ "libm",
  "nalgebra",
  "statrs",
 ]
 
 [[package]]
 name = "galata-quant"
-version = "0.5.0"
-source = "git+https://github.com/sercanatalik/galata-quant?tag=v0.5.0#569fb46fdc86acce1268a82dbee18c81e4af6033"
+version = "0.6.0"
+source = "git+https://github.com/sercanatalik/galata-quant?tag=v0.6.0#58e38226c7925a9d29614696821b5c0b2dfe2686"
 dependencies = [
  "libm",
  "nalgebra",
@@ -1714,13 +1716,14 @@ version = "0.1.0"
 dependencies = [
  "arrow",
  "galata-datawatch",
- "galata-quant 0.1.0",
+ "galata-quant 0.6.0",
  "galata-segments",
  "galata-wire",
  "jiff",
  "nalgebra",
  "parquet",
  "serde",
+ "serde_json",
  "tempfile",
  "toml 1.1.6+spec-1.1.0",
 ]

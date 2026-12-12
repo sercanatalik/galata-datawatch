@@ -588,6 +588,13 @@ impl Adapter for Hyperliquid {
         })
     }
 
+    /// Every `info` read capture makes outside the paged series (`meta`,
+    /// `spotMetaAndAssetCtxs`, the outcome listings) is in the venue's
+    /// 20-weight class; only a handful of reads capture never makes weigh 2.
+    fn read_weight(&self, _channel: &str) -> u32 {
+        20
+    }
+
     /// **Each captured dex's universe, every five minutes**, for reference
     /// data. The symbols asked about are the dexes, the main one as `""`;
     /// one answer covers every captured coin on its dex.

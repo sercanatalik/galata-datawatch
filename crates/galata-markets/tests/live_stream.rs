@@ -276,6 +276,7 @@ async fn a_stream_after_a_tape_bound_holds_every_envelope_once_with_the_history(
             ticker: Some("BTC".into()),
             from: 0,
             to: 1_000_000,
+            format: None,
         },
         Limits::default(),
     )

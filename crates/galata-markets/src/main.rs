@@ -249,8 +249,21 @@ async fn serve(listen: &str) -> Result<(), String> {
                 trades_real_accounts = environment.trades_real_accounts,
                 "galata-markets serving admitted logins"
             );
-            let app =
-                galata_markets::admitted_service(Arc::new(admitted), &environment, markets.clone());
+            // Where the desk's watcher and voice requests go (design D9). One
+            // with no address or no token is not forwarded to, and the rest
+            // is served.
+            let forwarding = galata_markets::forward::Forwarding::from_config(
+                config.markets.as_ref(),
+                &EnvSecrets,
+            )?;
+            let (watcher, voice) = forwarding.said();
+            tracing::info!(watcher, voice, "forwarding for the desk");
+            let app = galata_markets::admitted_service(
+                Arc::new(admitted),
+                &environment,
+                Arc::new(forwarding),
+                markets.clone(),
+            );
             Some((listener, app))
         }
         None => None,

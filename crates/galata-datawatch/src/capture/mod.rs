@@ -21,6 +21,7 @@ pub mod import;
 pub mod poll;
 pub mod run;
 pub mod session;
+pub mod spend;
 pub mod status;
 pub mod subscriptions;
 pub mod walk;

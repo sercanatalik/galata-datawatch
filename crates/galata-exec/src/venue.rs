@@ -28,6 +28,15 @@ pub trait Venue: Send + Sync {
     fn info(&self, body: Value) -> impl Future<Output = Result<Value, VenueError>> + Send;
     /// A signed exchange request, as the venue takes it.
     fn exchange(&self, body: Value) -> impl Future<Output = Result<Value, VenueError>> + Send;
+    /// **Its caller now serves a loop** (`execution-gateway`, "Its share of
+    /// the venue budget is declared"): from here a request that would wait
+    /// long for the budget fails in place of waiting. Nothing, for a venue
+    /// that is not metered.
+    fn serving(&self) {}
+    /// How many requests it has failed for the budget since it started.
+    fn budget_refused(&self) -> u64 {
+        0
+    }
 }
 
 /// Hyperliquid over HTTPS.

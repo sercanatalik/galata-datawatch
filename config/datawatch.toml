@@ -57,10 +57,12 @@ candle = "1m"
 # Bar widths the walk FETCHES beside `candle`, never subscribed live. The venue
 # serves the most recent ~5,000 bars of each on a rolling window (measured
 # 2026-09-25: 1h back to 2026-03-01, 4h to 2024-06-14, 1d from listing), so a
-# width not declared here is history leaving the venue uncaptured. Each is
-# asked for its whole reach on every boot, as fills AFTER the live subscription
-# (pace-by-the-venue-weight): 18 pages across six instruments, ~104 weight each,
-# ~6 min at walk_share 0.25.
+# width not declared here is history leaving the venue uncaptured. On boot each
+# is asked per instrument, as fills AFTER the live subscription
+# (pace-by-the-venue-weight), from the newest bar of it the record holds: about
+# 21 weight a request. An instrument or a width with none held inside
+# cold_start_days is asked for its whole reach, ~104 weight a page. The status
+# lists what each ask was (`walked`).
 walk_candles = ["1h", "4h", "1d"]
 # How many days of SETTLED funding the walk asks for, on every boot. Without it
 # the funding walk resumes from the record's receipt clock and reaches back only
@@ -468,7 +470,9 @@ instruments = []
 #   # SHARED ACCOUNTS: the master or its sub-accounts, which the owner also
 #   # trades by hand. galata-exec touches only the orders it placed there,
 #   # takes them from the clients named below and never from an algo, and
-#   # asks the venue for no cancel deadline. An alias is under `accounts` or
+#   # asks the venue for no cancel deadline. A client's take-profit or
+#   # stop-loss there is left resting by the start cancel, the guard and a
+#   # halt (docs/execution.md). An alias is under `accounts` or
 #   # under `shared`, never both. Optional: absent, none.
 #   shared = ["example"]
 #   agent_key_var = "GALATA_EXEC_HL_AGENT_KEY"
@@ -570,6 +574,16 @@ aliases = { UBTC = "BTC", UETH = "ETH", USOL = "SOL" }
 #   listen = "0.0.0.0:8781"                   # inside the container
 #   address = "<host's tailnet name>:8445"    # what Serve is asked under
 #   logins = ["<login>"]                      # empty or absent: nobody
+#
+#   # Where this environment's watcher and voice service answer, for the
+#   # desk's requests to them: /v1/watcher/<path> and /v1/voice/<path> on
+#   # the admitted listener are passed on, with a token galata-markets
+#   # reads from the vault for each (GALATA_MARKETS_UPSTREAM_WATCHER,
+#   # GALATA_MARKETS_UPSTREAM_VOICE). Plain http://<host>:<port>, no path.
+#   # One not declared is not forwarded to, and the desk is told which.
+#   [markets.forward]
+#   watcher = "http://<host's tailnet name>:<port>"
+#   voice = "http://<host's tailnet name>:<port>"
 #
 #   # The desk's own accounts and limits are a client's, as mcp's are:
 #   # [exec.<venue>.clients.desk], above. It reads them back, with which

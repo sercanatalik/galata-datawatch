@@ -9,7 +9,8 @@
 # *inside its engine*, holding its processor (and galata-record) throughout.
 # With one processor the record's judge and the retention report would wait
 # behind it. So: one processor for a writer, plus one for each scheduled flow
-# that holds no record (the judge, the retention report, the reference). The
+# that holds no record (the judge, the retention report): three. The fourth was
+# the reference update's, which is retired, and is left as it was. The
 # writers still run one at a time, because galata-record has one unit.
 #
 # **engine_scope = "project"**: any engine serves any flow module of the lane

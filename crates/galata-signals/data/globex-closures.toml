@@ -1,0 +1,27 @@
+# CME Globex's weekday closures: a session dated D is closed.
+# GENERATED, never typed by hand. To regenerate, in galata-research:
+#   <galata-datawatch>/py/signals/.venv/bin/python scripts/write_globex_closures.py \
+#       <galata-datawatch>/crates/galata-signals/data/globex-closures.toml
+# A time outside [first, last] is refused by the reader, and
+# scripts/check-globex-closures.sh fails 90 days before `last`.
+calendar = "CMES"
+generator = "galata-research 187c56b015fdf29f618d9e1e85276de92f4f0129 scripts/write_globex_closures.py, exchange_calendars 4.13.2"
+first = "2025-01-01"
+last = "2029-12-31"
+closures = [
+    "2025-01-01",
+    "2025-01-09",
+    "2025-04-18",
+    "2025-12-25",
+    "2026-01-01",
+    "2026-04-03",
+    "2026-12-25",
+    "2027-01-01",
+    "2027-03-26",
+    "2027-12-24",
+    "2028-04-14",
+    "2028-12-25",
+    "2029-01-01",
+    "2029-03-30",
+    "2029-12-25",
+]

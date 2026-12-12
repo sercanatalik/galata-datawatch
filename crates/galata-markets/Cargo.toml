@@ -38,6 +38,11 @@ async-nats.workspace = true
 # The server: routes, query strings, JSON and server-sent events.
 axum = "0.8"
 futures-util.workspace = true
+# The client the desk's watcher and voice requests are forwarded with
+# (tailnet-admission, design D9): plain HTTP to two addresses on the tailnet.
+# hyper is linked already, as the server; this adds no TLS and no venue
+# transport (`check-markets-no-transport.sh`).
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 serde.workspace = true
 serde_json.workspace = true
 # An algo's token is known by its SHA-256 (add-algo-runner, design D4).

@@ -361,6 +361,7 @@ mod tests {
                 order_id: "8".into(),
                 remaining: Some(n("1")),
                 price: Some(n("95000")),
+                trigger: None,
             }],
         };
         let Event::StateSet(set) = open_orders("hyperliquid", "acct_s1", "a1", &o)
@@ -420,6 +421,7 @@ mod tests {
                     order_id: (*id).into(),
                     remaining: Some(n(left)),
                     price: Some(n("1000")),
+                    trigger: None,
                 })
                 .collect(),
         };

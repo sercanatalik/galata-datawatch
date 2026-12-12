@@ -349,6 +349,12 @@ impl Archive {
         &self.root
     }
 
+    /// Where commits are made durable first, where staging is on: the same
+    /// layout as [`Archive::root`], holding what is not yet promoted.
+    pub fn staging_root(&self) -> Option<&Path> {
+        self.staging.as_deref()
+    }
+
     /// The subtree this handle answers questions about.
     fn scope_path(&self) -> PathBuf {
         match &self.scope {

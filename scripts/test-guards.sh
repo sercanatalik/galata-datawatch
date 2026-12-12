@@ -170,14 +170,14 @@ prove "check-container-launch (galata-markets mounts the record writable)" \
 prove "check-container-launch (the jobs lane mounts the service tokens)" \
     "$ROOT/scripts/check-container-launch.sh" \
     "$ROOT/scripts/run-service.sh" \
-    replace '        lane_mounts+=(-v "$reference:/galata-research/var/reference")' \
-    '        lane_mounts+=(-v "$reference:/galata-research/var/reference" -v "$ROOT/var/tokens:/app/var/tokens")'
+    replace '        lane_mounts=("${ROOT_MOUNTS[@]}")' \
+    '        lane_mounts=("${ROOT_MOUNTS[@]}" -v "$ROOT/var/tokens:/app/var/tokens")'
 
-prove "check-container-launch (the jobs lane loses the reference store)" \
+prove "check-container-launch (the jobs lane is given a reference store)" \
     "$ROOT/scripts/check-container-launch.sh" \
     "$ROOT/scripts/run-service.sh" \
-    replace '        lane_mounts+=(-v "$reference:/galata-research/var/reference")' \
-    ''
+    replace '        lane_mounts=("${ROOT_MOUNTS[@]}")' \
+    '        lane_mounts=("${ROOT_MOUNTS[@]}" -v "$ROOT/../galata-research/var/reference:/galata-research/var/reference")'
 
 prove "check-container-launch (galata-markets mounts the ledger's record)" \
     "$ROOT/scripts/check-container-launch.sh" \
@@ -466,7 +466,7 @@ prove "check-python-flows (subprocess outside the runner)" \
 prove "check-python-flows (a spawn without env=)" \
       ./scripts/check-python-flows.sh \
       py/flows/_runner.py replace \
-      $'        env=job_env(config) | {name: str(Path(path).resolve()) for name, path in (paths or {}).items()} | dict(env or {}),\n' \
+      $'        env=job_env(config),\n' \
       ''
 
 # 4. The retention flow asked to delete.
@@ -510,6 +510,27 @@ prove "check-algo-token-script (the token is shown as it is stored)" \
       scripts/algo-token.sh replace \
       'if ! printf '"'"'%s'"'"' "$token" | "$gv" set "$var" --env "$env" >/dev/null; then' \
       'if ! printf '"'"'%s'"'"' "$token" | tee /dev/stderr | "$gv" set "$var" --env "$env" >/dev/null; then'
+
+# A scratch root is never made inside the record (add-signal-tape-readers).
+prove "check-scratch-root-script (a destination inside the record is taken)" \
+      ./scripts/check-scratch-root-script.sh \
+      scripts/make-scratch-root.sh replace \
+      'if real_dest == real_record or real_record in real_dest.parents:' \
+      'if False:'
+
+# The closures file about to run out (port-ten-signals-to-rust).
+prove "check-globex-closures (the file has run out)" \
+      ./scripts/check-globex-closures.sh \
+      crates/galata-signals/data/globex-closures.toml replace \
+      'last = "2029-12-31"' \
+      'last = "2026-01-31"'
+
+# The margin dropped, so the file is watched only once it has run out.
+prove "check-globex-closures (no margin before the end)" \
+      ./scripts/check-globex-closures.sh \
+      scripts/check-globex-closures.sh replace \
+      'if left < margin:' \
+      'if left < 0:'
 
 # The floor that keeps an older gv, which reads through the owner key, away
 # from a service's token.
