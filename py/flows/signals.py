@@ -49,9 +49,9 @@ CALCULATORS = ("carry", "jumps", "liquidity", "basis", "flow", "moments", "casca
 # Written by py/signals, each with its own hand-off inside the record's root.
 # A commit removes its hand-off; a commit that failed leaves it, and that
 # calculator's next run writes over it.
-PYTHON = ("carry", "jumps", "liquidity", "basis", "flow", "moments", "cascade", "leadlag", "activity", "realvol", "macro", "jump_risk")
+PYTHON = ("carry", "jumps", "liquidity", "basis", "flow", "moments", "cascade", "leadlag", "activity", "realvol", "jump_risk")
 # Written by galata-quant-signals, which commits its own rows.
-RUST: tuple[str, ...] = ()
+RUST: tuple[str, ...] = ("macro",)
 STAGING = _runner.REPO / "var" / "signals-staging"
 # The declared horizons, models and baselines: a committed file, named here
 # rather than found by the calculator relative to wherever it is installed.
