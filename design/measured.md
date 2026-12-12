@@ -7582,10 +7582,10 @@ weekend hours, the Globex close on Friday and the daily break.
   `trade_r2` of 2.862945680526252e-8 against 2.862945724935173e-8, 4.4e-16
   apart. Every other measure of both signals agreed without a floor. With
   `--floor 1e-12` both spans agree, the report counting 35 and 6 pairs
-  decided by it. Design D4 allows a floor for a figure under 1e-12 in
-  magnitude; these are larger, so **this use of the floor is beyond the
-  design's letter and waits for the owner's word**, as does the switch of
-  the two signals.
+  decided by it. Design D4 allowed a floor for a figure under 1e-12 in
+  magnitude; these are larger. **The owner allowed the floor of 1e-12 for
+  these three measures on 2026-12-12** (the design is amended), and both
+  signals changed writer with it.
 - **`jumps` on the candle history through 2026-12-12 10:35** agreed as
   well (270 rows, 6.2e-16).
 
@@ -7616,6 +7616,14 @@ wrote those figures absent, for the same reason in the same words. Their
 arithmetic is held by unit tests alone, as is `activity`'s weekend bucket.
 A tape with trades and the weeks of stored hours before them (production's)
 would close this.
+
+**The owner accepted this as a stated departure on 2026-12-12**: `activity`
+and `liquidity` changed writer on the 70 hours above. Owed at the production
+deploy: the first day of Rust rows read against the day before for
+`activity`'s `volume_z`, `count_z`, `size_z` and `volume_pct`, its weekend bucket,
+and `liquidity`'s `spread_z_7d`. The same deploy carries the image build and
+the lane's run time and peak, which were not taken on the development Mac:
+it runs no jobs lane and holds no trades since 2026-11-19.
 
 **One hour of quotes** (task 7.1; `examples/read_day.rs <tape> quotes <day>
 <hour> [<ticker>]`, one read per process, the `rust:1.98.1-bookworm` image,
