@@ -108,7 +108,7 @@ whose flows only call the release binaries as subprocesses.
 | `judge-the-record` | `galata-watch`, which writes its report to `var/status/watch.json` | hourly at :05 |
 | `rebuild-one-day` | `galata-tape-rebuild --replace <venue> <date>` | on demand, for backfills |
 | `derive-the-covariance` | `galata-quant-signals varcov`: the EWMA covariance, computed and committed in Rust | :15 and :45 |
-| `derive-the-signals` | `carry`, `jumps`, `liquidity`, `basis`, `flow`, `moments`, `cascade`, `leadlag`, `activity`, `realvol` and `macro`, in that order, each by its one writer: `galata-quant-signals <signal>`, which computes and commits, for a signal in `RUST` (`py/flows/signals.py`); `galata-signals <signal>` and then `galata-signals-commit` when it wrote rows for one in `PYTHON`; not `varcov`, whose writer is `derive-the-covariance`, nor `backtest`, which reads `varcov`'s horizons | :15 and :45 |
+| `derive-the-signals` | `carry`, `jumps`, `liquidity`, `basis`, `flow`, `moments`, `cascade`, `leadlag`, `activity`, `realvol` and `macro`, in that order, each by `galata-quant-signals <signal>`, which computes and commits: every signal is in `RUST` (`py/flows/signals.py`) since `realvol` moved, so a run starts no Python calculator. One moved back to `PYTHON` would be run by `galata-signals <signal>` and then `galata-signals-commit` when it wrote rows. Not `varcov`, whose writer is `derive-the-covariance`, nor `backtest`, which reads `varcov`'s horizons | :15 and :45 |
 
 **The record's judge reports where its report can be read.** On every run,
 `galata-watch` writes `watch.json` to the status folder:
@@ -305,11 +305,20 @@ cd py && CEREYAN_HOME=~/.cereyan-galata uv run cereyan serve . --no-open
       --asof 2026-12-05T09:00:00Z --redo
   ```
 
+  A daily signal's period ends at midnight UTC. `realvol`'s day, which reads
+  no bar closing after the day it is given:
+
+  ```sh
+  target/release/galata-quant-signals realvol --var var --config py/signals/signals.toml \
+      --asof 2026-12-05T00:00:00Z --redo
+  ```
+
   Without `--redo` a period already stored is left alone (status 3), and a
   time that is not a period's end, or a period the tape does not yet hold
   whole, is refused (status 2). `jumps` and `varcov` follow their bars'
-  closes and take no `--asof`. A signal in `PYTHON` is computed by
-  `galata-signals` and handed to `galata-signals-commit`. The hours stored
+  closes and take no `--asof`. No signal is in `PYTHON` now; one moved back
+  would be computed by `galata-signals` and handed to
+  `galata-signals-commit`. The hours stored
   before `wait-for-the-tape` and `hold-the-tape` were repaired so:
 
   ```sh

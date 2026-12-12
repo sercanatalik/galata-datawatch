@@ -18,8 +18,16 @@
 //! - **A figure against a refusal is a difference whatever the tolerance**,
 //!   and so are two different reasons.
 //!
-//! Fitted figures are not accepted this way: those are re-run
-//! (`move-signals-to-rust`, design D3).
+//! - **A fitted measure may be given its own tolerance**
+//!   (`port-realvol-to-rust`, design D2): a figure that comes out of a
+//!   least-squares fit agrees between two solvers only as far as the fit is
+//!   determined. The measures are named and their tolerance stated, at most
+//!   [`MAX_FITTED`]; every other measure keeps the first tolerance, so a
+//!   wrong sum is not hidden behind a loose one. The report gives the largest
+//!   difference of each kind apart.
+//!
+//! The fitted covariance horizons are not accepted this way: those are
+//! re-run (`move-signals-to-rust`, design D3).
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -57,6 +65,17 @@ pub fn name(key: &Key) -> String {
 /// The largest absolute floor a comparison may be given (design D4).
 pub const MAX_FLOOR: f64 = 1e-9;
 
+/// The loosest tolerance fitted measures may be given: past it a regression
+/// is too ill-conditioned for either solver's digits to mean much.
+pub const MAX_FITTED: f64 = 1e-8;
+
+/// The measures that come out of a fit, and the tolerance they are held to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fitted {
+    pub measures: Vec<String>,
+    pub tolerance: f64,
+}
+
 /// One field of one matched pair that does not agree.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Difference {
@@ -85,6 +104,11 @@ pub struct Report {
     pub matched: usize,
     /// The largest relative difference among matched values.
     pub largest: f64,
+    /// The fitted measures and their tolerance, when stated.
+    pub fitted: Option<Fitted>,
+    /// The largest relative difference among the fitted measures' rows,
+    /// which `largest` then does not speak of.
+    pub largest_fitted: f64,
     pub missing_from_python: Vec<String>,
     pub missing_from_rust: Vec<String>,
     pub duplicates: Vec<String>,
@@ -114,6 +138,14 @@ impl Report {
             "tolerance: {:e} relative; largest difference found: {:e}\n",
             self.tolerance, self.largest
         ));
+        if let Some(f) = &self.fitted {
+            out.push_str(&format!(
+                "fitted tolerance: {:e} relative, for {}; largest difference found: {:e}\n",
+                f.tolerance,
+                f.measures.join(", "),
+                self.largest_fitted
+            ));
+        }
         out.push_str(&format!(
             "floor: {:e} absolute; pairs that agreed only by it: {}\n",
             self.floor, self.by_floor
@@ -234,7 +266,25 @@ fn json_differs(
 }
 
 fn pair(key: &str, python: &Row, rust: &Row, rule: Rule, report: &mut Report) {
-    let (mut largest, mut by_floor) = (report.largest, report.by_floor);
+    // A fitted measure's row is held to the fitted tolerance, and its
+    // differences are counted apart.
+    let fitted = report
+        .fitted
+        .as_ref()
+        .filter(|f| f.measures.contains(&python.measure))
+        .map(|f| f.tolerance);
+    let rule = Rule {
+        tolerance: fitted.unwrap_or(rule.tolerance),
+        ..rule
+    };
+    let (mut largest, mut by_floor) = (
+        if fitted.is_some() {
+            report.largest_fitted
+        } else {
+            report.largest
+        },
+        report.by_floor,
+    );
     let mut differ = |field: &str, p: String, r: String| {
         report.differences.push(Difference {
             key: key.to_string(),
@@ -323,11 +373,15 @@ fn pair(key: &str, python: &Row, rust: &Row, rule: Rule, report: &mut Report) {
         }
         _ => {}
     }
-    report.largest = largest;
+    if fitted.is_some() {
+        report.largest_fitted = largest;
+    } else {
+        report.largest = largest;
+    }
     report.by_floor = by_floor;
 }
 
-/// Compare one run's rows from each writer.
+/// Compare one run's rows from each writer, every measure at one tolerance.
 pub fn compare(
     python: &[Row],
     rust: &[Row],
@@ -335,11 +389,24 @@ pub fn compare(
     tolerance: f64,
     floor: f64,
 ) -> Report {
+    compare_fitted(python, rust, horizons, tolerance, floor, None)
+}
+
+/// [`compare`], with the measures named in `fitted` held to its tolerance.
+pub fn compare_fitted(
+    python: &[Row],
+    rust: &[Row],
+    horizons: Option<&[String]>,
+    tolerance: f64,
+    floor: f64,
+    fitted: Option<Fitted>,
+) -> Report {
     let rule = Rule { tolerance, floor };
     let mut report = Report {
         horizons: horizons.map(<[String]>::to_vec),
         tolerance,
         floor,
+        fitted,
         ..Report::default()
     };
     let index = |rows: &[Row], report: &mut Report| -> BTreeMap<Key, Row> {
@@ -588,5 +655,47 @@ mod tests {
         let report = compare(&p, &r, None, TOLERANCE, 1e-9);
         assert!(!report.agrees());
         assert_eq!(report.by_floor, 0);
+    }
+
+    #[test]
+    fn a_fitted_measure_is_held_to_its_own_tolerance() {
+        let fitted = || {
+            Some(Fitted {
+                measures: vec!["sigma_1d".to_string()],
+                tolerance: 1e-10,
+            })
+        };
+        // The fitted measure 4e-12 apart, a closed-form one 1e-14 apart.
+        let python = [
+            row("1d", "sigma_1d", None, 1.0),
+            row("1d", "vol_term", None, 2.0),
+        ];
+        let rust = [
+            row("1d", "sigma_1d", None, 1.0 + 4e-12),
+            row("1d", "vol_term", None, 2.0 + 2e-14),
+        ];
+        let alone = compare(&python, &rust, None, 1e-12, 0.0);
+        assert!(!alone.agrees());
+        let report = compare_fitted(&python, &rust, None, 1e-12, 0.0, fitted());
+        assert!(report.agrees(), "{}", report.text());
+        assert!(report.largest < 2e-14 && report.largest > 0.0);
+        assert!((report.largest_fitted - 4e-12).abs() < 1e-15);
+        assert!(report.text().contains(
+            "fitted tolerance: 1e-10 relative, for sigma_1d; largest difference found: "
+        ));
+        // It does not excuse a closed-form measure.
+        let rust = [
+            row("1d", "sigma_1d", None, 1.0),
+            row("1d", "vol_term", None, 2.0 + 8e-12),
+        ];
+        let report = compare_fitted(&python, &rust, None, 1e-12, 0.0, fitted());
+        assert_eq!(report.differences.len(), 1);
+        assert!(report.differences[0].key.contains("vol_term"));
+        // Nor a fitted one past it.
+        let rust = [
+            row("1d", "sigma_1d", None, 1.0 + 1e-9),
+            row("1d", "vol_term", None, 2.0),
+        ];
+        assert!(!compare_fitted(&python, &rust, None, 1e-12, 0.0, fitted()).agrees());
     }
 }

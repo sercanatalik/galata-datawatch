@@ -36,6 +36,7 @@ pub mod marks;
 pub mod moments;
 pub mod quotes;
 pub mod read;
+pub mod realvol;
 pub mod rows;
 pub mod sessions;
 pub mod store;

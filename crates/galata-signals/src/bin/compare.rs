@@ -1,5 +1,6 @@
 //! `galata-signals-compare <signal> --var <scratch root> --config <signals.toml> --now <ISO 8601>`
 //! `    [--asof <ISO 8601>] [--horizons a,b] [--tolerance 1e-12] [--floor 0]`
+//! `    [--fitted a,b --fitted-tolerance 1e-10]`
 //! `    [--record <root>]... [--python <cmd>] [--rust <cmd>]`
 //!
 //! **`--asof <period end>`** has both compute that period, stored or not
@@ -9,6 +10,11 @@
 //! **`--floor <absolute>`** lets two numbers no further apart than it agree
 //! whatever their relative difference, for a figure that sits at zero. At
 //! most 1e-9; the report counts the pairs that agreed only by it.
+//!
+//! **`--fitted <measures> --fitted-tolerance <relative>`** holds the named
+//! measures, which come out of a least-squares fit, to their own tolerance,
+//! at most 1e-8; every other measure keeps `--tolerance`. Given together or
+//! not at all; the report states both and the largest difference under each.
 //!
 //! Runs `py/signals`' calculator and this crate's for one signal at one
 //! instant, each to a hand-off under `<root>/compare/`, and compares the rows
@@ -45,7 +51,7 @@ fn usage() -> ExitCode {
     eprintln!(
         "usage: galata-signals-compare <signal> --var <scratch root> --config <signals.toml> --now <ISO 8601 with a zone> \
          [--asof <ISO 8601 with a zone>] [--horizons a,b] [--tolerance 1e-12] [--floor 0] \
-         [--record <root>]... [--python <cmd>] [--rust <cmd>]"
+         [--fitted a,b --fitted-tolerance 1e-10] [--record <root>]... [--python <cmd>] [--rust <cmd>]"
     );
     ExitCode::from(BAD_ARGUMENT)
 }
@@ -148,6 +154,7 @@ fn main() -> ExitCode {
     let (mut var, mut config, mut now) = (None, None, None);
     let (mut horizons, mut tolerance, mut floor) = (None, compare::TOLERANCE, 0.0);
     let mut asof = None;
+    let (mut fitted, mut fitted_tolerance) = (None, None);
     let (mut python, mut rust) = (None, None);
     let mut records: Vec<PathBuf> = std::env::var_os("GALATA_VAR")
         .map(PathBuf::from)
@@ -184,6 +191,23 @@ fn main() -> ExitCode {
                     return ExitCode::from(BAD_ARGUMENT);
                 }
             },
+            ("--fitted", Some(v)) => {
+                fitted = Some(
+                    v.split(',')
+                        .map(|m| m.trim().to_string())
+                        .collect::<Vec<_>>(),
+                )
+            }
+            ("--fitted-tolerance", Some(v)) => match v.parse::<f64>() {
+                Ok(t) if (0.0..=compare::MAX_FITTED).contains(&t) => fitted_tolerance = Some(t),
+                _ => {
+                    eprintln!(
+                        "--fitted-tolerance {v}: not a fitted tolerance (0 to {:e})",
+                        compare::MAX_FITTED
+                    );
+                    return ExitCode::from(BAD_ARGUMENT);
+                }
+            },
             ("--asof", Some(v)) => asof = Some(v.clone()),
             ("--record", Some(v)) => records.push(PathBuf::from(v)),
             ("--python", Some(v)) => python = Some(PathBuf::from(v)),
@@ -193,6 +217,17 @@ fn main() -> ExitCode {
     }
     let (Some(var), Some(config)) = (var, config) else {
         return usage();
+    };
+    let fitted = match (fitted, fitted_tolerance) {
+        (Some(measures), Some(tolerance)) => Some(compare::Fitted {
+            measures,
+            tolerance,
+        }),
+        (None, None) => None,
+        _ => {
+            eprintln!("--fitted and --fitted-tolerance are given together");
+            return ExitCode::from(BAD_ARGUMENT);
+        }
     };
     // One instant, given to both: without it each would read its own clock.
     let Some(now) = now else {
@@ -279,7 +314,14 @@ fn main() -> ExitCode {
         }
         (Ran::Wrote(p), Ran::Wrote(r)) => (p, r),
     };
-    let report = compare::compare(&py_rows, &rs_rows, horizons.as_deref(), tolerance, floor);
+    let report = compare::compare_fitted(
+        &py_rows,
+        &rs_rows,
+        horizons.as_deref(),
+        tolerance,
+        floor,
+        fitted,
+    );
     print!("{}", report.text());
     ExitCode::from(if report.agrees() { AGREE } else { DIFFER })
 }
