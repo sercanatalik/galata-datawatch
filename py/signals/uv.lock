@@ -295,6 +295,16 @@ wheels = [
 ]
 
 [[package]]
+name = "galata-history"
+version = "0.1.0"
+source = { git = "https://github.com/sercanatalik/galata-history?rev=1280677e289b6d5814d87a6a1a4dbee006c600bf#1280677e289b6d5814d87a6a1a4dbee006c600bf" }
+dependencies = [
+    { name = "duckdb" },
+    { name = "polars" },
+    { name = "pyarrow" },
+]
+
+[[package]]
 name = "galata-quant"
 version = "0.1.0"
 source = { git = "https://github.com/sercanatalik/galata-quant?subdirectory=crates%2Fgalata-quant-py&tag=v0.1.0#f1c95f8cfdd1c0e2fc392b72d03f542ef52acba7" }
@@ -305,11 +315,12 @@ dependencies = [
 
 [[package]]
 name = "galata-research"
-version = "0.1.0"
-source = { git = "ssh://git@github.com/sercanatalik/galata-research.git?rev=187c56b#187c56b015fdf29f618d9e1e85276de92f4f0129" }
+version = "1.0.0"
+source = { git = "ssh://git@github.com/sercanatalik/galata-research.git?rev=3547006#35470061cdc2b76fa69301b8a265d75d4843a6ca" }
 dependencies = [
     { name = "altair" },
     { name = "duckdb" },
+    { name = "galata-history" },
     { name = "marimo" },
     { name = "polars" },
     { name = "pyarrow" },
@@ -343,7 +354,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "galata-research", extras = ["models", "calendars"], git = "ssh://git@github.com/sercanatalik/galata-research.git?rev=187c56b" },
+    { name = "galata-research", extras = ["models", "calendars"], git = "ssh://git@github.com/sercanatalik/galata-research.git?rev=3547006" },
     { name = "polars", specifier = ">=1.30" },
     { name = "pyarrow", specifier = ">=17" },
 ]
