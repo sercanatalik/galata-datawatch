@@ -57,10 +57,12 @@ candle = "1m"
 # Bar widths the walk FETCHES beside `candle`, never subscribed live. The venue
 # serves the most recent ~5,000 bars of each on a rolling window (measured
 # 2026-09-25: 1h back to 2026-03-01, 4h to 2024-06-14, 1d from listing), so a
-# width not declared here is history leaving the venue uncaptured. Each is
-# asked for its whole reach on every boot, as fills AFTER the live subscription
-# (pace-by-the-venue-weight): 18 pages across six instruments, ~104 weight each,
-# ~6 min at walk_share 0.25.
+# width not declared here is history leaving the venue uncaptured. On boot each
+# is asked per instrument, as fills AFTER the live subscription
+# (pace-by-the-venue-weight), from the newest bar of it the record holds: about
+# 21 weight a request. An instrument or a width with none held inside
+# cold_start_days is asked for its whole reach, ~104 weight a page. The status
+# lists what each ask was (`walked`).
 walk_candles = ["1h", "4h", "1d"]
 # How many days of SETTLED funding the walk asks for, on every boot. Without it
 # the funding walk resumes from the record's receipt clock and reaches back only

@@ -7525,3 +7525,88 @@ candle history ending with the day before the instant):
   `--now` only stamps its rows. A first run at 2026-12-12 00:15 on a copy
   reaching 03:30 that day compared a Rust run at 03:30 with a Python run at
   20:00 the day before, and is not counted above.
+
+## Whether the stream's last candle message is the bar — 2026-12-12
+
+*The development tape, Hyperliquid 1m candles, bars opening 2026-12-02 00:00
+to 2026-12-11 00:00 UTC, 30 instruments. Read only, no request to the venue.
+Read to decide whether capture may close a bar from the stream when the next
+bar's first message arrives (`resume-walk-and-report-capture-weight`, where it was first proposed).*
+
+Per bar, the row the stream sent last against the final row the settle
+fetched, on open, high, low, close, volume and trade count. The tape names no
+channel, so a row is taken as the stream's where no other row of its ticker
+shares its receipt and it was received within two minutes of the bar's open,
+and as fetched where it is final, shares its receipt with another bar (a
+page) and was received after the close. Bars within two minutes of a
+recorded candle gap are left out (1,000 bars).
+
+```sql
+-- rows: venue = 'hyperliquid', "interval" = '1m', the nine days above, with
+--       page = count(*) over (partition by ticker, recv_micros)
+-- stream : arg_max((o,h,l,c,v,n), (recv_micros, stream_seq))
+--          where page = 1 and recv_micros < at_micros + 120 s
+-- fetched: arg_max((o,h,l,c,v,n), recv_micros)
+--          where page >= 2 and is_final and recv_micros >= at_micros + 60 s
+-- compared: stream join fetched using (ticker, at_micros), less the gap bars
+```
+
+- **It is not the bar.** Of 236,953 bars compared, 228,281 agree on all six
+  values and **8,672 differ (3.7%)**. Every one of the 8,672 differs in
+  volume and in trade count; 6,249 (2.6% of all) differ in the close, 600 in
+  the low, 535 in the high, none in the open.
+- **The busier the market, the worse.** BTC 3,072 of 12,862 (23.9%), HYPE
+  1,214 of 12,861 (9.4%), ANT 819 of 12,864, ETH 758 of 12,861, NVDA 538 of
+  12,868; GOLD 70 of 12,759; DYDX and 30Y none of 310 and 101.
+- **What is missing is the end of the minute.** Where a bar differs, the
+  stream's last row was received a median 0.04 s before the close (quartiles
+  -0.15 s, 0.59 s; a negative figure is after the close). Where it agrees,
+  2.1 s before. The fetched bar always holds more trades: the venue does not
+  send the bar's last update, and a row received just after the close can
+  still be short.
+- **The size**: the volume missing is a median 0.19% of the bar's, 1.3% at
+  the upper quartile and 17% at the 95th percentile.
+- **28 bars were fetched in more than one version**, of 298,974 fetched:
+  the venue's own bar differed between two pages.
+
+2026-12-12: **the stream close is not built.** Design D1 asked for agreement
+on every bar outside reconnects; 3.7% disagree and a quarter of BTC's. Groups
+2, 3 and 4 of that proposal were dropped. The settle stays the
+only way a bar becomes final, at `settle_secs`.
+
+**How each reader chooses between two rows of one bar** (task 1.3), read at
+`76d4181`:
+
+- galata-markets' bars (`tape/bars.rs`): the row received last.
+- `galata-derive` (`derive/mod.rs`, `returns`): among final rows received at
+  or after the bar's close, the one received last.
+- `galata-signals` and `py/signals` through galata-research
+  (`galata-signals/src/bars.rs`): the latest receipt, by `recv_micros` then
+  `stream_seq`; **and a bar counts as closed once a later bar of its series
+  exists anywhere in the record**, or once a receipt arrived at or after its
+  close.
+
+So the signal readers already close a bar from the stream, by the rule
+measured above. Between a bar's close and its settle, up to `settle_secs`
+later, they read the stream's last row: its close differs from the venue's
+in 2.6% of bars, and its volume in 3.7%. The settle's row then replaces it.
+Nothing in this change alters that; it is stated because it was not known.
+
+## What the boot's read of the record costs — 2026-12-12
+
+`resume-walk-and-report-capture-weight` reads the record's fetched candle
+pages at boot to find, per instrument and walked width, the newest closed bar
+held. Timed on the development record (`var/archive`, 20 MB of candles a
+day), release build, read-only, "now" set to the record's last receipt, four
+instruments at 1h, 4h and 1d:
+
+| Read | Pairs found | Took |
+|---|---|---|
+| every pair held | 12 of 12 | 0.13 s |
+| one pair never held, so the whole 7-day lookback is read | 12 of 13 | 2.5 s |
+
+The newest bars found were the last closed hour, the last closed 4h bar and
+the day that closed at the previous midnight, which is what the settle
+fetches while capture runs. The read runs before the stream connects. The
+weight of a boot before and after the change is measured once it is deployed
+(the change's task 4.3).

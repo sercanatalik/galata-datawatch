@@ -14,6 +14,7 @@ use galata_wire::{Clipped, Envelope, Event, Gap, GapCause, Series, Ticker, Venue
 use crate::capture::clock::Clock;
 use crate::capture::coverage::Coverage;
 use crate::capture::session::{Act, Session};
+use crate::capture::status::WalkedWidth;
 use crate::capture::status::{Connection, PairState, PairStatus, Status, StatusFile, WalkStatus};
 use crate::capture::subscriptions::{Held, Outcome};
 use crate::capture::walk::{Walk, WalkInterval, WalkOutcome};
@@ -159,6 +160,15 @@ pub struct Capture {
     /// The venue's last event time per pair, for the latency the status
     /// reports.
     last_event: std::collections::BTreeMap<(Ticker, Series), i64>,
+    /// The venue request weight spent, and its refusals for pace
+    /// (`capture-request-weight`).
+    spend: crate::capture::spend::Spend,
+    /// Events the one path emitted for the last payload taken: the rows a
+    /// fetched page carried, read where its weight is counted.
+    last_emitted: usize,
+    /// What the declared history asked at boot, per instrument and width
+    /// (`capture-history-walk`).
+    walked: Vec<WalkedWidth>,
     /// Whether the last status emit reached the sink, so the log says so **on
     /// the edge** rather than on every tick.
     sink_reachable: bool,
@@ -324,6 +334,9 @@ struct Fill {
     /// Set where this fill asks a declared width's reach or the funding depth
     /// (a **history fill**), rather than a gap or a settle.
     history: Option<HistoryFill>,
+    /// Whether the settle queued this, for the purpose its weight is counted
+    /// under. A gap merged into it makes it a gap's fill.
+    settle: bool,
 }
 
 /// What a history fill's chain has done, carried from page to page.
@@ -481,6 +494,9 @@ impl Capture {
             last_flush_micros: None,
             last_status_micros: now,
             last_event: std::collections::BTreeMap::new(),
+            spend: crate::capture::spend::Spend::default(),
+            last_emitted: 0,
+            walked: Vec::new(),
             sink_reachable: true,
             walking: None,
             filler: None,
@@ -622,6 +638,7 @@ impl Capture {
             self.wiring.sink.as_ref(),
             payload,
         )?;
+        self.last_emitted = result.emitted;
 
         if let Some(listing) = listing {
             self.publish_listing(listing, recv_micros);
@@ -817,7 +834,13 @@ impl Capture {
                 None
             };
             for page in pages {
+                let weight = self.wiring.adapter.read_weight(&page.channel);
                 self.take(page)?;
+                self.spend.answered(
+                    crate::capture::spend::Purpose::Reference,
+                    u64::from(weight),
+                    now_micros,
+                );
             }
             if let Some(listing) = listing {
                 self.publish_listing(listing, now_micros);
@@ -1036,11 +1059,27 @@ impl Capture {
         };
         let request = filler.request.clone();
         let declaration = self.wiring.adapter.declaration().clone();
-        let from_micros = now_micros - i64::from(request.cold_start_days) * 86_400 * 1_000_000;
+        let cold_start = now_micros - i64::from(request.cold_start_days) * 86_400 * 1_000_000;
         for ticker in added {
             for (series, interval) in &request.items {
                 if !declaration.serves_historically(*series) {
                     continue;
+                }
+                // **A walked bar width is asked whole.** Boots resume such a
+                // width from the record, so the cold start's depth taken here
+                // would be all this instrument ever held of it.
+                let whole = (*series == Series::Candles)
+                    .then_some(interval.need_micros)
+                    .flatten()
+                    .map(|need| {
+                        let reach = declaration
+                            .reach_micros(*series, interval.interval_micros)
+                            .unwrap_or(need);
+                        now_micros - need.min(reach)
+                    });
+                let from_micros = whole.unwrap_or(cold_start);
+                if whole.is_some() {
+                    self.walked_from(ticker, interval.interval_micros, false, from_micros, None);
                 }
                 self.enqueue(Fill {
                     ticker: ticker.clone(),
@@ -1054,6 +1093,7 @@ impl Capture {
                         pages: 0,
                         last_step: false,
                     }),
+                    settle: false,
                 });
             }
         }
@@ -1109,7 +1149,15 @@ impl Capture {
         let mut failed = 0usize;
         for answer in answers {
             match answer {
-                Ok(payload) => self.take(payload)?,
+                Ok(payload) => {
+                    let weight = self.wiring.adapter.read_weight(&payload.channel);
+                    self.take(payload)?;
+                    self.spend.answered(
+                        crate::capture::spend::Purpose::Reference,
+                        u64::from(weight),
+                        now_micros,
+                    );
+                }
                 Err(_) => failed += 1,
             }
         }
@@ -1400,6 +1448,19 @@ impl Capture {
             buffered: self.archive.buffered(),
             sink_dropped: self.wiring.sink.dropped(),
             walking: self.walking.clone(),
+            requests: crate::capture::status::RequestStatus {
+                weight_last_minute: self.spend.last_full_minute(now_micros),
+                weight_since_start: self.spend.by_purpose().total(),
+                by_purpose: self.spend.by_purpose(),
+                allowance_per_minute: self.filler.as_ref().map(|filler| {
+                    (self.wiring.adapter.declaration().budget.weight_per_minute
+                        * filler.request.share)
+                        .round() as u64
+                }),
+                refusals: self.spend.refusals(),
+                last_refusal_micros: self.spend.last_refusal_micros(),
+            },
+            walked: self.walked.clone(),
             pairs,
             left: self
                 .held
@@ -2315,6 +2376,11 @@ impl Capture {
                         None
                     };
                     self.take(payload)?;
+                    self.spent(
+                        crate::capture::spend::Purpose::Walk,
+                        request.series,
+                        self.wiring.clock.now_micros(),
+                    );
                     return Ok(Ok(end));
                 }
                 Err(failure)
@@ -2323,6 +2389,7 @@ impl Capture {
                         && failure.wait_secs() <= THROTTLE_WAIT_MAX_SECS =>
                 {
                     retries += 1;
+                    self.spend.refused(self.wiring.clock.now_micros());
                     tracing::warn!(
                         error = %failure,
                         ticker = request.ticker.as_str(),
@@ -2335,6 +2402,9 @@ impl Capture {
                         .await?;
                 }
                 Err(failure) => {
+                    if failure.throttled {
+                        self.spend.refused(self.wiring.clock.now_micros());
+                    }
                     tracing::warn!(
                         error = %failure,
                         ticker = request.ticker.as_str(),
@@ -2384,6 +2454,7 @@ fn merge_into(queue: &mut Vec<Fill>, fill: Fill) {
             if queued.history.is_none() {
                 queued.history = fill.history;
             }
+            queued.settle = queued.settle && fill.settle;
         }
         None => queue.push(fill),
     }
@@ -2422,6 +2493,100 @@ impl Capture {
         });
     }
 
+    /// The newest bar the record's fetched pages hold, per instrument, of each
+    /// candle width in `items` that the stream does not push. Logged with how
+    /// long the read took: it runs once a boot, before the stream connects,
+    /// so it delays the subscription by that long and stalls no stream.
+    fn held_bars(
+        &self,
+        items: &[(Series, WalkInterval)],
+        cold_start_days: u32,
+        now_micros: i64,
+    ) -> std::collections::BTreeMap<(Ticker, i64), i64> {
+        let mut wanted = std::collections::BTreeSet::new();
+        for (series, interval) in items {
+            if *series != Series::Candles || interval.need_micros.is_none() {
+                continue;
+            }
+            for (ticker, _) in self.instruments_for(*series) {
+                wanted.insert((ticker, interval.interval_micros));
+            }
+        }
+        if wanted.is_empty() {
+            return std::collections::BTreeMap::new();
+        }
+        let started = self.wiring.clock.now_micros();
+        let mut roots = vec![self.archive.root()];
+        roots.extend(self.archive.staging_root());
+        let adapter = self.wiring.adapter.as_ref();
+        let held = crate::capture::walk::newest_held_bars(
+            &roots,
+            adapter.venue().as_str(),
+            adapter,
+            &|label| adapter.interval_micros(label),
+            &wanted,
+            now_micros - i64::from(cold_start_days) * 86_400 * 1_000_000,
+            now_micros,
+        );
+        tracing::info!(
+            wanted = wanted.len(),
+            found = held.len(),
+            took_ms = (self.wiring.clock.now_micros() - started) / 1_000,
+            "read the record for the newest held bar of each walked width"
+        );
+        held
+    }
+
+    /// Note what the declared history asks for one instrument at one walked
+    /// width, replacing what an earlier ask of the pair noted.
+    fn walked_from(
+        &mut self,
+        ticker: &Ticker,
+        interval_micros: i64,
+        resumed: bool,
+        from_micros: i64,
+        unrecoverable: Option<(i64, i64)>,
+    ) {
+        self.walked
+            .retain(|w| !(w.ticker == *ticker && w.interval_micros == interval_micros));
+        self.walked.push(WalkedWidth {
+            ticker: ticker.clone(),
+            interval_micros,
+            resumed,
+            from_micros,
+            bars: 0,
+            unrecoverable_from_micros: unrecoverable.map(|(from, _)| from),
+            unrecoverable_to_micros: unrecoverable.map(|(_, to)| to),
+        });
+    }
+
+    /// Count the bars a history fill's page returned against its pair.
+    fn note_walked(&mut self, fill: &Fill, rows: usize) {
+        if fill.history.is_none() || fill.series != Series::Candles {
+            return;
+        }
+        if let Some(walked) = self
+            .walked
+            .iter_mut()
+            .find(|w| w.ticker == fill.ticker && w.interval_micros == fill.interval_micros)
+        {
+            walked.bars += rows as u64;
+        }
+    }
+
+    /// Count the weight of the page the one path just took, by the venue's
+    /// own rule and the rows the page carried.
+    fn spent(&mut self, purpose: crate::capture::spend::Purpose, series: Series, now_micros: i64) {
+        let rows = u32::try_from(self.last_emitted).unwrap_or(u32::MAX);
+        let weight = self
+            .wiring
+            .adapter
+            .declaration()
+            .paging(series)
+            .map_or(1, |paging| paging.weight(rows));
+        self.spend.answered(purpose, u64::from(weight), now_micros);
+    }
+
     /// Queue the widths that ask for a stated need, rather than resuming from
     /// the record, as **history fills**: one per instrument per item, from
     /// where the walk would have asked (the venue's reach, or the declared
@@ -2449,34 +2614,78 @@ impl Capture {
             request.cold_start_days,
             request.cap,
         );
+        let held = self.held_bars(items, request.cold_start_days, now);
         for (series, interval) in items {
             let (series, interval) = (*series, *interval);
             if !declaration.serves_historically(series) {
                 continue;
             }
             let ask = planner.ask(&self.archive, &venue, series, interval, now);
+            let walked_width = series == Series::Candles && interval.need_micros.is_some();
             let instruments = self.instruments_for(series);
+            let mut resumed = 0usize;
             for (ticker, _) in &instruments {
+                // **A walked bar width resumes from the record, per
+                // instrument** (`capture-history-walk`): from the newest bar
+                // of it a fetched page holds, less the overlap, and never
+                // before the venue's reach. Whole where none is held.
+                let newest = held.get(&(ticker.clone(), interval.interval_micros));
+                let (from_micros, asked_from_micros) = match newest {
+                    Some(newest) => {
+                        let wanted = newest - planner.overlap_micros();
+                        (wanted.max(ask.from_micros), wanted)
+                    }
+                    None => (ask.from_micros, ask.asked_from_micros),
+                };
+                if walked_width {
+                    // The next bar after the newest held opens before the
+                    // venue's oldest: what lies between is gone from the venue.
+                    let lost = newest
+                        .map(|newest| newest + interval.interval_micros)
+                        .filter(|next| *next < ask.from_micros)
+                        .map(|next| (next, ask.from_micros));
+                    if let Some((lost_from, lost_to)) = lost {
+                        tracing::error!(
+                            venue,
+                            ticker = ticker.as_str(),
+                            interval_micros = interval.interval_micros,
+                            from = lost_from,
+                            to = lost_to,
+                            "bars between the newest the record holds and the oldest the venue \
+                             serves cannot be recovered from the venue"
+                        );
+                    }
+                    resumed += usize::from(newest.is_some());
+                    self.walked_from(
+                        ticker,
+                        interval.interval_micros,
+                        newest.is_some(),
+                        from_micros,
+                        lost,
+                    );
+                }
                 self.enqueue(Fill {
                     ticker: ticker.clone(),
                     series,
                     interval_micros: interval.interval_micros,
-                    from_micros: ask.from_micros,
+                    from_micros,
                     due_micros: now,
                     attempts: 0,
                     history: Some(HistoryFill {
-                        asked_from_micros: ask.asked_from_micros,
+                        asked_from_micros,
                         pages: 0,
                         last_step: false,
                     }),
+                    settle: false,
                 });
             }
             tracing::info!(
                 venue,
                 series = series.as_str(),
                 interval_micros = interval.interval_micros,
-                from = ask.from_micros,
+                whole_from = ask.from_micros,
                 instruments = instruments.len(),
+                resumed,
                 "queued declared history as fills, paced inside the live loop"
             );
         }
@@ -2558,6 +2767,7 @@ impl Capture {
                 due_micros: now_micros,
                 attempts: 0,
                 history: None,
+                settle: true,
             });
             if let Some(settle) = self.filler.as_mut().and_then(|f| f.settle.as_mut()) {
                 settle.settled.insert((ticker, width), closed);
@@ -2620,6 +2830,7 @@ impl Capture {
             due_micros: noticed_micros + interval.interval_micros,
             attempts: 0,
             history: None,
+            settle: false,
         };
         self.enqueue(fill);
     }
@@ -2678,6 +2889,15 @@ impl Capture {
                         .map(|end| end.last_micros + 1)
                 });
                 self.take(page)?;
+                let purpose = if fill.history.is_some() {
+                    crate::capture::spend::Purpose::History
+                } else if fill.settle {
+                    crate::capture::spend::Purpose::Settle
+                } else {
+                    crate::capture::spend::Purpose::Gap
+                };
+                self.spent(purpose, fill.series, now_micros);
+                self.note_walked(&fill, self.last_emitted);
                 if fill.history.is_some() {
                     tracing::info!(
                         ticker = request.ticker.as_str(),
@@ -2741,6 +2961,9 @@ impl Capture {
             }
             Err(failure) => {
                 fill.attempts += 1;
+                if failure.throttled {
+                    self.spend.refused(now_micros);
+                }
                 let Some(filler) = self.filler.as_mut() else {
                     return Ok(());
                 };
@@ -2940,6 +3163,7 @@ mod tests {
             due_micros: 0,
             attempts,
             history: None,
+            settle: false,
         };
         let mut queue = Vec::new();
         merge_into(&mut queue, fill(2_000, 0));
@@ -3842,6 +4066,11 @@ mod tests {
 
     /// A capture whose declared set is candles and funding, for the walk.
     fn walk_fixture(start: i64) -> Fixture {
+        walk_fixture_staging(start, false)
+    }
+
+    /// The same, staging each commit in a volume of its own where asked.
+    fn walk_fixture_staging(start: i64, staged: bool) -> Fixture {
         let root = tempfile::tempdir().unwrap();
         let clock = Arc::new(TestClock::at(start));
         let sink = Arc::new(RecordingSink::default());
@@ -3865,13 +4094,37 @@ mod tests {
             declared,
             clipped: Clipped::Continuous,
             config_hash: "test".into(),
-            staging: None,
+            staging: staged.then(|| Staging {
+                root: root.path().join("staging"),
+                promote_secs: 3_600,
+                unpublished: None,
+            }),
         });
         Fixture {
             capture,
             clock,
             sink,
             _root: root,
+        }
+    }
+
+    /// A fetched page of `width`-wide bars opening at each of `opens`,
+    /// received at `recv_micros`: a bar closed by then is final.
+    fn bars_page(coin: &str, label: &str, width: i64, opens: &[i64], recv_micros: i64) -> Payload {
+        let rows: Vec<String> = opens
+            .iter()
+            .map(|open| {
+                format!(
+                    r#"{{"t":{},"T":{},"s":"{coin}","i":"{label}","o":"1","c":"2","h":"3","l":"0","v":"5","n":7}}"#,
+                    open / 1_000,
+                    (open + width) / 1_000
+                )
+            })
+            .collect();
+        Payload {
+            recv_micros,
+            payload: format!("[{}]", rows.join(",")).into_bytes(),
+            ..candle_page(coin, 0)
         }
     }
 
@@ -4943,6 +5196,19 @@ mod tests {
         respond: impl Fn(&Fetch) -> FetchResult + Send + Sync + 'static,
     ) -> (Fixture, Asked) {
         let mut f = walk_fixture(100 * DAY);
+        let asked = history_filling_on(&mut f, items, 1, cap, respond);
+        (f, asked)
+    }
+
+    /// The same on a capture the test made, so its record can hold pages
+    /// before the history is queued.
+    fn history_filling_on(
+        f: &mut Fixture,
+        items: Vec<(Series, WalkInterval)>,
+        cold_start_days: u32,
+        cap: u32,
+        respond: impl Fn(&Fetch) -> FetchResult + Send + Sync + 'static,
+    ) -> Asked {
         let asked: Asked = Arc::default();
         let log = asked.clone();
         let mut all = vec![(Series::Candles, WalkInterval::live(MINUTE))];
@@ -4950,8 +5216,8 @@ mod tests {
         f.capture.fill_with(
             WalkRequest {
                 items: all,
-                share: 1.0,
-                cold_start_days: 1,
+                share: 0.25,
+                cold_start_days,
                 cap,
             },
             move |fetch: Fetch| {
@@ -4961,7 +5227,267 @@ mod tests {
             },
         );
         f.capture.fill_history(&items);
-        (f, asked)
+        asked
+    }
+
+    /// What the status says the declared history asked: ticker, resumed,
+    /// start, bars.
+    fn walked(f: &Fixture) -> Vec<(String, bool, i64, u64)> {
+        let mut out: Vec<_> = f
+            .capture
+            .status(f.clock.now_micros())
+            .walked
+            .iter()
+            .map(|w| {
+                (
+                    w.ticker.as_str().to_string(),
+                    w.resumed,
+                    w.from_micros,
+                    w.bars,
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    fn hourly() -> Vec<(Series, WalkInterval)> {
+        vec![(Series::Candles, WalkInterval::needed(HOUR, 5_000 * HOUR))]
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_walked_width_resumes_per_instrument_from_the_newest_bar_held() {
+        // Until this change every boot asked each walked width for its whole
+        // reach, 104 weight per instrument per width, though the settle had
+        // fetched the same bars minutes before the stop.
+        let now = 100 * DAY;
+        let mut f = walk_fixture(now);
+        // BTC's 1h bars as a settle left them ten minutes before the stop:
+        // two closed, and the hour still forming.
+        let page = bars_page(
+            "BTC",
+            "1h",
+            HOUR,
+            &[now - 3 * HOUR, now - 2 * HOUR, now - HOUR],
+            now - 10 * MINUTE,
+        );
+        f.capture.take(page).unwrap();
+        let asked = history_filling_on(&mut f, hourly(), 1, 500, |req| {
+            Ok(candle_page(&req.symbol, req.from_micros / 1_000))
+        });
+
+        let resumed = now - 2 * HOUR - MINUTE;
+        let whole = now - 5_000 * HOUR;
+        assert_eq!(
+            queued(&f),
+            vec![("BTC".into(), HOUR, resumed), ("ETH".into(), HOUR, whole)],
+            "BTC from its newest closed bar less the overlap, never the forming one; \
+             ETH, with none held, whole"
+        );
+        assert_eq!(
+            walked(&f),
+            vec![
+                ("BTC".into(), true, resumed, 0),
+                ("ETH".into(), false, whole, 0)
+            ]
+        );
+
+        drain(&mut f, 10 * SEC).await;
+        assert_eq!(asked.lock().unwrap().len(), 2, "one request each");
+        assert_eq!(
+            walked(&f),
+            vec![
+                ("BTC".into(), true, resumed, 1),
+                ("ETH".into(), false, whole, 1)
+            ],
+            "the report counts the bars each ask returned"
+        );
+        let requests = f.capture.status(f.clock.now_micros()).requests;
+        assert_eq!(
+            requests.by_purpose.history, 42,
+            "two pages of one bar: 20 + 1 each"
+        );
+        assert_eq!(requests.weight_since_start, 42);
+        assert_eq!(
+            requests.allowance_per_minute,
+            Some(300),
+            "a quarter of the venue's 1200 a minute"
+        );
+        assert_eq!((requests.refusals, requests.last_refusal_micros), (0, None));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bar_held_longer_ago_than_the_lookback_is_asked_whole() {
+        let now = 100 * DAY;
+        let mut f = walk_fixture(now);
+        let page = bars_page("BTC", "1h", HOUR, &[now - 80 * HOUR], now - 3 * DAY);
+        f.capture.take(page).unwrap();
+        // A lookback of one day.
+        history_filling_on(&mut f, hourly(), 1, 500, |req| {
+            Ok(candle_page(&req.symbol, req.from_micros / 1_000))
+        });
+        let whole = now - 5_000 * HOUR;
+        assert_eq!(
+            walked(&f),
+            vec![
+                ("BTC".into(), false, whole, 0),
+                ("ETH".into(), false, whole, 0)
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn three_days_down_resumes_what_is_held_and_asks_a_new_width_whole() {
+        let now = 100 * DAY;
+        let mut f = walk_fixture(now);
+        let newest = now - 3 * DAY - 2 * HOUR;
+        let page = bars_page("BTC", "1h", HOUR, &[newest], now - 3 * DAY);
+        f.capture.take(page).unwrap();
+        // A lookback of seven days, and 4h declared since the stop.
+        let mut items = hourly();
+        items.push((
+            Series::Candles,
+            WalkInterval::needed(4 * HOUR, 5_000 * 4 * HOUR),
+        ));
+        let asked = history_filling_on(&mut f, items, 7, 500, |req| {
+            Ok(candle_page(&req.symbol, req.from_micros / 1_000))
+        });
+        assert_eq!(
+            queued(&f),
+            vec![
+                ("BTC".into(), HOUR, newest - MINUTE),
+                ("BTC".into(), 4 * HOUR, now - 5_000 * 4 * HOUR),
+                ("ETH".into(), HOUR, now - 5_000 * HOUR),
+                ("ETH".into(), 4 * HOUR, now - 5_000 * 4 * HOUR),
+            ],
+            "the width held resumes from three days back; the new width is asked whole"
+        );
+        drain(&mut f, 10 * SEC).await;
+        let btc_1h: Vec<i64> = asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|a| a.symbol == "BTC" && a.interval_label.as_deref() == Some("1h"))
+            .map(|a| a.from_micros)
+            .collect();
+        assert_eq!(
+            btc_1h,
+            vec![newest - MINUTE],
+            "one request covers the outage"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_page_staged_and_not_yet_promoted_is_a_bar_held() {
+        let now = 100 * DAY;
+        let mut f = walk_fixture_staging(now, true);
+        let page = bars_page("BTC", "1h", HOUR, &[now - 2 * HOUR], now - 10 * MINUTE);
+        f.capture.take(page).unwrap();
+        assert!(
+            !f.capture
+                .wiring
+                .archive_root
+                .join("venue=hyperliquid/kind=candles")
+                .is_dir(),
+            "the page is in staging alone"
+        );
+        history_filling_on(&mut f, hourly(), 1, 500, |req| {
+            Ok(candle_page(&req.symbol, req.from_micros / 1_000))
+        });
+        assert_eq!(
+            walked(&f)[0],
+            ("BTC".into(), true, now - 2 * HOUR - MINUTE, 0)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_bar_held_from_before_the_venues_reach_names_the_span_lost() {
+        // 1h reaches 5,000 bars, 208 days. The record's newest is 250 days
+        // old, and the lookback (300 days) finds it.
+        let now = 1_000 * DAY;
+        let mut f = walk_fixture(now);
+        let newest = now - 250 * DAY - 2 * HOUR;
+        let page = bars_page("BTC", "1h", HOUR, &[newest], now - 250 * DAY);
+        f.capture.take(page).unwrap();
+        history_filling_on(&mut f, hourly(), 300, 500, |req| {
+            Ok(candle_page(&req.symbol, req.from_micros / 1_000))
+        });
+        let reach = now - 5_000 * HOUR;
+        let status = f.capture.status(now);
+        let btc = status
+            .walked
+            .iter()
+            .find(|w| w.ticker.as_str() == "BTC")
+            .unwrap();
+        assert!(btc.resumed);
+        assert_eq!(btc.from_micros, reach, "asked from what the venue serves");
+        assert_eq!(
+            (btc.unrecoverable_from_micros, btc.unrecoverable_to_micros),
+            (Some(newest + HOUR), Some(reach)),
+            "the span between the newest held and the venue's oldest, by instrument and width"
+        );
+        let eth = status
+            .walked
+            .iter()
+            .find(|w| w.ticker.as_str() == "ETH")
+            .unwrap();
+        assert_eq!(eth.unrecoverable_from_micros, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_for_pace_is_counted_with_its_time() {
+        let refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let once = refused.clone();
+        let (mut f, _asked) = history_filling(hourly(), 500, move |req| {
+            if once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                Ok(candle_page(&req.symbol, req.from_micros / 1_000))
+            } else {
+                Err(FetchFailure::throttled("429", None))
+            }
+        });
+        settle(&mut f).await;
+        let at = f.clock.now_micros();
+        let requests = f.capture.status(at).requests;
+        assert_eq!(requests.refusals, 1);
+        assert_eq!(requests.last_refusal_micros, Some(at));
+        assert_eq!(requests.weight_since_start, 0, "a refusal weighs nothing");
+
+        drain(&mut f, 10 * SEC).await;
+        let requests = f.capture.status(f.clock.now_micros()).requests;
+        assert_eq!(requests.refusals, 1, "the pages asked again were answered");
+        assert_eq!(requests.by_purpose.history, 42);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_settle_and_a_gap_fill_are_weighed_apart_and_sum_to_the_total() {
+        let (mut f, _asked) = filling(candles_only(500));
+        f.capture.settle_every(300);
+        f.clock.advance_secs(300);
+        f.capture.settle_step(f.clock.now_micros());
+        drain(&mut f, 10 * SEC).await;
+        let settled = f.capture.status(f.clock.now_micros()).requests;
+        assert_eq!(settled.by_purpose.settle, 42, "BTC and ETH, a bar each");
+        assert_eq!(settled.by_purpose.gap, 0);
+
+        f.capture.session_lost(f.clock.now_micros());
+        f.clock.advance_secs(61);
+        drain(&mut f, 10 * SEC).await;
+        let now = f.clock.now_micros();
+        let requests = f.capture.status(now).requests;
+        assert!(requests.by_purpose.gap > 0, "{requests:?}");
+        assert_eq!(requests.by_purpose.settle, 42);
+        assert_eq!(requests.by_purpose.total(), requests.weight_since_start);
+
+        // Two minutes with nothing asked: the last full minute reads 0.
+        f.capture.filler.as_mut().unwrap().settle = None;
+        f.clock.advance_secs(180);
+        assert_eq!(
+            f.capture
+                .status(f.clock.now_micros())
+                .requests
+                .weight_last_minute,
+            0
+        );
     }
 
     /// Turn the fill until nothing is queued or out, advancing by `step`.
@@ -5439,6 +5965,42 @@ mod tests {
         f.capture.watchlist_step(f.clock.now_micros());
         f.clock.advance(crate::capture::watchlist::SETTLE_MICROS);
         f.capture.watchlist_step(f.clock.now_micros());
+    }
+
+    #[test]
+    fn an_added_markets_walked_width_is_asked_whole() {
+        // Boots resume a walked width from the record, so the cold start's
+        // depth taken at the add would be all the instrument ever held of it.
+        use galata_wire::watchlist::Change;
+        let hour = 60 * MINUTE;
+        let (mut f, tx) = following();
+        let mut request = candles_only(500);
+        request
+            .items
+            .push((Series::Candles, WalkInterval::needed(hour, 5_000 * hour)));
+        f.capture.fill_with(request, |_fetch: Fetch| async {
+            Err(FetchFailure::from("not asked in this test".to_string()))
+        });
+        tx.send(Change::Snapshot(vec![entry("SOL")])).unwrap();
+        settle_watchlist(&mut f);
+        let now = f.clock.now_micros();
+        let filler = f.capture.filler.as_ref().unwrap();
+        let mut from: Vec<(i64, i64)> = filler
+            .queue
+            .iter()
+            .chain(filler.in_flight.iter())
+            .map(|fill| (fill.interval_micros, fill.from_micros))
+            .collect();
+        from.sort();
+        assert_eq!(
+            from,
+            vec![(MINUTE, now - 7 * 86_400 * SEC), (hour, now - 5_000 * hour)],
+            "the subscribed width from the cold start's depth, the walked width whole"
+        );
+        let status = f.capture.status(now);
+        assert_eq!(status.walked.len(), 1);
+        assert_eq!(status.walked[0].ticker.as_str(), "SOL");
+        assert!(!status.walked[0].resumed);
     }
 
     fn tickers_declared(f: &Fixture) -> Vec<String> {
