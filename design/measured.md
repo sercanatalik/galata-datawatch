@@ -7813,6 +7813,12 @@ describes the Rust side and not the pair. The scaled rule of D2 was fixed
 from galata-quant's synthetic fixtures, where the two differed by 5.5e-14;
 on the recorded tape Python's side is 70 times worse than that.
 
+**The tolerance the switch was made at.** D2 was amended on 2026-12-12, with
+the owner's approval, to hold the fitted measures to 1e-10: 27 times the
+largest difference found, a hundredth of the 1e-8 at which the port would
+have stopped. The closed-form measures stay at 1e-12. The span agrees at
+both: 7 of 7 days, 1,470 rows.
+
 **The cursor and a named day**, on a second copy, which commits:
 
 | Run | Said | Status |
