@@ -122,6 +122,120 @@ async fn publish_changed<V: Venue>(
     }
 }
 
+/// How long one turn of the loop may take before a heartbeat the order
+/// reader then reports missed is put down to the loop, not the broker.
+pub const HELD_LONG: Duration = Duration::from_secs(20);
+
+/// For how long after such a turn a missed heartbeat is still the loop's.
+pub const HELD_EXCUSES: Duration = Duration::from_secs(35);
+
+/// The missed heartbeats that end galata-exec, and the span they fall in.
+pub const MISSED_MOST: usize = 3;
+/// See [`MISSED_MOST`].
+pub const MISSED_WITHIN: Duration = Duration::from_secs(150);
+
+/// **Whose a missed heartbeat is** (`execution-gateway`, "A turn that held
+/// the loop does not end it"). The order reader reports one whenever it is
+/// not polled for 30 s, and a turn of the loop that waits that long on the
+/// venue, on its metered budget most of all, is such a time: the broker was
+/// there throughout. Until 2026-12-12 every one ended galata-exec, which then
+/// spent its budget again at the next start and ended the same way a minute
+/// later, for hours. One is the broker's only where the loop was not held;
+/// [`MISSED_MOST`] of those within [`MISSED_WITHIN`] end galata-exec, as one
+/// did before, so that a reader the broker has really left is made again.
+#[derive(Debug)]
+pub struct Polled {
+    top: std::time::Instant,
+    held_until: Option<std::time::Instant>,
+    missed: Vec<std::time::Instant>,
+}
+
+/// What a missed heartbeat is taken for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Missed {
+    /// The loop was held: nothing is wrong with the reader.
+    Held,
+    /// The broker's, and fewer than end galata-exec: this many so far.
+    Counted(usize),
+    /// The broker's, and one too many.
+    Ended,
+}
+
+impl Polled {
+    /// A loop about to take its first turn at `now`.
+    pub fn new(now: std::time::Instant) -> Polled {
+        Polled {
+            top: now,
+            held_until: None,
+            missed: Vec::new(),
+        }
+    }
+
+    /// The loop is back at its top at `now`: how long the turn before took.
+    pub fn back(&mut self, now: std::time::Instant) -> Duration {
+        let took = now.saturating_duration_since(self.top);
+        if took >= HELD_LONG {
+            self.held_until = Some(now);
+        }
+        self.top = now;
+        took
+    }
+
+    /// A command arrived: the reader is well.
+    pub fn taken(&mut self) {
+        self.missed.clear();
+    }
+
+    /// The reader reported a missed heartbeat at `now`.
+    pub fn missed(&mut self, now: std::time::Instant) -> Missed {
+        if self
+            .held_until
+            .is_some_and(|at| now.saturating_duration_since(at) <= HELD_EXCUSES)
+        {
+            return Missed::Held;
+        }
+        self.missed
+            .retain(|at| now.saturating_duration_since(*at) <= MISSED_WITHIN);
+        self.missed.push(now);
+        if self.missed.len() >= MISSED_MOST {
+            Missed::Ended
+        } else {
+            Missed::Counted(self.missed.len())
+        }
+    }
+}
+
+/// **One item of the order reader**: a command, or nothing to act on where
+/// the reader only missed a heartbeat it can go on from; an error that ends
+/// galata-exec otherwise.
+pub fn order_read(
+    polled: &mut Polled,
+    item: Result<jetstream::Message, pull::MessagesError>,
+) -> Result<Option<jetstream::Message>, String> {
+    match item {
+        Ok(message) => {
+            polled.taken();
+            Ok(Some(message))
+        }
+        Err(e) if e.kind() == pull::MessagesErrorKind::MissingHeartbeat => {
+            match polled.missed(std::time::Instant::now()) {
+                Missed::Held => {
+                    tracing::warn!(
+                        "the order reader missed a heartbeat while the loop was held: it goes on"
+                    );
+                    Ok(None)
+                }
+                Missed::Counted(n) => {
+                    tracing::warn!(n, "the order reader missed a heartbeat: it goes on");
+                    Ok(None)
+                }
+                Missed::Ended => Err(format!("the order stream ended: {e}")),
+            }
+        }
+        Err(e) => Err(format!("the order stream ended: {e}")),
+    }
+}
+
 /// How long the venue is given to say whose an order is: the account loop
 /// waits for it, and the guard watches the loop's heartbeat.
 pub const ASK_TIMEOUT: Duration = Duration::from_secs(2);
@@ -717,11 +831,19 @@ pub async fn serve<V: Venue>(
     let mut asks = tokio::time::interval(ASK_EVERY);
     asks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tokio::pin!(stop);
+    let mut polled = Polled::new(std::time::Instant::now());
     loop {
+        let took = polled.back(std::time::Instant::now());
+        if took >= HELD_LONG {
+            tracing::warn!(
+                secs = took.as_secs(),
+                "a turn held the loop: the venue budget is spent or the venue is slow"
+            );
+        }
         tokio::select! {
                 () = &mut stop => return Ok(()),
                 Some(message) = orders.next() => {
-                    let message = message.map_err(|e| format!("the order stream ended: {e}"))?;
+                    let Some(message) = order_read(&mut polled, message)? else { continue };
                     let redelivered = message.info().map(|i| i.delivered > 1).unwrap_or(false);
                     // Acknowledged as it is taken, before the venue is
                     // asked: a command is sent at most once, and a queue
@@ -1101,6 +1223,85 @@ pub async fn serve<V: Venue>(
 
 #[cfg(test)]
 mod tests {
+    // --- A turn that held the loop does not end it (`keep-exec-up`).
+
+    #[test]
+    fn a_heartbeat_missed_after_a_turn_that_held_the_loop_is_the_loops() {
+        let t0 = std::time::Instant::now();
+        let mut polled = Polled::new(t0);
+        // A turn that waited a minute on the venue budget, again and again.
+        let mut now = t0;
+        for _ in 0..20 {
+            now += Duration::from_secs(58);
+            assert!(polled.back(now) >= HELD_LONG);
+            assert_eq!(polled.missed(now + Duration::from_millis(5)), Missed::Held);
+            now += Duration::from_secs(2);
+            polled.back(now);
+        }
+    }
+
+    #[test]
+    fn heartbeats_missed_with_the_loop_free_end_it_at_the_third() {
+        let t0 = std::time::Instant::now();
+        let mut polled = Polled::new(t0);
+        let mut now = t0;
+        let mut free = |polled: &mut Polled, secs: u64| {
+            // The loop's own heartbeat brings it to its top every 5 s.
+            for _ in 0..secs / 5 {
+                now += Duration::from_secs(5);
+                polled.back(now);
+            }
+            now
+        };
+        let at = free(&mut polled, 30);
+        assert_eq!(polled.missed(at), Missed::Counted(1));
+        let at = free(&mut polled, 30);
+        assert_eq!(polled.missed(at), Missed::Counted(2));
+        let at = free(&mut polled, 30);
+        assert_eq!(polled.missed(at), Missed::Ended);
+    }
+
+    #[test]
+    fn a_command_or_a_long_quiet_spell_forgets_the_heartbeats_missed() {
+        let t0 = std::time::Instant::now();
+        let mut polled = Polled::new(t0);
+        assert_eq!(
+            polled.missed(t0 + Duration::from_secs(30)),
+            Missed::Counted(1)
+        );
+        assert_eq!(
+            polled.missed(t0 + Duration::from_secs(60)),
+            Missed::Counted(2)
+        );
+        polled.taken();
+        assert_eq!(
+            polled.missed(t0 + Duration::from_secs(90)),
+            Missed::Counted(1)
+        );
+        // Two more, but hours apart: never three within the span.
+        assert_eq!(
+            polled.missed(t0 + Duration::from_secs(4_000)),
+            Missed::Counted(1)
+        );
+        assert_eq!(
+            polled.missed(t0 + Duration::from_secs(8_000)),
+            Missed::Counted(1)
+        );
+    }
+
+    #[test]
+    fn a_held_turn_excuses_only_the_heartbeat_it_caused() {
+        let t0 = std::time::Instant::now();
+        let mut polled = Polled::new(t0);
+        let back = t0 + Duration::from_secs(60);
+        polled.back(back);
+        assert_eq!(polled.missed(back + HELD_EXCUSES), Missed::Held);
+        assert_eq!(
+            polled.missed(back + HELD_EXCUSES + Duration::from_secs(1)),
+            Missed::Counted(1)
+        );
+    }
+
     use super::*;
     use crate::standin::Standin;
     use crate::venue::VenueError;

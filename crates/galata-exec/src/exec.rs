@@ -402,6 +402,11 @@ pub trait Admits {
 /// A client's command on a shared account: the client's name and number.
 pub type ClientOf = Option<(String, u16)>;
 
+/// How much later than a cancel-all was received the next one must have
+/// begun for the earlier to count as done by it: more than any difference
+/// between galata-markets' clock and galata-exec's.
+pub const CANCEL_ALL_MARGIN_MS: u64 = 1_000;
+
 /// How old a placement or an amendment may be, from when galata-markets
 /// received it, and still be sent (`execution-gateway`, "A command that
 /// waited too long adds no order"). Past this the sender has stopped waiting
@@ -532,6 +537,10 @@ pub struct Exec<V: Venue> {
     assets: Assets,
     /// The client ids placed in this run, and found placed in an earlier one.
     executed: HashSet<String>,
+    /// When each strategy's last cancel-all found nothing left open, by
+    /// `(alias, strategy)`, in ms: forgotten once anything is sent for it
+    /// that could leave an order open.
+    cancelled_all: BTreeMap<(String, String), u64>,
     halted: BTreeSet<String>,
     /// Each strategy's algo number, from the algo records.
     numbers: BTreeMap<String, u16>,
@@ -583,6 +592,7 @@ impl<V: Venue> Exec<V> {
             accounts,
             assets,
             executed: HashSet::new(),
+            cancelled_all: BTreeMap::new(),
             halted: BTreeSet::new(),
             numbers: BTreeMap::new(),
             names: BTreeMap::new(),
@@ -880,6 +890,8 @@ impl<V: Venue> Exec<V> {
                     grouping: Grouping::Na,
                 };
                 self.executed.insert(p.cloid.clone());
+                self.cancelled_all
+                    .remove(&(alias.to_string(), m.strategy.clone()));
                 // An algo's as a client's: a fill names its order by the
                 // venue's id alone, and an order that fills at once is never
                 // in an order set to teach it.
@@ -898,6 +910,8 @@ impl<V: Venue> Exec<V> {
                 let Some((asset, _)) = self.assets.of(&coin) else {
                     return Outcome::Refused(format!("the venue lists no {coin}"));
                 };
+                self.cancelled_all
+                    .remove(&(alias.to_string(), m.strategy.clone()));
                 let action = Action::BatchModify {
                     modifies: vec![Modify {
                         oid: Oid::Cloid(cloid.clone()),
@@ -943,12 +957,33 @@ impl<V: Venue> Exec<V> {
                         m.strategy
                     ));
                 };
-                self.cancel_open(alias, |cloid| {
-                    cloid
-                        .and_then(AlgoId::decode)
-                        .is_some_and(|id| id.number == number)
-                })
-                .await
+                // **A cancel-all that waited behind another is already
+                // done**: one this strategy sent before the last one began,
+                // with nothing placed for it since, has nothing left to
+                // cancel. A queue of them is then worked off with one read of
+                // the open orders, not one each, which is what the venue's
+                // budget is spent on.
+                let key = (alias.to_string(), m.strategy.clone());
+                let received_ms = u64::try_from(m.received_micros / 1000).unwrap_or(u64::MAX);
+                if self
+                    .cancelled_all
+                    .get(&key)
+                    .is_some_and(|began| received_ms.saturating_add(CANCEL_ALL_MARGIN_MS) < *began)
+                {
+                    return Outcome::Repeat;
+                }
+                let began = now_ms();
+                let outcome = self
+                    .cancel_open(alias, |cloid| {
+                        cloid
+                            .and_then(AlgoId::decode)
+                            .is_some_and(|id| id.number == number)
+                    })
+                    .await;
+                if matches!(outcome, Outcome::Sent(_)) {
+                    self.cancelled_all.insert(key, began);
+                }
+                outcome
             }
         }
     }
@@ -1366,6 +1401,104 @@ mod tests {
             too_old(&received(T, Command::CancelStrategy), hours_later),
             None
         );
+    }
+
+    // --- A cancel-all that waited behind another is already done
+    //     (`keep-exec-up`).
+
+    fn reads_of_open_orders(v: &Standin) -> usize {
+        v.with(|s| s.asked.iter().filter(|k| *k == "openOrders").count())
+    }
+
+    fn now_micros() -> i64 {
+        (now_ms() * 1_000) as i64
+    }
+
+    #[tokio::test]
+    async fn a_queue_of_cancel_alls_is_worked_off_with_one_read_of_the_open_orders() {
+        let v = Standin::default();
+        let mut e = exec(&v).await;
+        e.handle(
+            &message("acct_s1", "s1", place(&cloid(7, 1), "BTC", None)),
+            false,
+        )
+        .await;
+        // Fifty of them, all sent a minute ago.
+        let waited = received(now_micros() - 60_000_000, Command::CancelStrategy);
+        let waited = Message {
+            alias: Account::new("acct_s1").unwrap(),
+            strategy: "s1".into(),
+            ..waited
+        };
+        let before = reads_of_open_orders(&v);
+        assert_eq!(
+            e.handle(&waited, false).await,
+            Outcome::Sent("1 cancelled".into())
+        );
+        let one = reads_of_open_orders(&v) - before;
+        for _ in 0..49 {
+            assert_eq!(e.handle(&waited, false).await, Outcome::Repeat);
+        }
+        assert_eq!(
+            reads_of_open_orders(&v) - before,
+            one,
+            "the venue is asked once"
+        );
+        assert!(v.open_on(SUB).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_cancel_all_sent_after_the_last_one_began_is_executed() {
+        let v = Standin::default();
+        let mut e = exec(&v).await;
+        let all = |at| Message {
+            alias: Account::new("acct_s1").unwrap(),
+            strategy: "s1".into(),
+            ..received(at, Command::CancelStrategy)
+        };
+        assert!(matches!(
+            e.handle(&all(now_micros()), false).await,
+            Outcome::Sent(_)
+        ));
+        let before = reads_of_open_orders(&v);
+        // Received after it began, and one received just before it, inside
+        // the margin kept for the two clocks.
+        let later = all(now_micros() + 5_000_000);
+        assert!(matches!(e.handle(&later, false).await, Outcome::Sent(_)));
+        assert!(
+            reads_of_open_orders(&v) > before,
+            "it is not taken for a repeat"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_placement_since_the_last_cancel_all_means_the_next_one_is_executed() {
+        let v = Standin::default();
+        let mut e = exec(&v).await;
+        let waited = Message {
+            alias: Account::new("acct_s1").unwrap(),
+            strategy: "s1".into(),
+            ..received(now_micros() - 60_000_000, Command::CancelStrategy)
+        };
+        assert!(matches!(e.handle(&waited, false).await, Outcome::Sent(_)));
+        e.handle(
+            &message("acct_s1", "s1", place(&cloid(7, 2), "BTC", None)),
+            false,
+        )
+        .await;
+        assert_eq!(v.open_on(SUB).len(), 1);
+        // As old as the first, and behind a placement: it cancels that order.
+        assert_eq!(
+            e.handle(&waited, false).await,
+            Outcome::Sent("1 cancelled".into())
+        );
+        assert!(v.open_on(SUB).is_empty());
+        // Another strategy's is its own.
+        let other = Message {
+            strategy: "s2".into(),
+            ..waited.clone()
+        };
+        assert!(matches!(e.handle(&other, false).await, Outcome::Sent(_)));
     }
 
     // --- The venue's id of an algo's order is kept at its placement

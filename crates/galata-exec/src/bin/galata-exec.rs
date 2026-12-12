@@ -41,7 +41,13 @@ impl Adapters for Resolver {
 
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        // `info` unless RUST_LOG says otherwise: with nothing set the
+        // default is errors alone, and until 2026-12-12 every refusal,
+        // every start line and every warning here went unwritten.
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
         .init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [venue] = args.as_slice() else {
