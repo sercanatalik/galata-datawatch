@@ -1614,6 +1614,7 @@ dependencies = [
  "galata-segments",
  "galata-wire",
  "http-body-util",
+ "hyper-util",
  "rust_decimal",
  "serde",
  "serde_json",
