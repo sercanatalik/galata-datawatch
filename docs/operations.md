@@ -347,7 +347,7 @@ scripts/install-services.sh --status                     # CONTAINER: state, ima
 | `ledger:<venue>` | `galata-datawatch` | its record, its projection and the status folder | nowhere |
 | `nats` | `galata-nats` | its server configuration, the generated authorization file and a volume of its own | this Mac's tailnet name, port 4222 |
 | `flows` | `galata-flows` | the archive, the tape, the status folder (the record judge's report), galata-research's reference store and the signals' state (`var/signals-state`), and a volume of its own; the operator's bls.gov contact beside its copied configuration | nowhere |
-| `markets` | `galata-markets` | the archive, the tape, the status folder and the ledger's projection, **read-only**; never the ledger's record | this Mac's tailnet name, port 8780 |
+| `markets` | `galata-markets` | the archive, the tape, the status folder and the ledger's projection, **read-only**; never the ledger's record | this Mac's tailnet name, port 8780; and, where `[markets.admitted]` is declared, this Mac's loopback at the port it names, for Tailscale Serve |
 | `risk` | `galata-markets` (it builds `galata-risk`) | the composed configuration only; the book is read from galata-markets | none |
 | `algo:<name>` | named on this Mac alone (`GALATA_ALGOS_IMAGE`, or `var/algos.image`); built in the algo's own repository | the composed configuration and the status folder, for its report; nothing of the record | none |
 
@@ -365,6 +365,19 @@ scripts/install-services.sh --status                     # CONTAINER: state, ima
   machine both reach; `tailscale serve` does not answer a container. While
   the tailnet is down the broker is refused, not published elsewhere. Set
   `[broker] url` to `nats://<this Mac's tailnet name>:4222` when it moves.
+- **One port is on loopback: galata-markets' listener admitted by tailnet
+  login.** Every other reached port is on the tailnet address. This one is
+  the exception because Tailscale Serve, which states the login of the
+  device asking, proxies only to its own machine. It exists only on a host
+  whose overlay declares `[markets.admitted]`; the launcher reads the port
+  from that table, so the port published is the port listened on. Its
+  credential is the login Serve states, never a token, and it refuses a
+  request that did not come through Serve. A container on the host does not
+  reach it, which is how Tailscale and `container` behave and not a promise
+  of either: run `scripts/admitted-listener-check.sh <Serve's port>` after a
+  deploy and after an update of either. A process under this Mac's own
+  account does reach it and is treated as the owner, as it already reads the
+  vault. [The service page](galata-markets.md) has the setup.
 - **A stopped Tailscale is started again within ten minutes**, by the
   `tailnet` service (`scripts/install-services.sh tailnet`). Every service
   answers on the tailnet address and reaches the others by it, so a stopped
