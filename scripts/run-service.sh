@@ -614,6 +614,16 @@ case "$service" in
         config_mount "$(container_name markets)"
         secrets=(); only=()
         while read -r name; do secrets+=("$name"); only+=(--only "$name"); done < <(markets_secrets)
+        # The tokens it forwards the desk's watcher and voice requests with,
+        # where this machine's configuration declares where those answer
+        # (`[markets.forward]`, scripts/lib/forward_vars.py). None declared:
+        # none handed, as on every machine before it.
+        forwarded="$(python3 "$ROOT/scripts/lib/forward_vars.py" "$GALATA_CONFIG" 2>&1)" \
+            || refuse "[markets.forward] could not be read from $GALATA_CONFIG"
+        while read -r name; do
+            [[ -n "$name" ]] || continue
+            secrets+=("$name"); only+=(--only "$name")
+        done <<< "$forwarded"
         tailnet="$(tailnet_address 2>&1)" || refuse "$tailnet"
         # Two malloc arenas, not glibc's eight per CPU: an answer built on a
         # blocking thread left its arena at that answer's peak, and with

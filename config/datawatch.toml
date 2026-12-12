@@ -571,6 +571,16 @@ aliases = { UBTC = "BTC", UETH = "ETH", USOL = "SOL" }
 #   address = "<host's tailnet name>:8445"    # what Serve is asked under
 #   logins = ["<login>"]                      # empty or absent: nobody
 #
+#   # Where this environment's watcher and voice service answer, for the
+#   # desk's requests to them: /v1/watcher/<path> and /v1/voice/<path> on
+#   # the admitted listener are passed on, with a token galata-markets
+#   # reads from the vault for each (GALATA_MARKETS_UPSTREAM_WATCHER,
+#   # GALATA_MARKETS_UPSTREAM_VOICE). Plain http://<host>:<port>, no path.
+#   # One not declared is not forwarded to, and the desk is told which.
+#   [markets.forward]
+#   watcher = "http://<host's tailnet name>:<port>"
+#   voice = "http://<host's tailnet name>:<port>"
+#
 #   # The desk's own accounts and limits are a client's, as mcp's are:
 #   # [exec.<venue>.clients.desk], above. It reads them back, with which
 #   # accounts are shared, algo or halted, at GET /v1/exec/accounts.

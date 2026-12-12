@@ -24,6 +24,7 @@ pub mod backup;
 pub mod exec;
 pub mod exec_client;
 pub mod fill;
+pub mod forward;
 pub mod health;
 pub mod history;
 pub mod live;
@@ -422,8 +423,10 @@ pub fn settings_of(table: Option<&toml::Table>) -> Result<Settings, String> {
             }
             // The listener admitted by tailnet login and the environment's
             // name, each a table of its own with a strict reader of its own
-            // ([`admit::Admitted::from_config`], [`admit::Environment::from_config`]).
-            "admitted" | "environment" => {}
+            // ([`admit::Admitted::from_config`], [`admit::Environment::from_config`]),
+            // and where the desk's watcher and voice requests are forwarded
+            // ([`forward::Forwarding::from_config`]).
+            "admitted" | "environment" | "forward" => {}
             other => {
                 return Err(format!(
                     "[markets] {other} is not a setting galata-markets reads; it reads \
@@ -519,14 +522,19 @@ pub fn app(tokens: access::Tokens, guarded: Router) -> Router {
 pub fn admitted_service(
     admitted: Arc<admit::Admitted>,
     environment: &admit::Environment,
+    forwarding: Arc<forward::Forwarding>,
     markets: Shared,
 ) -> Router {
     let stated = environment.stated();
-    let guarded = routes(markets.clone()).merge(
-        Router::new()
-            .route("/v1/health", get(health::health_route))
-            .with_state(markets),
-    );
+    // The watcher's and the voice service's prefixes are this listener's
+    // alone: the token port's router ([`service`]) has neither.
+    let guarded = routes(markets.clone())
+        .merge(
+            Router::new()
+                .route("/v1/health", get(health::health_route))
+                .with_state(markets),
+        )
+        .merge(forward::routes(forwarding));
     Router::new()
         .route(
             "/health",
@@ -771,6 +779,288 @@ orders_per_minute = 10
         );
     }
 
+    fn nothing_forwarded() -> Arc<forward::Forwarding> {
+        Arc::new(forward::Forwarding::from_config(None, &forward::tests::held(&[])).unwrap())
+    }
+
+    /// A stand-in for the watcher or the voice service, on a port of its own.
+    /// It takes one token, and answers what it was asked with.
+    async fn upstream() -> std::net::SocketAddr {
+        use axum::http::HeaderMap;
+        use axum::response::{IntoResponse, Response};
+        use axum::routing::{get, put};
+        async fn told(headers: HeaderMap, uri: axum::http::Uri, body: String) -> Response {
+            if headers.get("authorization").and_then(|v| v.to_str().ok())
+                != Some("Bearer the-upstream-token")
+            {
+                return StatusCode::UNAUTHORIZED.into_response();
+            }
+            let names: Vec<&str> = headers.keys().map(|k| k.as_str()).collect();
+            (
+                [("etag", "\"7\""), ("set-cookie", "kept=by-the-upstream")],
+                axum::Json(serde_json::json!({
+                    "path": uri.path(),
+                    "query": uri.query(),
+                    "headers": names,
+                    "if_match": headers.get("if-match").and_then(|v| v.to_str().ok()),
+                    "body": body,
+                })),
+            )
+                .into_response()
+        }
+        let app = Router::new()
+            .route("/config", get(told).put(told))
+            .route("/alerts", get(told))
+            .route(
+                "/stale",
+                put(|| async { (StatusCode::PRECONDITION_FAILED, [("etag", "\"9\"")]) }),
+            )
+            // A clip, sent in two parts with a pause between them.
+            .route(
+                "/clips/{seq}",
+                get(|| async {
+                    let parts = futures_util::stream::unfold(0u8, |sent| async move {
+                        match sent {
+                            0 => Some((Ok::<_, std::io::Error>("first,"), 1)),
+                            1 => {
+                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                Some((Ok("second"), 2))
+                            }
+                            _ => None,
+                        }
+                    });
+                    ([("content-type", "audio/mp4")], Body::from_stream(parts))
+                }),
+            )
+            // One that takes the request and never answers.
+            .route(
+                "/held",
+                get(|| async {
+                    tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+                    StatusCode::OK
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        addr
+    }
+
+    /// Forwarding to `watcher` and `voice`, each with `token`.
+    fn forwarding_to(
+        watcher: Option<std::net::SocketAddr>,
+        voice: Option<std::net::SocketAddr>,
+        token: &str,
+    ) -> Arc<forward::Forwarding> {
+        let mut text = String::from("[forward]\n");
+        if let Some(addr) = watcher {
+            text.push_str(&format!("watcher = \"http://{addr}\"\n"));
+        }
+        if let Some(addr) = voice {
+            text.push_str(&format!("voice = \"http://{addr}\"\n"));
+        }
+        let table: toml::Table = toml::from_str(&text).unwrap();
+        Arc::new(
+            forward::Forwarding::from_config(
+                Some(&table),
+                &forward::tests::held(&[
+                    (forward::WATCHER_TOKEN, token),
+                    (forward::VOICE_TOKEN, token),
+                ]),
+            )
+            .unwrap(),
+        )
+    }
+
+    /// One request through the admitted listener as the owner's device, with
+    /// `forwarding` behind it.
+    async fn ask_forwarded(
+        forwarding: Arc<forward::Forwarding>,
+        request: axum::http::request::Builder,
+        body: &'static str,
+    ) -> (StatusCode, axum::http::HeaderMap, String) {
+        let root = tempfile::tempdir().unwrap();
+        let markets: Shared = Arc::new(Markets::over(root.path().to_path_buf()));
+        let mut request = request.body(Body::from(body)).unwrap();
+        for (name, value) in admit::tests::through_serve(Some(admit::tests::OWNER)).iter() {
+            request.headers_mut().insert(name, value.clone());
+        }
+        let app = admitted_service(
+            Arc::new(admit::tests::stand_in()),
+            &admit::Environment::default(),
+            forwarding,
+            markets,
+        );
+        let response = app.oneshot(request).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (status, headers, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    #[tokio::test]
+    async fn the_desk_reads_the_watcher_with_no_token_of_its_own() {
+        let forwarding = forwarding_to(Some(upstream().await), None, "the-upstream-token");
+        let (status, headers, body) = ask_forwarded(
+            forwarding,
+            Request::get("/v1/watcher/alerts?since=5").header("cookie", "the-desk's"),
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let told: serde_json::Value = serde_json::from_str(&body).unwrap();
+        // The path after the prefix and the query, as asked.
+        assert_eq!(told["path"], "/alerts");
+        assert_eq!(told["query"], "since=5");
+        // Nothing of who asked reaches the upstream: no login, no address
+        // Serve stated, no cookie.
+        let passed: Vec<&str> = told["headers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h.as_str().unwrap())
+            .collect();
+        for kept in [
+            "tailscale-user-login",
+            "x-forwarded-for",
+            "x-forwarded-host",
+            "cookie",
+        ] {
+            assert!(!passed.contains(&kept), "{kept} was passed on: {passed:?}");
+        }
+        // The version comes back; what else the upstream set does not.
+        assert_eq!(headers.get("etag").unwrap(), "\"7\"");
+        assert!(headers.get("set-cookie").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_write_carries_its_body_and_the_version_it_is_against() {
+        let forwarding = forwarding_to(Some(upstream().await), None, "the-upstream-token");
+        let (status, _, body) = ask_forwarded(
+            forwarding.clone(),
+            Request::put("/v1/watcher/config")
+                .header("if-match", "\"6\"")
+                .header("content-type", "application/json"),
+            "{\"quiet\":true}",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let told: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(told["if_match"], "\"6\"");
+        assert_eq!(told["body"], "{\"quiet\":true}");
+        // An upstream's own refusal is handed back as it came, version and all.
+        let (status, headers, _) =
+            ask_forwarded(forwarding.clone(), Request::put("/v1/watcher/stale"), "{}").await;
+        assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(headers.get("etag").unwrap(), "\"9\"");
+        // A method neither service takes is not passed on.
+        let (status, _, _) =
+            ask_forwarded(forwarding, Request::delete("/v1/watcher/config"), "").await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    #[tokio::test]
+    async fn an_answer_sent_in_parts_arrives_whole_and_as_what_it_is() {
+        let forwarding = forwarding_to(None, Some(upstream().await), "the-upstream-token");
+        let (status, headers, body) =
+            ask_forwarded(forwarding, Request::get("/v1/voice/clips/12"), "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers.get("content-type").unwrap(), "audio/mp4");
+        assert_eq!(body, "first,second");
+    }
+
+    #[tokio::test]
+    async fn a_service_that_is_away_or_not_configured_is_named() {
+        // Nothing listens where the voice service is said to be.
+        let gone = {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            listener.local_addr().unwrap()
+        };
+        let forwarding = forwarding_to(None, Some(gone), "the-upstream-token");
+        let (status, _, body) =
+            ask_forwarded(forwarding.clone(), Request::get("/v1/voice/clips/1"), "").await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(
+            body.contains("the voice service is not answering"),
+            "{body}"
+        );
+        // The watcher has no address here.
+        let (status, _, body) =
+            ask_forwarded(forwarding, Request::get("/v1/watcher/config"), "").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(body.contains("the watcher is not configured"), "{body}");
+        // An upstream that refuses galata-markets' token: said as that, never
+        // as the desk being unauthorised.
+        let forwarding = forwarding_to(Some(upstream().await), None, "another-token");
+        let (status, _, body) =
+            ask_forwarded(forwarding, Request::get("/v1/watcher/config"), "").await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(body.contains("refused galata-markets' token"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn the_token_port_forwards_for_no_one() {
+        let root = tempfile::tempdir().unwrap();
+        let markets: Shared = Arc::new(Markets::over(root.path().to_path_buf()));
+        for (client, path) in [
+            ("controlboard", "/v1/watcher/config"),
+            ("operator", "/v1/voice/feed"),
+            ("mcp", "/v1/watcher/alerts"),
+        ] {
+            let response = service(access::tests::stand_in(), markets.clone())
+                .oneshot(
+                    Request::get(path)
+                        .header(
+                            "Authorization",
+                            format!("Bearer stand-in-token-for-{client}"),
+                        )
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{client} {path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_upstream_that_holds_a_request_does_not_hold_galata_markets() {
+        let forwarding = forwarding_to(Some(upstream().await), None, "the-upstream-token");
+        let root = tempfile::tempdir().unwrap();
+        let markets: Shared = Arc::new(Markets::over(root.path().to_path_buf()));
+        let app = admitted_service(
+            Arc::new(admit::tests::stand_in()),
+            &admit::Environment::default(),
+            forwarding,
+            markets,
+        );
+        let through = |path: &str| {
+            let mut request = Request::get(path).body(Body::empty()).unwrap();
+            for (name, value) in admit::tests::through_serve(Some(admit::tests::OWNER)).iter() {
+                request.headers_mut().insert(name, value.clone());
+            }
+            request
+        };
+        // A request the watcher never answers, left waiting.
+        let held = tokio::spawn(app.clone().oneshot(through("/v1/watcher/held")));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        // galata-markets' own routes answer meanwhile, at once.
+        let began = std::time::Instant::now();
+        for _ in 0..20 {
+            let response = app.clone().oneshot(through("/v1/venues")).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(1),
+            "twenty reads took {:?} beside a held upstream",
+            began.elapsed()
+        );
+        assert!(!held.is_finished(), "the held request answered");
+        held.abort();
+    }
+
     /// One request to the admitted listener, as Serve forwards it from a
     /// device signed in as `login`, with whatever else `more` adds.
     async fn ask_admitted(
@@ -790,6 +1080,7 @@ orders_per_minute = 10
                 name: Some("development".into()),
                 trades_real_accounts: false,
             },
+            nothing_forwarded(),
             markets,
         );
         let response = app.oneshot(request).await.unwrap();
@@ -898,6 +1189,7 @@ orders_per_minute = 10
         let app = admitted_service(
             Arc::new(admit::tests::stand_in()),
             &admit::Environment::default(),
+            nothing_forwarded(),
             markets,
         );
         let response = app
