@@ -101,7 +101,8 @@ async fn start(venue: &str) -> Result<(), String> {
     let agent = signer.address();
     let mut exec = Exec::new(
         venue,
-        Metered::new(Http::new(network), started.exec.exec_share),
+        // The one budget: a second meter would be a second share.
+        http.clone(),
         signer,
         resolved,
         assets,

@@ -786,6 +786,18 @@ trades by hand** (`galata-wire`, `galata-exec`, `galata-markets`,
 
 ### Changed
 
+**`galata-exec`: a spent venue budget refuses, it does not hold the loop**
+(`bound-exec-venue-waits`). Once it takes orders, a request that would wait
+more than 2 s for `exec_share` fails with "the venue budget is spent", and
+three tenths of the share is kept for cancels, the cancel deadline and the
+read of open orders a cancel-all or a halt needs. The report gains
+`budget_refused` and, per account, `open_dexes`. galata-exec's loop and its
+commands share one budget, where each had the whole share. The guard's share
+follows what it guards (one look over every account and dex a minute, half
+as much again) in place of a fixed 0.02; it reads first the dexes
+galata-exec reported orders on, and cancels what it could read on an algo
+account where another dex could not be read.
+
 **`galata-exec`: nothing from before a start is sent**
 (`skip-commands-before-start`). On an algo account on Hyperliquid, a command
 galata-markets received before galata-exec's start began is not executed: a

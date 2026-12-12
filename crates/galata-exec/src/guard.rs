@@ -78,6 +78,9 @@ pub struct Guard<V: Venue> {
     shared: BTreeSet<String>,
     /// The master's alias, where it is declared shared.
     master: Option<String>,
+    /// The dexes galata-exec last reported each account's orders on: read
+    /// first. Every declared dex is read whatever this holds.
+    known: BTreeMap<String, Vec<String>>,
     /// What it reports.
     pub report: GuardReport,
 }
@@ -100,6 +103,7 @@ impl<V: Venue> Guard<V> {
             stale_ms: stale_secs * 1_000,
             shared: BTreeSet::new(),
             master: None,
+            known: BTreeMap::new(),
             report: GuardReport {
                 venue: venue_name.into(),
                 ..GuardReport::default()
@@ -113,6 +117,24 @@ impl<V: Venue> Guard<V> {
     pub fn set_shared(&mut self, shared: BTreeSet<String>, master: Option<&str>) {
         self.master = master.filter(|m| shared.contains(*m)).map(str::to_string);
         self.shared = shared;
+    }
+
+    /// **Where galata-exec last reported open orders**, by account
+    /// (`run::open_dexes`): those dexes are asked for first, so that with a
+    /// budget that does not cover every dex at once the orders known of are
+    /// the first cancelled.
+    pub fn set_known(&mut self, known: BTreeMap<String, Vec<String>>) {
+        self.known = known;
+    }
+
+    /// The declared dexes in the order `alias` is asked for them.
+    fn dexes_first_known(&self, alias: &str) -> Vec<String> {
+        let declared = self.assets.dexes();
+        let known = self.known.get(alias).map(Vec::as_slice).unwrap_or_default();
+        let (mut first, rest): (Vec<String>, Vec<String>) =
+            declared.into_iter().partition(|dex| known.contains(dex));
+        first.extend(rest);
+        first
     }
 
     /// **One check at `now_ms`** with galata-exec's heartbeat as read (`None`
@@ -131,17 +153,29 @@ impl<V: Venue> Guard<V> {
         }
         let mut cancelled = 0;
         for (alias, sub) in self.accounts.0.clone() {
-            // On every dex the account trades, not the main one alone.
-            let open = match crate::exec::open_orders(&self.venue, sub, &self.assets).await {
-                Ok(open) => open,
-                Err(e) => {
-                    self.report.last_failure = Some((now_ms, e));
+            // On every dex the account trades, not the main one alone: the
+            // ones galata-exec last reported orders on first. A dex that
+            // cannot be read (the budget spent, the venue silent) does not
+            // keep an algo account's orders on the others from being
+            // cancelled; a shared account is left whole until all are read,
+            // since which orders are protective is judged across them.
+            let shared = self.shared.contains(&alias);
+            let mut open = Vec::new();
+            let mut unread = None;
+            for dex in self.dexes_first_known(&alias) {
+                match crate::exec::open_orders_on(&self.venue, sub, &dex).await {
+                    Ok(on_dex) => open.extend(on_dex),
+                    Err(e) => unread = Some(e),
+                }
+            }
+            if let Some(e) = unread {
+                self.report.last_failure = Some((now_ms, e));
+                if shared {
                     continue;
                 }
-            };
+            }
             // On a shared account, what was placed by hand still rests, and
             // so does a client's take-profit or stop-loss.
-            let shared = self.shared.contains(&alias);
             if shared {
                 let read = Protective::of(&open, now_ms);
                 if !read.every_kind_read {
@@ -217,6 +251,77 @@ mod tests {
             assets,
             20,
         )
+    }
+
+    // --- The dexes with known orders are read first, and one that cannot
+    //     be read does not keep the others' orders (`bound-exec-venue-waits`).
+
+    async fn metered_guard(v: &Standin, share: f64) -> Guard<crate::run::Metered<Standin>> {
+        let accounts = Resolved(BTreeMap::from([(
+            "acct_s1".to_string(),
+            Address::parse(SUB).unwrap(),
+        )]));
+        let assets = Assets::load(v, &["xyz".to_string()]).await.unwrap();
+        let signer = Signer::new(ApiKey::parse(&"cd".repeat(32)).unwrap(), Network::Mainnet);
+        let metered = crate::run::Metered::new(v.clone(), share);
+        metered.serving();
+        Guard::new(
+            "hyperliquid",
+            metered,
+            Canceller::new(signer),
+            accounts,
+            assets,
+            20,
+        )
+    }
+
+    #[tokio::test]
+    async fn with_a_budget_for_one_dex_the_one_with_known_orders_is_cancelled_first() {
+        let v = Standin::default();
+        v.rest(SUB, Some("0x67610007000000010000000000000001"));
+        v.rest_xyz(SUB, Some("0x67610007000000010000000000000002"));
+        // 24 a minute: one read of the open orders, and its cancel.
+        let mut g = metered_guard(&v, 0.02).await;
+        g.set_known(BTreeMap::from([(
+            "acct_s1".to_string(),
+            vec!["xyz".to_string()],
+        )]));
+        assert_eq!(g.check(None, 1_000_000).await, 1);
+        let left: Vec<_> = v.open_on(SUB).into_iter().filter_map(|o| o.cloid).collect();
+        assert_eq!(
+            left,
+            vec!["0x67610007000000010000000000000001".to_string()],
+            "the main dex was not read"
+        );
+        let (_, why) = g
+            .report
+            .last_failure
+            .clone()
+            .expect("the dex not read is reported");
+        assert!(why.contains(crate::run::BUDGET_SPENT), "{why}");
+    }
+
+    #[tokio::test]
+    async fn with_nothing_known_the_declared_order_stands_and_a_full_budget_reads_all() {
+        let v = Standin::default();
+        v.rest(SUB, Some("0x67610007000000010000000000000001"));
+        v.rest_xyz(SUB, Some("0x67610007000000010000000000000002"));
+        let mut g = metered_guard(&v, 0.02).await;
+        assert_eq!(g.check(None, 1_000_000).await, 1);
+        let left: Vec<_> = v.open_on(SUB).into_iter().filter_map(|o| o.cloid).collect();
+        assert_eq!(
+            left,
+            vec!["0x67610007000000010000000000000002".to_string()],
+            "the main dex is first"
+        );
+
+        let v = Standin::default();
+        v.rest(SUB, None);
+        v.rest_xyz(SUB, None);
+        let mut g = metered_guard(&v, crate::run::guard_share(1, 2)).await;
+        assert_eq!(g.check(None, 1_000_000).await, 2);
+        assert!(v.open_on(SUB).is_empty());
+        assert_eq!(g.report.last_failure, None);
     }
 
     #[tokio::test]

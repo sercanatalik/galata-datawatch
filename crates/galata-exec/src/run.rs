@@ -21,13 +21,67 @@ use crate::venue::{Venue, VenueError};
 /// (Hyperliquid's rate limits).
 pub const WEIGHT_PER_MINUTE: f64 = 1_200.0;
 
-/// **A venue metered to a share of its budget** (`execution-gateway`,
-/// "Its share of the venue budget is declared"): each request waits until its
-/// weight fits in the rolling minute.
-pub struct Metered<V> {
-    inner: V,
+/// How long a request made from a serving loop waits for the budget before
+/// it fails. The loop writes the heartbeat every 5 s and the guard calls it
+/// stale at 20 s: a turn may not be held near either.
+pub const LOOP_WAIT: Duration = Duration::from_secs(2);
+
+/// The part of the share every request may use. The rest is kept for the
+/// requests that remove risk ([`Class::Protective`]).
+pub const ROUTINE_PART: f64 = 0.7;
+
+/// What the budget refuses a request with.
+pub const BUDGET_SPENT: &str = "the venue budget is spent";
+
+/// Whether a request removes risk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    /// A cancel, the cancel deadline, or the read of open orders a cancel
+    /// of everything needs: it may use the whole share.
+    Protective,
+    /// Every other request, a placement included: [`ROUTINE_PART`] of it.
+    Routine,
+}
+
+/// An info request's class: the listing of open orders is what a cancel-all,
+/// a halt and the guard read before they cancel.
+pub fn info_class(body: &Value) -> Class {
+    match body["type"].as_str() {
+        Some("openOrders" | "frontendOpenOrders") => Class::Protective,
+        _ => Class::Routine,
+    }
+}
+
+/// An exchange request's class, by its action: one that only cancels.
+pub fn exchange_class(body: &Value) -> Class {
+    match body["action"]["type"].as_str() {
+        Some("cancel" | "cancelByCloid" | "scheduleCancel") => Class::Protective,
+        _ => Class::Routine,
+    }
+}
+
+#[derive(Debug)]
+struct Budget {
     allowance: f64,
     spent: Mutex<Vec<(Instant, f64)>>,
+    serving: std::sync::atomic::AtomicBool,
+    refused: std::sync::atomic::AtomicU64,
+}
+
+/// **A venue metered to a share of its budget** (`execution-gateway`,
+/// "Its share of the venue budget is declared"): each request waits until its
+/// weight fits in the rolling minute. Once its caller serves a loop
+/// ([`Venue::serving`]) it waits [`LOOP_WAIT`] at most and then fails, and a
+/// request that is not protective fits within [`ROUTINE_PART`] of the share:
+/// until 2026-12-12 a request waited up to a minute inside galata-exec's
+/// loop, with no heartbeat written and no halt heard meanwhile.
+///
+/// A clone meters against the same budget. Until then galata-exec built two,
+/// one for its loop and one for its commands, each with the whole share.
+#[derive(Debug, Clone)]
+pub struct Metered<V> {
+    inner: V,
+    budget: std::sync::Arc<Budget>,
 }
 
 impl<V: Venue> Metered<V> {
@@ -35,19 +89,31 @@ impl<V: Venue> Metered<V> {
     pub fn new(inner: V, share: f64) -> Metered<V> {
         Metered {
             inner,
-            allowance: WEIGHT_PER_MINUTE * share,
-            spent: Mutex::new(Vec::new()),
+            budget: std::sync::Arc::new(Budget {
+                allowance: WEIGHT_PER_MINUTE * share,
+                spent: Mutex::new(Vec::new()),
+                serving: std::sync::atomic::AtomicBool::new(false),
+                refused: std::sync::atomic::AtomicU64::new(0),
+            }),
         }
     }
 
-    async fn take(&self, weight: f64) {
+    async fn take(&self, weight: f64, class: Class, what: &Value) -> Result<(), VenueError> {
+        use std::sync::atomic::Ordering;
+        let began = Instant::now();
         loop {
+            let serving = self.budget.serving.load(Ordering::Relaxed);
+            let limit = if serving && class == Class::Routine {
+                self.budget.allowance * ROUTINE_PART
+            } else {
+                self.budget.allowance
+            };
             let wait = {
-                let mut spent = self.spent.lock().unwrap_or_else(|p| p.into_inner());
+                let mut spent = self.budget.spent.lock().unwrap_or_else(|p| p.into_inner());
                 let now = Instant::now();
                 spent.retain(|(at, _)| now.duration_since(*at) < Duration::from_secs(60));
                 let used: f64 = spent.iter().map(|(_, w)| w).sum();
-                if used + weight <= self.allowance || spent.is_empty() {
+                if used + weight <= limit || spent.is_empty() {
                     spent.push((now, weight));
                     None
                 } else {
@@ -55,7 +121,17 @@ impl<V: Venue> Metered<V> {
                 }
             };
             match wait {
-                None => return,
+                None => return Ok(()),
+                Some(d) if serving && began.elapsed() + d > LOOP_WAIT => {
+                    self.budget.refused.fetch_add(1, Ordering::Relaxed);
+                    let kind = what["type"]
+                        .as_str()
+                        .or_else(|| what["action"]["type"].as_str());
+                    return Err(VenueError {
+                        what: kind.unwrap_or("a request").to_string(),
+                        why: BUDGET_SPENT.into(),
+                    });
+                }
                 Some(d) => tokio::time::sleep(d).await,
             }
         }
@@ -80,7 +156,8 @@ fn info_weight(body: &Value) -> f64 {
 
 impl<V: Venue> Venue for Metered<V> {
     async fn info(&self, body: Value) -> Result<Value, VenueError> {
-        self.take(info_weight(&body)).await;
+        self.take(info_weight(&body), info_class(&body), &body)
+            .await?;
         self.inner.info(body).await
     }
 
@@ -89,9 +166,59 @@ impl<V: Venue> Venue for Metered<V> {
             .as_array()
             .or_else(|| body["action"]["cancels"].as_array())
             .map_or(1, Vec::len);
-        self.take(1.0 + (n / 40) as f64).await;
+        self.take(1.0 + (n / 40) as f64, exchange_class(&body), &body)
+            .await?;
         self.inner.exchange(body).await
     }
+
+    fn serving(&self) {
+        self.budget
+            .serving
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn budget_refused(&self) -> u64 {
+        self.budget
+            .refused
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// **The guard's share of the venue budget**: one read of the open orders on
+/// every declared dex of every account it guards, half as much again, each
+/// minute, and never less than the 0.02 it had. It asks the venue only while
+/// galata-exec's heartbeat is stale; until 2026-12-12 a fixed 0.02 bought
+/// one read a minute, so two accounts on two dexes took three minutes to
+/// look over once.
+pub fn guard_share(accounts: usize, dexes: usize) -> f64 {
+    let sweep = (accounts * dexes) as f64 * 20.0;
+    (sweep * 1.5 / WEIGHT_PER_MINUTE).max(0.02)
+}
+
+/// **The dexes galata-exec last reported open orders on**, by account: what
+/// the guard reads first when the heartbeat goes stale. Empty where the
+/// report cannot be read or names none.
+pub fn open_dexes(folder: &Path, venue: &str) -> std::collections::BTreeMap<String, Vec<String>> {
+    let Some(report) = std::fs::read(folder.join(exec_status(venue)))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+    else {
+        return Default::default();
+    };
+    report["accounts"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(alias, account)| {
+            let dexes = account["open_dexes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|d| d.as_str().map(str::to_string))
+                .collect();
+            (alias.clone(), dexes)
+        })
+        .collect()
 }
 
 /// **Write a status file whole**, under another name and moved into place,
@@ -248,6 +375,122 @@ mod tests {
     use super::*;
     use crate::standin::Standin;
     use serde_json::json;
+
+    const OPEN_ORDERS_READ: &str = crate::exec::OPEN_ORDERS;
+
+    // --- In a serving loop a request does not wait long, and cancels are
+    //     the last to be refused (`bound-exec-venue-waits`).
+
+    fn order() -> Value {
+        json!({"action": {"type": "order", "orders": [{}]}})
+    }
+
+    fn cancel() -> Value {
+        json!({"action": {"type": "cancelByCloid", "cancels": [{}]}})
+    }
+
+    #[tokio::test]
+    async fn a_serving_loops_request_fails_at_once_where_it_would_wait_long() {
+        // 60 weight a minute: three heavy reads.
+        let v = Metered::new(Standin::default(), 0.05);
+        v.serving();
+        for _ in 0..2 {
+            v.info(json!({"type": "userFillsByTime"})).await.unwrap();
+        }
+        let began = Instant::now();
+        let third = v.info(json!({"type": "userFillsByTime"})).await;
+        assert!(
+            began.elapsed() < Duration::from_millis(500),
+            "it does not wait"
+        );
+        let refused = third.expect_err("past the routine part");
+        assert_eq!(refused.why, BUDGET_SPENT);
+        assert_eq!(refused.what, "userFillsByTime");
+        assert_eq!(v.budget_refused(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_part_kept_for_cancels_is_there_when_routine_requests_have_spent_theirs() {
+        // 60 a minute: 42 for routine requests, 18 kept.
+        let v = Metered::new(Standin::default(), 0.05);
+        v.serving();
+        for _ in 0..2 {
+            v.info(json!({"type": "userFillsByTime"})).await.unwrap();
+        }
+        assert!(v.exchange(order()).await.is_ok(), "41 of 42");
+        assert!(v.exchange(order()).await.is_ok(), "42 of 42");
+        let placement = v
+            .exchange(order())
+            .await
+            .expect_err("a placement is routine");
+        assert_eq!(placement.why, BUDGET_SPENT);
+        assert_eq!(placement.what, "order");
+        for _ in 0..18 {
+            v.exchange(cancel())
+                .await
+                .expect("a cancel uses the kept part");
+        }
+        assert!(
+            v.exchange(cancel()).await.is_err(),
+            "and no more than the share"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_read_a_cancel_all_needs_uses_the_kept_part() {
+        // 100 a minute: 70 routine, 30 kept.
+        let v = Metered::new(Standin::default(), 100.0 / WEIGHT_PER_MINUTE);
+        v.serving();
+        for _ in 0..3 {
+            v.info(json!({"type": "userFillsByTime"})).await.unwrap();
+        }
+        assert!(v.info(json!({"type": "userFillsByTime"})).await.is_err());
+        v.info(json!({"type": OPEN_ORDERS_READ}))
+            .await
+            .expect("80 of 100");
+    }
+
+    #[tokio::test]
+    async fn before_it_serves_a_request_waits_as_ever_and_a_clone_shares_the_budget() {
+        let v = Metered::new(Standin::default(), 0.02);
+        let other = v.clone();
+        v.info(json!({"type": "userFillsByTime"})).await.unwrap();
+        let second = tokio::time::timeout(
+            Duration::from_millis(200),
+            other.info(json!({"type": "userFillsByTime"})),
+        )
+        .await;
+        assert!(second.is_err(), "the clone waits on what the first spent");
+        assert_eq!(v.budget_refused(), 0);
+        other.serving();
+        assert!(
+            v.info(json!({"type": "userFillsByTime"})).await.is_err(),
+            "and serves with it"
+        );
+        assert_eq!(other.budget_refused(), 1);
+    }
+
+    #[test]
+    fn the_guards_share_buys_a_look_over_every_account_and_dex() {
+        assert_eq!(guard_share(1, 1), 0.025);
+        // Two accounts on two dexes: 80 a sweep, 120 a minute.
+        assert_eq!(guard_share(2, 2), 0.1);
+        assert_eq!(guard_share(0, 1), 0.02, "never less than it had");
+    }
+
+    #[test]
+    fn the_dexes_with_orders_are_read_from_the_report() {
+        let folder = tempfile::tempdir().unwrap();
+        assert!(open_dexes(folder.path(), "hyperliquid").is_empty());
+        let report = json!({"heartbeat_ms": 1, "accounts": {
+            "acct_s1": {"open_dexes": ["xyz"]},
+            "acct": {},
+        }});
+        write_status(folder.path(), &exec_status("hyperliquid"), &report).unwrap();
+        let read = open_dexes(folder.path(), "hyperliquid");
+        assert_eq!(read["acct_s1"], vec!["xyz".to_string()]);
+        assert!(read["acct"].is_empty());
+    }
 
     #[tokio::test]
     async fn a_request_waits_once_its_share_of_the_minute_is_spent() {

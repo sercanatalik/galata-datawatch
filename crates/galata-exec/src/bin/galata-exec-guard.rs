@@ -18,8 +18,9 @@ use galata_exec::venue::{Http, Signer, now_ms};
 /// How often the guard reads the heartbeat.
 const EVERY: Duration = Duration::from_secs(5);
 
-/// The guard's share of the venue's budget: a read every five seconds.
-const SHARE: f64 = 0.02;
+/// What the guard is metered to until it knows what it guards: its start's
+/// few reads. Then [`galata_exec::run::guard_share`].
+const START_SHARE: f64 = 0.02;
 
 struct Resolver;
 
@@ -85,7 +86,7 @@ async fn start(venue: &str) -> Result<(), String> {
         Network::Testnet => sign::Network::Testnet,
     };
     let signer = Signer::new(key(&secrets, &started.exec.guard_key_var)?, network);
-    let http = Metered::new(Http::new(network), SHARE);
+    let http = Metered::new(Http::new(network), START_SHARE);
     galata_exec::accounts::wallet(
         &http,
         started.master_address,
@@ -96,6 +97,12 @@ async fn start(venue: &str) -> Result<(), String> {
     .await
     .map_err(|e| format!("the guard's wallet: {e}"))?;
     let (resolved, assets) = started.resolve(&http).await?;
+    // Metered from here to one look over every account and dex a minute,
+    // and never waiting long for it: a check that cannot be afforded fails,
+    // is reported, and the next is 5 s on.
+    let share = galata_exec::run::guard_share(resolved.0.len(), assets.dexes().len());
+    let http = Metered::new(Http::new(network), share);
+    galata_exec::venue::Venue::serving(&http);
     let mut guard = Guard::new(
         venue,
         http,
@@ -110,13 +117,14 @@ async fn start(venue: &str) -> Result<(), String> {
         started.exec.shared.iter().cloned().collect(),
         started.shared_master(),
     );
-    tracing::info!(venue, shared = ?started.exec.shared, "guarding");
+    tracing::info!(venue, shared = ?started.exec.shared, share, "guarding");
     let mut tick = tokio::time::interval(EVERY);
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => return Ok(()),
             _ = tick.tick() => {
                 let beat = heartbeat(&started.status, venue);
+                guard.set_known(galata_exec::run::open_dexes(&started.status, venue));
                 let n = guard.check(beat, now_ms()).await;
                 if n > 0 {
                     tracing::warn!(cancelled = n, "galata-exec's heartbeat is stale: its orders were cancelled");
