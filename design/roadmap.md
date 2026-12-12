@@ -923,8 +923,8 @@ counts as flags, not as jump days; FDR is the alternative when that matters.
 GOLD's 24-hour figures are absent: 121 traded 5m bars a day, under 259.
 
 **The signals lane back in its container — 2026-12-01**
-(`containerise-the-signals-lane`). `derive-the-signals` and
-`update-the-reference` run in `galata-flows` again, after five days set aside
+(`containerise-the-signals-lane`). `derive-the-signals` and the daily
+reference update run in `galata-flows` again, after five days set aside
 (`containerise-host-services`, P14). galata-research, private and pinned by
 commit, enters the image from a git bundle of that commit, taken from the local
 checkout, with no secret; the image keeps only the installed package. The
@@ -932,14 +932,21 @@ signals lane runs every calculator but `varcov` and `backtest`: the covariance's
 one writer stays `derive-the-covariance`. The reference store and the signals'
 state are mounted read-write.
 
-**Jump risk — 2026-12-01** (`add-jump-risk-signal`). `galata-signals
-jump_risk`, at each new 5m close, for BTC and ETH and each of the next 72
-hours: `p_jump_clock` (model K) and `p_jump` (model E), galata-research's
+**Jump risk — 2026-12-01, retired 2026-12-12** (`add-jump-risk-signal`). A
+calculator of `galata-signals`, at each new 5m close, for BTC and ETH and
+each of the next 72 hours: `p_jump_clock` (model K) and `p_jump` (model E), galata-research's
 registered jump hazard (`forecast-jump-risk`), declared as its verdict allowed.
 C1 and C2 held on both (Holm p < 1e-11); C3 and the sizes did not; the xyz perps
 were not decidable. On a copy of the record its highest BTC hour was the
 jobs report of 2026-12-04 (0.30 against the clock's 0.17), its median 0.06. The
 level runs about 25% high on BTC: a trailing intercept is a registration to come.
+
+**Jump risk and the reference update retired — 2026-12-12**
+(`consolidate-market-data-fetch`). `punter`, the signal's one reader, no longer
+reads it, so the calculator is removed, and with it the lane's daily fetch into
+galata-research's reference store, that store's mount and its backup job. No
+scheduled process reads or writes a reference store. Historical data is
+fetched by hand with `galata-history`, into `~/marketdata`.
 
 **Liquidity — 2026-09-28** (`derive-the-liquidity`). `galata-signals
 liquidity`, per closed hour and instrument:

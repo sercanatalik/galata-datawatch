@@ -1075,6 +1075,19 @@ take tens of seconds.
 
 ### Removed
 
+- **The `jump_risk` signal is retired, and the lane no longer fetches
+  history** (`consolidate-market-data-fetch`). `punter`, the signal's only
+  reader, no longer reads it: `galata-signals jump_risk`, `[jump_risk.1h]` and
+  its run in `derive-the-signals` are gone. The flow `update-the-reference`
+  and the `backup:reference` job are removed, with the reference store's mount
+  in the flows container and `GALATA_REFERENCE`; `galata-backup-run` knows no
+  `reference`. No scheduled process reads or writes a reference store, and
+  `../galata-research/var/reference` is no longer read. Historical data is
+  fetched by hand with `galata-history`, into `~/marketdata`.
+  **After deploying, uninstall the old job**:
+  `scripts/install-services.sh --uninstall backup:reference`, and remove its
+  report, `backup-reference.json`, from the status folder, or health goes on
+  judging it. A `reference` line in `var/backup.toml` is read by nothing.
 - **BREAKING: galata-tower is retired** (`retire-galata-tower`). The operator
   UI is no longer a service of the deployment: `install-services.sh` and
   `run-service.sh` know no `tower`, and `vet-config.sh`,

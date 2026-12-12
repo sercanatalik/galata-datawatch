@@ -968,7 +968,7 @@ pub struct SignalRow {
     pub ticker_i: String,
     /// The second of a pair.
     pub ticker_j: Option<String>,
-    /// The step ahead of a forecast of several (`jump_risk`'s 1..72): each
+    /// The step ahead of a forecast of several (1..72, say): each
     /// step is its own row, handed once per `asof`. `None` where galata-markets
     /// gives none.
     #[serde(default)]
