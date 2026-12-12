@@ -77,3 +77,66 @@ pub fn marks(
     }
     Ok(out)
 }
+
+/// One print of the marks channel, as received.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Print<'a> {
+    pub venue: &'a str,
+    pub ticker: &'a str,
+    /// The receipt, in microseconds.
+    pub recv: i64,
+    pub mark: Option<f64>,
+    pub oracle: Option<f64>,
+    pub premium: Option<f64>,
+    pub open_interest: Option<f64>,
+}
+
+/// A partition is read this far past each end of the window, and each row
+/// then kept by its own receipt: a venue-timed row is filed by the venue's
+/// clock, which its receipt trails.
+const SLACK: i64 = 60_000_000;
+
+/// Every print received in `[lo, hi)`, handed to `each` **a UTC day's
+/// partition at a time** and never held: within a day by venue, instrument,
+/// receipt and message, no row collapsed, and **a row the venue timed
+/// included** (`py/signals` reads the dataset by receipt alone). A
+/// calculator that keeps a few numbers per instrument and minute holds those
+/// and one day of the tape. A tape with no marks at all hands nothing.
+pub fn received(
+    tape_root: &Path,
+    tickers: Option<&[String]>,
+    lo: i64,
+    hi: i64,
+    mut each: impl FnMut(Print<'_>),
+) -> Result<(), String> {
+    let ask = Ask {
+        kind: Kind::Marks,
+        floats: &VALUES,
+        optional: &[],
+        texts: &[],
+    };
+    let read = read::by_day(tape_root, &ask, lo - SLACK, hi + SLACK, tickers, |ticks| {
+        // By receipt whatever the venue timed: a venue that stamps its marks
+        // is read by the same clock as one that does not.
+        let mut rows: Vec<usize> = (0..ticks.len())
+            .filter(|r| ticks.recv[*r] >= lo && ticks.recv[*r] < hi)
+            .collect();
+        rows.sort_by_key(|r| (ticks.series(*r), ticks.recv[*r], ticks.seq[*r], *r));
+        for row in rows {
+            each(Print {
+                venue: ticks.venue(row),
+                ticker: ticks.ticker(row),
+                recv: ticks.recv[row],
+                mark: ticks.floats[0][row],
+                oracle: ticks.floats[1][row],
+                premium: ticks.floats[5][row],
+                open_interest: ticks.floats[4][row],
+            });
+        }
+        Ok(())
+    });
+    match read {
+        Err(why) if why.starts_with("the tape holds no ") => Ok(()),
+        other => other,
+    }
+}

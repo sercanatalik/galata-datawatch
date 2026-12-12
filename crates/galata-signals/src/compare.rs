@@ -54,6 +54,9 @@ pub fn name(key: &Key) -> String {
     format!("{signal} {horizon} {measure} {pair} h={h} asof={asof}")
 }
 
+/// The largest absolute floor a comparison may be given (design D4).
+pub const MAX_FLOOR: f64 = 1e-9;
+
 /// One field of one matched pair that does not agree.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Difference {
@@ -69,6 +72,11 @@ pub struct Report {
     /// The horizons compared, when the comparison was narrowed.
     pub horizons: Option<Vec<String>>,
     pub tolerance: f64,
+    /// The absolute floor: two numbers no further apart than this agree
+    /// whatever their relative difference. Zero unless stated.
+    pub floor: f64,
+    /// The pairs of numbers that agreed only by the floor.
+    pub by_floor: usize,
     /// Rows from each writer, of the horizons compared.
     pub python_rows: usize,
     pub rust_rows: usize,
@@ -105,6 +113,10 @@ impl Report {
         out.push_str(&format!(
             "tolerance: {:e} relative; largest difference found: {:e}\n",
             self.tolerance, self.largest
+        ));
+        out.push_str(&format!(
+            "floor: {:e} absolute; pairs that agreed only by it: {}\n",
+            self.floor, self.by_floor
         ));
         for k in &self.missing_from_rust {
             out.push_str(&format!("missing from rust: {k}\n"));
@@ -143,6 +155,35 @@ pub fn relative(a: f64, b: f64) -> f64 {
     }
 }
 
+/// How a comparison judges two numbers.
+#[derive(Debug, Clone, Copy)]
+struct Rule {
+    tolerance: f64,
+    floor: f64,
+}
+
+/// Whether two matched numbers differ. Within the relative tolerance they
+/// agree, and their difference counts toward the largest found. Past it they
+/// still agree when no further apart than the floor: a figure that is a
+/// difference of near-equal quantities sits at zero, where no relative
+/// tolerance means anything. Such a pair is counted, and is not what the
+/// largest relative difference speaks of.
+fn numbers_differ(a: f64, b: f64, rule: Rule, largest: &mut f64, by_floor: &mut usize) -> bool {
+    let d = relative(a, b);
+    if d <= rule.tolerance {
+        *largest = largest.max(d);
+        return false;
+    }
+    if (a - b).abs() <= rule.floor {
+        *by_floor += 1;
+        return false;
+    }
+    if d.is_finite() {
+        *largest = largest.max(d);
+    }
+    true
+}
+
 fn shown<T: std::fmt::Debug>(v: &Option<T>) -> String {
     match v {
         Some(v) => format!("{v:?}"),
@@ -150,13 +191,14 @@ fn shown<T: std::fmt::Debug>(v: &Option<T>) -> String {
     }
 }
 
-/// Where two JSON values first differ, numbers within the tolerance; the
-/// largest relative difference met on the way is folded into `largest`.
+/// Where two JSON values first differ, numbers by the rule; the largest
+/// relative difference met on the way is folded into `largest`.
 fn json_differs(
     a: &serde_json::Value,
     b: &serde_json::Value,
-    tolerance: f64,
+    rule: Rule,
     largest: &mut f64,
+    by_floor: &mut usize,
     path: &str,
 ) -> Option<String> {
     use serde_json::Value;
@@ -166,15 +208,14 @@ fn json_differs(
                 x.as_f64().unwrap_or(f64::NAN),
                 y.as_f64().unwrap_or(f64::NAN),
             );
-            let d = relative(x, y);
-            *largest = largest.max(if d.is_finite() { d } else { 0.0 });
-            (d > tolerance).then(|| format!("{path}: {x:?} against {y:?}"))
+            numbers_differ(x, y, rule, largest, by_floor)
+                .then(|| format!("{path}: {x:?} against {y:?}"))
         }
         (Value::Object(x), Value::Object(y)) => {
             let keys: std::collections::BTreeSet<&String> = x.keys().chain(y.keys()).collect();
             keys.into_iter().find_map(|k| match (x.get(k), y.get(k)) {
                 (Some(p), Some(q)) => {
-                    json_differs(p, q, tolerance, largest, &format!("{path}.{k}"))
+                    json_differs(p, q, rule, largest, by_floor, &format!("{path}.{k}"))
                 }
                 (Some(_), None) => Some(format!("{path}.{k}: only python has it")),
                 _ => Some(format!("{path}.{k}: only rust has it")),
@@ -185,14 +226,15 @@ fn json_differs(
                 return Some(format!("{path}: {} items against {}", x.len(), y.len()));
             }
             x.iter().zip(y).enumerate().find_map(|(k, (p, q))| {
-                json_differs(p, q, tolerance, largest, &format!("{path}[{k}]"))
+                json_differs(p, q, rule, largest, by_floor, &format!("{path}[{k}]"))
             })
         }
         _ => (a != b).then(|| format!("{path}: {a} against {b}")),
     }
 }
 
-fn pair(key: &str, python: &Row, rust: &Row, tolerance: f64, report: &mut Report) {
+fn pair(key: &str, python: &Row, rust: &Row, rule: Rule, report: &mut Report) {
+    let (mut largest, mut by_floor) = (report.largest, report.by_floor);
     let mut differ = |field: &str, p: String, r: String| {
         report.differences.push(Difference {
             key: key.to_string(),
@@ -209,11 +251,7 @@ fn pair(key: &str, python: &Row, rust: &Row, tolerance: f64, report: &mut Report
     ] {
         match (p, r) {
             (Some(a), Some(b)) => {
-                let d = relative(a, b);
-                if d.is_finite() {
-                    report.largest = report.largest.max(d);
-                }
-                if d > tolerance {
+                if numbers_differ(a, b, rule, &mut largest, &mut by_floor) {
                     differ(field, format!("{a:?}"), format!("{b:?}"));
                 }
             }
@@ -275,11 +313,9 @@ fn pair(key: &str, python: &Row, rust: &Row, tolerance: f64, report: &mut Report
     );
     match parsed {
         (Ok(p), Ok(r)) => {
-            let mut largest = report.largest;
-            if json_differs(&p, &r, tolerance, &mut largest, "params").is_some() {
+            if json_differs(&p, &r, rule, &mut largest, &mut by_floor, "params").is_some() {
                 differ("params", python.params.clone(), rust.params.clone());
             }
-            report.largest = largest;
         }
         // Not JSON on a side: then the text itself must be equal.
         _ if python.params != rust.params => {
@@ -287,6 +323,8 @@ fn pair(key: &str, python: &Row, rust: &Row, tolerance: f64, report: &mut Report
         }
         _ => {}
     }
+    report.largest = largest;
+    report.by_floor = by_floor;
 }
 
 /// Compare one run's rows from each writer.
@@ -295,10 +333,13 @@ pub fn compare(
     rust: &[Row],
     horizons: Option<&[String]>,
     tolerance: f64,
+    floor: f64,
 ) -> Report {
+    let rule = Rule { tolerance, floor };
     let mut report = Report {
         horizons: horizons.map(<[String]>::to_vec),
         tolerance,
+        floor,
         ..Report::default()
     };
     let index = |rows: &[Row], report: &mut Report| -> BTreeMap<Key, Row> {
@@ -335,7 +376,7 @@ pub fn compare(
         match r.get(k) {
             Some(other) => {
                 report.matched += 1;
-                pair(&name(k), row, other, tolerance, &mut report);
+                pair(&name(k), row, other, rule, &mut report);
             }
             None => report.missing_from_rust.push(name(k)),
         }
@@ -392,7 +433,7 @@ mod tests {
         let mut r = p.clone();
         // The writer's name is not compared.
         r[0].code = "another".into();
-        let report = compare(&p, &r, None, TOLERANCE);
+        let report = compare(&p, &r, None, TOLERANCE, 0.0);
         assert!(report.agrees(), "{}", report.text());
         assert_eq!(
             (report.python_rows, report.rust_rows, report.matched),
@@ -405,13 +446,13 @@ mod tests {
     #[test]
     fn a_row_only_one_writer_wrote() {
         let p = [row("30m", "correlation", Some("ETH"), 0.25)];
-        let report = compare(&p, &[], None, TOLERANCE);
+        let report = compare(&p, &[], None, TOLERANCE, 0.0);
         assert!(!report.agrees());
         assert_eq!(
             report.missing_from_rust,
             ["varcov 30m correlation BTC/ETH h=1 asof=1000"]
         );
-        let report = compare(&[], &p, None, TOLERANCE);
+        let report = compare(&[], &p, None, TOLERANCE, 0.0);
         assert_eq!(report.missing_from_python.len(), 1);
     }
 
@@ -419,7 +460,7 @@ mod tests {
     fn a_key_held_twice_is_a_duplicate() {
         let p = [row("30m", "covariance", None, 0.5)];
         let r = [p[0].clone(), p[0].clone()];
-        let report = compare(&p, &r, None, TOLERANCE);
+        let report = compare(&p, &r, None, TOLERANCE, 0.0);
         assert!(!report.agrees());
         assert_eq!(report.duplicates.len(), 1);
     }
@@ -428,11 +469,11 @@ mod tests {
     fn values_inside_the_tolerance() {
         let p = [row("30m", "covariance", None, 1.0)];
         let r = [row("30m", "covariance", None, 1.0 + 2e-15)];
-        let report = compare(&p, &r, None, 1e-12);
+        let report = compare(&p, &r, None, 1e-12, 0.0);
         assert!(report.agrees(), "{}", report.text());
         assert!(report.largest > 1e-15 && report.largest < 3e-15);
         // And outside it.
-        let report = compare(&p, &r, None, 1e-16);
+        let report = compare(&p, &r, None, 1e-16, 0.0);
         assert_eq!(report.differences.len(), 1);
         assert_eq!(report.differences[0].field, "value");
     }
@@ -440,7 +481,7 @@ mod tests {
     #[test]
     fn the_tolerance_is_stated() {
         let p = [row("30m", "covariance", None, 1.0)];
-        let report = compare(&p, &p, None, TOLERANCE);
+        let report = compare(&p, &p, None, TOLERANCE, 0.0);
         assert!(
             report
                 .text()
@@ -452,7 +493,7 @@ mod tests {
     fn a_figure_against_a_refusal() {
         let p = [row("30m", "covariance", None, 1.0)];
         let r = [refused(p[0].clone(), "too few joint returns")];
-        let report = compare(&p, &r, None, 1.0);
+        let report = compare(&p, &r, None, 1.0, 0.0);
         assert!(!report.agrees());
         let d = &report.differences[0];
         assert_eq!((d.field.as_str(), d.python.as_str()), ("value", "1.0"));
@@ -469,7 +510,7 @@ mod tests {
             row("30m", "covariance", None, 1.0),
             "no return for GOLD",
         )];
-        let report = compare(&p, &r, None, TOLERANCE);
+        let report = compare(&p, &r, None, TOLERANCE, 0.0);
         assert_eq!(report.differences.len(), 1);
         let d = &report.differences[0];
         assert_eq!(d.field, "absent");
@@ -482,9 +523,9 @@ mod tests {
         let mut r = p.clone();
         p[0].params = "{\"lam\": 0.94, \"n\": 59}".into();
         r[0].params = "{\"n\":59,\"lam\":0.94}".into();
-        assert!(compare(&p, &r, None, TOLERANCE).agrees());
+        assert!(compare(&p, &r, None, TOLERANCE, 0.0).agrees());
         r[0].params = "{\"n\":60,\"lam\":0.94}".into();
-        let report = compare(&p, &r, None, TOLERANCE);
+        let report = compare(&p, &r, None, TOLERANCE, 0.0);
         assert_eq!(report.differences[0].field, "params");
     }
 
@@ -493,7 +534,7 @@ mod tests {
         let p = [row("30m", "covariance", None, 1.0)];
         let mut r = p.clone();
         r[0].after_gap = true;
-        let report = compare(&p, &r, None, TOLERANCE);
+        let report = compare(&p, &r, None, TOLERANCE, 0.0);
         assert!(!report.agrees());
         let text = report.text();
         assert!(text.contains("differs: varcov 30m covariance BTC h=1 asof=1000 — after_gap: python false, rust true"), "{text}");
@@ -508,7 +549,7 @@ mod tests {
         ];
         let r = [row("30m", "covariance", None, 1.0)];
         let only = ["30m".to_string(), "1d".to_string(), "1w".to_string()];
-        let report = compare(&p, &r, Some(&only), TOLERANCE);
+        let report = compare(&p, &r, Some(&only), TOLERANCE, 0.0);
         assert!(report.agrees(), "{}", report.text());
         assert_eq!(
             (report.left_out, report.python_rows, report.matched),
@@ -516,6 +557,36 @@ mod tests {
         );
         assert!(report.text().contains("horizons: 30m, 1d, 1w"));
         // Not narrowed, the same row is missing.
-        assert_eq!(compare(&p, &r, None, TOLERANCE).missing_from_rust.len(), 1);
+        assert_eq!(
+            compare(&p, &r, None, TOLERANCE, 0.0)
+                .missing_from_rust
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_floor_lets_two_near_zero_figures_agree_and_counts_them() {
+        let p = vec![row("30m", "variance", None, 1e-17)];
+        let r = vec![row("30m", "variance", None, -2e-17)];
+        assert!(!compare(&p, &r, None, TOLERANCE, 0.0).agrees());
+        let report = compare(&p, &r, None, TOLERANCE, 1e-12);
+        assert!(report.agrees());
+        assert_eq!(report.by_floor, 1);
+        assert_eq!(report.largest, 0.0);
+        assert!(
+            report
+                .text()
+                .contains("floor: 1e-12 absolute; pairs that agreed only by it: 1")
+        );
+    }
+
+    #[test]
+    fn a_floor_does_not_excuse_a_real_difference() {
+        let p = vec![row("30m", "variance", None, 1.0)];
+        let r = vec![row("30m", "variance", None, 1.001)];
+        let report = compare(&p, &r, None, TOLERANCE, 1e-9);
+        assert!(!report.agrees());
+        assert_eq!(report.by_floor, 0);
     }
 }

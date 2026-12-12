@@ -125,6 +125,67 @@ pub(crate) fn read(
     hi: i64,
     tickers: Option<&[String]>,
 ) -> Result<Ticks, String> {
+    let width = ask.floats.len() + ask.optional.len();
+    let mut out = Ticks {
+        keys: Vec::new(),
+        key: Vec::new(),
+        at: Vec::new(),
+        recv: Vec::new(),
+        seq: Vec::new(),
+        floats: vec![Vec::new(); width],
+        texts: vec![Vec::new(); ask.texts.len()],
+    };
+    let mut index: std::collections::HashMap<(String, String), u32> = Default::default();
+    each_day(tape_root, ask, lo, hi, |batches| {
+        for batch in batches {
+            fold(batch, ask, tickers, &mut out, &mut index)?;
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// The same rows, **a UTC day's partition at a time**, each day's handed to
+/// `each` as one read and then let go: a caller that folds a day into
+/// something small never holds more than a day of the tape. A day of marks
+/// is 2.3 million rows (`design/measured.md`), and a calculator that judges
+/// a minute against the day before it reads two.
+pub(crate) fn by_day(
+    tape_root: &Path,
+    ask: &Ask<'_>,
+    lo: i64,
+    hi: i64,
+    tickers: Option<&[String]>,
+    mut each: impl FnMut(Ticks) -> Result<(), String>,
+) -> Result<(), String> {
+    let width = ask.floats.len() + ask.optional.len();
+    each_day(tape_root, ask, lo, hi, |batches| {
+        let mut day = Ticks {
+            keys: Vec::new(),
+            key: Vec::new(),
+            at: Vec::new(),
+            recv: Vec::new(),
+            seq: Vec::new(),
+            floats: vec![Vec::new(); width],
+            texts: vec![Vec::new(); ask.texts.len()],
+        };
+        let mut index: std::collections::HashMap<(String, String), u32> = Default::default();
+        for batch in batches {
+            fold(batch, ask, tickers, &mut day, &mut index)?;
+        }
+        each(day)
+    })
+}
+
+/// The batches of each UTC day `[lo, hi)` touches, in date order, after the
+/// window's segments were checked for the columns asked.
+fn each_day(
+    tape_root: &Path,
+    ask: &Ask<'_>,
+    lo: i64,
+    hi: i64,
+    mut each: impl FnMut(&[RecordBatch]) -> Result<(), String>,
+) -> Result<(), String> {
     let kind = ask.kind;
     if hi <= lo {
         return Err(format!(
@@ -157,30 +218,23 @@ pub(crate) fn read(
             return Err(format!("{} lacks {}", path.display(), missing.join(", ")));
         }
     }
-    let batches = reader
-        .view(Window {
-            kind,
-            from_micros: lo,
-            to_micros: hi,
-            ticker: None,
-        })
-        .map_err(|e| format!("the tape's {kind} cannot be read: {e}"))?;
-
-    let width = ask.floats.len() + ask.optional.len();
-    let mut out = Ticks {
-        keys: Vec::new(),
-        key: Vec::new(),
-        at: Vec::new(),
-        recv: Vec::new(),
-        seq: Vec::new(),
-        floats: vec![Vec::new(); width],
-        texts: vec![Vec::new(); ask.texts.len()],
-    };
-    let mut index: std::collections::HashMap<(String, String), u32> = Default::default();
-    for batch in &batches {
-        fold(batch, ask, tickers, &mut out, &mut index)?;
+    // A day at a time: the same partitions and the same rows as one view of
+    // the whole window, without a second day's batches beside the first's.
+    let mut from = lo;
+    while from < hi {
+        let to = ((from.div_euclid(DAY) + 1) * DAY).min(hi);
+        let batches = reader
+            .view(Window {
+                kind,
+                from_micros: from,
+                to_micros: to,
+                ticker: None,
+            })
+            .map_err(|e| format!("the tape's {kind} cannot be read: {e}"))?;
+        each(&batches)?;
+        from = to;
     }
-    Ok(out)
+    Ok(())
 }
 
 fn fold(

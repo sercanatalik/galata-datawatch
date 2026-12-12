@@ -68,8 +68,12 @@ fn stand_in(dir: &Path, name: &str, rows: Option<&[Row]>, status: u8) -> PathBuf
 }
 
 fn compare(var: &Path, python: &Path, rust: &Path, extra: &[&str]) -> Output {
+    compare_of("varcov", var, python, rust, extra)
+}
+
+fn compare_of(signal: &str, var: &Path, python: &Path, rust: &Path, extra: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_galata-signals-compare"))
-        .arg("varcov")
+        .arg(signal)
         .arg("--var")
         .arg(var)
         .arg("--config")
@@ -302,4 +306,144 @@ fn a_hand_off_left_by_another_run_is_not_this_runs() {
         said(&ran)
     );
     assert!(!said(&ran).contains("agree"));
+}
+
+#[test]
+fn a_named_period_is_given_to_both_as_a_redo() {
+    let dir = scratch();
+    let rows = [row("30m", 0.5)];
+    let py = stand_in(dir.path(), "py", Some(&rows), 0);
+    let rs = stand_in(dir.path(), "rs", Some(&rows), 0);
+    let args = [NOW[0], NOW[1], "--asof", "2026-12-11T21:00:00Z"];
+    let ran = compare_of("macro", dir.path(), &py, &rs, &args);
+    assert_eq!(ran.status.code(), Some(0), "{}", said(&ran));
+    for name in ["py", "rs"] {
+        let given = std::fs::read_to_string(dir.path().join(format!("{name}.ran"))).unwrap();
+        assert!(
+            given.contains("--asof 2026-12-11T21:00:00Z --redo"),
+            "{name}: {given}"
+        );
+    }
+}
+
+#[test]
+fn a_signal_that_follows_its_bars_takes_no_period() {
+    let dir = scratch();
+    let rows = [row("30m", 0.5)];
+    let py = stand_in(dir.path(), "py", Some(&rows), 0);
+    for signal in ["varcov", "jumps"] {
+        let args = [NOW[0], NOW[1], "--asof", "2026-12-11T21:00:00Z"];
+        let ran = compare_of(signal, dir.path(), &py, &py, &args);
+        assert_eq!(ran.status.code(), Some(2), "{}", said(&ran));
+        assert!(said(&ran).contains("takes no --asof"), "{}", said(&ran));
+    }
+    assert!(!dir.path().join("py.ran").exists(), "nothing was run");
+}
+
+#[test]
+fn a_floor_is_stated_and_bounded() {
+    let dir = scratch();
+    let (mut p, mut r) = (row("30m", 1e-17), row("30m", -1e-17));
+    p.n_eff = None;
+    r.n_eff = None;
+    let py = stand_in(dir.path(), "py", Some(&[p]), 0);
+    let rs = stand_in(dir.path(), "rs", Some(&[r]), 0);
+    let ran = compare(dir.path(), &py, &rs, &NOW);
+    assert_eq!(ran.status.code(), Some(1), "{}", said(&ran));
+    let ran = compare(dir.path(), &py, &rs, &[NOW[0], NOW[1], "--floor", "1e-12"]);
+    assert_eq!(ran.status.code(), Some(0), "{}", said(&ran));
+    assert!(
+        said(&ran).contains("floor: 1e-12 absolute; pairs that agreed only by it: 1"),
+        "{}",
+        said(&ran)
+    );
+    let ran = compare(dir.path(), &py, &rs, &[NOW[0], NOW[1], "--floor", "1e-6"]);
+    assert_eq!(ran.status.code(), Some(2), "{}", said(&ran));
+}
+
+/// `scripts/compare-signal-span.sh` over period ends, on stand-ins.
+fn span(dir: &Path, python: &Path, rust: &Path, ends: &[&str]) -> Output {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/compare-signal-span.sh");
+    Command::new(script)
+        .arg("macro")
+        .arg("--var")
+        .arg(dir)
+        .arg("--config")
+        .arg(dir.join("signals.toml"))
+        .args(NOW)
+        .arg("--python")
+        .arg(python)
+        .arg("--rust")
+        .arg(rust)
+        .arg("--compare")
+        .arg(env!("CARGO_BIN_EXE_galata-signals-compare"))
+        .arg("--")
+        .args(ends)
+        .env_remove("GALATA_VAR")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn a_span_prints_a_line_per_period_and_a_total() {
+    let dir = scratch();
+    let rows = [row("30m", 0.5)];
+    let py = stand_in(dir.path(), "py", Some(&rows), 0);
+    let rs = stand_in(dir.path(), "rs", Some(&rows), 0);
+    let ran = span(
+        dir.path(),
+        &py,
+        &rs,
+        &["2026-12-11T18:00:00Z", "2026-12-11T21:00:00Z"],
+    );
+    let text = said(&ran);
+    assert_eq!(ran.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("2026-12-11T18:00:00Z  agree  rows 1  largest 0e0  by floor 0"),
+        "{text}"
+    );
+    assert!(
+        text.contains("2026-12-11T21:00:00Z  agree  rows 1"),
+        "{text}"
+    );
+    assert!(
+        text.contains("total: 2 period(s): 2 agreed, 0 differed, 0 with nothing; rows matched 2"),
+        "{text}"
+    );
+    let given = std::fs::read_to_string(dir.path().join("rs.ran")).unwrap();
+    assert!(
+        given.contains("--asof 2026-12-11T18:00:00Z --redo"),
+        "{given}"
+    );
+    assert!(
+        given.contains("--asof 2026-12-11T21:00:00Z --redo"),
+        "{given}"
+    );
+    assert!(
+        dir.path()
+            .join("compare/span/macro-2026-12-11T18_00_00Z.txt")
+            .exists()
+    );
+}
+
+#[test]
+fn a_span_with_a_period_that_differs_ends_non_zero() {
+    let dir = scratch();
+    let py = stand_in(dir.path(), "py", Some(&[row("30m", 0.5)]), 0);
+    let rs = stand_in(dir.path(), "rs", Some(&[row("30m", 0.6)]), 0);
+    let ran = span(dir.path(), &py, &rs, &["2026-12-11T18:00:00Z"]);
+    let text = said(&ran);
+    assert_eq!(ran.status.code(), Some(1), "{text}");
+    assert!(text.contains("2026-12-11T18:00:00Z  differ"), "{text}");
+    assert!(text.contains("the writers differ"), "{text}");
+}
+
+#[test]
+fn a_span_where_nothing_had_rows_is_not_agreement() {
+    let dir = scratch();
+    let py = stand_in(dir.path(), "py", None, 3);
+    let ran = span(dir.path(), &py, &py, &["2026-12-11T18:00:00Z"]);
+    let text = said(&ran);
+    assert_eq!(ran.status.code(), Some(3), "{text}");
+    assert!(text.contains("nothing agreed"), "{text}");
 }

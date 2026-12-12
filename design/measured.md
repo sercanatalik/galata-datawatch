@@ -7526,6 +7526,148 @@ candle history ending with the day before the instant):
   reaching 03:30 that day compared a Rust run at 03:30 with a Python run at
   20:00 the day before, and is not counted above.
 
+## Ten signal calculators in Rust, against `py/signals` — 2026-12-12
+
+`port-ten-signals-to-rust`: `galata-quant-signals` computes `macro`, `carry`,
+`basis`, `cascade`, `activity`, `moments`, `jumps`, `liquidity`, `flow` and
+`leadlag`. Each was held to its Python calculator with
+`galata-signals-compare`, a period at a time
+(`scripts/compare-signal-span.sh`), on scratch copies of the development
+Mac's tape; `py/signals` at galata-research 187c56b (the pin), the arithmetic
+from galata-quant 0.6.0. Neither writer commits in a comparison.
+
+**The bound.** The jobs lane's container is declared 12G
+(`config/containers.conf.example`, `flows`); the development Mac's own file
+gives it 20G. The bound of design D7 is half the smaller: **6 GB** for one
+calculator's peak. No jobs lane was running on the development Mac on this
+day, so the declared figure was not checked against a running container.
+
+**The spans** (tolerance 1e-12 relative, no floor, unless said):
+
+| Signal | Periods | Agreed | Rows matched | Largest difference |
+|---|---|---|---|---|
+| macro | 25 three-hour ends, 2026-12-03 00:00 to 12-06 00:00 | 25 | 500 | 0 |
+| carry | 73 hour ends, the same three days | 73 | 19,242 | 4.5e-13 |
+| basis | the same 73 | 73 | 13,071 | 8.8e-13 |
+| cascade | the same 73 | 73 | 12,558 | 0 |
+| leadlag | the same 73 | 45; 73 with a floor of 1e-12 | 13,951 | 6.0e-11; 9.1e-13 beside the floor |
+| moments | 7 day ends, 2026-11-30 to 12-06 | 7 | 690 | 1.6e-13 |
+| jumps | 3 copies, candles through 12-04, 12-05 (a Saturday) and 12-09, each at 00:15 the next day | 3 | 220, 220, 270 | 8.3e-16 |
+| activity | 70 hour ends, 2026-11-16 22:00 to 11-19 19:00 | 70 | 5,040 | 1.5e-14 |
+| liquidity | the same 70 | 70 | 5,040 | 7.2e-14 |
+| flow | the same 70; 6 had no rows from either writer | 58 of 64; 64 with a floor of 1e-12 | 4,032 | 1.6e-8; 8.5e-13 beside the floor |
+
+Thursday 2026-12-03 to Sunday 12-06 is the span of design D4: weekday and
+weekend hours, the Globex close on Friday and the daily break.
+
+- **`activity`, `liquidity` and `flow` were not compared over that span,
+  because this tape has no trades in it.** The development Mac's tape holds
+  trades from 2026-11-16 21:00 to 11-19 19:00 and none since. The three
+  were compared over every whole hour of trades it holds: 70 hours, Monday
+  evening to Thursday evening, with no weekend hour and no Friday close.
+  Past 19:00 on the 19th both writers refuse the hour as not yet whole, in
+  the same words. `activity`'s weekend bucket is held by its unit tests
+  only.
+- **Six hours of `flow` had nothing from either writer** (2026-11-18 02:00
+  to 07:00): the tape holds neither quotes nor trades there, and both said
+  "0 instruments".
+- **Three measures differ in the last bits, and it is cancellation, not a
+  formula.** `leadlag`'s `block_asymmetry` (the correlation at +1 ms less
+  the one at −1 ms), and `flow`'s `trade_r2` (one less a ratio of sums) and
+  `queue_imbalance_twa` (signed sizes that cancel) are each a difference of
+  two numbers near in size. The two operands agree to a bit or two (sums
+  taken in a different order), and the small difference keeps that absolute
+  error: 35 `block_asymmetry` rows of 13,951 were outside 1e-12, the worst
+  at 6.0e-11 on a value of 1e-4, and 6 rows of `flow`, the worst a
+  `trade_r2` of 2.862945680526252e-8 against 2.862945724935173e-8, 4.4e-16
+  apart. Every other measure of both signals agreed without a floor. With
+  `--floor 1e-12` both spans agree, the report counting 35 and 6 pairs
+  decided by it. Design D4 allowed a floor for a figure under 1e-12 in
+  magnitude; these are larger. **The owner allowed the floor of 1e-12 for
+  these three measures on 2026-12-12** (the design is amended), and both
+  signals changed writer with it.
+- **`jumps` on the candle history through 2026-12-12 10:35** agreed as
+  well (270 rows, 6.2e-16).
+
+**A mark the venue timed is read by its receipt.** Derive stamps its marks
+and Hyperliquid does not. `py/signals` reads the dataset by receipt
+whatever the venue said; the first Rust `basis` and `cascade` took only
+rows without a venue time, and wrote 24 instruments where Python wrote 32
+(the Derive ones missing). `marks::received` now reads by receipt alone.
+
+**What the spans crossed** (the Rust calculator alone over the same
+periods, its absent rows counted by reason):
+
+| Signal | Absent rows of all | The cases the span crossed |
+|---|---|---|
+| macro | 100 of 500 | a class with no oracle print in the 15 minutes before one of its three instants (equities, bonds and usd, out of session) |
+| carry | 16,667 of 19,242 | settled funding under 90% of a window, with and without any settlement on the tape; under 60 covered days for the z; no live rate in the hour before |
+| basis | 4,672 of 13,071 | marks under 48 of 60 minutes; an hour in the internal session (81 rows, a z withheld by name); under 72 stored hours; and z figures taken against the hours `py/signals` stored |
+| moments | 139 of 690 | a day under 50 returns, for an instrument that never closes (15) and for one counted in its external session only (6); a week under 4 days; 105 rows of session instruments |
+| leadlag | 1,295 of 13,951 | a follower under 300 updates in the hour; 266 rows flagged on the grid's edge, 6,132 within one block, 4,067 indistinct |
+| flow | 71 of 4,032 | a fit under 100 buckets, of the book's imbalance (20) and of the trades' (31) |
+| liquidity | 1,062 of 5,040 | valid quotes under 48 of 60 minutes; an hour with no trades; **`spread_z_7d` absent in every row** |
+| activity | 2,745 of 5,040 | an hour with no trades; under 100 trades in the day before; **every z and `volume_pct` absent** |
+
+**`activity`'s four baseline figures and `liquidity`'s `spread_z_7d` were
+never compared as numbers.** This tape's stored signals begin on
+2026-11-19, the day its trades end, so in every hour compared both writers
+wrote those figures absent, for the same reason in the same words. Their
+arithmetic is held by unit tests alone, as is `activity`'s weekend bucket.
+A tape with trades and the weeks of stored hours before them (production's)
+would close this.
+
+**The owner accepted this as a stated departure on 2026-12-12**: `activity`
+and `liquidity` changed writer on the 70 hours above. Owed at the production
+deploy: the first day of Rust rows read against the day before for
+`activity`'s `volume_z`, `count_z`, `size_z` and `volume_pct`, its weekend bucket,
+and `liquidity`'s `spread_z_7d`. The same deploy carries the image build and
+the lane's run time and peak, which were not taken on the development Mac:
+it runs no jobs lane and holds no trades since 2026-11-19.
+
+**One hour of quotes** (task 7.1; `examples/read_day.rs <tape> quotes <day>
+<hour> [<ticker>]`, one read per process, the `rust:1.98.1-bookworm` image,
+arm64 Linux, 4 CPUs, peak from `VmHWM`):
+
+| Read | Rows | Time | Peak |
+|---|---|---|---|
+| quotes, 2026-12-05 14:00, every instrument | 351,760 | 0.3 s | 0.24 GB |
+| the same hour, BTC | 42,314 | 0.2 s | 0.15 GB |
+| the same hour, ETH | 41,663 | 0.2 s | 0.15 GB |
+| quotes, 2026-11-18 14:00, every instrument | 232,329 | 0.2 s | 0.14 GB |
+| the same hour, BTC | 35,580 | 0.1 s | 0.08 GB |
+| trades, 2026-11-18, the whole day | 1,060,774 | 1.1 s | 0.51 GB |
+| trades, 2026-11-18 14:00 | 134,239 | 0.2 s | 0.08 GB |
+
+An hour of every instrument's quotes is a twenty-fifth of the bound, and an
+instrument at a time saves a third of it. **So `liquidity`, `flow` and
+`leadlag` read their hour once, for every instrument, and group it in
+memory**; none reads quotes for more than its hour and the minute before.
+
+**Each calculator's peak** (the same image; one run per process with
+`--out`, so nothing is committed; the peak is the kernel's own for the
+process, `ru_maxrss` from `wait4`, the figure `VmHWM` reports):
+
+| Calculator | Period | Rows | Time | Peak |
+|---|---|---|---|---|
+| macro | 3 h to 2026-12-05 09:00 | 20 | 1.5 s | 0.37 GB |
+| carry | 1 h to 2026-12-05 09:00 | 279 | 16.3 s | 0.48 GB |
+| basis | the same hour | 195 | 2.2 s | 0.57 GB |
+| cascade | the same hour | 186 | 1.8 s | 0.78 GB |
+| leadlag | the same hour | 210 | 1.4 s | 0.16 GB |
+| activity | 1 h to 2026-11-18 09:00 | 72 | 3.1 s | 0.53 GB |
+| liquidity | the same hour | 72 | 3.4 s | 0.56 GB |
+| flow | the same hour | 63 | 2.0 s | 0.11 GB |
+| moments | the day to 2026-12-05 | 110 | 10.7 s | 0.16 GB |
+| jumps | bars through 2026-12-12 10:35 | 270 | 47.4 s | 0.17 GB |
+| varcov, for scale | the same bars | 1,999 | 90.7 s | 0.18 GB |
+
+**Every calculator is under an eighth of the bound.** `cascade`'s 0.78 GB
+is one day's partition of marks while it is folded to minutes: the 26 hours
+it judges against span two partitions and are never held together. The
+session calendar's tests pass in the same image (New York's time zone
+resolves there, and the binary carries its own copy of the database).
+
 ## Whether the stream's last candle message is the bar — 2026-12-12
 
 *The development tape, Hyperliquid 1m candles, bars opening 2026-12-02 00:00

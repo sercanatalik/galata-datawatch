@@ -59,30 +59,52 @@ pub fn settled(
         optional: &["premium"],
         texts: &[],
     };
-    let ticks = read::read(tape_root, &ask, lo, hi, tickers)?;
+    // A day's partition at a time: the dataset holds the live rate beside the
+    // settlements, about two million rows a day, and a carry reads 98 days.
+    // A settlement is filed by its own time, so its receipts share a day.
+    struct First {
+        order: (i64, u64, u64),
+        rate: Option<f64>,
+        premium: Option<f64>,
+    }
     // (series, settlement) -> its first receipt. Ordered as the output is.
-    let mut first: BTreeMap<(&str, &str, i64), usize> = BTreeMap::new();
-    for row in read::timed(&ticks, lo, hi) {
-        let (venue, ticker) = ticks.series(row);
-        let id = (venue, ticker, ticks.at[row].expect("a timed row"));
-        match first.get(&id) {
-            Some(seen)
-                if (ticks.recv[*seen], ticks.seq[*seen], *seen)
-                    <= (ticks.recv[row], ticks.seq[row], row) => {}
-            _ => {
-                first.insert(id, row);
+    let mut first: BTreeMap<(Arc<str>, Arc<str>, i64), First> = BTreeMap::new();
+    let mut place = 0u64;
+    read::by_day(tape_root, &ask, lo, hi, tickers, |ticks| {
+        for row in 0..ticks.len() {
+            place += 1;
+            let Some(at) = ticks.at[row].filter(|at| *at >= lo && *at < hi) else {
+                continue;
+            };
+            let found = First {
+                order: (ticks.recv[row], ticks.seq[row], place),
+                rate: ticks.floats[0][row],
+                premium: ticks.floats[1][row],
+            };
+            match first.entry((ticks.venue_name(row), ticks.ticker_name(row), at)) {
+                std::collections::btree_map::Entry::Occupied(mut seen) => {
+                    if found.order < seen.get().order {
+                        seen.insert(found);
+                    }
+                }
+                std::collections::btree_map::Entry::Vacant(free) => {
+                    free.insert(found);
+                }
             }
         }
-    }
+        Ok(())
+    })?;
     let mut out = Settled::default();
-    for ((venue, ticker, at), row) in first {
-        let _ = (venue, ticker);
-        out.venue.push(ticks.venue_name(row));
-        out.ticker.push(ticks.ticker_name(row));
+    for ((venue, ticker, at), found) in first {
+        let rate = found
+            .rate
+            .ok_or_else(|| "a row holds no rate".to_string())?;
+        out.venue.push(venue);
+        out.ticker.push(ticker);
         out.ts.push(at);
-        out.rate.push(ticks.required(0, row, "rate")?);
-        out.premium.push(ticks.floats[1][row]);
-        out.recv.push(ticks.recv[row]);
+        out.rate.push(rate);
+        out.premium.push(found.premium);
+        out.recv.push(found.order.0);
     }
     Ok(out)
 }

@@ -99,6 +99,29 @@ pub fn candles(
     interval: &str,
     width: i64,
 ) -> Result<BTreeMap<String, Vec<Bar>>, String> {
+    read(tape_root, interval, width, None)
+}
+
+/// The closed, traded `interval` bars that open in `[lo, hi)`: what
+/// `gr.market.candles` returns for a window. Whether a bar is closed is
+/// judged as on the whole record: every day from `lo`'s to the tape's last is
+/// read, so a later bar of its series is seen wherever it is.
+pub fn candles_between(
+    tape_root: &Path,
+    interval: &str,
+    width: i64,
+    lo: i64,
+    hi: i64,
+) -> Result<BTreeMap<String, Vec<Bar>>, String> {
+    read(tape_root, interval, width, Some((lo, hi)))
+}
+
+fn read(
+    tape_root: &Path,
+    interval: &str,
+    width: i64,
+    window: Option<(i64, i64)>,
+) -> Result<BTreeMap<String, Vec<Bar>>, String> {
     let reader = match Reader::open(tape_root, &["kind=candles"]) {
         Ok(r) => r,
         Err(ReadError::NoFrontier { .. }) => return Ok(BTreeMap::new()),
@@ -109,7 +132,10 @@ pub fn candles(
     };
     // (venue, ticker) -> bar open -> its latest receipt.
     let mut held: BTreeMap<(String, String), BTreeMap<i64, Receipt>> = BTreeMap::new();
-    let mut day = first;
+    let mut day = match window {
+        Some((lo, _)) => first.max(lo.div_euclid(DAY) * DAY),
+        None => first,
+    };
     while day <= last {
         let batches = reader
             .view(Window {
@@ -136,7 +162,9 @@ pub fn candles(
         let kept: Vec<Bar> = bars
             .into_iter()
             .filter(|(at, r)| {
-                (*at < latest_at || r.recv >= at + width) && r.trades.is_some_and(|t| t > 0)
+                (*at < latest_at || r.recv >= at + width)
+                    && r.trades.is_some_and(|t| t > 0)
+                    && window.is_none_or(|(lo, hi)| *at >= lo && *at < hi)
             })
             .map(|(at, r)| Bar {
                 ts: at,
