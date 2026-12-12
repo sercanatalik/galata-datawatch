@@ -1487,7 +1487,7 @@ dependencies = [
 name = "galata-book"
 version = "0.1.0"
 dependencies = [
- "galata-quant 0.5.0",
+ "galata-quant",
  "galata-wire",
  "serde_json",
  "toml 1.1.6+spec-1.1.0",
@@ -1610,7 +1610,7 @@ dependencies = [
  "galata-datawatch",
  "galata-exec",
  "galata-paper",
- "galata-quant 0.5.0",
+ "galata-quant",
  "galata-segments",
  "galata-wire",
  "http-body-util",
@@ -1654,15 +1654,6 @@ dependencies = [
 
 [[package]]
 name = "galata-quant"
-version = "0.1.0"
-source = "git+https://github.com/sercanatalik/galata-quant?tag=v0.1.0#f1c95f8cfdd1c0e2fc392b72d03f542ef52acba7"
-dependencies = [
- "nalgebra",
- "statrs",
-]
-
-[[package]]
-name = "galata-quant"
 version = "0.5.0"
 source = "git+https://github.com/sercanatalik/galata-quant?tag=v0.5.0#569fb46fdc86acce1268a82dbee18c81e4af6033"
 dependencies = [
@@ -1683,7 +1674,7 @@ dependencies = [
  "galata-datawatch",
  "galata-markets",
  "galata-paper",
- "galata-quant 0.5.0",
+ "galata-quant",
  "galata-wire",
  "jiff",
  "nalgebra",
@@ -1714,7 +1705,7 @@ version = "0.1.0"
 dependencies = [
  "arrow",
  "galata-datawatch",
- "galata-quant 0.1.0",
+ "galata-quant",
  "galata-segments",
  "galata-wire",
  "jiff",
@@ -5114,3 +5105,7 @@ dependencies = [
  "cc",
  "pkg-config",
 ]
+
+[[patch.unused]]
+name = "galata-quant"
+version = "0.6.0"
