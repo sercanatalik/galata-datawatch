@@ -69,7 +69,8 @@ fn from_client(order: &str, size: &str) -> Message {
         algo: String::new(),
         client: Some("mcp".into()),
         strategy: NAMED.into(),
-        received_micros: 1,
+        // Fresh: one that waited past `COMMAND_STALE` adds no order.
+        received_micros: (now_ms() * 1_000) as i64,
         command: Command::Place(Place {
             cloid: mine(order),
             ticker: Ticker::new("BTC").unwrap(),

@@ -7448,3 +7448,165 @@ with no id, address, signature, price or size.
 - **MMP's trip is unproven.** A taker fill does not count toward it, so a
   hedge sent as a taker does not trip it either. galata's own net-delta and
   greek limits are the cap that does not depend on the venue.
+
+## The signal readers in Rust, against galata-research — 2026-12-12
+
+`add-signal-tape-readers`: `crates/galata-signals` reads trades, quotes,
+funding and marks by galata-research's rules, and is held to it with no
+tolerance. Measured on the development Mac, on scratch copies of its tape
+(`scripts/make-scratch-root.sh`), galata-research at 187c56b (the pin).
+
+**The conversion.** polars reads an 18-place decimal as the stored integer
+converted to a double, divided by 10^18. That is not always the nearest
+double: of 20,006 values of up to 27 digits, 5,330 differed from the nearest
+in the last bit, and none differed from integer-over-10^18. The Rust readers
+do the same, as `bars.rs` already did.
+
+**The readers, one whole day each** (quotes, funding and marks on
+2026-12-10, trades on 2026-11-18, the newest whole day of trades that tape
+holds). Equality is `tests/recorded.rs`, every double by its bits. Time and
+peak are `examples/read_day.rs`, one read per process, in the
+`rust:1.98.1-bookworm` image (arm64 Linux, 4 CPUs), the peak from `VmHWM`:
+
+| Read | Rows | Differing fields | Rust read | Peak |
+|---|---|---|---|---|
+| trades | 1,060,774 | none | 1.5 s | 0.51 GB |
+| quotes | 12,938,777 | none | 5.8 s | 5.19 GB |
+| settled funding | 513,019 | none | 0.8 s | 0.45 GB |
+| live funding | 2,328,550 | none | 0.5 s | 0.49 GB |
+| live funding, collapsed | 257,591 | none | 0.5 s | 0.40 GB |
+| marks | 2,328,550 | none | 1.1 s | 1.68 GB |
+| marks, collapsed | 1,577,649 | none | 1.1 s | 1.46 GB |
+
+**A whole day of quotes costs 5.2 GB to read**, about 400 bytes a row at the
+peak, where the day is now 12.9 million rows: ten times the 1.2 million of
+2026-09-25 that the readers' notes carried. A calculator that needs a day of
+quotes has to read it by the hour, or the reader has to hand rows on without
+holding them all; that is for the slice that ports such a calculator, and
+nothing reads quotes through this reader yet. On macOS the equality test,
+holding galata-research's rows beside its own, peaked at 8.1 GB as macOS
+reports it.
+
+**The two writers of the covariance** (`galata-signals-compare varcov
+--horizons 30m,1d,1w`, tolerance 1e-12 relative, each on a copy of the whole
+candle history ending with the day before the instant):
+
+| Candles through | Instant | Rows, Python / Rust | Matched | Largest difference | Verdict |
+|---|---|---|---|---|---|
+| 2026-12-04 | 2026-12-05 00:15 UTC | 2,001 / 2,001 | 2,001 | 1.7e-14 | agree |
+| 2026-12-04, with the stored signals | 2026-12-05 00:15 UTC | 1,035 / 1,035 | 1,035 | 1.7e-14 | agree |
+| 2026-12-10 | 2026-12-11 00:15 UTC | 2,001 / 1,999 | 1,932 | 9.1e-15 | differ, at 30m only |
+
+- **On 2026-12-04 they agree at all three horizons**: 30m for its seven
+  instruments and 1d for 30, both at 2026-12-05 00:00, and 1w absent for
+  the same reason word for word ("the first origin has 4 joint returns,
+  under the warm-up 33"). No row on one side only, no field outside the
+  tolerance. With the stored signals copied too, both said 1w had nothing
+  new since 2026-11-30 and the other two agreed again.
+- **A second run changes nothing.** On the copy with stored signals the
+  second report was byte for byte the first, and no file under the copy's
+  `kind=` folders was written: the only new files were the two hand-offs
+  under `compare/` and the empty `.compact.lock` a reader makes.
+- **On 2026-12-10 they differ at 30m, and it is the rule, not the
+  arithmetic.** CL did not trade in two of the last thirty minutes, so it
+  has no 30m bar closing at 00:00 and the joint sample ends at 23:30.
+  `galata-quant-signals` writes the horizon absent at 00:00, naming CL, as
+  `covariance-signals` requires. `py/signals` writes figures at 23:30
+  instead: 69 rows against 67 absent ones, and no key in common. 1d agreed
+  and 1w was the same refusal, word for word (1,932 rows). The same
+  comparison a second time gave the same report.
+- **So `py/signals`' `varcov` is an oracle for 30m only at an instant when
+  every instrument of its universe traded the whole newest half hour.** It
+  has not written these horizons since 2026-12-01 and never got the rule
+  for a half hour one of them missed. Of the last 20 days' final half hours,
+  five were whole for all seven (11-25, 11-27, 11-29, 12-01, 12-04).
+- **The instant must be later than the copy's last bar.**
+  `galata-quant-signals` reads to the end of the tape it is given, and
+  `--now` only stamps its rows. A first run at 2026-12-12 00:15 on a copy
+  reaching 03:30 that day compared a Rust run at 03:30 with a Python run at
+  20:00 the day before, and is not counted above.
+
+## Whether the stream's last candle message is the bar — 2026-12-12
+
+*The development tape, Hyperliquid 1m candles, bars opening 2026-12-02 00:00
+to 2026-12-11 00:00 UTC, 30 instruments. Read only, no request to the venue.
+Read to decide whether capture may close a bar from the stream when the next
+bar's first message arrives (`resume-walk-and-report-capture-weight`, where it was first proposed).*
+
+Per bar, the row the stream sent last against the final row the settle
+fetched, on open, high, low, close, volume and trade count. The tape names no
+channel, so a row is taken as the stream's where no other row of its ticker
+shares its receipt and it was received within two minutes of the bar's open,
+and as fetched where it is final, shares its receipt with another bar (a
+page) and was received after the close. Bars within two minutes of a
+recorded candle gap are left out (1,000 bars).
+
+```sql
+-- rows: venue = 'hyperliquid', "interval" = '1m', the nine days above, with
+--       page = count(*) over (partition by ticker, recv_micros)
+-- stream : arg_max((o,h,l,c,v,n), (recv_micros, stream_seq))
+--          where page = 1 and recv_micros < at_micros + 120 s
+-- fetched: arg_max((o,h,l,c,v,n), recv_micros)
+--          where page >= 2 and is_final and recv_micros >= at_micros + 60 s
+-- compared: stream join fetched using (ticker, at_micros), less the gap bars
+```
+
+- **It is not the bar.** Of 236,953 bars compared, 228,281 agree on all six
+  values and **8,672 differ (3.7%)**. Every one of the 8,672 differs in
+  volume and in trade count; 6,249 (2.6% of all) differ in the close, 600 in
+  the low, 535 in the high, none in the open.
+- **The busier the market, the worse.** BTC 3,072 of 12,862 (23.9%), HYPE
+  1,214 of 12,861 (9.4%), ANT 819 of 12,864, ETH 758 of 12,861, NVDA 538 of
+  12,868; GOLD 70 of 12,759; DYDX and 30Y none of 310 and 101.
+- **What is missing is the end of the minute.** Where a bar differs, the
+  stream's last row was received a median 0.04 s before the close (quartiles
+  -0.15 s, 0.59 s; a negative figure is after the close). Where it agrees,
+  2.1 s before. The fetched bar always holds more trades: the venue does not
+  send the bar's last update, and a row received just after the close can
+  still be short.
+- **The size**: the volume missing is a median 0.19% of the bar's, 1.3% at
+  the upper quartile and 17% at the 95th percentile.
+- **28 bars were fetched in more than one version**, of 298,974 fetched:
+  the venue's own bar differed between two pages.
+
+2026-12-12: **the stream close is not built.** Design D1 asked for agreement
+on every bar outside reconnects; 3.7% disagree and a quarter of BTC's. Groups
+2, 3 and 4 of that proposal were dropped. The settle stays the
+only way a bar becomes final, at `settle_secs`.
+
+**How each reader chooses between two rows of one bar** (task 1.3), read at
+`76d4181`:
+
+- galata-markets' bars (`tape/bars.rs`): the row received last.
+- `galata-derive` (`derive/mod.rs`, `returns`): among final rows received at
+  or after the bar's close, the one received last.
+- `galata-signals` and `py/signals` through galata-research
+  (`galata-signals/src/bars.rs`): the latest receipt, by `recv_micros` then
+  `stream_seq`; **and a bar counts as closed once a later bar of its series
+  exists anywhere in the record**, or once a receipt arrived at or after its
+  close.
+
+So the signal readers already close a bar from the stream, by the rule
+measured above. Between a bar's close and its settle, up to `settle_secs`
+later, they read the stream's last row: its close differs from the venue's
+in 2.6% of bars, and its volume in 3.7%. The settle's row then replaces it.
+Nothing in this change alters that; it is stated because it was not known.
+
+## What the boot's read of the record costs — 2026-12-12
+
+`resume-walk-and-report-capture-weight` reads the record's fetched candle
+pages at boot to find, per instrument and walked width, the newest closed bar
+held. Timed on the development record (`var/archive`, 20 MB of candles a
+day), release build, read-only, "now" set to the record's last receipt, four
+instruments at 1h, 4h and 1d:
+
+| Read | Pairs found | Took |
+|---|---|---|
+| every pair held | 12 of 12 | 0.13 s |
+| one pair never held, so the whole 7-day lookback is read | 12 of 13 | 2.5 s |
+
+The newest bars found were the last closed hour, the last closed 4h bar and
+the day that closed at the previous midnight, which is what the settle
+fetches while capture runs. The read runs before the stream connects. The
+weight of a boot before and after the change is measured once it is deployed
+(the change's task 4.3).

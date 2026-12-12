@@ -726,9 +726,18 @@ pub async fn serve<V: Venue>(
                 Some(message) = orders.next() => {
                     let message = message.map_err(|e| format!("the order stream ended: {e}"))?;
                     let redelivered = message.info().map(|i| i.delivered > 1).unwrap_or(false);
+                    // Acknowledged as it is taken, before the venue is
+                    // asked: a command is sent at most once, and a queue
+                    // being worked off is not handed over again while the
+                    // venue answers the commands ahead of it.
+                    let _ = message.ack().await;
                     match serde_json::from_slice::<Message>(&message.payload) {
                         Ok(command) => {
-                            let outcome = exec.handle(&command, redelivered).await;
+                            let now_micros = i64::try_from(now_ms()).unwrap_or(i64::MAX).saturating_mul(1000);
+                            let outcome = match crate::exec::too_old(&command, now_micros) {
+                                Some(refused) => refused,
+                                None => exec.handle(&command, redelivered).await,
+                            };
                             let refusal = match &outcome {
                                 Outcome::Sent(_) | Outcome::Repeat => None,
                                 Outcome::Refused(why) => Some(("exec", why.clone())),
@@ -795,8 +804,6 @@ pub async fn serve<V: Venue>(
                         }
                         Err(e) => tracing::warn!(error = %e, "a command that is not one was acknowledged and dropped"),
                     }
-                    // Acknowledged once handled: what the venue answered is final.
-                    let _ = message.ack().await;
                     write(&exec);
                 }
                 Some(frame) = account_frames.next() => {

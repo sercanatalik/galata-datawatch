@@ -135,6 +135,53 @@ pub struct WalkStatus {
     pub requests_made: u32,
 }
 
+/// What capture spent of the venue's request budget
+/// (`capture-request-weight`): weight as the venue states a request's, the
+/// rows returned included; requests, for a venue that counts requests.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct RequestStatus {
+    /// Spent in the last full minute of the clock. **0 where nothing was
+    /// asked**, never left out.
+    pub weight_last_minute: u64,
+    /// Spent since this process started.
+    pub weight_since_start: u64,
+    /// The same, by what each request was for. They sum to the total.
+    pub by_purpose: crate::capture::spend::ByPurpose,
+    /// What capture's declared share of the venue's budget allows a minute.
+    /// Absent where no walk share was given, so nothing is fetched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowance_per_minute: Option<u64>,
+    /// Requests the venue refused for pace since start.
+    pub refusals: u64,
+    /// When the last of them was. Absent while there has been none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_refusal_micros: Option<i64>,
+}
+
+/// What the declared history asked for one instrument at one bar width the
+/// stream does not push (`capture-history-walk`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct WalkedWidth {
+    /// Which instrument.
+    pub ticker: Ticker,
+    /// The bar width.
+    pub interval_micros: i64,
+    /// Whether the ask resumed from a bar the record holds. `false` is the
+    /// width's whole reach.
+    pub resumed: bool,
+    /// Where the ask started.
+    pub from_micros: i64,
+    /// Bars returned so far. A bar the record already held counts.
+    pub bars: u64,
+    /// Where a span the venue no longer serves begins: after the newest bar
+    /// held. Absent unless the outage outran the venue's reach.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unrecoverable_from_micros: Option<i64>,
+    /// Where that span ends: the oldest bar the venue serves.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unrecoverable_to_micros: Option<i64>,
+}
+
 /// Everything the process knows about itself, at one moment.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Status {
@@ -197,6 +244,12 @@ pub struct Status {
     /// is visible rather than silent and a finished one leaves nothing stale.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub walking: Option<WalkStatus>,
+    /// The request weight spent and the venue's refusals for pace.
+    pub requests: RequestStatus,
+    /// What the declared history asked at boot, per instrument and walked
+    /// width — **absent where no width is walked**.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub walked: Vec<WalkedWidth>,
     /// Every pair the process knows about, declared or merely seen.
     pub pairs: Vec<PairStatus>,
     /// Instruments that left the set while this process ran — **absent while
@@ -338,6 +391,8 @@ mod tests {
             buffered: 3,
             sink_dropped: 0,
             walking: None,
+            requests: RequestStatus::default(),
+            walked: Vec::new(),
             pairs: vec![PairStatus {
                 ticker: Ticker::new("BTC").unwrap(),
                 series: Series::Quotes,
@@ -534,5 +589,22 @@ mod tests {
                 "{verdict:?}:\n{json}"
             );
         }
+    }
+
+    #[test]
+    fn the_weight_of_a_quiet_minute_is_stated_and_no_refusal_time_is() {
+        let json = serde_json::to_value(status()).unwrap();
+        let requests = &json["requests"];
+        assert_eq!(requests["weight_last_minute"], 0, "0, not left out");
+        assert_eq!(requests["weight_since_start"], 0);
+        assert_eq!(requests["refusals"], 0);
+        assert!(requests.get("last_refusal_micros").is_none());
+        for purpose in ["walk", "history", "gap", "settle", "reference"] {
+            assert_eq!(requests["by_purpose"][purpose], 0, "{purpose}");
+        }
+        assert!(
+            json.get("walked").is_none(),
+            "absent where nothing is walked"
+        );
     }
 }

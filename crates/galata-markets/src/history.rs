@@ -94,6 +94,10 @@ pub struct TapeQuery {
     pub from: i64,
     /// End, venue micros, exclusive.
     pub to: i64,
+    /// `json` for the same rows as JSON (`serve-tape-as-json`); `arrow`, or
+    /// nothing, for the Arrow IPC stream.
+    #[serde(default)]
+    pub format: Option<String>,
 }
 
 /// Why an answer was not given.
@@ -148,6 +152,9 @@ pub enum Refusal {
         /// The limit.
         limit: usize,
     },
+    /// A format not offered.
+    #[error("format {0:?} is not offered; ask for json, or leave it out for Arrow IPC")]
+    Format(String),
     /// The tape would not read.
     #[error("the tape could not be read: {0}")]
     Unreadable(String),
@@ -271,6 +278,32 @@ pub fn encode(answer: &Answer) -> Result<Vec<u8>, Refusal> {
     writer.into_inner().map_err(unreadable)
 }
 
+/// **The same rows as JSON** (`market-history`, `serve-tape-as-json`): each
+/// row in the Arrow answer's columns and order, decimals as exact strings;
+/// what was asked for; and the tape's bound for the venue, `null` where it
+/// holds none of it.
+pub fn as_json(kind: Kind, query: &TapeQuery, answer: &Answer) -> serde_json::Value {
+    let bound = answer
+        .schema
+        .metadata()
+        .get(&bound_key(&query.venue))
+        .and_then(|b| b.parse::<u64>().ok());
+    let rows: Vec<crate::rows::Row> = answer
+        .batches
+        .iter()
+        .flat_map(crate::rows::rows_json)
+        .collect();
+    serde_json::json!({
+        "kind": kind.as_str(),
+        "venue": query.venue,
+        "ticker": query.ticker,
+        "from": query.from,
+        "to": query.to,
+        "bound": bound,
+        "rows": rows,
+    })
+}
+
 /// `GET /v1/tape/{kind}`.
 pub async fn tape(
     State(markets): State<Shared>,
@@ -281,8 +314,24 @@ pub async fn tape(
         Ok(kind) => kind,
         Err(refusal) => return refusal.into_response(),
     };
+    let json = match query.format.as_deref() {
+        None | Some("arrow") => false,
+        Some("json") => true,
+        Some(other) => return Refusal::Format(other.to_string()).into_response(),
+    };
     let root = markets.tape.clone();
     let limits = markets.limits;
+    if json {
+        let answered = tokio::task::spawn_blocking(move || {
+            read(&root, kind, &query, limits).map(|a| as_json(kind, &query, &a))
+        })
+        .await;
+        return match answered {
+            Ok(Ok(answer)) => axum::Json(answer).into_response(),
+            Ok(Err(refusal)) => refusal.into_response(),
+            Err(join) => Refusal::Unreadable(join.to_string()).into_response(),
+        };
+    }
     let answered = tokio::task::spawn_blocking(move || {
         read(&root, kind, &query, limits).and_then(|a| encode(&a))
     })
@@ -417,7 +466,62 @@ mod tests {
             ticker: ticker.map(str::to_string),
             from,
             to,
+            format: None,
         }
+    }
+
+    #[test]
+    fn the_json_form_holds_the_same_rows_as_the_arrow_answer() {
+        let root = a_day();
+        let asked = query(Some("ETH"), T0, T0 + 24 * HOUR);
+        let answer = read(root.path(), Kind::Funding, &asked, Limits::default()).unwrap();
+        let json = as_json(Kind::Funding, &asked, &answer);
+        let (_, batches) = decode(&encode(&answer).unwrap());
+        let batch = &batches[0];
+        let at = batch
+            .column_by_name("at_micros")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let rate = batch
+            .column_by_name("rate")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap();
+        let rows = json["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), batch.num_rows());
+        assert_eq!(rows.len(), 24);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row["at_micros"], at.value(i), "the Arrow answer's order");
+            assert_eq!(row["ticker"], "ETH");
+            assert_eq!(row["venue"], "hyperliquid");
+            // The same decimal, exactly: a string, never a float.
+            let text = row["rate"].as_str().expect("a decimal is a string");
+            assert_eq!(
+                Num::from_str(text).unwrap(),
+                Num::from_str(&rate.value_as_string(i)).unwrap()
+            );
+            assert!(row["next_micros"].is_null(), "a null stays a null");
+        }
+        assert_eq!(rows[0]["rate"], "-0.00000123456789");
+        assert_eq!(json["kind"], "funding");
+        assert_eq!(json["venue"], "hyperliquid");
+        assert_eq!(json["ticker"], "ETH");
+        assert_eq!(json["from"], T0);
+        assert_eq!(json["to"], T0 + 24 * HOUR);
+        assert_eq!(json["bound"], 223, "where the tape ends for the venue");
+    }
+
+    #[test]
+    fn the_json_form_of_an_empty_tape_has_no_rows_and_no_bound() {
+        let root = tempfile::tempdir().unwrap();
+        let asked = query(Some("BTC"), T0, T0 + HOUR);
+        let answer = read(root.path(), Kind::Funding, &asked, Limits::default()).unwrap();
+        let json = as_json(Kind::Funding, &asked, &answer);
+        assert_eq!(json["rows"].as_array().unwrap().len(), 0);
+        assert!(json["bound"].is_null());
     }
 
     fn decode(bytes: &[u8]) -> (SchemaRef, Vec<RecordBatch>) {

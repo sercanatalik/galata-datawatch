@@ -63,6 +63,36 @@ depends on how the broker answers:
 - **A connection that drops after it was made** is reconnected by the client,
   with capture archiving throughout.
 
+## What capture spends at the venue
+
+A venue's request budget is shared by every process behind one public
+address. Capture's status file (`var/status/datawatch-<venue>.json`, and
+`status.<venue>` on the bus) states its own draw under `requests`
+(`capture-request-weight`):
+
+| Field | What it states |
+|---|---|
+| `weight_last_minute` | the weight spent in the last full minute of the clock; 0 where nothing was asked |
+| `weight_since_start` | the weight spent since this process started |
+| `by_purpose` | the same, split: `walk` (the boot walk), `history` (declared widths and depths, filled after the subscription), `gap` (gaps published while running), `settle`, `reference` (reference and listing reads); they sum to `weight_since_start` |
+| `allowance_per_minute` | the venue's stated weight a minute times `[capture] walk_share`; absent where capture fetches nothing |
+| `refusals` | requests the venue refused for pace (HTTP 429) since start |
+| `last_refusal_micros` | when the last refusal was; absent while there has been none |
+
+A request is weighed when it is answered, by the venue's own rule and the
+rows the answer carried: on Hyperliquid a page of bars is 20 plus one per 60
+rows, so 5,000 bars is 104 and a settle of one bar is 21. A venue that counts
+requests reads in requests. A refused or failed request is not weighed.
+
+Read `weight_last_minute` against `allowance_per_minute`. A minute over the
+allowance is not itself a fault, since the pace is planned from the expected
+rows of each request. `refusals` rising is: another process behind the same
+address is spending the budget, or the shares in `datawatch.toml` sum to more
+than the venue allows.
+
+The status's `walked` lists what the boot asked of each `walk_candles` width,
+per instrument (see `docs/capture.md`).
+
 ## Scheduled maintenance
 
 Capture writes the archive, and four one-shot tools maintain it. **The tape
@@ -188,6 +218,49 @@ cd py && CEREYAN_HOME=~/.cereyan-galata uv run cereyan serve . --no-open
   its correlation), and `galata-watch` reconciles it against `derive`'s equal-weight ρ over
   the same window when `[watch] max_correlation_target_gap` is declared: a
   Python defect shows up against Rust.
+
+- **Comparing two writers of a signal.** A calculator moves from
+  `py/signals` to `crates/galata-signals` only after both are shown to write
+  the same rows (`move-signals-to-rust`). `galata-signals-compare` runs both
+  for one signal at one instant and compares their rows field for field:
+  `value` and `n_eff` within a relative tolerance (1e-12 unless given),
+  `params` as parsed JSON, `code` not at all, everything else exactly. A
+  figure against a refusal is a difference whatever the tolerance.
+
+  **On the development Mac, on a scratch root, never on the record.** It
+  refuses a root without the `SCRATCH` marker, a root named as the record
+  (`--record`, or `GALATA_VAR`), and a tape a writer holds. Neither
+  calculator commits, so the same comparison can be run again.
+
+  ```sh
+  # A copy ending the day before the instant; a covariance needs its whole candle history.
+  scripts/make-scratch-root.sh ~/scratch/compare --record var \
+      --from 2019-01-01 --to 2026-12-04 --kinds candles,signals
+  cargo build -j 4 -p galata-signals
+  target/debug/galata-signals-compare varcov --var ~/scratch/compare \
+      --config py/signals/signals.toml --now 2026-12-05T00:15:00Z --horizons 30m,1d,1w --record var
+  ```
+
+  It prints what each calculator said, the rows from each, those matched and
+  left out, the tolerance and the largest difference found, then every
+  difference with its key, its field and both values. Status 0: the writers
+  agree; 1: they differ, or one did not run; 2: a bad argument or a refusal;
+  3: both had nothing to do, and no rows were compared. The scratch root is
+  never made inside the record's root: that is the folder the containers
+  share.
+
+  Two things decide whether a difference means anything
+  (`design/measured.md`, 2026-12-12). **The instant must be later than the
+  copy's last bar**: `galata-quant-signals` reads to the end of the tape,
+  and `--now` only stamps its rows, so end the copy the day before. And
+  **`py/signals`' `varcov` is an oracle for 30m only when every instrument
+  of that universe traded the whole newest half hour**: otherwise the Rust
+  writer states the horizon absent, as specified, and the Python one writes
+  the half hour before.
+
+  It is not in the flows image: it needs `py/signals`' environment
+  (`py/signals/.venv/bin/galata-signals`, or `--python`), and it goes when
+  `py/signals` does.
 
 - **Repairing a period stored short.** `galata-signals <signal> --asof
   <period end> --redo` computes that period again from the tape and hands it

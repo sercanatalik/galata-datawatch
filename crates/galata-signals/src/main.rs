@@ -1,8 +1,15 @@
-//! `galata-quant-signals varcov --var <root> --config <signals.toml> [--now <ISO 8601>]`
+//! `galata-quant-signals varcov --var <root> --config <signals.toml> [--now <ISO 8601>] [--out <file>]`
 //!
 //! Computes `varcov`'s EWMA horizons from the tape under `<root>/tape` and
 //! commits them there (`add-galata-quant`). The one place this crate reads
 //! the clock; `--now` sets it.
+//!
+//! **`--out <file>` writes the run's rows as a hand-off and commits
+//! nothing**: the Arrow IPC file `py/signals` writes with its own `--out`.
+//! The tape's signals are untouched and the cursor does not move, so the same
+//! run can be made again, which is what `galata-signals-compare` needs of
+//! both writers (`add-signal-tape-readers`, design D5). The lane never passes
+//! it.
 //!
 //! ```text
 //!   0   wrote rows       1   broken
@@ -21,7 +28,7 @@ const NOTHING: u8 = 3;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: galata-quant-signals varcov --var <root> --config <signals.toml> [--now <ISO 8601 with a zone>]"
+        "usage: galata-quant-signals varcov --var <root> --config <signals.toml> [--now <ISO 8601 with a zone>] [--out <file>]"
     );
     ExitCode::from(BAD_ARGUMENT)
 }
@@ -31,7 +38,7 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) != Some("varcov") {
         return usage();
     }
-    let (mut var, mut config, mut now) = (None, None, None);
+    let (mut var, mut config, mut now, mut out) = (None, None, None, None);
     let mut it = args[1..].iter();
     while let Some(flag) = it.next() {
         let value = it.next();
@@ -39,6 +46,7 @@ fn main() -> ExitCode {
             ("--var", Some(v)) => var = Some(PathBuf::from(v)),
             ("--config", Some(v)) => config = Some(PathBuf::from(v)),
             ("--now", Some(v)) => now = Some(v.clone()),
+            ("--out", Some(v)) => out = Some(PathBuf::from(v)),
             _ => return usage(),
         }
     }
@@ -75,7 +83,7 @@ fn main() -> ExitCode {
             return ExitCode::from(BAD_ARGUMENT);
         }
     };
-    match run(&tape, &declared, computed_micros) {
+    match run(&tape, &declared, computed_micros, out.as_deref()) {
         Ok(true) => ExitCode::from(DONE),
         Ok(false) => ExitCode::from(NOTHING),
         Err(e) => {
@@ -89,6 +97,7 @@ fn run(
     tape: &std::path::Path,
     declared: &declared::Declared,
     computed_micros: i64,
+    out: Option<&std::path::Path>,
 ) -> Result<bool, String> {
     for name in &declared.skipped {
         println!("{name}: skipped, a fitted horizon (slice 2 of galata-quant)");
@@ -137,6 +146,15 @@ fn run(
     }
     if rows.is_empty() {
         return Ok(false);
+    }
+    if let Some(out) = out {
+        galata_signals::rows::hand_off(&rows, out)?;
+        println!(
+            "wrote {} rows to {}, committed nothing",
+            rows.len(),
+            out.display()
+        );
+        return Ok(true);
     }
     match store::commit(
         tape,

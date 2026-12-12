@@ -26,6 +26,29 @@ break. `galata_broker::grants::Grant` gains `leaf_only`, the same again.
 
 ### Added
 
+**Capture: a walked bar width resumes from the record, and the status states
+the request weight spent** (`resume-walk-and-report-capture-weight`). On boot
+each `walk_candles` width is asked, per instrument, from the newest closed bar
+of it a fetched page in the record holds, and for its whole reach only where
+none is found inside `cold_start_days`; every boot used to ask every width
+whole. A newly watched instrument's walked widths are asked whole at the add.
+A hole older than the newest held bar is no longer refilled at boot. The
+status gains `requests` (weight in the last full minute and since start, by
+purpose, the venue's refusals for pace, the allowance of the declared share)
+and `walked` (what each ask was). `capture::Status` gains the public fields
+`requests` and `walked`, which breaks a struct literal; `venue::Adapter` gains
+`read_weight`, with a default. No config key is added.
+
+**`galata-markets`: the tape as JSON** (`serve-tape-as-json`).
+`/v1/tape/{kind}` takes `format=json` and answers the same rows as its Arrow
+answer, oldest first and in the same columns, under `rows`: decimals as exact
+strings, a null as `null`. The answer names the dataset, venue, ticker and
+window asked for, and `bound` states where the tape ends for the venue, `null`
+where it holds none of it. The window and row limits apply to both forms.
+Without `format`, or with `format=arrow`, the answer is the Arrow IPC stream it
+was; any other format is refused, naming the two offered. It is there for a
+client with no Arrow reader, the desk's funding-rate chart first.
+
 **`galata-broker`: a development broker fed from production's**
 (`feed-dev-from-production-markets`). The grant table gains `dev-feed`
 (`grants::dev_feed`, `grants::DEV_FEED`), the identity a development broker
@@ -762,6 +785,15 @@ trades by hand** (`galata-wire`, `galata-exec`, `galata-markets`,
 - `Status::left`, absent from the snapshot while it is empty.
 
 ### Changed
+
+**`galata-exec`: a command that waited adds no order, and is sent at most
+once** (`drop-stale-exec-commands`). A placement or an amendment taken more
+than 30 s after galata-markets received it is refused unsigned, with the wait
+as its reason on the strategy's refusals; a cancel is sent however old. A
+command is now acknowledged to the order stream as it is taken, not after the
+venue answers, so a long queue is no longer handed over again while it is
+worked, and a command taken as galata-exec stops is not sent at its next
+start. On both venues.
 
 **galata-markets allocates with jemalloc on Linux** (`crates/galata-markets`,
 `adopt-markets-jemalloc`). Under bursts of large account history answers,
