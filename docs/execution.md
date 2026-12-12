@@ -99,6 +99,21 @@ and the venue deadline once allowed. **A Mac that is off is covered by none**
 until the venue deadline is in place: cancel from the venue's own interface,
 and keep per-algo limits small until then.
 
+**A command that waited adds no order** (`drop-stale-exec-commands`). A
+placement or an amendment galata-exec takes more than 30 s after
+galata-markets received it is refused before anything is signed, by `exec`,
+with how long it waited as the reason on the strategy's refusals. A cancel is
+sent however old it is. And a command is acknowledged to the stream as it is
+taken, before the venue is asked: it is sent at most once, and a queue being
+worked off is not handed over again meanwhile. So a queue that built up while
+galata-exec was down is worked off at its next start with no order placed,
+and one taken just as galata-exec stopped is lost: its sender sees no
+acknowledgement and treats the order as stuck. Both hold on Derive too.
+Before this, on 2026-12-12, a queue of a disabled algo's commands was sent
+when galata-exec started, one placement rested on the real account until the
+guard cancelled it, and galata-exec ended each run within minutes with "the
+order stream ended: missed idle heartbeat".
+
 **Halting and rolling back**: `POST /v1/exec/hyperliquid/<alias>/halt`
 (operator) cancels every algo order on the account and takes nothing new but
 cancels, across restarts, until `/resume`. To roll back: halt, disable the

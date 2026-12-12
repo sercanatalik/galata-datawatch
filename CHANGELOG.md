@@ -773,6 +773,15 @@ trades by hand** (`galata-wire`, `galata-exec`, `galata-markets`,
 
 ### Changed
 
+**`galata-exec`: a command that waited adds no order, and is sent at most
+once** (`drop-stale-exec-commands`). A placement or an amendment taken more
+than 30 s after galata-markets received it is refused unsigned, with the wait
+as its reason on the strategy's refusals; a cancel is sent however old. A
+command is now acknowledged to the order stream as it is taken, not after the
+venue answers, so a long queue is no longer handed over again while it is
+worked, and a command taken as galata-exec stops is not sent at its next
+start. On both venues.
+
 **galata-markets allocates with jemalloc on Linux** (`crates/galata-markets`,
 `adopt-markets-jemalloc`). Under bursts of large account history answers,
 glibc kept about 1 GB resident between them, even with `MALLOC_ARENA_MAX=2`.

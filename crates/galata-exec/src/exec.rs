@@ -402,6 +402,32 @@ pub trait Admits {
 /// A client's command on a shared account: the client's name and number.
 pub type ClientOf = Option<(String, u16)>;
 
+/// How old a placement or an amendment may be, from when galata-markets
+/// received it, and still be sent (`execution-gateway`, "A command that
+/// waited too long adds no order"). Past this the sender has stopped waiting
+/// for it: an algo treats an order unacknowledged that long as stuck, and a
+/// person has read the outcome as unknown.
+pub const COMMAND_STALE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// **Refuse a command that waited too long to add an order**, unsigned. A
+/// queue that built up while galata-exec was down, or behind a slow venue,
+/// is then worked off without placing what nobody is waiting for any more.
+/// A cancel is never too old: dropping one could leave an order resting.
+pub fn too_old(m: &Message, now_micros: i64) -> Option<Outcome> {
+    if !m.command.adds() {
+        return None;
+    }
+    let waited = now_micros.saturating_sub(m.received_micros);
+    let limit = i64::try_from(COMMAND_STALE.as_micros()).unwrap_or(i64::MAX);
+    (waited > limit).then(|| {
+        Outcome::Refused(format!(
+            "it waited {} s to be sent, past the {} s after which an order is not added",
+            waited / 1_000_000,
+            COMMAND_STALE.as_secs()
+        ))
+    })
+}
+
 /// **Admit one command, or refuse it unsigned**: its schema, its account,
 /// the account's kind, and for one that adds an order the halt, the day's
 /// cap, the same checks galata-markets made, and the gate.
@@ -1268,6 +1294,78 @@ mod tests {
             reduce_only: false,
             venue_reduce_only: false,
         })
+    }
+
+    // --- A command that waited too long adds no order (`execution-gateway`).
+
+    const T: i64 = 1_797_071_220_000_000;
+
+    fn received(at_micros: i64, command: Command) -> Message {
+        Message {
+            received_micros: at_micros,
+            ..message("main_s1", "s", command)
+        }
+    }
+
+    fn amend(c: &str) -> Command {
+        Command::Amend {
+            cloid: c.into(),
+            ticker: Ticker::new("BTC").unwrap(),
+            dex: None,
+            side: Side::Bid,
+            price: Decimal::from_str("41000.0").unwrap(),
+            size: Decimal::from_str("0.00100").unwrap(),
+            venue_reduce_only: false,
+        }
+    }
+
+    fn cancel(c: &str) -> Command {
+        Command::Cancel {
+            cloid: c.into(),
+            ticker: Ticker::new("BTC").unwrap(),
+            dex: None,
+        }
+    }
+
+    #[test]
+    fn a_placement_or_an_amendment_that_waited_past_the_limit_is_refused_unsigned() {
+        let limit = i64::try_from(COMMAND_STALE.as_micros()).unwrap();
+        let late = T + limit + 1;
+        for command in [place(&cloid(3, 1), "BTC", None), amend(&cloid(3, 1))] {
+            let Some(Outcome::Refused(why)) = too_old(&received(T, command), late) else {
+                panic!("a command past the limit is refused here, before anything is signed");
+            };
+            assert!(why.contains("waited 30 s"), "{why}");
+            assert!(why.contains("past the 30 s"), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_command_within_the_limit_is_not_refused_for_its_age() {
+        let limit = i64::try_from(COMMAND_STALE.as_micros()).unwrap();
+        let m = received(T, place(&cloid(3, 1), "BTC", None));
+        assert_eq!(too_old(&m, T), None);
+        assert_eq!(
+            too_old(&m, T + limit),
+            None,
+            "at the limit it is still sent"
+        );
+        // A clock a little behind galata-markets' never makes one too old.
+        assert_eq!(too_old(&m, T - 5_000_000), None);
+    }
+
+    #[test]
+    fn a_cancel_is_never_too_old() {
+        let hours_later = T + 6 * 3_600_000_000;
+        assert_eq!(
+            too_old(&received(T, cancel(&cloid(3, 1))), hours_later),
+            None,
+            "dropping a cancel could leave an order resting"
+        );
+        assert_eq!(
+            too_old(&received(T, Command::CancelStrategy), hours_later),
+            None
+        );
     }
 
     // --- The venue's id of an algo's order is kept at its placement
