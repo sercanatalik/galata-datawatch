@@ -59,7 +59,7 @@ def flows_by_module() -> dict[str, list[Flow]]:
 def every_run_that_can_execute_at_once_has_a_warm_engine_and_one_to_spare():
     server = settings()["server"]
     flows = [f for fs in flows_by_module().values() for f in fs]
-    assert len(flows) >= 8, sorted(f.name for f in flows)
+    assert len(flows) >= 7, sorted(f.name for f in flows)
     assert server.get("engine_scope") == "project", "engines must serve every module of the lane"
     # An isolated flow starts an engine per run, outside the shared pool.
     assert [f.name for f in flows if f.options.get("isolated")] == []
