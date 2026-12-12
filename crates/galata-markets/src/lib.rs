@@ -717,6 +717,54 @@ orders_per_minute = 10
         assert_eq!(served.headers()["content-type"], history::ARROW_STREAM);
     }
 
+    async fn tape_as(format: &str) -> axum::response::Response {
+        let root = tempfile::tempdir().unwrap();
+        let markets = Arc::new(Markets::over(root.path().to_path_buf()));
+        let path = format!(
+            "/v1/tape/funding?venue=hyperliquid&ticker=BTC&from=0&to=3600000000&format={format}"
+        );
+        app(access::tests::stand_in(), routes(markets))
+            .oneshot(
+                Request::get(path)
+                    .header("Authorization", "Bearer stand-in-token-for-operator")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_tape_route_answers_json_when_asked() {
+        let served = tape_as("json").await;
+        assert_eq!(served.status(), StatusCode::OK);
+        assert_eq!(served.headers()["content-type"], "application/json");
+        let body = axum::body::to_bytes(served.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["kind"], "funding");
+        assert_eq!(json["rows"], serde_json::json!([]));
+        assert!(json["bound"].is_null());
+
+        let arrow = tape_as("arrow").await;
+        assert_eq!(arrow.headers()["content-type"], history::ARROW_STREAM);
+    }
+
+    #[tokio::test]
+    async fn the_tape_route_refuses_a_format_it_does_not_offer() {
+        let refused = tape_as("csv").await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(refused.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let said = String::from_utf8_lossy(&body);
+        assert!(
+            said.contains("json") && said.contains("Arrow IPC"),
+            "{said}"
+        );
+    }
+
     #[tokio::test]
     async fn the_static_clients_are_served_alike_with_and_without_algos() {
         // add-algo-runner, algo-deployment: an algo is added with no change to
