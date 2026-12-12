@@ -472,10 +472,12 @@ for spec in "${services[@]}"; do
         exec-guard:*) service=exec-guard; arg="${spec#exec-guard:}"
                 [[ "$arg" =~ ^[a-z0-9-]+$ ]] || refuse "venue must be a token, got '$arg'" ;;
         tape-copy) service=tape-copy; arg="" ;;
+        backup:reference) (( UNINSTALL )) || refuse "backup:reference is no longer a service of this deployment: historical data is galata-history's, backed up by hand (galata-history backup). --uninstall backup:reference removes the old agent"
+                  service=backup; arg=reference ;;
         backup:*) service=backup; arg="${spec#backup:}"
-                  [[ "$arg" == records || "$arg" == market || "$arg" == reference || "$arg" == restore-test ]] \
-                      || refuse "a backup is records, market, reference or restore-test, got '$arg'" ;;
-        *) refuse "unknown service '$spec' (nats, capture:<venue>, ledger:<venue>, flows, markets, risk, paper, algo:<name>, exec:<venue>, exec-guard:<venue>, backup:<records|market|reference|restore-test>, tape-copy, tailnet)" ;;
+                  [[ "$arg" == records || "$arg" == market || "$arg" == restore-test ]] \
+                      || refuse "a backup is records, market or restore-test, got '$arg'" ;;
+        *) refuse "unknown service '$spec' (nats, capture:<venue>, ledger:<venue>, flows, markets, risk, paper, algo:<name>, exec:<venue>, exec-guard:<venue>, backup:<records|market|restore-test>, tape-copy, tailnet)" ;;
     esac
     # **The deployment's role** (feed-dev-from-production-markets): a
     # development deployment takes its market data and its tape from
@@ -550,11 +552,10 @@ for spec in "${services[@]}"; do
             -e "s|@ARG@|$arg|g" -e "s|@LOG@|$log|g" -e "s|@SCHEDULE@|$schedule|" "$JOB_TEMPLATE" > "$plist"
     elif [[ "$service" == backup ]]; then
         # Its schedule (design D4): the records and the archive hourly, apart
-        # so they never run together; the reference store daily.
+        # so they never run together.
         case "$arg" in
             records) schedule='    <dict><key>Minute</key><integer>5</integer></dict>' ;;
             market) schedule='    <dict><key>Minute</key><integer>35</integer></dict>' ;;
-            reference) schedule='    <dict><key>Hour</key><integer>4</integer><key>Minute</key><integer>50</integer></dict>' ;;
             # The restore test weekly, Sunday 03:10, clear of every backup.
             restore-test) schedule='    <dict><key>Weekday</key><integer>0</integer><key>Hour</key><integer>3</integer><key>Minute</key><integer>10</integer></dict>' ;;
         esac

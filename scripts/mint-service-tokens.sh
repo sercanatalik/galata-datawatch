@@ -181,7 +181,6 @@ for job in $backups; do
     case "$job" in
         restore-test) mint "backup-$job" GALATA_BACKUP_RESTIC_PASSWORD \
                           GALATA_BACKUP_REST_RECORDS GALATA_BACKUP_REST_MARKET ;;
-        reference) mint "backup-$job" GALATA_BACKUP_RESTIC_PASSWORD GALATA_BACKUP_REST_MARKET ;;
         *) mint "backup-$job" GALATA_BACKUP_RESTIC_PASSWORD \
                "GALATA_BACKUP_REST_$(printf '%s' "$job" | tr '[:lower:]' '[:upper:]')" ;;
     esac

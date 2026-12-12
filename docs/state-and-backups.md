@@ -39,7 +39,6 @@ tailnet (`add-state-backup`; its setup is `deploy/nas/README.md`):
 |---|---|---|
 | the ledger record, the paper journal, `var/state`, this machine's configuration | restic repository `galata-records` | hourly at :05 |
 | the capture archive | restic repository `galata-market` | hourly at :35 |
-| galata-research's reference store, where `var/backup.toml` names it | `galata-market`, tagged `reference` | daily at 04:50 |
 | every change to `ALGOS`, `STRATEGIES`, `WATCHLIST`, `EXEC` and `ALGO_CHANGES` | the NAS's `state/` folder, by galata-backup | within a minute |
 | a restore of both repositories, used | `var/status/restore-test.json` | Sundays at 03:10 |
 
@@ -49,14 +48,15 @@ tailnet (`add-state-backup`; its setup is `deploy/nas/README.md`):
 - **Never backed up**: a tape (rebuilt from the archive), the logs, a token,
   `broker.env`.
 - **Setup on this Mac**, once the NAS is up: `var/backup.toml` names its
-  rest-server (`rest = "http://<nas>:8100"`, and `reference = "<path>"` for
-  the reference store); `gv set` the repositories' password
+  rest-server (`rest = "http://<nas>:8100"`); `gv set` the repositories' password
   (`GALATA_BACKUP_RESTIC_PASSWORD`) and the two rest-server logins
   (`GALATA_BACKUP_REST_RECORDS`, `GALATA_BACKUP_REST_MARKET`); **write the
   repositories' password into the recovery kit**, because without it no backup
   can be read; then `scripts/build-images.sh backup-job`,
   `scripts/mint-service-tokens.sh`, and `scripts/install-services.sh
   backup:records backup:market backup:restore-test`.
+- **Historical data is not backed up from here.** It is `galata-history`'s,
+  in `~/marketdata`, backed up by hand with `galata-history backup`.
 - **Watched by health**: `backup:<repo>/stale` (no success within twice the
   cadence plus an hour), `backup:copy/behind/<stream>` (a change unacknowledged
   for ten minutes, once the NAS has read at all: until then it is not deployed) and `backup:restore-test/failed` or `/stale`.

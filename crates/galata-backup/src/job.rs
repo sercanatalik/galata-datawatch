@@ -5,7 +5,6 @@
 //! ```text
 //!   galata-records   var/ledger  var/paper  var/state  the machine's configuration   hourly
 //!   galata-market    var/archive: a run a compaction overlapped is failed, retried  hourly
-//!   galata-reference galata-research's reference store                             daily
 //! ```
 //!
 //! **A compaction cannot be waited for.** It runs in the flows container, and
@@ -34,8 +33,6 @@ pub enum Repo {
     Records,
     /// The capture archive.
     Market,
-    /// galata-research's reference store, into the market repository.
-    Reference,
 }
 
 impl Repo {
@@ -44,7 +41,6 @@ impl Repo {
         match name {
             "records" => Some(Repo::Records),
             "market" => Some(Repo::Market),
-            "reference" => Some(Repo::Reference),
             _ => None,
         }
     }
@@ -54,7 +50,6 @@ impl Repo {
         match self {
             Repo::Records => "records",
             Repo::Market => "market",
-            Repo::Reference => "reference",
         }
     }
 
@@ -62,13 +57,13 @@ impl Repo {
     pub fn repository(self) -> &'static str {
         match self {
             Repo::Records => "galata-records",
-            Repo::Market | Repo::Reference => "galata-market",
+            Repo::Market => "galata-market",
         }
     }
 
     /// **What it backs up**, under `root`, where it exists: the records'
-    /// folders and the machine's configuration files, the archive, or the
-    /// reference store. Never a tape, a log, a token or `broker.env`.
+    /// folders and the machine's configuration files, or the archive. Never
+    /// a tape, a log, a token or `broker.env`.
     pub fn paths(self, root: &Path) -> Vec<PathBuf> {
         let named: &[&str] = match self {
             Repo::Records => &[
@@ -82,7 +77,6 @@ impl Repo {
                 "var/backup.toml",
             ],
             Repo::Market => &["var/archive"],
-            Repo::Reference => &["reference"],
         };
         named
             .iter()
@@ -126,7 +120,7 @@ pub fn removed_during(before: &BTreeSet<PathBuf>, after: &BTreeSet<PathBuf>) -> 
 /// **A repository's report**, `backup-<repo>.json` in the status folder.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
-    /// Which backup: `records`, `market`, `reference`.
+    /// Which backup: `records` or `market`.
     pub repo: String,
     /// The repository on the backup host.
     pub repository: String,
@@ -197,9 +191,7 @@ pub fn secret_names(repo: Repo) -> [&'static str; 2] {
             "GALATA_BACKUP_RESTIC_PASSWORD",
             "GALATA_BACKUP_REST_RECORDS",
         ],
-        Repo::Market | Repo::Reference => {
-            ["GALATA_BACKUP_RESTIC_PASSWORD", "GALATA_BACKUP_REST_MARKET"]
-        }
+        Repo::Market => ["GALATA_BACKUP_RESTIC_PASSWORD", "GALATA_BACKUP_REST_MARKET"],
     }
 }
 
