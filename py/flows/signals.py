@@ -1,7 +1,7 @@
 """Derive the market-data signals. Every 30 minutes, at :15 and :45.
 
 **Two tools, and no figure here** (design/roadmap.md, Tier 16). Each
-calculator — ``galata-signals carry``, ``jumps``, ``liquidity`` and the rest, ``macro`` (every third hour) and ``jump_risk`` last, in that order
+calculator — ``galata-signals carry``, ``jumps``, ``liquidity`` and the rest, ``macro`` (every third hour) last, in that order
 (``py/signals``) — reads the tape through galata-research and writes one run's
 rows as an Arrow IPC file; the commit,
 ``galata-signals-commit``, checks them against the dataset's schema and writes
@@ -29,7 +29,6 @@ from __future__ import annotations
 from cereyan import Cron, flow, task
 
 from . import _runner
-from .reference import REFERENCE
 
 # Skipped if not started 15 minutes after its slot (the record held, or no
 # engine), rather than left to queue: the next run catches up the newest bar.
@@ -38,7 +37,7 @@ SCHEDULE = Cron("15,45 * * * *", timezone="UTC", start_deadline=900)
 # The calculators, in order, each with its own hand-off inside the record's
 # root. A commit removes its hand-off; a commit that failed leaves it, and that
 # calculator's next run writes over it.
-CALCULATORS = ("carry", "jumps", "liquidity", "basis", "flow", "moments", "cascade", "leadlag", "activity", "realvol", "macro", "jump_risk")
+CALCULATORS = ("carry", "jumps", "liquidity", "basis", "flow", "moments", "cascade", "leadlag", "activity", "realvol", "macro")
 STAGING = _runner.REPO / "var" / "signals-staging"
 # The declared horizons, models and baselines: a committed file, named here
 # rather than found by the calculator relative to wherever it is installed.
@@ -47,11 +46,7 @@ DECLARED = _runner.REPO / "py" / "signals" / "signals.toml"
 
 @task(retries=0)
 def compute(config: str, signal: str, var: str, out: str) -> str:
-    # galata-research's reference store, which `update-the-reference` keeps: `jump_risk` fits on its Binance
-    # history and reads its event calendar. A path, not a credential.
-    return _runner.run(
-        "galata-signals", [signal, "--var", var, "--out", out, "--config", str(DECLARED)], config, paths={"GALATA_REFERENCE": REFERENCE}
-    )
+    return _runner.run("galata-signals", [signal, "--var", var, "--out", out, "--config", str(DECLARED)], config)
 
 
 @task(retries=0)
