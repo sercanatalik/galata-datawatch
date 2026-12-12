@@ -428,6 +428,15 @@ pub trait Adapter: Normalise {
         None
     }
 
+    /// **The weight of one read that is not a paged series**: a reference or
+    /// a listing answer, as the venue states it (`capture-request-weight`).
+    ///
+    /// **Defaults to 1**, so a venue that counts requests is reported in
+    /// requests. A paged series states its weight in the declaration's paging.
+    fn read_weight(&self, _channel: &str) -> u32 {
+        1
+    }
+
     /// Where a forward-paged page ended, so the walk can issue the next or know
     /// it has had the last.
     ///

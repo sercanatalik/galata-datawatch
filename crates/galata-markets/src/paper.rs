@@ -383,7 +383,7 @@ pub(crate) async fn flowing_quote(markets: &Shared, venue: &str, ticker: &str) -
 }
 
 /// The instrument's terms, as its capture last published them.
-async fn instrument(markets: &Shared, venue: &str, ticker: &str) -> Option<Instrument> {
+pub(crate) async fn instrument(markets: &Shared, venue: &str, ticker: &str) -> Option<Instrument> {
     match newest(markets, subject(venue, ticker, Kind::Instruments))
         .await?
         .event
@@ -985,14 +985,14 @@ pub async fn cancel_all_route(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn n(s: &str) -> Num {
         Num::from_str(s).unwrap()
     }
 
-    fn btc() -> Instrument {
+    pub(crate) fn btc() -> Instrument {
         Instrument {
             tick_size: n("1"),
             lot_size: n("0.00001"),

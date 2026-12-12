@@ -15,7 +15,11 @@
 //! and the stream covers the bars anyway. For **any other** bar width it is
 //! ruinous, and an hourly walk resuming from it would ask for one minute and
 //! report success. So a bar width the stream does not push states what it
-//! needs, and asks for that on every boot. See [`WalkInterval`].
+//! needs, its whole reach, and is asked for that where the record holds none
+//! of it. Where the record does hold it, the ask starts at the newest bar a
+//! **fetched page** holds, per instrument, which [`newest_held_bars`] reads:
+//! a page states the bars it covers, as the receipt clock cannot. See
+//! [`WalkInterval`].
 //!
 //! **The ask is clipped to the venue's reach, and the report says so.**
 //! Hyperliquid holds the most recent 5,000 bars per interval whatever range is
@@ -97,8 +101,9 @@ impl WalkInterval {
         }
     }
 
-    /// A width the stream does not push: asks for `need_micros` back, every
-    /// boot, and lets the duplicate rows be collapsed downstream.
+    /// A width the stream does not push: asks for `need_micros` back, where
+    /// the record holds no bar of it to resume from. A declared funding depth
+    /// is the same shape and is asked every boot.
     pub fn needed(interval_micros: i64, need_micros: i64) -> WalkInterval {
         WalkInterval {
             interval_micros,
@@ -591,11 +596,12 @@ pub enum WalkWidthError {
 /// What the walk is asked for: the declared series at the live width, and
 /// each declared walk width's **whole reach**.
 ///
-/// The live width resumes from the record, because live capture keeps the
-/// record's receipt clock within seconds of it. A walk width cannot — the
-/// record, dated by receipt, cannot say how far a width it does not push is
-/// covered — so it asks for everything the venue holds, every boot. On a venue
-/// whose reach is one page that is one request per instrument per width.
+/// The live width resumes from the record's receipt clock, because live
+/// capture keeps that clock within seconds of it. A walk width cannot: the
+/// clock cannot say how far a width the stream does not push is covered. So
+/// its item states the whole reach, and the history fills start each
+/// instrument at the newest bar a fetched page of the record holds, or at the
+/// whole reach where none does (`capture-history-walk`).
 ///
 /// `name` is the venue's own mapping from a label to a width, handed in so
 /// this stays free of any venue.
@@ -658,6 +664,92 @@ pub fn walk_items(
         items.push((Series::Candles, WalkInterval::needed(micros, reach)));
     }
     Ok(items)
+}
+
+/// The widening receipt windows [`newest_held_bars`] reads, newest first:
+/// two hours, the four before them, then a day at a time.
+const HELD_WINDOWS: [i64; 2] = [2 * MICROS_PER_HOUR, 6 * MICROS_PER_HOUR];
+
+/// **Where the record's fetched candle pages end**, per instrument and width:
+/// the open time of the newest final bar a fetched page of `venue` holds for
+/// each wanted pair, read no further back than `lookback_from_micros`.
+///
+/// This is how a width the stream does not push resumes from the record
+/// (`capture-history-walk`). The record's receipt clock cannot say how far
+/// such a width is covered, but its fetched pages can: each is normalised by
+/// the adapter's own normaliser, which states the ticker, the width's label,
+/// the bar's open and whether the bar was heard closed. A page's newest bar,
+/// still forming when it was fetched, is not final and is not taken.
+///
+/// **Read backwards in widening windows, and stopped once every wanted pair
+/// is found.** The settle fetches these widths while capture runs, so after
+/// an ordinary restart the read ends within a day of segments; a pair never
+/// held costs the whole lookback, once. A pair found in a newer window is not
+/// looked for in an older one: an older receipt can only hold a newer bar
+/// where the newer page was a deep history page, and then the resume point is
+/// early, which asks for more rather than less.
+///
+/// `roots` are the archive and, where staging is on, the staging volume: a
+/// page staged is durable. A segment or a page that will not read holds
+/// nothing here; the layout check and the one path report those.
+pub fn newest_held_bars(
+    roots: &[&std::path::Path],
+    venue: &str,
+    normaliser: &dyn crate::normalise::Normalise,
+    width_of: &dyn Fn(&str) -> Option<i64>,
+    wanted: &std::collections::BTreeSet<(Ticker, i64)>,
+    lookback_from_micros: i64,
+    now_micros: i64,
+) -> std::collections::BTreeMap<(Ticker, i64), i64> {
+    use galata_wire::{Address, Event};
+
+    let mut held = std::collections::BTreeMap::new();
+    if wanted.is_empty() {
+        return held;
+    }
+    let scope = format!("venue={venue}/kind={}", Series::Candles.as_str());
+    let mut to = now_micros.saturating_add(1);
+    let mut spans = HELD_WINDOWS.iter().copied();
+    while to > lookback_from_micros && held.len() < wanted.len() {
+        let span = spans.next().unwrap_or(MICROS_PER_DAY);
+        let from = (to - span).max(lookback_from_micros);
+        for root in roots {
+            for replayed in crate::replay::stream_range(root, Some(&[scope.as_str()]), from, to) {
+                let Ok(replayed) = replayed else {
+                    break;
+                };
+                let payload = replayed.payload();
+                if payload.origin != galata_wire::Origin::Fetched {
+                    continue;
+                }
+                let Ok(envelopes) = normaliser.normalise(payload) else {
+                    continue;
+                };
+                for envelope in envelopes {
+                    let (Address::Venue { ticker, .. }, Event::Candle(candle), Some(open)) =
+                        (&envelope.address, &envelope.event, envelope.at_micros)
+                    else {
+                        continue;
+                    };
+                    if !candle.is_final {
+                        continue;
+                    }
+                    let Some(width) = width_of(&candle.interval) else {
+                        continue;
+                    };
+                    let key = (ticker.clone(), width);
+                    if !wanted.contains(&key) {
+                        continue;
+                    }
+                    held.entry(key)
+                        .and_modify(|newest: &mut i64| *newest = (*newest).max(open))
+                        .or_insert(open);
+                }
+            }
+        }
+        to = from;
+    }
+    held
 }
 
 #[cfg(test)]

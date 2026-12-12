@@ -110,11 +110,35 @@ it within seconds, with no restart. A change rebuilds the venue's adapter for
 the new set and hands over to a connection subscribed with all of it, as a
 Hyperliquid session rotation does, so the instruments that stay see no gap.
 An added instrument's record starts at the add, and on Hyperliquid its
-history is walked from the cold start's depth at the walk's share of the
-budget. A removed one is listed under `left` with the reason `removed`, and
+history is walked at the walk's share of the budget: the subscribed bar width
+from the cold start's depth, each `walk_candles` width for its whole reach. A removed one is listed under `left` with the reason `removed`, and
 its silence is not a gap. An entry the venue's own latest listing does not
 show active is never subscribed, and the status file's `watchlist` names it
 with why — an unlisted coin makes Hyperliquid hang up on every subscription.
+
+**A walked bar width resumes from the record** (`capture-history-walk`). The
+widths in `walk_candles` are fetched, never subscribed. On boot each is asked
+per instrument from the newest closed bar of it that a fetched page in the
+record holds, less a minute's overlap: one request of about 21 weight on
+Hyperliquid. Capture reads the record's fetched candle pages backwards from
+now to find that bar, in the archive and in staging, no further back than
+`cold_start_days`, before the stream connects; the log states how long the
+read took. An instrument or a width with no bar found is asked for its whole
+reach, 104 weight for a full page. The status file's `walked` lists each
+instrument and width with `resumed` (false is the whole reach), where the ask
+started and the bars returned. Two things follow:
+
+- A hole older than the newest held bar is not refilled at boot. Before this,
+  the whole-reach ask on every boot refilled one by accident. Such a hole
+  comes from a history fill that failed, which the log names when it happens.
+- Where the newest held bar is older than the oldest the venue still serves,
+  the bars between are gone from the venue. The log names the span and the
+  status states it (`unrecoverable_from_micros`, `unrecoverable_to_micros`).
+  That bar is only found inside `cold_start_days`; an outage longer than that
+  is asked whole and names no span.
+
+The subscribed width and the funding depth are as before: the first resumes
+from the record's receipt clock, the second is asked on every boot.
 
 **No cap of galata's own.** A set is refused only past the venue's own
 stated limit: Hyperliquid's 1000 websocket subscriptions per address, half

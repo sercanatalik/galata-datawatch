@@ -99,6 +99,55 @@ and the venue deadline once allowed. **A Mac that is off is covered by none**
 until the venue deadline is in place: cancel from the venue's own interface,
 and keep per-algo limits small until then.
 
+**A command that waited adds no order** (`drop-stale-exec-commands`). A
+placement or an amendment galata-exec takes more than 30 s after
+galata-markets received it is refused before anything is signed, by `exec`,
+with how long it waited as the reason on the strategy's refusals. A cancel is
+sent however old it is. And a command is acknowledged to the stream as it is
+taken, before the venue is asked: it is sent at most once, and a queue being
+worked off is not handed over again meanwhile. So a queue that built up while
+galata-exec was down is worked off at its next start with no order placed,
+and one taken just as galata-exec stopped is lost: its sender sees no
+acknowledgement and treats the order as stuck. Both hold on Derive too.
+Before this, on 2026-12-12, a queue of a disabled algo's commands was sent
+when galata-exec started, one placement rested on the real account until the
+guard cancelled it, and galata-exec ended each run within minutes with "the
+order stream ended: missed idle heartbeat".
+
+**Nothing from before a start is sent** (`skip-commands-before-start`). On
+an algo account galata-exec does not execute a command galata-markets
+received before this start began: its start cancel removed every order
+there, so a cancel or a cancel-all from before it is answered as already
+done, asking the venue nothing, and a placement or an amendment from before
+it is refused by `exec`, saying so. A queue left by a run that fell behind is
+then worked off in seconds. A shared account's commands from before a start
+are executed as ever, since its start cancel leaves the owner's orders.
+On Hyperliquid; Derive's loop is unchanged. On 2026-12-12 such a queue, some
+tens of thousands of commands, was being executed at about 120 a minute.
+
+**A turn that held the loop does not end it** (`keep-exec-up`). galata-exec
+meters its venue requests to `exec_share` of the venue's budget, and a
+request that does not fit waits, inside the loop, for up to a minute. The
+order reader reports a missed heartbeat whenever it is not polled for 30 s,
+and until 2026-12-12 that ended galata-exec: it started again, spent its
+budget on the start's reads, waited, and ended a minute later, for hours,
+with "the order stream ended: missed idle heartbeat". Now a heartbeat missed
+after a turn of 20 s or more is put down to the loop and the reader goes on;
+three missed within 150 s with the loop free still end galata-exec, so a
+reader the broker has left is made again. A held turn is logged with how
+long it took. **While a turn holds the loop nothing else runs**: no heartbeat
+is written, so the guard cancels the algos' orders once it is 20 s stale, and
+a halt waits. Placements that waited through it are refused as above.
+
+**A queue of cancel-alls costs one read.** A strategy's cancel-all reads the
+open orders on every declared dex, 20 of the budget each. One received before
+the strategy's last cancel-all began, with nothing placed or amended for it
+since, is answered as already done and asks the venue nothing.
+
+**The log is at `info`** unless `RUST_LOG` says otherwise, for galata-exec
+and its guard: refusals, start lines and held turns are written. Before, with
+`RUST_LOG` unset, errors alone were.
+
 **Halting and rolling back**: `POST /v1/exec/hyperliquid/<alias>/halt`
 (operator) cancels every algo order on the account and takes nothing new but
 cancels, across restarts, until `/resume`. To roll back: halt, disable the
@@ -324,14 +373,48 @@ it selects on:
 
 | | algo account | shared account |
 |---|---|---|
-| start cancel | every open order | galata's orders; a hand limit or stop still rests |
-| guard, on a stale heartbeat | every open order | client orders; a hand limit or stop still rests |
-| halt | every open order | galata's orders; a hand limit or stop still rests |
+| start cancel | every open order | galata's orders, except protective ones; a hand limit or stop still rests |
+| guard, on a stale heartbeat | every open order | client orders, except protective ones; a hand limit or stop still rests |
+| halt | every open order | galata's orders, except protective ones; a hand limit or stop still rests |
 | venue cancel deadline | asked and renewed | **never asked** |
-| a client's cancel-all | (none) | that client's orders alone |
+| a client's cancel-all | (none) | that client's orders alone, its protective ones only when it asks for them |
 
 galata-exec waits at start only for the orders it was to cancel, so hand orders
-resting on the account do not hold it back.
+and protective orders resting on the account do not hold it back.
+
+**A client's take-profit or stop-loss outlives all three** (`protective-orders`).
+A client places one on a position the account holds, or carries one or both
+on an entry; galata-exec signs each as a reduce-only trigger that closes at
+market. Such an order can only shrink a position, so leaving it while nobody
+watches adds no risk, and cancelling it would strip the protection exactly
+when galata-exec is down. What is protective is decided each time from the
+venue's own listing (`frontendOpenOrders`, asked once per dex, at the weight
+of the plain listing), never from anything galata stored:
+
+```text
+protective  =  the client id bears a client's mark
+               AND the venue lists the order as a trigger
+               AND the venue lists it as reduce-only
+```
+
+galata-exec and its guard ask one function (`galata_exec::exec::protective`).
+An order with a client's mark whose row does not state both flags is **not**
+protective: it is cancelled with the limit orders, and the read is reported as
+incomplete. No order on an algo account is protective, and none bearing an
+algo's mark. A protective order is cancelled only by the client that placed
+it, by the venue (when it fires, or when the position closes elsewhere), or
+from the venue's own interface. A halt refuses a new trigger and an amendment
+of one, and still takes its cancel.
+
+The report states, per shared account, `protective`: `count`, `read_ms` and
+`every_kind_read`, as last read from the venue: at start, at each cancel
+galata-exec makes there, and every five minutes. The guard's report
+(`exec-guard-<venue>.json`) states the same for what it left resting, read
+while galata-exec was stopped. Neither states a size or a price.
+
+**Rolling back to an image from before this** cancels them: an earlier
+galata-exec's start cancel takes every order bearing a galata mark, a stop
+included. Cancel or note the resting triggers first.
 
 **There is no dead-man's switch on a shared account.** The venue's deadline
 cancels every order on an account, the owner's stops among them, so it is

@@ -475,9 +475,9 @@ pub struct VenueConfig {
     /// The venue serves a rolling window of each width (Hyperliquid's most
     /// recent ~5,000 bars, measured 2026-09-25: `1h` back to March, `4h` to the
     /// June before last), so a width nobody declares is history leaving the
-    /// venue uncaptured. Each is asked for its whole reach on every boot,
-    /// because the record, dated by receipt, cannot say how far a width is
-    /// covered. Named by the adapter and refused before anything connects if
+    /// venue uncaptured. On boot each is asked, per instrument, from the
+    /// newest bar of it the record's fetched pages hold, and for its whole
+    /// reach where they hold none inside `cold_start_days`. Named by the adapter and refused before anything connects if
     /// it cannot be. Absent means none.
     #[serde(default)]
     pub walk_candles: Vec<String>,

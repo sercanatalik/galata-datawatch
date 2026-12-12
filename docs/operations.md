@@ -63,6 +63,36 @@ depends on how the broker answers:
 - **A connection that drops after it was made** is reconnected by the client,
   with capture archiving throughout.
 
+## What capture spends at the venue
+
+A venue's request budget is shared by every process behind one public
+address. Capture's status file (`var/status/datawatch-<venue>.json`, and
+`status.<venue>` on the bus) states its own draw under `requests`
+(`capture-request-weight`):
+
+| Field | What it states |
+|---|---|
+| `weight_last_minute` | the weight spent in the last full minute of the clock; 0 where nothing was asked |
+| `weight_since_start` | the weight spent since this process started |
+| `by_purpose` | the same, split: `walk` (the boot walk), `history` (declared widths and depths, filled after the subscription), `gap` (gaps published while running), `settle`, `reference` (reference and listing reads); they sum to `weight_since_start` |
+| `allowance_per_minute` | the venue's stated weight a minute times `[capture] walk_share`; absent where capture fetches nothing |
+| `refusals` | requests the venue refused for pace (HTTP 429) since start |
+| `last_refusal_micros` | when the last refusal was; absent while there has been none |
+
+A request is weighed when it is answered, by the venue's own rule and the
+rows the answer carried: on Hyperliquid a page of bars is 20 plus one per 60
+rows, so 5,000 bars is 104 and a settle of one bar is 21. A venue that counts
+requests reads in requests. A refused or failed request is not weighed.
+
+Read `weight_last_minute` against `allowance_per_minute`. A minute over the
+allowance is not itself a fault, since the pace is planned from the expected
+rows of each request. `refusals` rising is: another process behind the same
+address is spending the budget, or the shares in `datawatch.toml` sum to more
+than the venue allows.
+
+The status's `walked` lists what the boot asked of each `walk_candles` width,
+per instrument (see `docs/capture.md`).
+
 ## Scheduled maintenance
 
 Capture writes the archive, and four one-shot tools maintain it. **The tape

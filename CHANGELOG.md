@@ -26,6 +26,19 @@ break. `galata_broker::grants::Grant` gains `leaf_only`, the same again.
 
 ### Added
 
+**Capture: a walked bar width resumes from the record, and the status states
+the request weight spent** (`resume-walk-and-report-capture-weight`). On boot
+each `walk_candles` width is asked, per instrument, from the newest closed bar
+of it a fetched page in the record holds, and for its whole reach only where
+none is found inside `cold_start_days`; every boot used to ask every width
+whole. A newly watched instrument's walked widths are asked whole at the add.
+A hole older than the newest held bar is no longer refilled at boot. The
+status gains `requests` (weight in the last full minute and since start, by
+purpose, the venue's refusals for pace, the allowance of the declared share)
+and `walked` (what each ask was). `capture::Status` gains the public fields
+`requests` and `walked`, which breaks a struct literal; `venue::Adapter` gains
+`read_weight`, with a default. No config key is added.
+
 **`galata-markets`: the tape as JSON** (`serve-tape-as-json`).
 `/v1/tape/{kind}` takes `format=json` and answers the same rows as its Arrow
 answer, oldest first and in the same columns, under `rows`: decimals as exact
@@ -772,6 +785,31 @@ trades by hand** (`galata-wire`, `galata-exec`, `galata-markets`,
 - `Status::left`, absent from the snapshot while it is empty.
 
 ### Changed
+
+**`galata-exec`: nothing from before a start is sent**
+(`skip-commands-before-start`). On an algo account on Hyperliquid, a command
+galata-markets received before galata-exec's start began is not executed: a
+cancel is answered as already done without asking the venue, since the start
+cancel removed every order, and a placement or an amendment is refused
+unsigned, saying so. A shared account's are executed as before.
+
+**`galata-exec`: a held loop no longer ends it** (`keep-exec-up`). A missed
+heartbeat on the order reader after a turn of the loop that took 20 s or more
+(a venue request waiting on `exec_share`, most of all) is put down to the loop
+and the reader goes on; three missed within 150 s with the loop free end
+galata-exec as one did before. A strategy's cancel-all received before its
+last one began, with nothing placed or amended since, is answered as already
+done without reading the open orders. galata-exec and its guard log at `info`
+when `RUST_LOG` is unset, not errors alone.
+
+**`galata-exec`: a command that waited adds no order, and is sent at most
+once** (`drop-stale-exec-commands`). A placement or an amendment taken more
+than 30 s after galata-markets received it is refused unsigned, with the wait
+as its reason on the strategy's refusals; a cancel is sent however old. A
+command is now acknowledged to the order stream as it is taken, not after the
+venue answers, so a long queue is no longer handed over again while it is
+worked, and a command taken as galata-exec stops is not sent at its next
+start. On both venues.
 
 **galata-markets allocates with jemalloc on Linux** (`crates/galata-markets`,
 `adopt-markets-jemalloc`). Under bursts of large account history answers,

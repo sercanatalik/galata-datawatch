@@ -42,7 +42,7 @@ use galata_wire::exec::checks;
 use galata_wire::exec::window::{
     OpenOrder, OpenOrders, OrderUpdate, Positions, Refusal, StrategyFill,
 };
-use galata_wire::exec::{Command, Message};
+use galata_wire::exec::{Command, Message, TriggerKind};
 use galata_wire::{Event, Kind, Side};
 use rust_decimal::Decimal;
 use serde_json::Value;
@@ -119,6 +119,120 @@ async fn publish_changed<V: Venue>(
     for strategy in changed {
         publish_positions(js, venue, alias, &strategy, window).await;
         keep_positions(exec, alias, &strategy, window);
+    }
+}
+
+/// How long one turn of the loop may take before a heartbeat the order
+/// reader then reports missed is put down to the loop, not the broker.
+pub const HELD_LONG: Duration = Duration::from_secs(20);
+
+/// For how long after such a turn a missed heartbeat is still the loop's.
+pub const HELD_EXCUSES: Duration = Duration::from_secs(35);
+
+/// The missed heartbeats that end galata-exec, and the span they fall in.
+pub const MISSED_MOST: usize = 3;
+/// See [`MISSED_MOST`].
+pub const MISSED_WITHIN: Duration = Duration::from_secs(150);
+
+/// **Whose a missed heartbeat is** (`execution-gateway`, "A turn that held
+/// the loop does not end it"). The order reader reports one whenever it is
+/// not polled for 30 s, and a turn of the loop that waits that long on the
+/// venue, on its metered budget most of all, is such a time: the broker was
+/// there throughout. Until 2026-12-12 every one ended galata-exec, which then
+/// spent its budget again at the next start and ended the same way a minute
+/// later, for hours. One is the broker's only where the loop was not held;
+/// [`MISSED_MOST`] of those within [`MISSED_WITHIN`] end galata-exec, as one
+/// did before, so that a reader the broker has really left is made again.
+#[derive(Debug)]
+pub struct Polled {
+    top: std::time::Instant,
+    held_until: Option<std::time::Instant>,
+    missed: Vec<std::time::Instant>,
+}
+
+/// What a missed heartbeat is taken for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Missed {
+    /// The loop was held: nothing is wrong with the reader.
+    Held,
+    /// The broker's, and fewer than end galata-exec: this many so far.
+    Counted(usize),
+    /// The broker's, and one too many.
+    Ended,
+}
+
+impl Polled {
+    /// A loop about to take its first turn at `now`.
+    pub fn new(now: std::time::Instant) -> Polled {
+        Polled {
+            top: now,
+            held_until: None,
+            missed: Vec::new(),
+        }
+    }
+
+    /// The loop is back at its top at `now`: how long the turn before took.
+    pub fn back(&mut self, now: std::time::Instant) -> Duration {
+        let took = now.saturating_duration_since(self.top);
+        if took >= HELD_LONG {
+            self.held_until = Some(now);
+        }
+        self.top = now;
+        took
+    }
+
+    /// A command arrived: the reader is well.
+    pub fn taken(&mut self) {
+        self.missed.clear();
+    }
+
+    /// The reader reported a missed heartbeat at `now`.
+    pub fn missed(&mut self, now: std::time::Instant) -> Missed {
+        if self
+            .held_until
+            .is_some_and(|at| now.saturating_duration_since(at) <= HELD_EXCUSES)
+        {
+            return Missed::Held;
+        }
+        self.missed
+            .retain(|at| now.saturating_duration_since(*at) <= MISSED_WITHIN);
+        self.missed.push(now);
+        if self.missed.len() >= MISSED_MOST {
+            Missed::Ended
+        } else {
+            Missed::Counted(self.missed.len())
+        }
+    }
+}
+
+/// **One item of the order reader**: a command, or nothing to act on where
+/// the reader only missed a heartbeat it can go on from; an error that ends
+/// galata-exec otherwise.
+pub fn order_read(
+    polled: &mut Polled,
+    item: Result<jetstream::Message, pull::MessagesError>,
+) -> Result<Option<jetstream::Message>, String> {
+    match item {
+        Ok(message) => {
+            polled.taken();
+            Ok(Some(message))
+        }
+        Err(e) if e.kind() == pull::MessagesErrorKind::MissingHeartbeat => {
+            match polled.missed(std::time::Instant::now()) {
+                Missed::Held => {
+                    tracing::warn!(
+                        "the order reader missed a heartbeat while the loop was held: it goes on"
+                    );
+                    Ok(None)
+                }
+                Missed::Counted(n) => {
+                    tracing::warn!(n, "the order reader missed a heartbeat: it goes on");
+                    Ok(None)
+                }
+                Missed::Ended => Err(format!("the order stream ended: {e}")),
+            }
+        }
+        Err(e) => Err(format!("the order stream ended: {e}")),
     }
 }
 
@@ -309,17 +423,38 @@ async fn record_shared<V: Venue>(
             Some("A") => Side::Ask,
             _ => Side::Bid,
         };
+        // A waiting take-profit or stop-loss is stated as one, at its
+        // trigger price, on the venue's own word (`protective-orders`).
+        let kind = o["orderType"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let trigger = match o["isTrigger"].as_bool() {
+            Some(true) if kind.contains("take profit") => Some(TriggerKind::TakeProfit),
+            Some(true) if kind.contains("stop") => Some(TriggerKind::StopLoss),
+            _ => None,
+        };
+        let price = match trigger {
+            Some(_) => &o["triggerPx"],
+            None => &o["limitPx"],
+        };
         by.entry(name).or_default().push(OpenOrder {
             coin: coin.to_string(),
             side,
             cloid: cloid.to_string(),
             order_id: oid.to_string(),
             remaining: o["sz"].as_str().and_then(|s| s.parse().ok()),
-            price: o["limitPx"].as_str().and_then(|s| s.parse().ok()),
+            price: price.as_str().and_then(|s| s.parse().ok()),
+            trigger,
         });
     }
     Ok((held, at_ms, by))
 }
+
+/// How often a shared account's protective orders are read for the report,
+/// in minutes: the listing weighs as the plain one does, once per dex, so
+/// this is a small part of galata-exec's share of the venue's budget.
+pub const PROTECTIVE_EVERY_MINUTES: u64 = 5;
 
 /// What galata-exec did with a client's command, as an order update; `None`
 /// where it named no order or was refused, which a refusal states instead.
@@ -328,14 +463,18 @@ fn exec_update(command: &Command, outcome: &Outcome) -> Option<OrderUpdate> {
         return None;
     };
     let cloid = command.cloid()?.to_string();
-    let (status, coin, side, size, price, reduce_only) = match command {
+    // A trigger is stated as one, with its kind, so that a later amendment
+    // keeps it and a reader tells a waiting stop from a resting limit
+    // (`protective-orders`). It is always reduce-only.
+    let (status, coin, side, size, price, reduce_only, trigger) = match command {
         Command::Place(p) => (
             word.clone(),
             Some(Assets::coin(p.ticker.as_str(), p.dex.as_deref())),
             Some(p.side),
             Some(p.size),
             Some(p.price),
-            p.reduce_only || p.venue_reduce_only,
+            p.reduce_only || p.venue_reduce_only || p.trigger.is_some(),
+            p.trigger.as_ref().map(|t| t.kind),
         ),
         Command::Amend {
             ticker,
@@ -344,6 +483,7 @@ fn exec_update(command: &Command, outcome: &Outcome) -> Option<OrderUpdate> {
             price,
             size,
             venue_reduce_only,
+            trigger,
             ..
         } => (
             "amended".to_string(),
@@ -351,7 +491,8 @@ fn exec_update(command: &Command, outcome: &Outcome) -> Option<OrderUpdate> {
             Some(*side),
             Some(*size),
             Some(*price),
-            *venue_reduce_only,
+            *venue_reduce_only || trigger.is_some(),
+            *trigger,
         ),
         Command::Cancel { ticker, dex, .. } => (
             "cancelled".to_string(),
@@ -360,8 +501,9 @@ fn exec_update(command: &Command, outcome: &Outcome) -> Option<OrderUpdate> {
             None,
             None,
             false,
+            None,
         ),
-        Command::CancelStrategy => return None,
+        Command::CancelStrategy | Command::CancelStrategyProtective => return None,
     };
     Some(OrderUpdate {
         cloid,
@@ -375,7 +517,78 @@ fn exec_update(command: &Command, outcome: &Outcome) -> Option<OrderUpdate> {
         price,
         reduce_only,
         at_ms: now_ms(),
+        trigger,
+        reason: None,
     })
+}
+
+/// **The kind of trigger the venue says an order is**, where it says it is
+/// one (`protective-orders`): from the venue's own flag and its name for the
+/// order type (`Stop Market`, `Take Profit Market`), never from anything
+/// galata stored. `None` for a limit order, and for a trigger whose type the
+/// venue names in no way known here.
+pub fn trigger_of(o: &galata_wire::Order) -> Option<TriggerKind> {
+    if o.is_trigger != Some(true) {
+        return None;
+    }
+    let kind = o.order_type.to_ascii_lowercase();
+    if kind.contains("take profit") {
+        Some(TriggerKind::TakeProfit)
+    } else if kind.contains("stop") {
+        Some(TriggerKind::StopLoss)
+    } else {
+        None
+    }
+}
+
+/// An order's price as the window states it: a trigger's trigger price, a
+/// limit order's limit price.
+fn stated_price(o: &galata_wire::Order) -> Option<Decimal> {
+    match trigger_of(o) {
+        Some(_) => o.trigger_price.or(o.limit_price),
+        None => o.limit_price,
+    }
+}
+
+/// **The venue's own word on a client's order `cloid`**, as the strategy
+/// window carries it: through a trigger's life that is waiting (`open`),
+/// `triggered`, `filled`, or cancelled in the venue's own word for why
+/// (`reduceOnlyCanceled`, `marginCanceled`), which is passed through as the
+/// status. `None` where the venue stated no status.
+pub fn venue_update(o: &galata_wire::Order, cloid: &str, happened_ms: u64) -> Option<OrderUpdate> {
+    let status = o.status.clone()?;
+    let trigger = trigger_of(o);
+    Some(OrderUpdate {
+        cloid: cloid.to_string(),
+        order_id: Some(o.order_id.clone()),
+        by: "venue".into(),
+        status,
+        coin: Some(Assets::coin(&o.market, o.dex.as_deref())),
+        side: Some(o.side),
+        size: o.size,
+        remaining: o.remaining,
+        price: stated_price(o),
+        // What the venue's update states of it; its reduce-only flag is on
+        // galata-exec's own update of the placement.
+        reduce_only: false,
+        at_ms: happened_ms,
+        trigger,
+        reason: o.reason.clone(),
+    })
+}
+
+/// One open order of the venue's set, as a window's open-order set states
+/// it: a waiting trigger with its kind and its trigger price.
+pub fn open_order_of(o: &galata_wire::Order, cloid: &str) -> OpenOrder {
+    OpenOrder {
+        coin: Assets::coin(&o.market, o.dex.as_deref()),
+        side: o.side,
+        cloid: cloid.to_string(),
+        order_id: o.order_id.clone(),
+        remaining: o.remaining,
+        price: stated_price(o),
+        trigger: trigger_of(o),
+    }
 }
 
 /// A time in ms as the broker takes a start.
@@ -576,6 +789,11 @@ pub async fn serve<V: Venue>(
         exec.set_numbers(numbers_of(&records_of(&algos).await));
     }
     // Then everything an earlier run left resting.
+    // Taken before the start cancel begins: what an algo account received
+    // before this has nothing left on the venue (`exec::before_start`).
+    let started_micros = i64::try_from(now_ms())
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1000);
     exec.start_cancel().await?;
     exec.margins().await;
     exec.deadline().await;
@@ -714,18 +932,39 @@ pub async fn serve<V: Venue>(
     let mut renew = tokio::time::interval(DEADLINE_RENEW);
     let mut daily = tokio::time::interval(DAILY);
     let mut minute = tokio::time::interval(Duration::from_secs(60));
+    let mut minutes: u64 = 0;
     let mut asks = tokio::time::interval(ASK_EVERY);
     asks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tokio::pin!(stop);
+    let mut polled = Polled::new(std::time::Instant::now());
     loop {
+        let took = polled.back(std::time::Instant::now());
+        if took >= HELD_LONG {
+            tracing::warn!(
+                secs = took.as_secs(),
+                "a turn held the loop: the venue budget is spent or the venue is slow"
+            );
+        }
         tokio::select! {
                 () = &mut stop => return Ok(()),
                 Some(message) = orders.next() => {
-                    let message = message.map_err(|e| format!("the order stream ended: {e}"))?;
+                    let Some(message) = order_read(&mut polled, message)? else { continue };
                     let redelivered = message.info().map(|i| i.delivered > 1).unwrap_or(false);
+                    // Acknowledged as it is taken, before the venue is
+                    // asked: a command is sent at most once, and a queue
+                    // being worked off is not handed over again while the
+                    // venue answers the commands ahead of it.
+                    let _ = message.ack().await;
                     match serde_json::from_slice::<Message>(&message.payload) {
                         Ok(command) => {
-                            let outcome = exec.handle(&command, redelivered).await;
+                            let now_micros = i64::try_from(now_ms()).unwrap_or(i64::MAX).saturating_mul(1000);
+                            let shared = exec.is_shared(command.alias.as_str());
+                            let unsent = crate::exec::before_start(&command, started_micros, shared)
+                                .or_else(|| crate::exec::too_old(&command, now_micros));
+                            let outcome = match unsent {
+                                Some(unsent) => unsent,
+                                None => exec.handle(&command, redelivered).await,
+                            };
                             let refusal = match &outcome {
                                 Outcome::Sent(_) | Outcome::Repeat => None,
                                 Outcome::Refused(why) => Some(("exec", why.clone())),
@@ -792,8 +1031,6 @@ pub async fn serve<V: Venue>(
                         }
                         Err(e) => tracing::warn!(error = %e, "a command that is not one was acknowledged and dropped"),
                     }
-                    // Acknowledged once handled: what the venue answered is final.
-                    let _ = message.ack().await;
                     write(&exec);
                 }
                 Some(frame) = account_frames.next() => {
@@ -827,21 +1064,8 @@ pub async fn serve<V: Venue>(
                                 if shared
                                     && !window.before_baseline(happened_ms)
                                     && let Some(name) = client_window(c)
-                                    && let Some(status) = &o.status
+                                    && let Some(update) = venue_update(o, c, happened_ms)
                                 {
-                                    let update = OrderUpdate {
-                                        cloid: c.clone(),
-                                        order_id: Some(o.order_id.clone()),
-                                        by: "venue".into(),
-                                        status: status.clone(),
-                                        coin: Some(Assets::coin(&o.market, o.dex.as_deref())),
-                                        side: Some(o.side),
-                                        size: o.size,
-                                        remaining: o.remaining,
-                                        price: o.limit_price,
-                                        reduce_only: false,
-                                        at_ms: happened_ms,
-                                    };
                                     send(&js, strategy_subject(venue_name, &alias, &name, "order_updates"), &update)
                                         .await;
                                 }
@@ -895,14 +1119,7 @@ pub async fn serve<V: Venue>(
                                 let Some(c) = &o.client_id else { continue };
                                 window.learn(&o.order_id, c);
                                 if let Some(name) = client_window(c) {
-                                    by.entry(name).or_default().push(OpenOrder {
-                                        coin: Assets::coin(&o.market, o.dex.as_deref()),
-                                        side: o.side,
-                                        cloid: c.clone(),
-                                        order_id: o.order_id.clone(),
-                                        remaining: o.remaining,
-                                        price: o.limit_price,
-                                    });
+                                    by.entry(name).or_default().push(open_order_of(o, c));
                                 }
                             }
                             exec.book_mut(&alias).open_orders = by.clone();
@@ -934,6 +1151,7 @@ pub async fn serve<V: Venue>(
                                         order_id: o.order_id.clone(),
                                         remaining: o.remaining,
                                         price: o.limit_price,
+                                        trigger: None,
                                     });
                                 }
                             }
@@ -1054,6 +1272,14 @@ pub async fn serve<V: Venue>(
                 }
                 _ = minute.tick() => {
                     exec.margins().await;
+                    // Each shared account's protective orders, for the
+                    // report: one read of the listing per dex, every
+                    // `PROTECTIVE_EVERY_MINUTES`.
+                    // (The first tick is the start, which has just read it.)
+                    minutes += 1;
+                    if minutes.is_multiple_of(PROTECTIVE_EVERY_MINUTES) {
+                        exec.read_protective().await;
+                    }
                     // A shared account whose position could not be recorded
                     // at start is asked again: until it is, it takes no order.
                     for (alias, window) in windows.iter_mut() {
@@ -1094,6 +1320,85 @@ pub async fn serve<V: Venue>(
 
 #[cfg(test)]
 mod tests {
+    // --- A turn that held the loop does not end it (`keep-exec-up`).
+
+    #[test]
+    fn a_heartbeat_missed_after_a_turn_that_held_the_loop_is_the_loops() {
+        let t0 = std::time::Instant::now();
+        let mut polled = Polled::new(t0);
+        // A turn that waited a minute on the venue budget, again and again.
+        let mut now = t0;
+        for _ in 0..20 {
+            now += Duration::from_secs(58);
+            assert!(polled.back(now) >= HELD_LONG);
+            assert_eq!(polled.missed(now + Duration::from_millis(5)), Missed::Held);
+            now += Duration::from_secs(2);
+            polled.back(now);
+        }
+    }
+
+    #[test]
+    fn heartbeats_missed_with_the_loop_free_end_it_at_the_third() {
+        let t0 = std::time::Instant::now();
+        let mut polled = Polled::new(t0);
+        let mut now = t0;
+        let mut free = |polled: &mut Polled, secs: u64| {
+            // The loop's own heartbeat brings it to its top every 5 s.
+            for _ in 0..secs / 5 {
+                now += Duration::from_secs(5);
+                polled.back(now);
+            }
+            now
+        };
+        let at = free(&mut polled, 30);
+        assert_eq!(polled.missed(at), Missed::Counted(1));
+        let at = free(&mut polled, 30);
+        assert_eq!(polled.missed(at), Missed::Counted(2));
+        let at = free(&mut polled, 30);
+        assert_eq!(polled.missed(at), Missed::Ended);
+    }
+
+    #[test]
+    fn a_command_or_a_long_quiet_spell_forgets_the_heartbeats_missed() {
+        let t0 = std::time::Instant::now();
+        let mut polled = Polled::new(t0);
+        assert_eq!(
+            polled.missed(t0 + Duration::from_secs(30)),
+            Missed::Counted(1)
+        );
+        assert_eq!(
+            polled.missed(t0 + Duration::from_secs(60)),
+            Missed::Counted(2)
+        );
+        polled.taken();
+        assert_eq!(
+            polled.missed(t0 + Duration::from_secs(90)),
+            Missed::Counted(1)
+        );
+        // Two more, but hours apart: never three within the span.
+        assert_eq!(
+            polled.missed(t0 + Duration::from_secs(4_000)),
+            Missed::Counted(1)
+        );
+        assert_eq!(
+            polled.missed(t0 + Duration::from_secs(8_000)),
+            Missed::Counted(1)
+        );
+    }
+
+    #[test]
+    fn a_held_turn_excuses_only_the_heartbeat_it_caused() {
+        let t0 = std::time::Instant::now();
+        let mut polled = Polled::new(t0);
+        let back = t0 + Duration::from_secs(60);
+        polled.back(back);
+        assert_eq!(polled.missed(back + HELD_EXCUSES), Missed::Held);
+        assert_eq!(
+            polled.missed(back + HELD_EXCUSES + Duration::from_secs(1)),
+            Missed::Counted(1)
+        );
+    }
+
     use super::*;
     use crate::standin::Standin;
     use crate::venue::VenueError;
@@ -1344,5 +1649,107 @@ mod tests {
         assert_eq!(asked, 1, "what the tick has left");
         let (_, asked) = ask_again(&v, sub(), "acct_s2", &mut w, of(), 60_000, 0).await;
         assert_eq!(asked, 0);
+    }
+
+    // --- A trigger's life on the strategy window (`protective-orders`,
+    //     design D9)
+
+    /// A client's stop on BTC as the ledger hands the venue's word on it.
+    fn venues_stop(status: &str) -> galata_wire::Order {
+        serde_json::from_value(serde_json::json!({
+            "market": "BTC", "side": "ask", "order_id": "77",
+            "client_id": "0x67630001000000000000000000000001",
+            "order_type": "Stop Market", "is_trigger": true, "position_tpsl": true,
+            "size": "0", "remaining": "0", "limit_price": "85500",
+            "trigger_price": "95000", "reduce_only": true, "status": status,
+        }))
+        .expect("an order as the ledger writes one")
+    }
+
+    #[test]
+    fn a_triggers_life_is_stated_with_its_kind_from_waiting_to_its_end() {
+        let cloid = "0x67630001000000000000000000000001";
+        // Waiting, triggered, filled, and cancelled by the venue when the
+        // position closed elsewhere: each in the venue's own word, as a
+        // stop-loss at its trigger price and never at its worst price.
+        for status in ["open", "triggered", "filled", "reduceOnlyCanceled"] {
+            let update = venue_update(&venues_stop(status), cloid, 5).expect("a status");
+            assert_eq!(update.status, status);
+            assert_eq!(update.by, "venue");
+            assert_eq!(update.trigger, Some(TriggerKind::StopLoss), "{status}");
+            assert_eq!(update.price, Some(Decimal::from(95_000)), "{status}");
+            assert_eq!(update.order_id.as_deref(), Some("77"));
+            assert_eq!(update.at_ms, 5);
+        }
+        // A take-profit by the venue's name for it.
+        let mut tp = venues_stop("open");
+        tp.order_type = "Take Profit Market".into();
+        assert_eq!(trigger_of(&tp), Some(TriggerKind::TakeProfit));
+        // The kind is the venue's statement: an order it does not call a
+        // trigger is none, whatever its type is called.
+        let mut limit = venues_stop("open");
+        limit.is_trigger = Some(false);
+        limit.order_type = "Limit".into();
+        assert_eq!(trigger_of(&limit), None);
+        assert_eq!(
+            venue_update(&limit, cloid, 5).unwrap().price,
+            Some(Decimal::from(85_500)),
+            "a limit order's own price"
+        );
+        let mut unsaid = venues_stop("open");
+        unsaid.is_trigger = None;
+        assert_eq!(trigger_of(&unsaid), None);
+        // No status stated: nothing to publish.
+        let mut silent = venues_stop("open");
+        silent.status = None;
+        assert!(venue_update(&silent, cloid, 5).is_none());
+
+        // And in the client's open set while it waits.
+        let open = open_order_of(&venues_stop("open"), cloid);
+        assert_eq!(open.trigger, Some(TriggerKind::StopLoss));
+        assert_eq!(open.price, Some(Decimal::from(95_000)));
+        assert_eq!(open.cloid, cloid);
+    }
+
+    #[test]
+    fn galata_exec_states_a_trigger_it_placed_or_moved_as_one() {
+        use galata_wire::exec::{Place, TimeInForce, Trigger};
+        let at = Decimal::from(95_000);
+        let placed = Command::Place(Place {
+            cloid: "0x67630001000000000000000000000001".into(),
+            ticker: galata_wire::Ticker::new("BTC").unwrap(),
+            dex: None,
+            side: Side::Ask,
+            size: Decimal::ZERO,
+            price: at,
+            time_in_force: TimeInForce::Gtc,
+            reduce_only: true,
+            venue_reduce_only: true,
+            trigger: Some(Trigger {
+                kind: TriggerKind::StopLoss,
+                price: at,
+            }),
+            attached: None,
+        });
+        let update = exec_update(&placed, &Outcome::Sent("resting".into())).unwrap();
+        assert_eq!(update.trigger, Some(TriggerKind::StopLoss));
+        assert!(update.reduce_only);
+        assert_eq!(update.price, Some(at));
+        let moved = Command::Amend {
+            cloid: "0x67630001000000000000000000000001".into(),
+            ticker: galata_wire::Ticker::new("BTC").unwrap(),
+            dex: None,
+            side: Side::Ask,
+            price: Decimal::from(96_000),
+            size: Decimal::ZERO,
+            venue_reduce_only: true,
+            trigger: Some(TriggerKind::StopLoss),
+        };
+        let update = exec_update(&moved, &Outcome::Sent("resting".into())).unwrap();
+        assert_eq!(update.status, "amended");
+        assert_eq!(update.trigger, Some(TriggerKind::StopLoss));
+        assert_eq!(update.price, Some(Decimal::from(96_000)));
+        // A refusal is stated by a refusal, never as an order update.
+        assert!(exec_update(&placed, &Outcome::Refused("halted".into())).is_none());
     }
 }
