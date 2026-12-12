@@ -189,6 +189,49 @@ cd py && CEREYAN_HOME=~/.cereyan-galata uv run cereyan serve . --no-open
   the same window when `[watch] max_correlation_target_gap` is declared: a
   Python defect shows up against Rust.
 
+- **Comparing two writers of a signal.** A calculator moves from
+  `py/signals` to `crates/galata-signals` only after both are shown to write
+  the same rows (`move-signals-to-rust`). `galata-signals-compare` runs both
+  for one signal at one instant and compares their rows field for field:
+  `value` and `n_eff` within a relative tolerance (1e-12 unless given),
+  `params` as parsed JSON, `code` not at all, everything else exactly. A
+  figure against a refusal is a difference whatever the tolerance.
+
+  **On the development Mac, on a scratch root, never on the record.** It
+  refuses a root without the `SCRATCH` marker, a root named as the record
+  (`--record`, or `GALATA_VAR`), and a tape a writer holds. Neither
+  calculator commits, so the same comparison can be run again.
+
+  ```sh
+  # A copy ending the day before the instant; a covariance needs its whole candle history.
+  scripts/make-scratch-root.sh ~/scratch/compare --record var \
+      --from 2019-01-01 --to 2026-12-04 --kinds candles,signals
+  cargo build -j 4 -p galata-signals
+  target/debug/galata-signals-compare varcov --var ~/scratch/compare \
+      --config py/signals/signals.toml --now 2026-12-05T00:15:00Z --horizons 30m,1d,1w --record var
+  ```
+
+  It prints what each calculator said, the rows from each, those matched and
+  left out, the tolerance and the largest difference found, then every
+  difference with its key, its field and both values. Status 0: the writers
+  agree; 1: they differ, or one did not run; 2: a bad argument or a refusal;
+  3: both had nothing to do, and no rows were compared. The scratch root is
+  never made inside the record's root: that is the folder the containers
+  share.
+
+  Two things decide whether a difference means anything
+  (`design/measured.md`, 2026-12-12). **The instant must be later than the
+  copy's last bar**: `galata-quant-signals` reads to the end of the tape,
+  and `--now` only stamps its rows, so end the copy the day before. And
+  **`py/signals`' `varcov` is an oracle for 30m only when every instrument
+  of that universe traded the whole newest half hour**: otherwise the Rust
+  writer states the horizon absent, as specified, and the Python one writes
+  the half hour before.
+
+  It is not in the flows image: it needs `py/signals`' environment
+  (`py/signals/.venv/bin/galata-signals`, or `--python`), and it goes when
+  `py/signals` does.
+
 - **Repairing a period stored short.** `galata-signals <signal> --asof
   <period end> --redo` computes that period again from the tape and hands it
   to `galata-signals-commit`, which appends it beside the short row. The hours

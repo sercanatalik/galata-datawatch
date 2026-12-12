@@ -91,6 +91,58 @@ pub fn stored_asof(tape_root: &Path) -> Result<BTreeMap<String, i64>, String> {
     Ok(out)
 }
 
+/// The rows of one signal whose asof lies in `[lo, hi)`, in file then row
+/// order, every field of the schema.
+///
+/// The dataset is partitioned by asof date and only ever grows: one file per
+/// commit, a dozen calculators, every half hour. A span names the dates it
+/// can be in, so only those directories are listed
+/// (`py/signals/frontier.py`'s `signal_files`). A file still being written,
+/// its name starting with a dot, is not read.
+pub fn signal_rows(tape_root: &Path, signal: &str, lo: i64, hi: i64) -> Result<Vec<Row>, String> {
+    const DAY: i64 = 86_400_000_000;
+    let mut out = Vec::new();
+    if hi <= lo {
+        return Ok(out);
+    }
+    let (first, last) = (lo.div_euclid(DAY), (hi - 1).div_euclid(DAY));
+    for dir in crate::frontier::dates(&tape_root.join("kind=signals")) {
+        let name = dir
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let day = name
+            .strip_prefix("date=")
+            .and_then(|d| d.parse::<jiff::civil::Date>().ok())
+            .and_then(|d| d.to_zoned(jiff::tz::TimeZone::UTC).ok())
+            .map(|z| z.timestamp().as_microsecond().div_euclid(DAY));
+        if !day.is_some_and(|d| first <= d && d <= last) {
+            continue;
+        }
+        for path in crate::frontier::committed(&dir) {
+            let at = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+            let file = File::open(&path).map_err(|e| at(&e))?;
+            let reader = ParquetRecordBatchReaderBuilder::try_new(file)
+                .map_err(|e| at(&e))?
+                .build()
+                .map_err(|e| at(&e))?;
+            for batch in reader {
+                let batch = batch.map_err(|e| at(&e))?;
+                out.extend(
+                    crate::rows::from_batch(&batch)
+                        .map_err(|e| at(&e))?
+                        .into_iter()
+                        .filter(|r| {
+                            r.signal == signal && r.asof_micros >= lo && r.asof_micros < hi
+                        }),
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// What a commit did.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Committed {
