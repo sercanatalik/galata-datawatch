@@ -169,6 +169,25 @@ impl ClientId {
         })
     }
 
+    /// **The id of the take-profit or stop-loss an entry carries**
+    /// (`protective-orders`): the same client, and a tail that is a function
+    /// of the entry's own id and the kind alone. So galata-exec, which signs
+    /// the child, and anything that later reads it derive the same id with
+    /// no stored table, and a child bears its client's mark as the entry
+    /// does: that mark is half of what makes it protective.
+    pub fn child(self, kind: crate::exec::TriggerKind) -> ClientId {
+        let mut bytes = Vec::with_capacity(12 + 12);
+        bytes.extend_from_slice(&self.tail);
+        bytes.extend_from_slice(match kind {
+            crate::exec::TriggerKind::TakeProfit => b"/take_profit",
+            crate::exec::TriggerKind::StopLoss => b"/stop_loss",
+        });
+        ClientId {
+            number: self.number,
+            tail: fold(fnv1a_128(&bytes)),
+        }
+    }
+
     /// The 16 bytes.
     pub fn to_bytes(self) -> [u8; 16] {
         let mut b = [0u8; 16];
@@ -241,6 +260,10 @@ fn fold(hash: u128) -> [u8; 12] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The ids `mcp`'s entry `o-1` gives its take-profit and its stop-loss.
+    const PINNED_TP: &str = "0x67630001291eac5edc203a0c14425ad9";
+    const PINNED_SL: &str = "0x6763000176d7b62f96213b30103b820b";
 
     #[test]
     fn every_order_client_has_a_number_of_its_own() {
@@ -385,6 +408,28 @@ mod tests {
                 "{what}"
             );
         }
+    }
+
+    #[test]
+    fn an_entrys_children_are_its_clients_and_each_has_an_id_of_its_own() {
+        use crate::exec::TriggerKind;
+        let entry = ClientId::derive(1, "o-1").unwrap();
+        let (tp, sl) = (
+            entry.child(TriggerKind::TakeProfit),
+            entry.child(TriggerKind::StopLoss),
+        );
+        assert_eq!((tp.number, sl.number), (1, 1), "the entry's client");
+        assert!(tp != sl && tp != entry && sl != entry);
+        // The same entry always derives the same children.
+        assert_eq!(tp, entry.child(TriggerKind::TakeProfit));
+        // Another entry's are others.
+        let other = ClientId::derive(1, "o-2").unwrap();
+        assert_ne!(tp, other.child(TriggerKind::TakeProfit));
+        // A child decodes as a client's order, as the venue hands it back.
+        assert_eq!(ClientId::decode(&sl.to_cloid()), Some(sl));
+        // Pinned: an id already at the venue must derive the same for good.
+        assert_eq!(tp.to_cloid(), PINNED_TP);
+        assert_eq!(sl.to_cloid(), PINNED_SL);
     }
 
     #[test]

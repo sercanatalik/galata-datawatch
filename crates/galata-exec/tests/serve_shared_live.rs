@@ -34,7 +34,7 @@ use galata_exec::standin::Standin;
 use galata_exec::venue::{Signer, now_ms};
 use galata_wire::algo_id::AlgoId;
 use galata_wire::client_id::ClientId;
-use galata_wire::exec::{Command, Message, Place, SCHEMA, TimeInForce};
+use galata_wire::exec::{Command, Message, Place, SCHEMA, TimeInForce, Trigger, TriggerKind};
 use galata_wire::shared::{ClientTable, Shared, Written};
 use galata_wire::{Account, Side, Ticker, Venue};
 use support::{Broker, connect_with};
@@ -656,5 +656,181 @@ async fn a_shared_account_whose_position_cannot_be_read_takes_no_order() {
         "{refusal}"
     );
     assert!(orders_sent(&inner).is_empty(), "nothing was signed");
+    let _ = stop.send(());
+}
+
+/// `mcp`'s stop-loss on the position the shared master holds in BTC, as
+/// galata-markets publishes one: no size, reduce-only, under the schema a
+/// trigger is written under.
+fn stop_from_client(order: &str, at: &str) -> Message {
+    let at = rust_decimal::Decimal::from_str(at).unwrap();
+    let command = Command::Place(Place {
+        cloid: mine(order),
+        ticker: Ticker::new("BTC").unwrap(),
+        dex: None,
+        // The master is long: the stop sells.
+        side: Side::Ask,
+        size: rust_decimal::Decimal::ZERO,
+        price: at,
+        time_in_force: TimeInForce::Gtc,
+        reduce_only: true,
+        venue_reduce_only: true,
+        trigger: Some(Trigger {
+            kind: TriggerKind::StopLoss,
+            price: at,
+        }),
+        attached: None,
+    });
+    Message {
+        schema: command.schema(),
+        command,
+        ..from_client(order, "0")
+    }
+}
+
+/// The venue's word on `mcp`'s stop `order`, as the ledger hands it on.
+fn stop_update(order: &str, oid: &str, status: &str) -> galata_wire::Event {
+    galata_wire::Event::OrderUpdate(
+        serde_json::from_value(serde_json::json!({
+            "market": "BTC", "side": "ask", "order_id": oid, "client_id": mine(order),
+            "order_type": "Stop Market", "is_trigger": true, "position_tpsl": true,
+            "size": "0", "remaining": "0", "limit_price": "35100",
+            "trigger_price": "39000", "reduce_only": true, "status": status,
+        }))
+        .unwrap(),
+    )
+}
+
+/// **A trigger's life on the strategy window** (`protective-orders`, "A
+/// trigger's outcome is read by its id"): placed through the serving loop
+/// as one reduce-only trigger for the whole position, then waiting,
+/// triggered, filled, and for another one cancelled by the venue, each
+/// stated with its kind and its trigger price under the client's name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clients_stop_is_signed_and_its_life_is_stated_with_its_kind() {
+    let broker = Broker::start();
+    let admin = as_identity(&broker, BUS_ADMIN, BUS_ADMIN_INBOX).await;
+    streams::apply(&admin).await;
+    let markets = as_identity(&broker, GALATA_MARKETS, GALATA_MARKETS_INBOX).await;
+    let status = tempfile::tempdir().unwrap();
+    let venue = Standin::default();
+    // A position the owner opened by hand: what the stop protects.
+    venue.with(|s| {
+        s.positions
+            .insert(MASTER.into(), vec![("BTC".into(), "0.01".into())])
+    });
+    let stop = start(&broker, &venue, status.path()).await;
+    let report = || -> serde_json::Value {
+        std::fs::read(status.path().join("exec-hyperliquid.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    };
+    until("the shared account's position recorded", || {
+        report()["accounts"]["acct"]["window_rebuilt"] == true
+            && report()["accounts"]["acct"]["started_clean"] == true
+    })
+    .await;
+
+    // --- Placed: one request, the position grouping, no size of its own.
+    let message = stop_from_client("a-stop", "39000");
+    assert_eq!(message.schema, galata_wire::exec::SCHEMA_TRIGGER);
+    publish(&markets, &message, "acct:mcp:a-stop").await;
+    until("the stop's placement", || orders_sent(&venue).len() == 1).await;
+    let sent = &orders_sent(&venue)[0];
+    assert!(sent["vaultAddress"].is_null(), "signed for the master");
+    assert_eq!(sent["action"]["grouping"], "positionTpsl");
+    let order = &sent["action"]["orders"][0];
+    assert_eq!(order["c"], mine("a-stop").as_str());
+    assert_eq!(order["r"], true);
+    assert_eq!(order["s"], "0");
+    assert_eq!(order["t"]["trigger"]["tpsl"], "sl");
+    assert_eq!(order["t"]["trigger"]["triggerPx"], "39000");
+    let oid = venue
+        .open_on(MASTER)
+        .iter()
+        .find(|o| o.cloid.as_deref() == Some(mine("a-stop").as_str()))
+        .expect("resting on the master")
+        .oid
+        .to_string();
+    until_async("galata-exec's word on the stop it placed", || async {
+        newest(&broker, "client-mcp", "order_updates")
+            .await
+            .is_some_and(|u| u["cloid"] == mine("a-stop").as_str() && u["by"] == "exec")
+    })
+    .await;
+    let placed = newest(&broker, "client-mcp", "order_updates")
+        .await
+        .unwrap();
+    assert_eq!(placed["trigger"], "stop_loss");
+    assert_eq!(placed["reduce_only"], true);
+    assert_eq!(placed["price"], "39000");
+
+    // --- Waiting, triggered, filled: the venue's own word each time, as a
+    // stop-loss at its trigger price, never at the price that bounds its fill.
+    for word in ["open", "triggered", "filled"] {
+        ledger(&broker, stop_update("a-stop", &oid, word)).await;
+        until_async("the venue's word on the stop", || async {
+            newest(&broker, "client-mcp", "order_updates")
+                .await
+                .is_some_and(|u| u["by"] == "venue" && u["status"] == word)
+        })
+        .await;
+        let update = newest(&broker, "client-mcp", "order_updates")
+            .await
+            .unwrap();
+        assert_eq!(update["cloid"], mine("a-stop").as_str(), "{word}");
+        assert_eq!(update["trigger"], "stop_loss", "{word}");
+        assert_eq!(update["price"], "39000", "{word}");
+        assert_eq!(update["order_id"], oid.as_str(), "{word}");
+    }
+
+    // --- While one waits, the client's open set states it as a stop-loss.
+    ledger(
+        &broker,
+        galata_wire::Event::StateSet(
+            galata_wire::StateSet::of(
+                galata_wire::Kind::Orders,
+                vec![galata_wire::Event::Order(
+                    serde_json::from_value(serde_json::json!({
+                        "market": "BTC", "side": "ask", "order_id": "9100",
+                        "client_id": mine("b-stop"), "order_type": "Stop Market",
+                        "is_trigger": true, "position_tpsl": true, "remaining": "0",
+                        "limit_price": "34200", "trigger_price": "38000",
+                        "reduce_only": true,
+                    }))
+                    .unwrap(),
+                )],
+            )
+            .unwrap(),
+        ),
+    )
+    .await;
+    until_async("the client's open set with its stop", || async {
+        newest(&broker, "client-mcp", "open_orders")
+            .await
+            .is_some_and(|set| set["orders"][0]["cloid"] == mine("b-stop").as_str())
+    })
+    .await;
+    let open = newest(&broker, "client-mcp", "open_orders").await.unwrap();
+    assert_eq!(open["orders"][0]["trigger"], "stop_loss");
+    assert_eq!(open["orders"][0]["price"], "38000");
+
+    // --- Cancelled by the venue when the position closed elsewhere: its own
+    // word is passed through.
+    ledger(&broker, stop_update("b-stop", "9100", "reduceOnlyCanceled")).await;
+    until_async("the venue's cancel of the stop", || async {
+        newest(&broker, "client-mcp", "order_updates")
+            .await
+            .is_some_and(|u| u["status"] == "reduceOnlyCanceled")
+    })
+    .await;
+    let cancelled = newest(&broker, "client-mcp", "order_updates")
+        .await
+        .unwrap();
+    assert_eq!(cancelled["by"], "venue");
+    assert_eq!(cancelled["cloid"], mine("b-stop").as_str());
+    assert_eq!(cancelled["trigger"], "stop_loss");
+
     let _ = stop.send(());
 }

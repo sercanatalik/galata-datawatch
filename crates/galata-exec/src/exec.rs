@@ -21,15 +21,16 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use galata_wire::Side;
 use galata_wire::algo_id::AlgoId;
 use galata_wire::client_id::{self, Placed};
-use galata_wire::exec::{Command, Message, TimeInForce, checks};
+use galata_wire::exec::{Command, Message, Place, TimeInForce, TriggerKind, checks};
 use galata_wire::shared::Shared;
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, RoundingStrategy};
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::accounts::{Resolved, Wallet};
 use crate::sign::{
-    Action, Address, CancelByCloid, CancelOne, Grouping, Modify, Oid, OrderKind, OrderWire,
+    Action, Address, CancelByCloid, CancelOne, Grouping, Modify, Oid, OrderKind, OrderWire, Tpsl,
+    Trigger,
 };
 use crate::venue::{Signer, Venue, now_ms, signing_of};
 
@@ -177,6 +178,161 @@ impl Assets {
 /// A number as the venue takes it: no trailing zeros.
 fn wire(n: Decimal) -> String {
     n.normalize().to_string()
+}
+
+/// How far past its trigger price a market take-profit or stop-loss may
+/// fill, in percent: what galata-desk has sent since it placed them itself.
+pub const TRIGGER_SLIPPAGE_PCT: i64 = 10;
+
+/// A perpetual's prices have at most this many decimals, less its size's.
+const PERP_PRICE_DECIMALS: u32 = 6;
+
+/// **The worst price a market trigger may fill at**: the venue takes a
+/// market trigger as an order with a price of its own, which bounds the
+/// fill. `TRIGGER_SLIPPAGE_PCT` past the trigger on the side it trades,
+/// rounded as the venue's SDK rounds a price: five significant figures,
+/// halves to even, then the instrument's price decimals.
+pub fn trigger_worst(trigger: Decimal, buy: bool, size_decimals: u32) -> Decimal {
+    let pct = Decimal::new(TRIGGER_SLIPPAGE_PCT, 2);
+    let moved = if buy {
+        trigger * (Decimal::ONE + pct)
+    } else {
+        trigger * (Decimal::ONE - pct)
+    }
+    .normalize();
+    let five = if moved.is_zero() {
+        moved
+    } else {
+        // The power of ten of the leading digit: 154.2 is 2, 0.0123 is -2.
+        let digits = moved.mantissa().unsigned_abs().to_string().len() as i64;
+        let keep = 4 - (digits - 1 - i64::from(moved.scale()));
+        if keep >= 0 {
+            moved.round_dp_with_strategy(keep as u32, RoundingStrategy::MidpointNearestEven)
+        } else {
+            let unit = Decimal::from(10u64.pow((-keep) as u32));
+            (moved / unit).round_dp_with_strategy(0, RoundingStrategy::MidpointNearestEven) * unit
+        }
+    };
+    five.round_dp_with_strategy(
+        PERP_PRICE_DECIMALS.saturating_sub(size_decimals),
+        RoundingStrategy::MidpointNearestEven,
+    )
+    .normalize()
+}
+
+fn tpsl_of(kind: TriggerKind) -> Tpsl {
+    match kind {
+        TriggerKind::TakeProfit => Tpsl::Tp,
+        TriggerKind::StopLoss => Tpsl::Sl,
+    }
+}
+
+/// A reduce-only market trigger, as the venue takes one: `size` is `0` for
+/// one on the whole position.
+fn trigger_wire(
+    asset: u32,
+    size_decimals: u32,
+    buy: bool,
+    kind: TriggerKind,
+    at: Decimal,
+    size: String,
+    cloid: String,
+) -> OrderWire {
+    OrderWire {
+        a: asset,
+        b: buy,
+        p: wire(trigger_worst(at, buy, size_decimals)),
+        s: size,
+        r: true,
+        t: OrderKind::Trigger(Trigger {
+            is_market: true,
+            trigger_px: wire(at),
+            tpsl: tpsl_of(kind),
+        }),
+        c: Some(cloid),
+    }
+}
+
+/// **The orders one placement becomes, and how they relate**
+/// (`protective-orders`, design D3). Each bears a client id.
+///
+/// * A limit order: itself, alone.
+/// * A trigger on a held position: one reduce-only market trigger of size
+///   `0`, which the venue reads as the whole position whatever it is then,
+///   in the position grouping.
+/// * An entry carrying a take-profit, a stop-loss or both: the entry, then
+///   each as a reduce-only market trigger of the entry's size on the other
+///   side, in the entry grouping, so they take effect when the entry fills.
+///   Each child's id is derived from the entry's
+///   ([`client_id::ClientId::child`]), so it bears the client's mark.
+///
+/// `by_client` says a granted client placed it: only then is the venue's
+/// reduce-only flag ever sent on a limit order.
+pub fn orders_of(
+    p: &Place,
+    asset: u32,
+    size_decimals: u32,
+    by_client: bool,
+) -> Result<(Vec<OrderWire>, Grouping), String> {
+    let buy = p.side == Side::Bid;
+    if let Some(trigger) = &p.trigger {
+        return Ok((
+            vec![trigger_wire(
+                asset,
+                size_decimals,
+                buy,
+                trigger.kind,
+                trigger.price,
+                "0".into(),
+                p.cloid.clone(),
+            )],
+            Grouping::PositionTpsl,
+        ));
+    }
+    let mut orders = vec![OrderWire {
+        a: asset,
+        b: buy,
+        p: wire(p.price),
+        s: wire(p.size),
+        // An algo's reduce-only is the strategy's, checked before; never
+        // the venue's, which nets every strategy (`algo-pretrade-checks`).
+        // A client's on a shared account is the account's, and the venue
+        // enforces it (`shared-account-orders`).
+        r: by_client && (p.reduce_only || p.venue_reduce_only),
+        t: OrderKind::limit(match p.time_in_force {
+            TimeInForce::Gtc => "Gtc",
+            TimeInForce::Ioc => "Ioc",
+            TimeInForce::Alo => "Alo",
+        }),
+        c: Some(p.cloid.clone()),
+    }];
+    let Some(attached) = &p.attached else {
+        return Ok((orders, Grouping::Na));
+    };
+    let Some(entry) = client_id::ClientId::decode(&p.cloid) else {
+        return Err(format!(
+            "{} is no client's order: it carries no take-profit or stop-loss",
+            p.cloid
+        ));
+    };
+    let carried = [
+        (TriggerKind::TakeProfit, attached.take_profit),
+        (TriggerKind::StopLoss, attached.stop_loss),
+    ];
+    for (kind, at) in carried {
+        if let Some(at) = at {
+            orders.push(trigger_wire(
+                asset,
+                size_decimals,
+                !buy,
+                kind,
+                at,
+                wire(p.size),
+                entry.child(kind).to_cloid(),
+            ));
+        }
+    }
+    Ok((orders, Grouping::NormalTpsl))
 }
 
 /// **Whether galata-exec owns every order on an account.**
@@ -438,23 +594,26 @@ pub fn admit(a: &impl Admits, m: &Message) -> Result<ClientOf, Outcome> {
     if let Err(why) = m.schema_read() {
         return Err(Outcome::Refused(why));
     }
-    // Building and signing a trigger is not here yet: refused, by name,
-    // until it is. A cancel is never held back by this.
-    let bears_trigger = match &m.command {
-        Command::Place(p) => p.bears_trigger(),
-        Command::Amend { trigger, .. } => trigger.is_some(),
-        _ => false,
-    };
-    if bears_trigger {
-        return Err(Outcome::Refused(
-            "a take-profit or stop-loss is not signed by this galata-exec yet".into(),
-        ));
-    }
     let alias = m.alias.as_str();
     let declared = a.declared();
     if !declared.iter().any(|d| d == alias) {
         return Err(Outcome::Refused(format!(
             "`{alias}` is not an execution account: galata-exec trades {declared:?} alone"
+        )));
+    }
+    // A take-profit or stop-loss is a granted client's on a shared account,
+    // and nobody else's (`protective-orders`): whatever reached the stream
+    // for an algo account, or from an algo, is not signed. A cancel is never
+    // held back by this.
+    let bears_trigger = match &m.command {
+        Command::Place(p) => p.bears_trigger(),
+        Command::Amend { trigger, .. } => trigger.is_some(),
+        _ => false,
+    };
+    if bears_trigger && !a.shared_accounts().is_shared(alias) {
+        return Err(Outcome::Refused(format!(
+            "`{alias}` is not a shared account: a take-profit or stop-loss is taken on a \
+             shared account alone"
         )));
     }
     // An account takes an algo's orders or a client's, by its kind
@@ -866,31 +1025,15 @@ impl<V: Venue> Exec<V> {
                     return Outcome::Repeat;
                 }
                 let coin = Assets::coin(p.ticker.as_str(), p.dex.as_deref());
-                let Some((asset, _)) = self.assets.of(&coin) else {
+                let Some((asset, size_decimals)) = self.assets.of(&coin) else {
                     return Outcome::Refused(format!("the venue lists no {coin}"));
                 };
-                let order = OrderWire {
-                    a: asset,
-                    b: p.side == Side::Bid,
-                    p: wire(p.price),
-                    s: wire(p.size),
-                    // An algo's reduce-only is the strategy's, checked
-                    // before; never the venue's, which nets every strategy
-                    // (`algo-pretrade-checks`). A client's on a shared account
-                    // is the account's, and the venue enforces it
-                    // (`shared-account-orders`).
-                    r: client.is_some() && (p.reduce_only || p.venue_reduce_only),
-                    t: OrderKind::limit(match p.time_in_force {
-                        TimeInForce::Gtc => "Gtc",
-                        TimeInForce::Ioc => "Ioc",
-                        TimeInForce::Alo => "Alo",
-                    }),
-                    c: Some(p.cloid.clone()),
+                let (orders, grouping) = match orders_of(p, asset, size_decimals, client.is_some())
+                {
+                    Ok(built) => built,
+                    Err(why) => return Outcome::Refused(why),
                 };
-                let action = Action::Order {
-                    orders: vec![order],
-                    grouping: Grouping::Na,
-                };
+                let action = Action::Order { orders, grouping };
                 self.executed.insert(p.cloid.clone());
                 // An algo's as a client's: a fill names its order by the
                 // venue's id alone, and an order that fills at once is never
@@ -905,24 +1048,39 @@ impl<V: Venue> Exec<V> {
                 price,
                 size,
                 venue_reduce_only,
-                ..
+                trigger,
             } => {
                 let coin = Assets::coin(ticker.as_str(), dex.as_deref());
-                let Some((asset, _)) = self.assets.of(&coin) else {
+                let Some((asset, size_decimals)) = self.assets.of(&coin) else {
                     return Outcome::Refused(format!("the venue lists no {coin}"));
+                };
+                let order = match trigger {
+                    // A trigger moved in place: the same venue order, still
+                    // a reduce-only market trigger, at the new trigger price
+                    // (`protective-orders`). Never a cancel and a new order.
+                    Some(kind) => trigger_wire(
+                        asset,
+                        size_decimals,
+                        *side == Side::Bid,
+                        *kind,
+                        *price,
+                        wire(*size),
+                        cloid.clone(),
+                    ),
+                    None => OrderWire {
+                        a: asset,
+                        b: *side == Side::Bid,
+                        p: wire(*price),
+                        s: wire(*size),
+                        r: client.is_some() && *venue_reduce_only,
+                        t: OrderKind::limit("Gtc"),
+                        c: Some(cloid.clone()),
+                    },
                 };
                 let action = Action::BatchModify {
                     modifies: vec![Modify {
                         oid: Oid::Cloid(cloid.clone()),
-                        order: OrderWire {
-                            a: asset,
-                            b: *side == Side::Bid,
-                            p: wire(*price),
-                            s: wire(*size),
-                            r: client.is_some() && *venue_reduce_only,
-                            t: OrderKind::limit("Gtc"),
-                            c: Some(cloid.clone()),
-                        },
+                        order,
                     }],
                 };
                 self.answered(alias, &action).await
@@ -1331,6 +1489,7 @@ mod tests {
             price: Decimal::from_str("41000.0").unwrap(),
             size: Decimal::from_str("0.00100").unwrap(),
             venue_reduce_only: false,
+            trigger: None,
         }
     }
 
@@ -1981,6 +2140,214 @@ mod tests {
         assert!(!text.contains("41000") && !text.contains("0.001"), "{text}");
     }
 
+    // --- A take-profit and a stop-loss, as the venue takes them
+    //     (`protective-orders`, design D3). The shapes are pinned by vectors
+    //     made with the venue's own SDK: one wrong byte signs as another
+    //     wallet.
+
+    /// A vector's action as MessagePack, in hex.
+    fn vector(name: &str) -> String {
+        let all: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/signing_vectors.json")).unwrap();
+        all["vectors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["name"] == name)
+            .unwrap_or_else(|| panic!("no vector {name}"))["msgpack"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches("0x")
+            .to_string()
+    }
+
+    fn encoded(action: &Action) -> String {
+        crate::sign::hex(&crate::sign::encode(action))
+    }
+
+    fn dec(text: &str) -> Decimal {
+        Decimal::from_str(text).unwrap()
+    }
+
+    #[test]
+    fn a_market_triggers_own_price_is_ten_percent_past_it_rounded_as_the_venue_rounds() {
+        // A sell fills no lower than 10% under its trigger, a buy no higher
+        // than 10% over: the SDK's own figures.
+        assert_eq!(trigger_worst(dec("160"), false, 2), dec("144"));
+        assert_eq!(trigger_worst(dec("148"), false, 2), dec("133.2"));
+        assert_eq!(trigger_worst(dec("63"), false, 2), dec("56.7"));
+        assert_eq!(trigger_worst(dec("150"), true, 2), dec("165"));
+        // Five significant figures, halves to even.
+        assert_eq!(trigger_worst(dec("95123"), false, 5), dec("85611"));
+        assert_eq!(trigger_worst(dec("101234.5"), true, 5), dec("111360"));
+        // And no more decimals than the instrument's prices have: six less
+        // its size's.
+        assert_eq!(trigger_worst(dec("0.123456"), false, 2), dec("0.1111"));
+        assert_eq!(trigger_worst(dec("1.23456"), false, 4), dec("1.11"));
+    }
+
+    #[test]
+    fn an_entry_with_its_children_is_one_action_as_the_venues_sdk_encodes_it() {
+        let entry = client_id::ClientId::derive(1, "o-1").unwrap();
+        let place = Place {
+            cloid: entry.to_cloid(),
+            ticker: Ticker::new("ETH").unwrap(),
+            dex: None,
+            side: Side::Bid,
+            size: dec("1.5"),
+            price: dec("66.5"),
+            time_in_force: TimeInForce::Gtc,
+            reduce_only: false,
+            venue_reduce_only: false,
+            trigger: None,
+            attached: Some(galata_wire::exec::Attached {
+                take_profit: Some(dec("72")),
+                stop_loss: Some(dec("63")),
+            }),
+        };
+        let (mut orders, grouping) = orders_of(&place, 4, 2, true).unwrap();
+        assert_eq!(grouping, Grouping::NormalTpsl);
+        // Each bears a client id: the entry its own, each child one derived
+        // from it, which is its client's as the entry's is.
+        let ids: Vec<String> = orders.iter().map(|o| o.c.clone().unwrap()).collect();
+        assert_eq!(ids[0], entry.to_cloid());
+        assert_eq!(ids[1], entry.child(TriggerKind::TakeProfit).to_cloid());
+        assert_eq!(ids[2], entry.child(TriggerKind::StopLoss).to_cloid());
+        for id in &ids {
+            assert!(
+                matches!(Placed::of(Some(id)), Placed::Client(c) if c.number == 1),
+                "{id}"
+            );
+        }
+        // With the vector's own ids in place, byte for byte what the venue's
+        // SDK signs: entry, take-profit, stop-loss, the children reduce-only
+        // market triggers of the entry's size on the other side.
+        for (order, id) in orders.iter_mut().zip([
+            "0x00000000000000000000000000000abc",
+            "0x0123456789abcdef0123456789abcdef",
+            "0xffffffffffffffffffffffffffffffff",
+        ]) {
+            order.c = Some(id.into());
+        }
+        assert_eq!(
+            encoded(&Action::Order { orders, grouping }),
+            vector("entry_with_tpsl_cloid")
+        );
+    }
+
+    #[test]
+    fn an_entry_carrying_one_child_sends_that_one_and_an_algos_entry_carries_none() {
+        let entry = client_id::ClientId::derive(1, "o-1").unwrap();
+        let mut place = Place {
+            cloid: entry.to_cloid(),
+            ticker: Ticker::new("BTC").unwrap(),
+            dex: None,
+            side: Side::Ask,
+            size: dec("0.1"),
+            price: dec("100000"),
+            time_in_force: TimeInForce::Gtc,
+            reduce_only: false,
+            venue_reduce_only: false,
+            trigger: None,
+            attached: Some(galata_wire::exec::Attached {
+                take_profit: None,
+                stop_loss: Some(dec("103000")),
+            }),
+        };
+        let (orders, grouping) = orders_of(&place, 0, 5, true).unwrap();
+        assert_eq!(grouping, Grouping::NormalTpsl);
+        assert_eq!(orders.len(), 2);
+        // A short entry's stop buys, reduce-only, no higher than 10% over.
+        let stop = serde_json::to_value(&orders[1]).unwrap();
+        assert_eq!(stop["b"], true);
+        assert_eq!(stop["r"], true);
+        assert_eq!(stop["s"], "0.1");
+        assert_eq!(stop["p"], "113300");
+        assert_eq!(
+            stop["t"],
+            json!({"trigger": {"isMarket": true, "triggerPx": "103000", "tpsl": "sl"}})
+        );
+        // An id that is no client's has no children to derive: not built.
+        place.cloid = cloid(7, 1);
+        let why = orders_of(&place, 0, 5, false).unwrap_err();
+        assert!(why.contains("is no client's order"), "{why}");
+    }
+
+    #[test]
+    fn a_trigger_on_a_position_and_its_amendment_encode_as_the_venues_sdk_does() {
+        let on_position = |kind, at: &str| Place {
+            cloid: client_id::ClientId::derive(1, at).unwrap().to_cloid(),
+            ticker: Ticker::new("XYZ100").unwrap(),
+            dex: Some("xyz".into()),
+            // It closes a long: it sells.
+            side: Side::Ask,
+            size: Decimal::ZERO,
+            price: dec(at),
+            time_in_force: TimeInForce::Gtc,
+            reduce_only: true,
+            venue_reduce_only: true,
+            trigger: Some(galata_wire::exec::Trigger {
+                kind,
+                price: dec(at),
+            }),
+            attached: None,
+        };
+        let mut both = Vec::new();
+        for (kind, at) in [
+            (TriggerKind::TakeProfit, "160"),
+            (TriggerKind::StopLoss, "148"),
+        ] {
+            let (orders, grouping) = orders_of(&on_position(kind, at), 110_001, 2, true).unwrap();
+            // One order, in the position grouping, of size zero: the venue
+            // reads that as the whole position, whatever it is when it
+            // triggers. Reduce-only, and it bears the client's id.
+            assert_eq!(grouping, Grouping::PositionTpsl);
+            assert_eq!(orders.len(), 1);
+            assert_eq!(orders[0].s, "0");
+            assert!(orders[0].r);
+            assert!(matches!(
+                Placed::of(orders[0].c.as_deref()),
+                Placed::Client(c) if c.number == 1
+            ));
+            both.extend(orders);
+        }
+        // The SDK's vector places the pair with a size and no client id;
+        // with those two fields as the vector has them, the rest is byte
+        // for byte the same.
+        for order in &mut both {
+            order.s = "10".into();
+            order.c = None;
+        }
+        assert_eq!(
+            encoded(&Action::Order {
+                orders: both,
+                grouping: Grouping::PositionTpsl
+            }),
+            vector("position_tpsl")
+        );
+
+        // A stop moved to 150 is the same kind of order at the new price.
+        let mut moved = trigger_wire(
+            110_001,
+            2,
+            false,
+            TriggerKind::StopLoss,
+            dec("150"),
+            "10".into(),
+            String::new(),
+        );
+        moved.c = None;
+        assert_eq!(
+            encoded(&Action::BatchModify {
+                modifies: vec![Modify {
+                    oid: Oid::Id(607_756_224_300),
+                    order: moved
+                }]
+            }),
+            vector("modify_trigger")
+        );
+    }
+
     /// **Shared accounts** (`add-exec-shared-accounts`): the master declared
     /// shared beside an algo account, with the client `mcp` named for it.
     mod shared {
@@ -2560,7 +2927,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_trigger_is_refused_by_name_until_it_can_be_signed_and_a_cancel_never_is() {
+        async fn a_trigger_under_the_plain_schema_is_refused_and_a_cancel_never_is() {
             use galata_wire::exec::{SCHEMA, Trigger, TriggerKind};
             let v = Standin::default();
             v.rest(MASTER, Some(&mine("o-1")));
@@ -2575,9 +2942,10 @@ mod tests {
                 });
                 Command::Place(p)
             };
-            // Under its own schema: read, and refused by name. Nothing signed.
+            // Under its own schema it is read, and held to a trigger's own
+            // checks: the account is flat, so there is nothing to protect.
             let why = refused(e.handle(&from_client("acct", stop.clone()), false).await);
-            assert!(why.contains("not signed by this galata-exec yet"), "{why}");
+            assert!(why.contains("no position to protect"), "{why}");
             // Under the plain schema, where a reader from before would have
             // signed a limit order: refused for the schema.
             let mut mislabelled = from_client("acct", stop);
@@ -2677,6 +3045,229 @@ mod tests {
             for figure in ["3.14159", "0.777", "101.5"] {
                 assert!(!text.contains(figure), "{figure} in {text}");
             }
+        }
+
+        // --- A take-profit and a stop-loss (`protective-orders`)
+
+        fn dec(text: &str) -> Decimal {
+            Decimal::from_str(text).unwrap()
+        }
+
+        /// `mcp`'s trigger on the position `acct` holds in BTC, closing on
+        /// `side`, as galata-markets publishes one.
+        fn trigger(c: &str, side: Side, kind: TriggerKind, at: &str) -> Command {
+            Command::Place(Place {
+                cloid: c.into(),
+                ticker: Ticker::new("BTC").unwrap(),
+                dex: None,
+                side,
+                size: Decimal::ZERO,
+                price: dec(at),
+                time_in_force: TimeInForce::Gtc,
+                reduce_only: true,
+                venue_reduce_only: true,
+                trigger: Some(galata_wire::exec::Trigger {
+                    kind,
+                    price: dec(at),
+                }),
+                attached: None,
+            })
+        }
+
+        fn stop(c: &str, at: &str) -> Command {
+            trigger(c, Side::Ask, TriggerKind::StopLoss, at)
+        }
+
+        fn holding(e: &mut Exec<Standin>, size: &str) {
+            e.book_mut("acct").account.insert("BTC".into(), dec(size));
+        }
+
+        #[tokio::test]
+        async fn a_clients_stop_loss_reaches_the_venue_as_one_reduce_only_trigger() {
+            let v = Standin::default();
+            let mut e = exec(&v).await;
+            holding(&mut e, "1");
+            let m = from_client("acct", stop(&mine("a-stop"), "95000"));
+            assert_eq!(e.handle(&m, false).await, Outcome::Sent("resting".into()));
+            let all = sent(&v);
+            assert_eq!(all.len(), 1, "one request");
+            let action = &all[0]["action"];
+            assert_eq!(action["type"], "order");
+            assert_eq!(action["grouping"], "positionTpsl");
+            let orders = action["orders"].as_array().unwrap();
+            assert_eq!(orders.len(), 1);
+            // A reduce-only sell trigger at 95,000 bearing mcp's mark, for
+            // the whole position.
+            assert_eq!(orders[0]["b"], false);
+            assert_eq!(orders[0]["r"], true);
+            assert_eq!(orders[0]["s"], "0");
+            assert_eq!(orders[0]["c"], mine("a-stop"));
+            assert_eq!(
+                orders[0]["t"],
+                json!({"trigger": {"isMarket": true, "triggerPx": "95000", "tpsl": "sl"}})
+            );
+            // Signed for the shared master, as its limit orders are.
+            assert!(all[0]["vaultAddress"].is_null());
+            assert_eq!(v.open_on(MASTER).len(), 1);
+        }
+
+        #[tokio::test]
+        async fn an_entry_with_both_is_one_request_of_three_orders() {
+            let v = Standin::default();
+            let mut e = exec(&v).await;
+            let entry = ClientId::derive(1, "o-1").unwrap();
+            let mut command = order(&entry.to_cloid(), Side::Bid, "0.005", "100000", false);
+            if let Command::Place(p) = &mut command {
+                p.attached = Some(galata_wire::exec::Attached {
+                    take_profit: Some(dec("105000")),
+                    stop_loss: Some(dec("97000")),
+                });
+            }
+            let outcome = e.handle(&from_client("acct", command), false).await;
+            assert_eq!(outcome, Outcome::Sent("resting".into()));
+            let all = sent(&v);
+            assert_eq!(all.len(), 1, "one request reaches the venue");
+            let action = &all[0]["action"];
+            assert_eq!(action["grouping"], "normalTpsl");
+            let orders = action["orders"].as_array().unwrap();
+            assert_eq!(orders.len(), 3);
+            assert_eq!(orders[0]["c"], entry.to_cloid());
+            assert_eq!(orders[0]["r"], false);
+            for (child, kind, tpsl, at) in [
+                (&orders[1], TriggerKind::TakeProfit, "tp", "105000"),
+                (&orders[2], TriggerKind::StopLoss, "sl", "97000"),
+            ] {
+                assert_eq!(child["b"], false, "the side opposite the entry");
+                assert_eq!(child["r"], true);
+                assert_eq!(child["s"], "0.005");
+                assert_eq!(child["c"], entry.child(kind).to_cloid());
+                assert_eq!(child["t"]["trigger"]["tpsl"], tpsl);
+                assert_eq!(child["t"]["trigger"]["triggerPx"], at);
+                assert_eq!(child["t"]["trigger"]["isMarket"], true);
+            }
+        }
+
+        #[tokio::test]
+        async fn a_refused_entry_leaves_no_child_and_gives_the_venues_reason() {
+            let v = Standin::default();
+            let mut e = exec(&v).await;
+            v.with(|s| s.refusing = Some("Insufficient margin to place order.".into()));
+            let mut command = order(&mine("o-1"), Side::Bid, "0.005", "100000", false);
+            if let Command::Place(p) = &mut command {
+                p.attached = Some(galata_wire::exec::Attached {
+                    take_profit: None,
+                    stop_loss: Some(dec("97000")),
+                });
+            }
+            assert_eq!(
+                e.handle(&from_client("acct", command), false).await,
+                Outcome::VenueRefused("Insufficient margin to place order.".into())
+            );
+            assert!(v.open_on(MASTER).is_empty(), "nothing rests");
+        }
+
+        #[tokio::test]
+        async fn galata_exec_checks_a_trigger_again_whatever_reached_the_stream() {
+            let v = Standin::default();
+            let mut e = exec(&v).await;
+            holding(&mut e, "1");
+
+            // For an algo account, from a client: not a shared account.
+            let why = refused(
+                e.handle(&from_client("acct_s1", stop(&mine("s-1"), "95000")), false)
+                    .await,
+            );
+            assert!(why.contains("`acct_s1` is not a shared account"), "{why}");
+            // For an algo account, as an algo's: the same, and no algo's
+            // checks are what stops it.
+            let algos = message("acct_s1", "s1", stop(&cloid(7, 1), "95000"));
+            let why = refused(e.handle(&algos, false).await);
+            assert!(
+                why.contains("a take-profit or stop-loss is taken on a shared account alone"),
+                "{why}"
+            );
+            // An algo's on the shared account is no algo's to place there.
+            let algos = message("acct", "s1", stop(&cloid(7, 2), "95000"));
+            let why = refused(e.handle(&algos, false).await);
+            assert!(why.contains("no algo's"), "{why}");
+
+            // The closing side: a buy trigger on a long would add to it.
+            let wrong = trigger(&mine("s-2"), Side::Bid, TriggerKind::StopLoss, "95000");
+            let why = refused(e.handle(&from_client("acct", wrong), false).await);
+            assert!(why.contains("would not close it"), "{why}");
+
+            // Flat by galata-exec's own state, whatever galata-markets saw.
+            holding(&mut e, "0");
+            let why = refused(
+                e.handle(&from_client("acct", stop(&mine("s-3"), "95000")), false)
+                    .await,
+            );
+            assert!(why.contains("no position to protect"), "{why}");
+
+            // Halted: nothing new, a stop included.
+            holding(&mut e, "1");
+            e.set_halt("acct", true).await;
+            let why = refused(
+                e.handle(&from_client("acct", stop(&mine("s-4"), "95000")), false)
+                    .await,
+            );
+            assert!(why.contains("halted"), "{why}");
+
+            assert!(
+                sent(&v).iter().all(|b| b["action"]["type"] != "order"),
+                "no order was signed"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_trigger_is_amended_in_place_by_one_modify_and_no_cancel() {
+            let v = Standin::default();
+            let mut e = exec(&v).await;
+            holding(&mut e, "1");
+            let id = mine("a-stop");
+            e.handle(&from_client("acct", stop(&id, "95000")), false)
+                .await;
+            let before = sent(&v).len();
+            let moved = Command::Amend {
+                cloid: id.clone(),
+                ticker: Ticker::new("BTC").unwrap(),
+                dex: None,
+                side: Side::Ask,
+                price: dec("96000"),
+                size: Decimal::ZERO,
+                venue_reduce_only: true,
+                trigger: Some(TriggerKind::StopLoss),
+            };
+            let outcome = e.handle(&from_client("acct", moved.clone()), false).await;
+            assert!(matches!(outcome, Outcome::Sent(_)), "{outcome:?}");
+            let after = sent(&v);
+            assert_eq!(after.len(), before + 1, "one request");
+            let action = &after[before]["action"];
+            assert_eq!(action["type"], "batchModify");
+            let modifies = action["modifies"].as_array().unwrap();
+            assert_eq!(modifies.len(), 1);
+            // The same venue order, named by its id, still a reduce-only
+            // market stop for the whole position, now at 96,000.
+            assert_eq!(modifies[0]["oid"], id);
+            let order = &modifies[0]["order"];
+            assert_eq!(order["c"], id);
+            assert_eq!(order["r"], true);
+            assert_eq!(order["s"], "0");
+            assert_eq!(
+                order["t"],
+                json!({"trigger": {"isMarket": true, "triggerPx": "96000", "tpsl": "sl"}})
+            );
+            assert!(
+                after.iter().all(|b| !["cancel", "cancelByCloid"]
+                    .contains(&b["action"]["type"].as_str().unwrap())),
+                "no cancel: the position is never without it"
+            );
+            assert_eq!(v.open_on(MASTER).len(), 1, "it still rests");
+
+            // Halted: an amendment is refused, and the cancel is taken.
+            e.set_halt("acct", true).await;
+            let why = refused(e.handle(&from_client("acct", moved), false).await);
+            assert!(why.contains("halted"), "{why}");
         }
     }
 }
