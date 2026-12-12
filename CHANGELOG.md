@@ -26,6 +26,19 @@ break. `galata_broker::grants::Grant` gains `leaf_only`, the same again.
 
 ### Added
 
+**Capture: a walked bar width resumes from the record, and the status states
+the request weight spent** (`resume-walk-and-report-capture-weight`). On boot
+each `walk_candles` width is asked, per instrument, from the newest closed bar
+of it a fetched page in the record holds, and for its whole reach only where
+none is found inside `cold_start_days`; every boot used to ask every width
+whole. A newly watched instrument's walked widths are asked whole at the add.
+A hole older than the newest held bar is no longer refilled at boot. The
+status gains `requests` (weight in the last full minute and since start, by
+purpose, the venue's refusals for pace, the allowance of the declared share)
+and `walked` (what each ask was). `capture::Status` gains the public fields
+`requests` and `walked`, which breaks a struct literal; `venue::Adapter` gains
+`read_weight`, with a default. No config key is added.
+
 **`galata-markets`: the tape as JSON** (`serve-tape-as-json`).
 `/v1/tape/{kind}` takes `format=json` and answers the same rows as its Arrow
 answer, oldest first and in the same columns, under `rows`: decimals as exact
