@@ -236,13 +236,13 @@ async fn commands_run_once_a_halt_holds_across_a_restart_and_a_resume_lets_order
     let _ = stop.send(());
 }
 
-/// **A queue that waited is worked off without placing anything**
-/// (`execution-gateway`, "A command that waited too long adds no order"):
-/// placements accepted while galata-exec was down are refused when it
-/// starts, each with its reason on the strategy's window, and a cancel that
-/// waited as long is still sent.
+/// **A queue left by an earlier run is worked off at once, placing nothing**
+/// (`execution-gateway`, "Nothing from before a start is sent"): what the
+/// account received while galata-exec was down is not executed when it
+/// starts, the placements each refused on the strategy's window, and what it
+/// receives from then on is.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_queue_that_waited_is_worked_off_placing_nothing_and_its_cancel_is_sent() {
+async fn a_queue_from_before_the_start_is_worked_off_placing_nothing() {
     let broker = Broker::start();
     let admin = as_identity(&broker, BUS_ADMIN, BUS_ADMIN_INBOX).await;
     streams::apply(&admin).await;
@@ -251,47 +251,63 @@ async fn a_queue_that_waited_is_worked_off_placing_nothing_and_its_cancel_is_sen
     let status = tempfile::tempdir().unwrap();
     let venue = Standin::default();
 
+    // An earlier run placed one order, and stopped.
     let stop = start(&broker, &venue, status.path()).await;
+    until("the earlier run serving", || {
+        galata_exec::run::heartbeat(status.path(), "hyperliquid").is_some()
+    })
+    .await;
     publish(&markets, &place(1), "acct_s1:place:1").await;
-    until("the fresh placement", || placed(&venue) == 1).await;
-    assert_eq!(venue.open_on(SUB).len(), 1);
+    until("the earlier run's placement", || placed(&venue) == 1).await;
+    let _ = stop.send(());
+    tokio::time::sleep(Duration::from_millis(300)).await;
 
-    // Accepted a minute ago, and never worked: more placements than one
-    // delivery hands over, and the cancel of the order that rests.
-    let waited = (now_ms() * 1_000) as i64 - 60_000_000;
+    // While it was down: more placements than one delivery hands over, the
+    // order's cancel, and a cancel of everything.
     for seq in 2..=251 {
-        let mut late = place(seq);
-        late.received_micros = waited;
-        publish(&markets, &late, &format!("acct_s1:place:{seq}")).await;
+        publish(&markets, &place(seq), &format!("acct_s1:place:{seq}")).await;
     }
     let Command::Place(resting) = place(1).command else {
         unreachable!()
     };
     let mut cancel = place(1);
-    cancel.received_micros = waited;
     cancel.command = Command::Cancel {
         cloid: resting.cloid.clone(),
         ticker: resting.ticker.clone(),
         dex: None,
     };
     publish(&markets, &cancel, "acct_s1:cancel:1").await;
+    let mut all = place(1);
+    all.command = Command::CancelStrategy;
+    publish(&markets, &all, "acct_s1:cancel-all:1").await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
 
-    until("the cancel that waited", || venue.open_on(SUB).is_empty()).await;
-    assert_eq!(
-        placed(&venue),
-        1,
-        "none of the placements that waited is sent"
-    );
+    let stop = start(&broker, &venue, status.path()).await;
+    until("the start cancel", || venue.open_on(SUB).is_empty()).await;
     until_async("the refusal on the strategy's window", || async {
         newest(&broker, "s1", "refusals").await.is_some_and(|r| {
-            r["by"] == "exec" && r["reason"].as_str().is_some_and(|w| w.contains("waited"))
+            r["by"] == "exec"
+                && r["reason"]
+                    .as_str()
+                    .is_some_and(|w| w.contains("before galata-exec started"))
         })
     })
     .await;
 
-    // And a fresh one after them is placed as ever.
+    // What it receives now is placed, behind the whole queue: so the queue
+    // is worked off, and none of it was sent.
     publish(&markets, &place(300), "acct_s1:place:300").await;
     until("the placement after the queue", || placed(&venue) == 2).await;
+    let cancels_by_id = venue.with(|s| {
+        s.sent
+            .iter()
+            .filter(|b| b["action"]["type"] == "cancelByCloid")
+            .count()
+    });
+    assert_eq!(
+        cancels_by_id, 0,
+        "a cancel from before the start asks the venue nothing"
+    );
     let _ = stop.send(());
 }
 

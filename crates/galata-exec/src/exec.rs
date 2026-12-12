@@ -648,6 +648,34 @@ pub fn too_old(m: &Message, now_micros: i64) -> Option<Outcome> {
     })
 }
 
+/// **A command an algo account received before this start is not executed**
+/// (`execution-gateway`, "Nothing from before a start is sent"). The start
+/// cancel removed every order on the account, so a cancel from before it has
+/// nothing left to cancel and is a repeat, asking the venue nothing; a
+/// placement or an amendment from before it is refused unsigned. Both, or
+/// neither: an order is never placed whose cancel was passed over, because a
+/// cancel is received after its placement. A shared account's are executed
+/// as ever: its start cancel leaves the owner's orders, and a client's
+/// cancel may be of one of those it placed.
+///
+/// Until 2026-12-12 a queue left by a run that fell behind was executed
+/// command by command at the next start, a venue request for each cancel:
+/// hours of it, with an enabled algo's fresh orders waiting behind.
+pub fn before_start(m: &Message, started_micros: i64, shared: bool) -> Option<Outcome> {
+    if shared || m.received_micros >= started_micros {
+        return None;
+    }
+    Some(if m.command.adds() {
+        Outcome::Refused(
+            "it was received before galata-exec started: the start cancelled every order \
+             on the account, and nothing from before it is sent"
+                .into(),
+        )
+    } else {
+        Outcome::Repeat
+    })
+}
+
 /// **Admit one command, or refuse it unsigned**: its schema, its account,
 /// the account's kind, and for one that adds an order the halt, the day's
 /// cap, the same checks galata-markets made, and the gate.
@@ -1687,6 +1715,55 @@ mod tests {
             too_old(&received(T, Command::CancelStrategy), hours_later),
             None
         );
+    }
+
+    // --- Nothing from before a start is sent (`skip-commands-before-start`).
+
+    #[test]
+    fn on_an_algo_account_what_was_received_before_the_start_is_not_executed() {
+        let started = T;
+        let before = T - 1;
+        for adds in [place(&cloid(3, 1), "BTC", None), amend(&cloid(3, 1))] {
+            let Some(Outcome::Refused(why)) = before_start(&received(before, adds), started, false)
+            else {
+                panic!("a placement from before the start is refused unsigned");
+            };
+            assert!(why.contains("before galata-exec started"), "{why}");
+        }
+        for cancels in [cancel(&cloid(3, 1)), Command::CancelStrategy] {
+            assert_eq!(
+                before_start(&received(before, cancels), started, false),
+                Some(Outcome::Repeat),
+                "the start cancel left it nothing to cancel"
+            );
+        }
+    }
+
+    #[test]
+    fn what_is_received_from_the_start_on_is_executed() {
+        for command in [
+            place(&cloid(3, 1), "BTC", None),
+            cancel(&cloid(3, 1)),
+            Command::CancelStrategy,
+        ] {
+            assert_eq!(before_start(&received(T, command.clone()), T, false), None);
+            assert_eq!(before_start(&received(T + 1, command), T, false), None);
+        }
+    }
+
+    #[test]
+    fn a_shared_accounts_commands_from_before_the_start_are_executed() {
+        // Its start cancel leaves orders standing: a cancel may be of one.
+        for command in [
+            place(&cloid(3, 1), "BTC", None),
+            cancel(&cloid(3, 1)),
+            Command::CancelStrategy,
+        ] {
+            assert_eq!(
+                before_start(&received(T - 60_000_000, command), T, true),
+                None
+            );
+        }
     }
 
     // --- A cancel-all that waited behind another is already done
