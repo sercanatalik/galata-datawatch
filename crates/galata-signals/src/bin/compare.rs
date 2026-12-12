@@ -1,5 +1,14 @@
 //! `galata-signals-compare <signal> --var <scratch root> --config <signals.toml> --now <ISO 8601>`
-//! `    [--horizons a,b] [--tolerance 1e-12] [--record <root>]... [--python <cmd>] [--rust <cmd>]`
+//! `    [--asof <ISO 8601>] [--horizons a,b] [--tolerance 1e-12] [--floor 0]`
+//! `    [--record <root>]... [--python <cmd>] [--rust <cmd>]`
+//!
+//! **`--asof <period end>`** has both compute that period, stored or not
+//! (each is given `--asof … --redo`): how a span of stored periods is
+//! compared one by one. `varcov` and `jumps` follow their bars and take none.
+//!
+//! **`--floor <absolute>`** lets two numbers no further apart than it agree
+//! whatever their relative difference, for a figure that sits at zero. At
+//! most 1e-9; the report counts the pairs that agreed only by it.
 //!
 //! Runs `py/signals`' calculator and this crate's for one signal at one
 //! instant, each to a hand-off under `<root>/compare/`, and compares the rows
@@ -35,7 +44,8 @@ const MARKER: &str = "SCRATCH";
 fn usage() -> ExitCode {
     eprintln!(
         "usage: galata-signals-compare <signal> --var <scratch root> --config <signals.toml> --now <ISO 8601 with a zone> \
-         [--horizons a,b] [--tolerance 1e-12] [--record <root>]... [--python <cmd>] [--rust <cmd>]"
+         [--asof <ISO 8601 with a zone>] [--horizons a,b] [--tolerance 1e-12] [--floor 0] \
+         [--record <root>]... [--python <cmd>] [--rust <cmd>]"
     );
     ExitCode::from(BAD_ARGUMENT)
 }
@@ -136,7 +146,8 @@ fn main() -> ExitCode {
         return usage();
     };
     let (mut var, mut config, mut now) = (None, None, None);
-    let (mut horizons, mut tolerance) = (None, compare::TOLERANCE);
+    let (mut horizons, mut tolerance, mut floor) = (None, compare::TOLERANCE, 0.0);
+    let mut asof = None;
     let (mut python, mut rust) = (None, None);
     let mut records: Vec<PathBuf> = std::env::var_os("GALATA_VAR")
         .map(PathBuf::from)
@@ -163,6 +174,17 @@ fn main() -> ExitCode {
                     return ExitCode::from(BAD_ARGUMENT);
                 }
             },
+            ("--floor", Some(v)) => match v.parse::<f64>() {
+                Ok(f) if (0.0..=compare::MAX_FLOOR).contains(&f) => floor = f,
+                _ => {
+                    eprintln!(
+                        "--floor {v}: not an absolute floor (0 to {:e})",
+                        compare::MAX_FLOOR
+                    );
+                    return ExitCode::from(BAD_ARGUMENT);
+                }
+            },
+            ("--asof", Some(v)) => asof = Some(v.clone()),
             ("--record", Some(v)) => records.push(PathBuf::from(v)),
             ("--python", Some(v)) => python = Some(PathBuf::from(v)),
             ("--rust", Some(v)) => rust = Some(PathBuf::from(v)),
@@ -184,6 +206,18 @@ fn main() -> ExitCode {
             return ExitCode::from(BAD_ARGUMENT);
         }
     };
+    // A named period is computed again by both, stored or not. The signals
+    // that follow their bars' closes have no period to name.
+    if let Some(asof) = &asof {
+        if let Err(e) = asof.parse::<jiff::Timestamp>() {
+            eprintln!("--asof {asof}: {e} (give it a zone)");
+            return ExitCode::from(BAD_ARGUMENT);
+        }
+        if matches!(signal.as_str(), "varcov" | "jumps") {
+            eprintln!("{signal} follows its bars' closes and takes no --asof");
+            return ExitCode::from(BAD_ARGUMENT);
+        }
+    }
     if let Some(why) = not_scratch(&var, &records) {
         return refuse(why);
     }
@@ -208,9 +242,15 @@ fn main() -> ExitCode {
             .arg("--config")
             .arg(&config);
         c.arg("--now").arg(&now).arg("--out").arg(out);
+        if let Some(asof) = &asof {
+            c.arg("--asof").arg(asof).arg("--redo");
+        }
         c
     };
-    println!("{signal} at {now} on {}", var.display());
+    match &asof {
+        Some(asof) => println!("{signal} for {asof} at {now} on {}", var.display()),
+        None => println!("{signal} at {now} on {}", var.display()),
+    }
     let py = run("python", command(&python, &py_out), &py_out, now_micros);
     let rs = run("rust", command(&rust, &rs_out), &rs_out, now_micros);
 
@@ -239,7 +279,7 @@ fn main() -> ExitCode {
         }
         (Ran::Wrote(p), Ran::Wrote(r)) => (p, r),
     };
-    let report = compare::compare(&py_rows, &rs_rows, horizons.as_deref(), tolerance);
+    let report = compare::compare(&py_rows, &rs_rows, horizons.as_deref(), tolerance, floor);
     print!("{}", report.text());
     ExitCode::from(if report.agrees() { AGREE } else { DIFFER })
 }

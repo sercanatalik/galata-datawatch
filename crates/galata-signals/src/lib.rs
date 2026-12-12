@@ -18,14 +18,18 @@
 //! `computed_micros` down, so every rule is tested by setting it.
 
 pub mod bars;
+pub mod calc;
+pub mod carry;
 pub mod compare;
 pub mod declared;
 pub mod frontier;
 pub mod funding;
+pub mod macro_signal;
 pub mod marks;
 pub mod quotes;
 pub mod read;
 pub mod rows;
+pub mod sessions;
 pub mod store;
 pub mod trades;
 pub mod varcov;

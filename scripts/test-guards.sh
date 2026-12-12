@@ -518,6 +518,20 @@ prove "check-scratch-root-script (a destination inside the record is taken)" \
       'if real_dest == real_record or real_record in real_dest.parents:' \
       'if False:'
 
+# The closures file about to run out (port-ten-signals-to-rust).
+prove "check-globex-closures (the file has run out)" \
+      ./scripts/check-globex-closures.sh \
+      crates/galata-signals/data/globex-closures.toml replace \
+      'last = "2029-12-31"' \
+      'last = "2026-01-31"'
+
+# The margin dropped, so the file is watched only once it has run out.
+prove "check-globex-closures (no margin before the end)" \
+      ./scripts/check-globex-closures.sh \
+      scripts/check-globex-closures.sh replace \
+      'if left < margin:' \
+      'if left < 0:'
+
 # The floor that keeps an older gv, which reads through the owner key, away
 # from a service's token.
 prove "check-service-secrets (the version floor is lowered)" \

@@ -5105,7 +5105,3 @@ dependencies = [
  "cc",
  "pkg-config",
 ]
-
-[[patch.unused]]
-name = "galata-quant"
-version = "0.6.0"
