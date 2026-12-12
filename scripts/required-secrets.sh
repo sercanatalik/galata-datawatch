@@ -106,7 +106,6 @@ required() {
         [[ -n "$job" ]] || continue
         printf 'backup:%s\tGALATA_BACKUP_RESTIC_PASSWORD\n' "$job"
         case "$job" in
-            reference) printf 'backup:%s\tGALATA_BACKUP_REST_MARKET\n' "$job" ;;
             restore-test) printf 'backup:%s\tGALATA_BACKUP_REST_RECORDS\nbackup:%s\tGALATA_BACKUP_REST_MARKET\n' "$job" "$job" ;;
             *) printf 'backup:%s\tGALATA_BACKUP_REST_%s\n' "$job" "$(printf '%s' "$job" | tr '[:lower:]' '[:upper:]')" ;;
         esac

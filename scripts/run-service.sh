@@ -320,27 +320,20 @@ root_mounts_readonly() {
 # token. Taken at each start, as a native service reads the file at each
 # start; whole, never merged.
 #
-#   config_mount <name> [--reference-contact]
-#                           sets CONFIG_MOUNT, and GALATA_CONFIG's path inside
+#   config_mount <name>     sets CONFIG_MOUNT, and GALATA_CONFIG's path inside
 #
-# With --reference-contact (the jobs lane alone), the operator's bls.gov
-# contact, `reference.local.toml` beside the configuration, is copied beside
-# it, where update-the-reference reads it (containerise-the-signals-lane D4);
-# a copy left from an earlier start is removed when the operator's is gone.
+# A copy of the operator's bls.gov contact left beside it by an earlier
+# release (`reference.local.toml`, the jobs lane's) is removed: nothing reads
+# it now.
 CONFIG_MOUNT=()
 CONFIG_INSIDE=/app/config/datawatch.toml
 config_mount() {
-    local dir="$ROOT/var/run/$1" contact
-    contact="$(dirname "$GALATA_CONFIG")/reference.local.toml"
+    local dir="$ROOT/var/run/$1"
     if (( ! CHECK )); then
         mkdir -p "$dir" || refuse "could not make $dir"
         chmod 700 "$dir"
         cp "$GALATA_CONFIG" "$dir/datawatch.toml" || refuse "could not copy $GALATA_CONFIG into $dir"
         rm -f "$dir/reference.local.toml"
-        if [[ "${2:-}" == --reference-contact && -f "$contact" ]]; then
-            cp "$contact" "$dir/reference.local.toml" || refuse "could not copy $contact into $dir"
-            chmod 600 "$dir/reference.local.toml"
-        fi
     fi
     CONFIG_MOUNT=(--mount "type=bind,source=$dir,target=/app/config,readonly"
                   -e "GALATA_CONFIG=$CONFIG_INSIDE" -e NO_COLOR=1)
@@ -540,24 +533,16 @@ case "$service" in
         # published on this Mac's loopback alone and behind cereyan's token
         # (below); `container exec galata-flows cereyan runs ls` still works.
         #
-        # Eight flows (containerise-the-signals-lane): the signals lane, too,
-        # with two more folders, read-write. galata-research's reference
-        # store, which update-the-reference refreshes and jump_risk fits on,
-        # at the path py/flows/reference.py computes from /app; refused when
-        # absent, since an empty store would be refetched from 2020 by hand.
-        # And the signals' state beside the tape (jump_risk's monthly fits),
-        # made when absent: a first deployment has none. The operator's bls.gov
-        # contact arrives beside the configuration, in its copied folder. Its
+        # Seven flows (containerise-the-signals-lane): the signals lane, too,
+        # with one more folder, read-write: the signals' state beside the
+        # tape, made when absent. No calculator keeps anything there now;
+        # the mount is left as it was. No reference store is mounted:
+        # historical data is galata-history's, started by a person. Its
         # run store is /data/cereyan-3 on this volume; /data/cereyan beside it
         # is the 2.x store, kept for a rollback (upgrade-datawatch-cereyan-3-4).
         use_config
         root_mounts paths.archive paths.tape paths.status
         lane_mounts=("${ROOT_MOUNTS[@]}")
-        # GALATA_REFERENCE names another store on the host (the launch guard's
-        # scratch one); unset, it is the sibling checkout's, as natively.
-        reference="${GALATA_REFERENCE:-$(cd "$ROOT/.." && pwd)/galata-research/var/reference}"
-        [[ -d "$reference" ]] || refuse "no reference store at $reference, which derive-the-signals and update-the-reference need — seed it once with galata-fetch in galata-research"
-        lane_mounts+=(-v "$reference:/galata-research/var/reference")
         tape_line="$(python3 "$ROOT/scripts/lib/config_roots.py" "$GALATA_CONFIG" "$ROOT" paths.tape)" \
             || refuse "$GALATA_CONFIG does not say where paths.tape is"
         state_host="$(dirname "${tape_line%%$'\t'*}")/signals-state"
@@ -567,7 +552,7 @@ case "$service" in
                         || { mkdir -p "$state_host" || refuse "could not make $state_host"; }
         fi
         (( CHECK )) && [[ ! -d "$state_host" ]] || lane_mounts+=(-v "$state_host:$state_inside")
-        config_mount "$(container_name flows)" --reference-contact
+        config_mount "$(container_name flows)"
         # The interface on this Mac's loopback only, never the tailnet. The
         # image's command binds the container's own loopback, which the
         # published port does not reach, so the command is restated bound to
@@ -811,11 +796,6 @@ case "$service" in
                 repository=galata-market; login=market
                 [[ -d "$ROOT/var/archive" ]] || refuse "no folder at $ROOT/var/archive"
                 mounts+=(--mount "type=bind,source=$ROOT/var/archive,target=/app/var/archive,readonly") ;;
-            reference)
-                repository=galata-market; login=market
-                where="$(python3 "$ROOT/scripts/lib/backup_conf.py" "$conf" reference)"
-                [[ -d "$where" ]] || refuse "no folder at $where, which var/backup.toml names as the reference store"
-                mounts+=(--mount "type=bind,source=$where,target=/app/reference,readonly") ;;
         esac
         login_var="GALATA_BACKUP_REST_$(printf '%s' "$login" | tr '[:lower:]' '[:upper:]')"
         secrets=(GALATA_BACKUP_RESTIC_PASSWORD "$login_var")

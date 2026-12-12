@@ -170,14 +170,14 @@ prove "check-container-launch (galata-markets mounts the record writable)" \
 prove "check-container-launch (the jobs lane mounts the service tokens)" \
     "$ROOT/scripts/check-container-launch.sh" \
     "$ROOT/scripts/run-service.sh" \
-    replace '        lane_mounts+=(-v "$reference:/galata-research/var/reference")' \
-    '        lane_mounts+=(-v "$reference:/galata-research/var/reference" -v "$ROOT/var/tokens:/app/var/tokens")'
+    replace '        lane_mounts=("${ROOT_MOUNTS[@]}")' \
+    '        lane_mounts=("${ROOT_MOUNTS[@]}" -v "$ROOT/var/tokens:/app/var/tokens")'
 
-prove "check-container-launch (the jobs lane loses the reference store)" \
+prove "check-container-launch (the jobs lane is given a reference store)" \
     "$ROOT/scripts/check-container-launch.sh" \
     "$ROOT/scripts/run-service.sh" \
-    replace '        lane_mounts+=(-v "$reference:/galata-research/var/reference")' \
-    ''
+    replace '        lane_mounts=("${ROOT_MOUNTS[@]}")' \
+    '        lane_mounts=("${ROOT_MOUNTS[@]}" -v "$ROOT/../galata-research/var/reference:/galata-research/var/reference")'
 
 prove "check-container-launch (galata-markets mounts the ledger's record)" \
     "$ROOT/scripts/check-container-launch.sh" \
