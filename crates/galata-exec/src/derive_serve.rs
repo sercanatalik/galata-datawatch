@@ -478,11 +478,19 @@ pub async fn serve<V: DeriveVenue>(
     let mut checks = tokio::time::interval(serving.key_check);
     checks.tick().await;
     tokio::pin!(stop);
+    let mut polled = crate::bus::Polled::new(std::time::Instant::now());
     loop {
+        let took = polled.back(std::time::Instant::now());
+        if took >= crate::bus::HELD_LONG {
+            tracing::warn!(
+                secs = took.as_secs(),
+                "a turn held the loop: the venue budget is spent or the venue is slow"
+            );
+        }
         tokio::select! {
             () = &mut stop => return Ok(()),
             Some(message) = orders.next() => {
-                let message = message.map_err(|e| format!("the order stream ended: {e}"))?;
+                let Some(message) = crate::bus::order_read(&mut polled, message)? else { continue };
                 let redelivered = message.info().map(|i| i.delivered > 1).unwrap_or(false);
                 // Acknowledged as it is taken, before the venue is asked: a
                 // command is sent at most once, and a queue being worked off

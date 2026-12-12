@@ -63,6 +63,8 @@ pub struct State {
     pub deadlines: BTreeMap<String, Option<u64>>,
     /// Every exchange request received, in order.
     pub sent: Vec<Value>,
+    /// The type of every info request answered, in order.
+    pub asked: Vec<String>,
     /// Whether the venue is down.
     pub down: bool,
     /// Each sub-account's fill history, as `userFillsByTime` answers it.
@@ -150,6 +152,7 @@ impl Venue for Standin {
         let kind = body["type"].as_str().unwrap_or_default().to_string();
         self.down(&kind)?;
         let user = body["user"].as_str().unwrap_or_default().to_lowercase();
+        self.with(|s| s.asked.push(kind.clone()));
         Ok(self.with(|s| match kind.as_str() {
             "subAccounts" => Value::Array(
                 s.subs

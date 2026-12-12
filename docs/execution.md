@@ -114,6 +114,29 @@ when galata-exec started, one placement rested on the real account until the
 guard cancelled it, and galata-exec ended each run within minutes with "the
 order stream ended: missed idle heartbeat".
 
+**A turn that held the loop does not end it** (`keep-exec-up`). galata-exec
+meters its venue requests to `exec_share` of the venue's budget, and a
+request that does not fit waits, inside the loop, for up to a minute. The
+order reader reports a missed heartbeat whenever it is not polled for 30 s,
+and until 2026-12-12 that ended galata-exec: it started again, spent its
+budget on the start's reads, waited, and ended a minute later, for hours,
+with "the order stream ended: missed idle heartbeat". Now a heartbeat missed
+after a turn of 20 s or more is put down to the loop and the reader goes on;
+three missed within 150 s with the loop free still end galata-exec, so a
+reader the broker has left is made again. A held turn is logged with how
+long it took. **While a turn holds the loop nothing else runs**: no heartbeat
+is written, so the guard cancels the algos' orders once it is 20 s stale, and
+a halt waits. Placements that waited through it are refused as above.
+
+**A queue of cancel-alls costs one read.** A strategy's cancel-all reads the
+open orders on every declared dex, 20 of the budget each. One received before
+the strategy's last cancel-all began, with nothing placed or amended for it
+since, is answered as already done and asks the venue nothing.
+
+**The log is at `info`** unless `RUST_LOG` says otherwise, for galata-exec
+and its guard: refusals, start lines and held turns are written. Before, with
+`RUST_LOG` unset, errors alone were.
+
 **Halting and rolling back**: `POST /v1/exec/hyperliquid/<alias>/halt`
 (operator) cancels every algo order on the account and takes nothing new but
 cancels, across restarts, until `/resume`. To roll back: halt, disable the
