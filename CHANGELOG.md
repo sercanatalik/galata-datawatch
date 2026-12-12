@@ -26,6 +26,16 @@ break. `galata_broker::grants::Grant` gains `leaf_only`, the same again.
 
 ### Added
 
+**`galata-markets`: the tape as JSON** (`serve-tape-as-json`).
+`/v1/tape/{kind}` takes `format=json` and answers the same rows as its Arrow
+answer, oldest first and in the same columns, under `rows`: decimals as exact
+strings, a null as `null`. The answer names the dataset, venue, ticker and
+window asked for, and `bound` states where the tape ends for the venue, `null`
+where it holds none of it. The window and row limits apply to both forms.
+Without `format`, or with `format=arrow`, the answer is the Arrow IPC stream it
+was; any other format is refused, naming the two offered. It is there for a
+client with no Arrow reader, the desk's funding-rate chart first.
+
 **`galata-broker`: a development broker fed from production's**
 (`feed-dev-from-production-markets`). The grant table gains `dev-feed`
 (`grants::dev_feed`, `grants::DEV_FEED`), the identity a development broker
