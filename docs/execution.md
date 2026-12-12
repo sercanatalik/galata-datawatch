@@ -362,14 +362,48 @@ it selects on:
 
 | | algo account | shared account |
 |---|---|---|
-| start cancel | every open order | galata's orders; a hand limit or stop still rests |
-| guard, on a stale heartbeat | every open order | client orders; a hand limit or stop still rests |
-| halt | every open order | galata's orders; a hand limit or stop still rests |
+| start cancel | every open order | galata's orders, except protective ones; a hand limit or stop still rests |
+| guard, on a stale heartbeat | every open order | client orders, except protective ones; a hand limit or stop still rests |
+| halt | every open order | galata's orders, except protective ones; a hand limit or stop still rests |
 | venue cancel deadline | asked and renewed | **never asked** |
-| a client's cancel-all | (none) | that client's orders alone |
+| a client's cancel-all | (none) | that client's orders alone, its protective ones only when it asks for them |
 
 galata-exec waits at start only for the orders it was to cancel, so hand orders
-resting on the account do not hold it back.
+and protective orders resting on the account do not hold it back.
+
+**A client's take-profit or stop-loss outlives all three** (`protective-orders`).
+A client places one on a position the account holds, or carries one or both
+on an entry; galata-exec signs each as a reduce-only trigger that closes at
+market. Such an order can only shrink a position, so leaving it while nobody
+watches adds no risk, and cancelling it would strip the protection exactly
+when galata-exec is down. What is protective is decided each time from the
+venue's own listing (`frontendOpenOrders`, asked once per dex, at the weight
+of the plain listing), never from anything galata stored:
+
+```text
+protective  =  the client id bears a client's mark
+               AND the venue lists the order as a trigger
+               AND the venue lists it as reduce-only
+```
+
+galata-exec and its guard ask one function (`galata_exec::exec::protective`).
+An order with a client's mark whose row does not state both flags is **not**
+protective: it is cancelled with the limit orders, and the read is reported as
+incomplete. No order on an algo account is protective, and none bearing an
+algo's mark. A protective order is cancelled only by the client that placed
+it, by the venue (when it fires, or when the position closes elsewhere), or
+from the venue's own interface. A halt refuses a new trigger and an amendment
+of one, and still takes its cancel.
+
+The report states, per shared account, `protective`: `count`, `read_ms` and
+`every_kind_read`, as last read from the venue: at start, at each cancel
+galata-exec makes there, and every five minutes. The guard's report
+(`exec-guard-<venue>.json`) states the same for what it left resting, read
+while galata-exec was stopped. Neither states a size or a price.
+
+**Rolling back to an image from before this** cancels them: an earlier
+galata-exec's start cancel takes every order bearing a galata mark, a stop
+included. Cancel or note the resting triggers first.
 
 **There is no dead-man's switch on a shared account.** The venue's deadline
 cancels every order on an account, the owner's stops among them, so it is

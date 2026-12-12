@@ -18,6 +18,59 @@ use crate::{Account, Num, Side, Ticker, Venue};
 /// The schema of a command message. A reader refuses one it does not know.
 pub const SCHEMA: u32 = 1;
 
+/// **The schema of a placement that carries a trigger** (`protective-orders`,
+/// design D4): a take-profit or stop-loss on a held position, or an entry
+/// carrying trigger prices. A number of its own, because a reader from before
+/// triggers ignores a field it does not know and would sign such a command as
+/// a plain limit order. It refuses a schema it does not know instead, so the
+/// number is what keeps an old reader from misreading one. Every other
+/// command stays [`SCHEMA`], byte for byte.
+pub const SCHEMA_TRIGGER: u32 = 2;
+
+/// Which way a trigger closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerKind {
+    /// Closes once the price is on the profitable side of the trigger.
+    TakeProfit,
+    /// Closes once the price is on the losing side of the trigger.
+    StopLoss,
+}
+
+impl TriggerKind {
+    /// As a request and the venue's `tpsl` name it.
+    pub fn word(self) -> &'static str {
+        match self {
+            TriggerKind::TakeProfit => "take_profit",
+            TriggerKind::StopLoss => "stop_loss",
+        }
+    }
+}
+
+/// **A trigger on a held position**: closes the whole position at market
+/// once the price reaches it. The placement's `size` is zero, which the venue
+/// reads as "whatever the position is then", and its `price` is the trigger
+/// price.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Trigger {
+    /// Take-profit or stop-loss.
+    pub kind: TriggerKind,
+    /// The price that triggers it.
+    pub price: Num,
+}
+
+/// **Trigger prices an entry carries**: each becomes a reduce-only market
+/// trigger of the entry's size, taking effect when the entry fills.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attached {
+    /// The take-profit's trigger price.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub take_profit: Option<Num>,
+    /// The stop-loss's trigger price.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_loss: Option<Num>,
+}
+
 /// How long an order may rest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -57,6 +110,23 @@ pub struct Place {
     /// the venue nets every strategy. Absent is `false`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub venue_reduce_only: bool,
+    /// **A trigger on a held position** (`protective-orders`): this is then
+    /// no limit order. Absent on every other placement, and on every one
+    /// stored before triggers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<Trigger>,
+    /// **Trigger prices this entry carries.** Absent on every other
+    /// placement, and on every one stored before triggers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attached: Option<Attached>,
+}
+
+impl Place {
+    /// Whether it carries a trigger of either shape: what
+    /// [`SCHEMA_TRIGGER`] marks.
+    pub fn bears_trigger(&self) -> bool {
+        self.trigger.is_some() || self.attached.is_some()
+    }
 }
 
 /// What serde leaves out: a flag that is not set.
@@ -90,6 +160,14 @@ pub enum Command {
         /// Absent is `false`, as every algo's is.
         #[serde(default, skip_serializing_if = "is_false")]
         venue_reduce_only: bool,
+        /// **The order is a trigger of this kind** (`protective-orders`): the
+        /// new `price` is then its trigger price, and the venue's order stays
+        /// a reduce-only market trigger. Absent for every limit order, so an
+        /// amendment stored before triggers reads as it did. Written under
+        /// [`SCHEMA_TRIGGER`]: a reader from before would amend the trigger
+        /// into a limit order.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trigger: Option<TriggerKind>,
     },
     /// Cancel one order.
     Cancel {
@@ -102,8 +180,13 @@ pub enum Command {
         dex: Option<String>,
     },
     /// Cancel every open order of the message's strategy: an algo disabled,
-    /// or its own cancel-all.
+    /// or its own cancel-all. **A client's leaves its protective orders
+    /// resting** (`shared-account-orders`): "cancel everything" is the request
+    /// most likely to strip protection by accident.
     CancelStrategy,
+    /// **A client's cancel-all that asks for its protective orders too.**
+    /// Written under [`SCHEMA_TRIGGER`].
+    CancelStrategyProtective,
 }
 
 impl Command {
@@ -113,12 +196,25 @@ impl Command {
         matches!(self, Command::Place(_) | Command::Amend { .. })
     }
 
+    /// The schema a message carrying it states: [`SCHEMA_TRIGGER`] for a
+    /// placement that bears a trigger, [`SCHEMA`] for everything else.
+    pub fn schema(&self) -> u32 {
+        match self {
+            Command::Place(p) if p.bears_trigger() => SCHEMA_TRIGGER,
+            Command::Amend {
+                trigger: Some(_), ..
+            }
+            | Command::CancelStrategyProtective => SCHEMA_TRIGGER,
+            _ => SCHEMA,
+        }
+    }
+
     /// The order it names, where it names one.
     pub fn cloid(&self) -> Option<&str> {
         match self {
             Command::Place(p) => Some(&p.cloid),
             Command::Amend { cloid, .. } | Command::Cancel { cloid, .. } => Some(cloid),
-            Command::CancelStrategy => None,
+            Command::CancelStrategy | Command::CancelStrategyProtective => None,
         }
     }
 }
@@ -149,6 +245,25 @@ pub struct Message {
 }
 
 impl Message {
+    /// **Whether a reader that knows triggers may read it**: the schema is
+    /// the one its command calls for. A trigger under [`SCHEMA`] would have
+    /// been signed as a limit order by a reader from before; a plain command
+    /// under [`SCHEMA_TRIGGER`] is one nothing here writes. Both are refused,
+    /// with the reason.
+    pub fn schema_read(&self) -> Result<(), String> {
+        let calls_for = self.command.schema();
+        match self.schema {
+            stated if stated == calls_for => Ok(()),
+            SCHEMA | SCHEMA_TRIGGER => Err(format!(
+                "schema {} does not match its command, which is written under {calls_for}",
+                self.schema
+            )),
+            other => Err(format!(
+                "schema {other} is not one this reader knows ({SCHEMA}, {SCHEMA_TRIGGER})"
+            )),
+        }
+    }
+
     /// The message id the stream refuses a repeat of: the account, the verb
     /// and the order, so a retried request is stored once.
     pub fn message_id(&self) -> String {
@@ -157,6 +272,7 @@ impl Message {
             Command::Amend { .. } => "amend",
             Command::Cancel { .. } => "cancel",
             Command::CancelStrategy => "cancel-strategy",
+            Command::CancelStrategyProtective => "cancel-strategy-protective",
         };
         match self.command.cloid() {
             Some(cloid) => format!("{}:{verb}:{cloid}", self.alias),
@@ -227,9 +343,14 @@ pub mod window {
         /// What is left of it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub remaining: Option<Num>,
-        /// Its limit price.
+        /// Its limit price; a trigger's trigger price.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub price: Option<Num>,
+        /// **The kind of trigger it is**, where it is one
+        /// (`protective-orders`). Absent for a limit order, and on a set
+        /// written before triggers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub trigger: Option<crate::exec::TriggerKind>,
     }
 
     /// `positions`: the strategy's complete set.
@@ -312,6 +433,16 @@ pub mod window {
         /// amendment keeps it.
         #[serde(default, skip_serializing_if = "super::is_false")]
         pub reduce_only: bool,
+        /// **The kind of trigger it is**, where it is one: stated by
+        /// galata-exec on a placement or an amendment, so that a later
+        /// amendment keeps it. Absent for a limit order.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub trigger: Option<crate::exec::TriggerKind>,
+        /// **Why**, where there is a reason beyond the status: who asked for
+        /// a cancel galata-exec made (`client`, `operator`, `galata-exec`),
+        /// or the venue's own reason for one it made. Absent where none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub reason: Option<String>,
         /// When, in ms.
         pub at_ms: u64,
     }
@@ -331,7 +462,7 @@ pub mod checks {
     use crate::{Num, Side};
 
     use super::window::{OpenOrder, StrategyPosition};
-    use super::{Command, Place, TimeInForce};
+    use super::{Command, Place, TimeInForce, TriggerKind};
 
     /// An algo's limits, in US dollars.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1036,6 +1167,122 @@ pub mod checks {
         Ok(())
     }
 
+    /// **What a trigger-bearing placement must be** (`protective-orders`,
+    /// design D3), whoever reads it: one of two shapes, and nothing between.
+    ///
+    /// - On a held position: no size of its own (zero, which the venue reads
+    ///   as the whole position at the trigger), reduce-only, resting until
+    ///   cancelled, and no trigger prices attached.
+    /// - Carried by an entry: at least one of the two prices, each on its
+    ///   side of the entry's limit price, and the entry not reduce-only.
+    pub fn trigger_shape(place: &Place) -> Result<(), String> {
+        match (&place.trigger, &place.attached) {
+            (None, None) => Ok(()),
+            (Some(_), Some(_)) => Err(
+                "protective: a trigger on a position carries no take-profit or stop-loss of its own"
+                    .into(),
+            ),
+            (Some(trigger), None) => {
+                if trigger.price <= Num::ZERO {
+                    return Err("protective: the trigger price is above zero".into());
+                }
+                if !place.size.is_zero() {
+                    return Err(
+                        "protective: a trigger on a position states no size: it covers the whole position"
+                            .into(),
+                    );
+                }
+                if !place.reduce_only || !place.venue_reduce_only {
+                    return Err("protective: a trigger on a position is reduce-only".into());
+                }
+                if place.time_in_force != TimeInForce::Gtc {
+                    return Err("protective: a trigger rests until cancelled".into());
+                }
+                if place.price != trigger.price {
+                    return Err("protective: a trigger's price is its trigger price".into());
+                }
+                Ok(())
+            }
+            (None, Some(attached)) => {
+                if attached.take_profit.is_none() && attached.stop_loss.is_none() {
+                    return Err("protective: an entry carries a take-profit, a stop-loss or both".into());
+                }
+                if place.reduce_only || place.venue_reduce_only {
+                    return Err(
+                        "protective: a reduce-only order opens nothing to protect: it carries no take-profit or stop-loss"
+                            .into(),
+                    );
+                }
+                let long = place.side == Side::Bid;
+                if let Some(price) = attached.take_profit {
+                    trigger_side(TriggerKind::TakeProfit, long, price, place.price, "the entry's price")?;
+                }
+                if let Some(price) = attached.stop_loss {
+                    trigger_side(TriggerKind::StopLoss, long, price, place.price, "the entry's price")?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// **Which side of the reference a trigger price must be on**: a
+    /// take-profit on the profitable side, a stop-loss on the losing side.
+    /// `long` is the position it closes, or the one its entry opens;
+    /// `reference` is the newest mid for a held position, the entry's limit
+    /// price for one an entry carries, and `called` says which.
+    pub fn trigger_side(
+        kind: TriggerKind,
+        long: bool,
+        price: Num,
+        reference: Num,
+        called: &str,
+    ) -> Result<(), String> {
+        if price <= Num::ZERO {
+            return Err("protective: the trigger price is above zero".into());
+        }
+        // Above the reference: a long's profit, a short's loss.
+        let above = matches!(
+            (kind, long),
+            (TriggerKind::TakeProfit, true) | (TriggerKind::StopLoss, false)
+        );
+        let ok = if above {
+            price > reference
+        } else {
+            price < reference
+        };
+        if ok {
+            return Ok(());
+        }
+        let name = match kind {
+            TriggerKind::TakeProfit => "take-profit",
+            TriggerKind::StopLoss => "stop-loss",
+        };
+        Err(format!(
+            "protective: a {name} on a {} position must be {} {called} of {}, and {} is not",
+            if long { "long" } else { "short" },
+            if above { "above" } else { "below" },
+            reference.normalize(),
+            price.normalize()
+        ))
+    }
+
+    /// Whether the account holds a position in `c` that an order on `side`
+    /// would close: what a trigger on a held position needs.
+    fn closes(view: &ClientView, c: &str, side: Side) -> Result<(), String> {
+        let held = view.positions.get(c).copied().unwrap_or_default();
+        if held.is_zero() {
+            return Err(format!(
+                "protective: the account holds no {c}: there is no position to protect"
+            ));
+        }
+        if held.is_sign_positive() == (side == Side::Bid) {
+            return Err(format!(
+                "protective: the account holds {held} {c}, and an order on this side would not close it"
+            ));
+        }
+        Ok(())
+    }
+
     /// **Everything a client's command on a shared account must pass**
     /// (`shared-account-orders`): the gates, its limits each stated, and
     /// either reduce-only against the account's position or the order and
@@ -1048,6 +1295,36 @@ pub mod checks {
         view: &ClientView,
     ) -> Result<(), String> {
         client_gates(command, view)?;
+        // A trigger can only make the position smaller, so it is held to its
+        // own shape and to there being a position to close, and to no limit
+        // (`protective-orders`).
+        match command {
+            Command::Place(p) if p.bears_trigger() => {
+                trigger_shape(p)?;
+                if p.trigger.is_some() {
+                    return closes(view, &coin(p.ticker.as_str(), p.dex.as_deref()), p.side);
+                }
+                // An entry carrying trigger prices is a limit order still: on.
+            }
+            Command::Amend {
+                trigger: Some(_),
+                ticker,
+                dex,
+                side,
+                size,
+                venue_reduce_only,
+                ..
+            } => {
+                if !size.is_zero() || !*venue_reduce_only {
+                    return Err(
+                        "protective: an amended trigger keeps no size of its own and stays reduce-only"
+                            .into(),
+                    );
+                }
+                return closes(view, &coin(ticker.as_str(), dex.as_deref()), *side);
+            }
+            _ => {}
+        }
         let (c, side, size, price, amended, reduce_only) = match command {
             Command::Place(Place {
                 ticker,
@@ -1073,6 +1350,7 @@ pub mod checks {
                 price,
                 size,
                 venue_reduce_only,
+                ..
             } => (
                 coin(ticker.as_str(), dex.as_deref()),
                 *side,
@@ -1165,6 +1443,8 @@ mod tests {
                 time_in_force: TimeInForce::Alo,
                 reduce_only: false,
                 venue_reduce_only: false,
+                trigger: None,
+                attached: None,
             }),
         }
     }
@@ -1198,6 +1478,170 @@ mod tests {
         assert_eq!(serde_json::to_string(&place()).unwrap(), STORED_BEFORE);
     }
 
+    /// A stop on a held position, as a client's command carries it.
+    fn stop() -> Message {
+        let mut m = place();
+        m.algo = String::new();
+        m.client = Some("mcp".into());
+        let Command::Place(p) = &mut m.command else {
+            unreachable!()
+        };
+        p.side = Side::Ask;
+        p.size = Num::from_str("0").unwrap();
+        p.price = Num::from_str("80000").unwrap();
+        p.time_in_force = TimeInForce::Gtc;
+        p.reduce_only = true;
+        p.venue_reduce_only = true;
+        p.trigger = Some(Trigger {
+            kind: TriggerKind::StopLoss,
+            price: Num::from_str("80000").unwrap(),
+        });
+        m.schema = m.command.schema();
+        m
+    }
+
+    /// An entry carrying both trigger prices.
+    fn entry_with_both() -> Message {
+        let mut m = place();
+        m.algo = String::new();
+        m.client = Some("mcp".into());
+        let Command::Place(p) = &mut m.command else {
+            unreachable!()
+        };
+        p.attached = Some(Attached {
+            take_profit: Some(Num::from_str("99000").unwrap()),
+            stop_loss: Some(Num::from_str("85000").unwrap()),
+        });
+        m.schema = m.command.schema();
+        m
+    }
+
+    #[test]
+    fn each_trigger_shape_round_trips_under_its_own_schema() {
+        for (m, expect) in [
+            (stop(), r#""trigger":{"kind":"stop_loss","price":"80000"}"#),
+            (
+                entry_with_both(),
+                r#""attached":{"take_profit":"99000","stop_loss":"85000"}"#,
+            ),
+        ] {
+            assert_eq!(m.schema, SCHEMA_TRIGGER);
+            let text = serde_json::to_string(&m).unwrap();
+            assert!(text.contains(expect), "{text}");
+            assert!(text.contains(r#""schema":2"#), "{text}");
+            let read: Message = serde_json::from_str(&text).unwrap();
+            assert_eq!(read, m);
+            assert_eq!(read.schema_read(), Ok(()));
+        }
+        // One price alone is left as one: the other is not written.
+        let mut one = entry_with_both();
+        let Command::Place(p) = &mut one.command else {
+            unreachable!()
+        };
+        p.attached.as_mut().unwrap().take_profit = None;
+        let text = serde_json::to_string(&one).unwrap();
+        assert!(
+            text.contains(r#""attached":{"stop_loss":"85000"}"#),
+            "{text}"
+        );
+        // And a placement with neither is written as it always was.
+        let plain = serde_json::to_string(&place()).unwrap();
+        assert!(!plain.contains("trigger") && !plain.contains("attached"));
+        assert_eq!(place().command.schema(), SCHEMA);
+        assert_eq!(place().schema_read(), Ok(()));
+    }
+
+    /// `Place` and its message as they were before triggers: no trigger
+    /// field, unknown fields ignored, and the one schema it knew.
+    mod before_triggers {
+        use super::super::{Account, Num, Side, Ticker, TimeInForce, Venue};
+        use serde::Deserialize;
+
+        #[derive(Debug, Deserialize)]
+        pub struct Place {
+            pub cloid: String,
+            pub ticker: Ticker,
+            pub side: Side,
+            pub size: Num,
+            pub price: Num,
+            pub time_in_force: TimeInForce,
+            pub reduce_only: bool,
+        }
+
+        #[derive(Debug, Deserialize)]
+        #[serde(tag = "command", rename_all = "snake_case")]
+        pub enum Command {
+            Place(Place),
+        }
+
+        #[derive(Debug, Deserialize)]
+        pub struct Message {
+            pub schema: u32,
+            pub venue: Venue,
+            pub alias: Account,
+            #[serde(flatten)]
+            pub command: Command,
+        }
+
+        /// What every reader did, and does: a schema it does not know is not
+        /// read.
+        pub fn admit(text: &str) -> Result<Place, String> {
+            let m: Message = serde_json::from_str(text).map_err(|e| e.to_string())?;
+            if m.schema != 1 {
+                return Err(format!("schema {} is not 1", m.schema));
+            }
+            let _ = (&m.venue, &m.alias);
+            let Command::Place(place) = m.command;
+            Ok(place)
+        }
+    }
+
+    #[test]
+    fn a_reader_from_before_triggers_refuses_one_and_never_reads_a_limit_order() {
+        for m in [stop(), entry_with_both()] {
+            let text = serde_json::to_string(&m).unwrap();
+            let refusal = before_triggers::admit(&text).unwrap_err();
+            assert!(refusal.contains("schema 2"), "{refusal}");
+            // Why the number is what protects: under the old schema the same
+            // command reads there as a plain limit order, its trigger gone.
+            let mislabelled = text.replace(r#""schema":2"#, r#""schema":1"#);
+            let misread = before_triggers::admit(&mislabelled).unwrap();
+            assert_eq!(misread.cloid, "0x67610007000000010000000000000029");
+            let _ = (
+                &misread.ticker,
+                misread.side,
+                &misread.size,
+                &misread.price,
+                misread.time_in_force,
+                misread.reduce_only,
+            );
+        }
+        // A plain placement still reads there, as it always did.
+        assert!(before_triggers::admit(STORED_BEFORE).is_ok());
+    }
+
+    #[test]
+    fn a_schema_that_does_not_match_its_command_is_refused() {
+        // A trigger written under the plain schema: what an old reader would
+        // have signed as a limit order.
+        let mut mislabelled = stop();
+        mislabelled.schema = SCHEMA;
+        assert!(
+            mislabelled
+                .schema_read()
+                .unwrap_err()
+                .contains("written under 2")
+        );
+        // A plain command under the trigger schema: nothing here writes one.
+        let mut plain = place();
+        plain.schema = SCHEMA_TRIGGER;
+        assert!(plain.schema_read().unwrap_err().contains("written under 1"));
+        // And a number nobody knows.
+        let mut unknown = place();
+        unknown.schema = 3;
+        assert!(unknown.schema_read().unwrap_err().contains("schema 3"));
+    }
+
     #[test]
     fn an_amendment_stored_before_the_flag_reads_and_writes_as_it_was() {
         let stored = r#"{"schema":1,"venue":"hyperliquid","alias":"acct_s1","algo":"a1","strategy":"s1","received_micros":7,"command":"amend","cloid":"0x67610007000000010000000000000029","ticker":"BTC","side":"bid","price":"90000","size":"0.001"}"#;
@@ -1206,6 +1650,7 @@ mod tests {
             read.command,
             Command::Amend {
                 venue_reduce_only: false,
+                trigger: None,
                 ..
             }
         ));
@@ -1277,6 +1722,8 @@ mod tests {
                 time_in_force: tif,
                 reduce_only: reduce,
                 venue_reduce_only: false,
+                trigger: None,
+                attached: None,
             })
         }
 
@@ -1408,6 +1855,8 @@ mod tests {
                 time_in_force: TimeInForce::Gtc,
                 reduce_only: false,
                 venue_reduce_only: false,
+                trigger: None,
+                attached: None,
             })
         }
 
@@ -1674,6 +2123,7 @@ mod tests {
                     order_id: "1".into(),
                     remaining: Some(n("1")),
                     price: Some(n("100")),
+                    trigger: None,
                 }],
             )]);
             let e = check(
@@ -1840,7 +2290,189 @@ mod tests {
                 time_in_force: TimeInForce::Gtc,
                 reduce_only: reduce,
                 venue_reduce_only: reduce,
+                trigger: None,
+                attached: None,
             })
+        }
+
+        /// A trigger of `kind` at `price` on a held position, closing on `side`.
+        fn trigger(side: Side, kind: TriggerKind, price: &str) -> Command {
+            let Command::Place(mut p) = order(side, "0", price, true) else {
+                unreachable!()
+            };
+            p.trigger = Some(Trigger {
+                kind,
+                price: n(price),
+            });
+            Command::Place(p)
+        }
+
+        /// An entry on `side` at `price` carrying the two prices given.
+        fn entry(side: Side, price: &str, tp: Option<&str>, sl: Option<&str>) -> Command {
+            let Command::Place(mut p) = order(side, "0.005", price, false) else {
+                unreachable!()
+            };
+            p.attached = Some(Attached {
+                take_profit: tp.map(n),
+                stop_loss: sl.map(n),
+            });
+            Command::Place(p)
+        }
+
+        #[test]
+        fn a_trigger_needs_a_position_to_close_on_the_closing_side() {
+            // Long 1 BTC: a sell trigger closes it.
+            let stop = trigger(Side::Ask, TriggerKind::StopLoss, "95000");
+            assert_eq!(check_client(&stop, &limits(), &view("1")), Ok(()));
+            // Flat: nothing to protect.
+            let flat = check_client(&stop, &limits(), &view("0")).unwrap_err();
+            assert!(flat.contains("no position to protect"), "{flat}");
+            // Short: a sell would add to it.
+            let wrong = check_client(&stop, &limits(), &view("-1")).unwrap_err();
+            assert!(wrong.contains("would not close it"), "{wrong}");
+            // And a buy trigger closes a short.
+            let cover = trigger(Side::Bid, TriggerKind::StopLoss, "105000");
+            assert_eq!(check_client(&cover, &limits(), &view("-1")), Ok(()));
+        }
+
+        #[test]
+        fn a_trigger_is_held_to_no_size_limit_and_needs_none_stated() {
+            // 8 BTC at any price is far above an order limit of 1000 USD.
+            let stop = trigger(Side::Ask, TriggerKind::StopLoss, "95000");
+            assert_eq!(check_client(&stop, &limits(), &view("8")), Ok(()));
+            // A client with no limit stated places no order, and still its stop.
+            let none = ClientLimits {
+                order_usd: None,
+                instrument_usd: None,
+            };
+            assert_eq!(check_client(&stop, &none, &view("8")), Ok(()));
+        }
+
+        #[test]
+        fn a_trigger_is_stopped_by_a_halt_and_every_other_gate() {
+            let stop = trigger(Side::Ask, TriggerKind::StopLoss, "95000");
+            let mut halted = view("1");
+            halted.halted = true;
+            let refusal = check_client(&stop, &limits(), &halted).unwrap_err();
+            assert!(refusal.contains("halted"), "{refusal}");
+            let mut stale = view("1");
+            stale.exec_stale = true;
+            assert!(check_client(&stop, &limits(), &stale).is_err());
+            // An amended trigger is a change, and a halt refuses it too.
+            let moved = Command::Amend {
+                cloid: "0x67630001d08b5822836dbc79c3582dbb".into(),
+                ticker: Ticker::new("BTC").unwrap(),
+                dex: None,
+                side: Side::Ask,
+                price: n("96000"),
+                size: n("0"),
+                venue_reduce_only: true,
+                trigger: Some(TriggerKind::StopLoss),
+            };
+            assert_eq!(check_client(&moved, &limits(), &view("1")), Ok(()));
+            assert!(
+                check_client(&moved, &limits(), &halted)
+                    .unwrap_err()
+                    .contains("halted")
+            );
+            // Moved after the position closed: nothing to protect.
+            assert!(check_client(&moved, &limits(), &view("0")).is_err());
+        }
+
+        #[test]
+        fn a_trigger_on_a_position_is_one_shape_and_no_other() {
+            let stop = || {
+                let Command::Place(p) = trigger(Side::Ask, TriggerKind::StopLoss, "95000") else {
+                    unreachable!()
+                };
+                p
+            };
+            let refused =
+                |p: Place| check_client(&Command::Place(p), &limits(), &view("1")).unwrap_err();
+            let mut sized = stop();
+            sized.size = n("0.5");
+            assert!(refused(sized).contains("states no size"));
+            let mut opening = stop();
+            opening.venue_reduce_only = false;
+            assert!(refused(opening).contains("reduce-only"));
+            let mut fleeting = stop();
+            fleeting.time_in_force = TimeInForce::Ioc;
+            assert!(refused(fleeting).contains("rests until cancelled"));
+            let mut two_prices = stop();
+            two_prices.price = n("94000");
+            assert!(refused(two_prices).contains("its trigger price"));
+            let mut both = stop();
+            both.attached = Some(Attached {
+                take_profit: Some(n("99000")),
+                stop_loss: None,
+            });
+            assert!(refused(both).contains("carries no take-profit"));
+        }
+
+        #[test]
+        fn an_entrys_prices_are_each_on_their_side_of_its_own_price() {
+            let flat = view("0");
+            // A buy at 90,000: profit above, loss below.
+            for (tp, sl, ok) in [
+                (Some("95000"), Some("87000"), true),
+                (Some("95000"), None, true),
+                (None, Some("87000"), true),
+                (Some("89000"), None, false),
+                (None, Some("91000"), false),
+                (Some("90000"), None, false),
+                (None, None, false),
+            ] {
+                let got = check_client(&entry(Side::Bid, "90000", tp, sl), &limits(), &flat);
+                assert_eq!(got.is_ok(), ok, "buy tp {tp:?} sl {sl:?}: {got:?}");
+            }
+            // A sell at 90,000: the other way round.
+            assert!(
+                check_client(
+                    &entry(Side::Ask, "90000", Some("87000"), Some("93000")),
+                    &limits(),
+                    &flat
+                )
+                .is_ok()
+            );
+            let wrong = check_client(
+                &entry(Side::Ask, "90000", Some("93000"), None),
+                &limits(),
+                &flat,
+            )
+            .unwrap_err();
+            assert!(
+                wrong.contains(
+                    "a take-profit on a short position must be below the entry's price of 90000"
+                ),
+                "{wrong}"
+            );
+            // The entry itself is a limit order still: its own limits hold.
+            let large = {
+                let Command::Place(mut p) = entry(Side::Bid, "90000", Some("95000"), None) else {
+                    unreachable!()
+                };
+                p.size = n("1");
+                Command::Place(p)
+            };
+            assert!(
+                check_client(&large, &limits(), &flat)
+                    .unwrap_err()
+                    .contains("order_usd")
+            );
+            // A reduce-only order opens nothing to protect.
+            let closing = {
+                let Command::Place(mut p) = entry(Side::Ask, "90000", Some("87000"), None) else {
+                    unreachable!()
+                };
+                p.reduce_only = true;
+                p.venue_reduce_only = true;
+                Command::Place(p)
+            };
+            assert!(
+                check_client(&closing, &limits(), &view("1"))
+                    .unwrap_err()
+                    .contains("opens nothing")
+            );
         }
 
         fn amend(side: Side, size: &str, price: &str, reduce: bool) -> Command {
@@ -1852,6 +2484,7 @@ mod tests {
                 price: n(price),
                 size: n(size),
                 venue_reduce_only: reduce,
+                trigger: None,
             }
         }
 
@@ -1863,6 +2496,7 @@ mod tests {
                 order_id: "1".into(),
                 remaining: Some(n(size)),
                 price: Some(n("100")),
+                trigger: None,
             }
         }
 

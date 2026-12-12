@@ -242,6 +242,7 @@ pub fn open_by_strategy(
             order_id: label.to_string(),
             remaining: num("amount").map(|a: Decimal| a - num("filled_amount").unwrap_or_default()),
             price: num("limit_price"),
+            trigger: None,
         });
     }
     by
@@ -315,7 +316,9 @@ fn paced(command: &Command) -> (Paced, String) {
         Command::Place(p) => (Paced::New, p.ticker.as_str().to_string()),
         Command::Amend { ticker, .. } => (Paced::Renewal, ticker.as_str().to_string()),
         Command::Cancel { ticker, .. } => (Paced::Cancel, ticker.as_str().to_string()),
-        Command::CancelStrategy => (Paced::Cancel, String::new()),
+        Command::CancelStrategy | Command::CancelStrategyProtective => {
+            (Paced::Cancel, String::new())
+        }
     }
 }
 
