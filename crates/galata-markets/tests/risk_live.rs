@@ -135,6 +135,27 @@ async fn events(body: Body, n: usize) -> Vec<(u64, Value)> {
 }
 
 #[tokio::test]
+async fn the_net_exposure_and_each_sub_books_vega_are_served_as_published() {
+    // redesign-desk-risk: galata-markets passes the new figures on unchanged.
+    let h = Harness::start().await;
+    let mut m = measurement(100.0);
+    m["net_usd"] = json!(-4000.0);
+    m["books"] = json!([
+        {"name": "Options", "vega_usd": 12.5, "vega_unmeasured": []},
+        {"name": "Main", "vega_usd": null,
+         "vega_unmeasured": [{"what": "example option", "why": "the venue states no vega for it"}]},
+    ]);
+    h.publish("risk.book.figures", m).await;
+    let (status, body) = h.get("controlboard", "/v1/risk", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let answer: Value =
+        serde_json::from_slice(&axum::body::to_bytes(body, 1 << 20).await.unwrap()).unwrap();
+    assert_eq!(answer["measurement"]["net_usd"], -4000.0);
+    assert_eq!(answer["measurement"]["books"][0]["vega_usd"], 12.5);
+    assert_eq!(answer["measurement"]["books"][1]["vega_usd"], Value::Null);
+}
+
+#[tokio::test]
 async fn the_newest_measurement_is_served_with_its_position() {
     let h = Harness::start().await;
     let (status, _) = h.get("controlboard", "/v1/risk", None).await;

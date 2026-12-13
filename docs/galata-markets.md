@@ -59,6 +59,21 @@ between two reads) is the `unattributed` row, and `diversification_usd` is
 the sum of VaR alone less the book's. While any strategy cannot be measured,
 no strategy's figures are stated and `strategies_unmeasured` names why.
 
+**The book's net exposure and its sub-books** (`risk-by-book`) ride in the
+same measurement too, optional. `net_usd` is every factor's netted exposure
+summed, signed, positive when the book is long; it is stated whether or not
+the VaR is, and withheld, as the gross is, while a holding cannot be valued.
+Where the overlay names sub-books (`[[risk.books]]`, each a `name` and its
+`accounts` as `venue/alias` or `venue/*`), `books` lists each, in that order
+and then `other` for any account none names: its configured and holding
+accounts, `gross_usd`, `net_usd`, `exposure_usd` by factor, `var_alone_usd`,
+`var_share_usd` and `share_pct` under the book's Σ, its strategies as
+`parts`, and `vega_usd`, its options' venue-stated vegas summed, signed, USD
+per volatility point: zero with no option, `null` where an option's vega is
+not stated, which `vega_unmeasured` names. A sub-book named twice, named
+`other`, naming no account or an account not written so keeps galata-risk
+from starting. Accounts in examples: `example_s1`, never a deployment's.
+
 ```sh
 T="Authorization: Bearer $GALATA_MARKETS_TOKEN_OPERATOR"
 M=http://<the Mac's tailnet name>:<port>

@@ -81,6 +81,9 @@ impl Groups {
                     })?;
                 accounts.push(a.to_string());
             }
+            if accounts.is_empty() {
+                return Err(format!("[[risk.books]] {name} names no account"));
+            }
             out.push((name.to_string(), accounts));
         }
         Ok(Groups(out))
@@ -140,6 +143,13 @@ pub struct GroupRisk {
     pub var_share_usd: Option<f64>,
     pub share_pct: Option<f64>,
     pub parts: Vec<Part>,
+    /// **Its vega** (`risk-by-book`, "Each sub-book states its vega"): the
+    /// venue-stated vega of every option it holds, summed, signed, USD per
+    /// volatility point; zero with no option; `None` where an option's vega
+    /// is not stated, which [`Self::vega_unmeasured`] names.
+    pub vega_usd: Option<f64>,
+    /// Each option whose vega the venue does not state, and why.
+    pub vega_unmeasured: Vec<Unmeasured>,
 }
 
 /// The groups' risk, or why none is stated.
@@ -147,6 +157,34 @@ pub struct GroupRisk {
 pub struct Books {
     pub groups: Vec<GroupRisk>,
     pub unmeasured: Vec<Unmeasured>,
+}
+
+/// **Each sub-book's vega**, from the book's holdings: every option's
+/// venue-stated vega per unit times its signed units, summed per group. A
+/// group holding no option keeps zero; one holding an option with no stated
+/// vega states none, and names the option.
+pub fn add_vega(books: &mut Books, groups: &Groups, holdings: &[galata_book::holdings::Holding]) {
+    for h in holdings {
+        if h.leg != galata_book::holdings::Leg::Option {
+            continue;
+        }
+        let name = groups.of(&h.venue, &h.account);
+        let Some(g) = books.groups.iter_mut().find(|g| g.name == name) else {
+            continue;
+        };
+        match h.vega {
+            Some(vega) => {
+                if let Some(sum) = g.vega_usd.as_mut() {
+                    *sum += h.amount * vega;
+                }
+            }
+            None => {
+                g.vega_usd = None;
+                g.vega_unmeasured
+                    .push(Unmeasured::new(h.name(), "the venue states no vega for it"));
+            }
+        }
+    }
 }
 
 /// **Each group's risk**, from the book's legs, the book's Σ, the factors'
@@ -180,6 +218,8 @@ pub fn measure(
         var_share_usd: None,
         share_pct: None,
         parts: Vec::new(),
+        vega_usd: Some(0.0),
+        vega_unmeasured: Vec::new(),
     };
     // Every configured group is stated, holding or not.
     for (name, _) in &groups.0 {
@@ -462,6 +502,71 @@ mod tests {
             Groups::parse(risk.and_then(|r| r.get("books"))).unwrap().0[0].0,
             "Main"
         );
+    }
+
+    #[test]
+    fn a_name_twice_and_an_entry_with_no_accounts_are_refused_naming_it() {
+        let twice = parse(
+            "[[risk.books]]\nname = \"Main\"\naccounts = [\"x/a\"]\n[[risk.books]]\nname = \"Main\"\naccounts = [\"x/b\"]",
+        )
+        .unwrap_err();
+        assert!(twice.contains("Main is named twice"), "{twice}");
+        let empty = parse("[[risk.books]]\nname = \"Main\"\naccounts = []").unwrap_err();
+        assert!(empty.contains("Main names no account"), "{empty}");
+        let missing = parse("[[risk.books]]\nname = \"Main\"").unwrap_err();
+        assert!(missing.contains("Main has no accounts list"), "{missing}");
+    }
+
+    fn option(account: &str, amount: f64, vega: Option<f64>) -> galata_book::holdings::Holding {
+        galata_book::holdings::Holding {
+            venue: "derive-xyz".into(),
+            account: account.into(),
+            instrument: "ETH-20261225-2000-C".into(),
+            leg: galata_book::holdings::Leg::Option,
+            amount,
+            delta: Some(0.5),
+            vega: vega,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn each_sub_book_states_its_options_vega_and_zero_without_one() {
+        // risk-by-book: "Options in one sub-book".
+        let g = parse(
+            "[[risk.books]]\nname = \"Options\"\naccounts = [\"derive-xyz/*\"]\n[[risk.books]]\nname = \"Main\"\naccounts = [\"hyperliquid/a1\"]",
+        )
+        .unwrap();
+        let held = [
+            option("o1", 2.0, Some(3.5)),
+            option("o2", -1.0, Some(1.5)),
+            holding("hyperliquid", "a1", "BTC", 1.0),
+        ];
+        let b = book(&held, &prices(), &Assets::default());
+        let mut out = measure(&g, &b, &risk(&b), &prices(), &BTreeMap::new());
+        add_vega(&mut out, &g, &held);
+        let of = |n: &str| out.groups.iter().find(|x| x.name == n).unwrap().clone();
+        assert_eq!(of("Options").vega_usd, Some(2.0 * 3.5 - 1.5));
+        assert_eq!(of("Main").vega_usd, Some(0.0));
+    }
+
+    #[test]
+    fn an_option_with_no_stated_vega_leaves_its_sub_book_with_none_naming_it() {
+        // risk-by-book: "A vega not stated".
+        let g = parse("[[risk.books]]\nname = \"Options\"\naccounts = [\"derive-xyz/*\"]").unwrap();
+        let held = [option("o1", 2.0, Some(3.5)), option("o2", 1.0, None)];
+        let b = book(&held, &prices(), &Assets::default());
+        let mut out = measure(&g, &b, &risk(&b), &prices(), &BTreeMap::new());
+        add_vega(&mut out, &g, &held);
+        let options = &out.groups[0];
+        assert_eq!(options.vega_usd, None);
+        assert_eq!(options.vega_unmeasured.len(), 1);
+        assert!(options.vega_unmeasured[0].what.contains("o2"), "{:?}", options.vega_unmeasured);
+        // Published so: no vega, and the option named.
+        let mut m = serde_json::json!({});
+        crate::message::add_books(&mut m, &out);
+        assert_eq!(m["books"][0]["vega_usd"], serde_json::Value::Null);
+        assert!(m["books"][0]["vega_unmeasured"][0]["what"].as_str().unwrap().contains("o2"));
     }
 
     #[test]
