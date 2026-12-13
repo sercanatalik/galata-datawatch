@@ -318,10 +318,9 @@ async fn measure_once(
         &strategies::measure(&book, &risk, &prices, &units),
     );
     // Each sub-book's risk, and each strategy's within it (`risk-by-book`).
-    message::add_books(
-        &mut measurement,
-        &galata_risk::books::measure(&cfg.groups, &book, &risk, &prices, &by_account),
-    );
+    let mut books = galata_risk::books::measure(&cfg.groups, &book, &risk, &prices, &by_account);
+    galata_risk::books::add_vega(&mut books, &cfg.groups, holdings);
+    message::add_books(&mut measurement, &books);
     Ok((measurement, states))
 }
 

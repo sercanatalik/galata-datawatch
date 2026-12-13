@@ -61,6 +61,8 @@ fn instrument(at: i64) -> Envelope {
             min_notional: None,
             max_leverage: Some(40),
             isolated_only: None,
+            asset_class: None,
+            asset_class_source: None,
         }),
     )
 }

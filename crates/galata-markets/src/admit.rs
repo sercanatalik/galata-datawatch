@@ -52,6 +52,20 @@ const SERVE_HEADERS: [&str; 3] = ["x-forwarded-for", "x-forwarded-host", "x-forw
 /// The header Serve states a device's login in. Absent for a tagged device.
 const LOGIN_HEADER: &str = "tailscale-user-login";
 
+tokio::task_local! {
+    /// **The admitted login a request was served for**, for as long as it
+    /// is served (`algo-registry`, "A change made by an admitted login names
+    /// the login"): what a change the request makes records beside `desk`.
+    /// Unset on the token port.
+    pub static LOGIN: String;
+}
+
+/// The admitted login the current request was served for, where it came
+/// through the admitted listener.
+pub fn current_login() -> Option<String> {
+    LOGIN.try_with(Clone::clone).ok()
+}
+
 /// The longest login that is compared or recorded: an address of a person.
 const MAX_LOGIN: usize = 254;
 
@@ -373,7 +387,7 @@ pub async fn require_login(
                 );
             }
             request.extensions_mut().insert(Client::named(DESK));
-            next.run(request).await
+            LOGIN.scope(login, next.run(request)).await
         }
         Err(refusal) => {
             let login = stated_login(request.headers());
@@ -425,6 +439,58 @@ pub(crate) mod tests {
 
     fn table(text: &str) -> toml::Table {
         toml::from_str(text).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_change_through_the_desk_names_its_login_and_one_by_operator_does_not() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        // The admitted listener holds the login for the request it serves.
+        let app = axum::Router::new()
+            .route(
+                "/probe",
+                axum::routing::post(|| async {
+                    let desk = crate::algos::change_body(
+                        "a1",
+                        "enable",
+                        None,
+                        None,
+                        DESK,
+                        7,
+                        &serde_json::json!({}),
+                    );
+                    let operator = crate::algos::change_body(
+                        "a1",
+                        "enable",
+                        None,
+                        None,
+                        "operator",
+                        7,
+                        &serde_json::json!({}),
+                    );
+                    axum::Json(serde_json::json!([desk, operator]))
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::new(stand_in()),
+                require_login,
+            ));
+        let mut request = Request::post("/probe").body(Body::empty()).unwrap();
+        for (name, value) in through_serve(Some(OWNER)).iter() {
+            request.headers_mut().insert(name, value.clone());
+        }
+        let response = app.oneshot(request).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        let both: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(both[0]["by"], "desk");
+        assert_eq!(both[0]["login"], OWNER);
+        assert_eq!(both[1]["by"], "operator");
+        assert!(both[1].get("login").is_none(), "{}", both[1]);
+        // Outside a request through the listener, no login is known.
+        assert_eq!(current_login(), None);
     }
 
     #[test]

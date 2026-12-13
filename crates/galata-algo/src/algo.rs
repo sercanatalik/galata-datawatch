@@ -90,6 +90,14 @@ pub trait Algo: Send {
     /// while it runs: a resync from before a start is in the positions the
     /// start gave. An algo that keeps nothing of the kind ignores it.
     fn on_resync(&mut self, _ctx: &mut Ctx, _instrument: &Instrument, _book: &Book) {}
+
+    /// **Its own check of each order it tracks**, for its runner's report
+    /// (`algo-runner`): [`crate::tracked::Tracked::check`] of each one not
+    /// ended. Asked after every callback. An algo that tracks no order with
+    /// [`crate::tracked::Tracked`] reports none, which is the default.
+    fn checks(&self) -> Vec<crate::tracked::Check> {
+        Vec::new()
+    }
 }
 
 /// **What changed in one chain's listing**, for [`Algo::on_listing`].

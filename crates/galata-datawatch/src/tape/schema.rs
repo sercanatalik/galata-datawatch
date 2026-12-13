@@ -314,6 +314,11 @@ pub fn schema_for(kind: Kind) -> Option<SchemaRef> {
             Field::new("min_notional", PRICE, true),
             Field::new("max_leverage", DataType::UInt32, true),
             Field::new("isolated_only", DataType::Boolean, true),
+            // Its asset class where the venue states a category, and where
+            // the class came from (`instrument-reference`). Appended last, so
+            // every column an older reader knows keeps its place.
+            Field::new("asset_class", DataType::Utf8, true),
+            Field::new("asset_class_source", DataType::Utf8, true),
         ]),
 
         // **The one absence that can be proved** rather than inferred: rows

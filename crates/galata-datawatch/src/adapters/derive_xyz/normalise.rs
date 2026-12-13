@@ -311,6 +311,8 @@ fn reference(
             min_notional: None,
             max_leverage: None,
             isolated_only: None,
+            asset_class: None,
+            asset_class_source: None,
         }),
     )])
 }

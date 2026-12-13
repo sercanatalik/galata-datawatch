@@ -596,7 +596,16 @@ async fn history(
     } else {
         window
     };
-    let answer = rows_between(markets, venue, alias, kind, (window.from, window.to)).await?;
+    let mut answer = rows_between(markets, venue, alias, kind, (window.from, window.to)).await?;
+    mark_placed(
+        markets,
+        venue,
+        alias,
+        kind,
+        (window.from, window.to),
+        &mut answer.rows,
+    )
+    .await;
     Ok(json!({
         "venue": venue,
         "alias": alias,
@@ -608,6 +617,35 @@ async fn history(
         "position": answer.position,
         "rows": answer.rows,
     }))
+}
+
+/// **Who placed each row** of a fills, orders or order-updates answer
+/// (`account-data-access`): every other kind is left as it is. A fills
+/// answer reads the account's order updates over the same window, for the
+/// client id of a fill projected before the stamp and for every fill's
+/// order flags; one that cannot be read leaves those fills as their own
+/// stamp says, or unknown.
+async fn mark_placed(
+    markets: &Shared,
+    venue: &str,
+    alias: &str,
+    kind: Kind,
+    window: (i64, i64),
+    rows: &mut [Row],
+) {
+    if !matches!(kind, Kind::Fills | Kind::Orders | Kind::OrderUpdates) || rows.is_empty() {
+        return;
+    }
+    let numbers = crate::algos::numbers(markets).await.unwrap_or_default();
+    let orders = if kind == Kind::Fills {
+        rows_between(markets, venue, alias, Kind::OrderUpdates, window)
+            .await
+            .map(|held| crate::placed::known_orders(&held.rows))
+            .unwrap_or_default()
+    } else {
+        std::collections::HashMap::new()
+    };
+    crate::placed::mark(rows, kind, &numbers, &orders);
 }
 
 /// **One kind's rows of an account inside `[from, to)`**: the projection's,
@@ -879,6 +917,14 @@ pub(crate) async fn positions_now(
     Ok(Some(held))
 }
 
+/// Who placed each open order of a state set: its own client id and flags.
+async fn mark_now(markets: &Shared, kind: Kind, rows: &mut [Row]) {
+    if kind == Kind::Orders && !rows.is_empty() {
+        let numbers = crate::algos::numbers(markets).await.unwrap_or_default();
+        crate::placed::mark(rows, kind, &numbers, &std::collections::HashMap::new());
+    }
+}
+
 pub(crate) async fn now(markets: &Shared, venue: &str, alias: &str) -> Result<Value, Refused> {
     name("venue", venue)?;
     name("alias", alias)?;
@@ -898,11 +944,14 @@ pub(crate) async fn now(markets: &Shared, venue: &str, alias: &str) -> Result<Va
         {
             match newest_on(js, &subject(venue, alias, kind)).await {
                 Ok(Some((position, envelope))) if matches!(envelope.event, Event::StateSet(_)) => {
+                    let mut rows =
+                        stream_rows(kind, venue, alias, std::slice::from_ref(&envelope))?;
+                    mark_now(markets, kind, &mut rows).await;
                     found = Some(json!({
                         "read_micros": envelope.recv_micros,
                         "source": "stream",
                         "position": position,
-                        "rows": stream_rows(kind, venue, alias, std::slice::from_ref(&envelope))?,
+                        "rows": rows,
                     }));
                 }
                 Ok(_) => {}
@@ -916,9 +965,13 @@ pub(crate) async fn now(markets: &Shared, venue: &str, alias: &str) -> Result<Va
             && let Some(root) = projection_root(markets, venue)
         {
             let (v, a) = (venue.to_string(), alias.to_string());
-            let held = tokio::task::spawn_blocking(move || projected_newest(&root, &v, &a, kind))
-                .await
-                .map_err(unreadable)??;
+            let mut held =
+                tokio::task::spawn_blocking(move || projected_newest(&root, &v, &a, kind))
+                    .await
+                    .map_err(unreadable)??;
+            if let Some((_, rows)) = held.as_mut() {
+                mark_now(markets, kind, rows).await;
+            }
             found = held.map(|(read, rows)| {
                 json!({
                     "read_micros": read,
@@ -1049,23 +1102,47 @@ async fn streamed(js: &jetstream::Context) -> Result<Held, Refused> {
 /// Each account's name as the ledger last projected it
 /// (`show-venue-account-labels`, design D2): `None` where it has none or
 /// none is projected. Read whole for each account: the dataset is one row.
-pub type Names = BTreeMap<(String, String), Option<String>>;
+pub type Names = BTreeMap<(String, String), Labels>;
+
+/// What the ledger last projected beside an account's alias: its name and
+/// its role (`master` or `sub_account`), each `None` where none is recorded.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Labels {
+    /// The name the account goes by at the venue.
+    pub name: Option<String>,
+    /// `master` or `sub_account`.
+    pub role: Option<String>,
+    /// When the ledger last finished reading the account's events.
+    pub events_read_micros: Option<i64>,
+}
 
 /// The projected name of each of `accounts`.
 pub fn names<'a>(root: &Path, accounts: impl Iterator<Item = &'a (String, String)>) -> Names {
     accounts
         .map(|(venue, alias)| {
-            let name = project::newest(root, venue, alias, Kind::Accounts)
+            let batch = project::newest(root, venue, alias, Kind::Accounts)
                 .ok()
                 .flatten()
-                .and_then(|(_, batch)| {
-                    let column = batch.column_by_name("name")?;
-                    let names = column
-                        .as_any()
-                        .downcast_ref::<arrow::array::StringArray>()?;
-                    (names.len() > 0 && names.is_valid(0)).then(|| names.value(0).to_string())
-                });
-            ((venue.clone(), alias.clone()), name)
+                .map(|(_, batch)| batch);
+            // A file written before the role has no such column: none recorded.
+            let text = |column: &str| {
+                let column = batch.as_ref()?.column_by_name(column)?;
+                let values = column
+                    .as_any()
+                    .downcast_ref::<arrow::array::StringArray>()?;
+                (values.len() > 0 && values.is_valid(0)).then(|| values.value(0).to_string())
+            };
+            let events_read_micros = batch.as_ref().and_then(|b| {
+                let column = b.column_by_name("events_read_micros")?;
+                let values = column.as_any().downcast_ref::<arrow::array::Int64Array>()?;
+                (!values.is_empty() && values.is_valid(0)).then(|| values.value(0))
+            });
+            let labels = Labels {
+                name: text("name"),
+                role: text("role"),
+                events_read_micros,
+            };
+            ((venue.clone(), alias.clone()), labels)
         })
         .collect()
 }
@@ -1084,14 +1161,16 @@ pub fn listing(projected: Held, streamed: Held, stream_reached: bool, names: &Na
     let accounts: Vec<Value> = all
         .into_iter()
         .map(|((venue, alias), kinds)| {
-            let name = names
+            let labels = names
                 .get(&(venue.clone(), alias.clone()))
                 .cloned()
-                .flatten();
+                .unwrap_or_default();
             json!({
                 "venue": venue,
                 "alias": alias,
-                "name": name,
+                "name": labels.name,
+                "role": labels.role,
+                "events_read_micros": labels.events_read_micros,
                 "kinds": kinds,
             })
         })
@@ -1311,6 +1390,7 @@ async fn pump(
     deliver_policy: DeliverPolicy,
     queue: tokio::sync::mpsc::Sender<Sent>,
     behind: Arc<AtomicBool>,
+    numbers: crate::algos::Numbers,
 ) {
     let opened = async {
         js.get_stream(ACCOUNT_STREAM)
@@ -1337,9 +1417,12 @@ async fn pump(
     while let Some(message) = messages.next().await {
         let Ok(message) = message else { break };
         let Ok(info) = message.info() else { continue };
+        let data = String::from_utf8_lossy(&message.payload).into_owned();
+        // A fill or an order says who placed it (`account-data-access`).
+        let data = crate::placed::mark_live(&data, &numbers).unwrap_or(data);
         let sent = Sent::Event {
             id: info.stream_sequence,
-            data: String::from_utf8_lossy(&message.payload).into_owned(),
+            data,
         };
         match queue.try_send(sent) {
             Ok(()) => {}
@@ -1381,7 +1464,8 @@ pub async fn live_route(
     };
     let (queue, receiver) = tokio::sync::mpsc::channel(markets.queue);
     let behind = Arc::new(AtomicBool::new(false));
-    tokio::spawn(pump(js, sub, deliver, queue, behind.clone()));
+    let numbers = crate::algos::numbers(&markets).await.unwrap_or_default();
+    tokio::spawn(pump(js, sub, deliver, queue, behind.clone(), numbers));
     Sse::new(crate::live::events(receiver, behind))
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response()
@@ -1952,6 +2036,60 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_master_and_its_sub_account_are_listed_with_their_roles_and_no_role_is_null() {
+        // account-data-access: "A master and its sub-account", "No role recorded".
+        let key = |alias: &str| ("hyperliquid".to_string(), alias.to_string());
+        let mut held = Held::new();
+        for alias in ["main", "main_s2", "other"] {
+            held.insert(key(alias), BTreeMap::new());
+        }
+        let names: Names = BTreeMap::from([
+            (
+                key("main"),
+                Labels {
+                    name: None,
+                    role: Some("master".into()),
+                    events_read_micros: Some(60),
+                },
+            ),
+            (
+                key("main_s2"),
+                Labels {
+                    name: None,
+                    role: Some("sub_account".into()),
+                    events_read_micros: None,
+                },
+            ),
+        ]);
+        let listed = listing(held, Held::new(), true, &names);
+        let role = |alias: &str| {
+            listed["accounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["alias"] == alias)
+                .unwrap()["role"]
+                .clone()
+        };
+        assert_eq!(role("main"), "master");
+        assert_eq!(role("main_s2"), "sub_account");
+        assert_eq!(role("other"), Value::Null);
+        // account-data-access: "Each account says when its ledger last read it".
+        let read = |alias: &str| {
+            listed["accounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["alias"] == alias)
+                .unwrap()["events_read_micros"]
+                .clone()
+        };
+        assert_eq!(read("main"), 60);
+        assert_eq!(read("main_s2"), Value::Null, "never read: null");
+        assert!(!listed.to_string().contains("0x"), "no address");
+    }
+
     /// `show-venue-account-labels`: each account is listed with the name the
     /// ledger last projected for it, `null` where it has none, and the
     /// `accounts` kind is offered nowhere else.
@@ -1967,13 +2105,24 @@ mod tests {
             None,
         )
         .unwrap();
-        project::write_name(dir.path(), "derive-xyz", "purse_s3", Some("hedge book"), 90).unwrap();
+        project::write_name(
+            dir.path(),
+            "derive-xyz",
+            "purse_s3",
+            Some("hedge book"),
+            None,
+            None,
+            90,
+        )
+        .unwrap();
         // Renamed since: the newest name is served.
         project::write_name(
             dir.path(),
             "derive-xyz",
             "purse_s3",
             Some("vol <book>"),
+            Some("sub_account"),
+            Some(95),
             100,
         )
         .unwrap();
@@ -1993,13 +2142,28 @@ mod tests {
         };
         assert_eq!(of("purse_s3")["name"], "vol <book>");
         assert_eq!(of("acct")["name"], Value::Null, "no name projected: null");
+        assert_eq!(of("purse_s3")["role"], "sub_account");
+        assert_eq!(of("purse_s3")["events_read_micros"], 95);
+        assert_eq!(of("acct")["events_read_micros"], Value::Null);
+        assert_eq!(of("acct")["role"], Value::Null, "no role recorded: null");
+        // No fingerprint, ordinal or address: the role's word may appear,
+        // an address may not (`account-data-access`).
         assert!(
-            !body.contains("fingerprint") && !body.contains("ordinal") && !body.contains("master"),
+            !body.contains("fingerprint") && !body.contains("ordinal") && !body.contains("0x"),
             "{body}"
         );
 
         // Not an account kind a client reads.
-        project::write_name(dir.path(), "hyperliquid", "acct", Some("named"), 100).unwrap();
+        project::write_name(
+            dir.path(),
+            "hyperliquid",
+            "acct",
+            Some("named"),
+            Some("master"),
+            None,
+            100,
+        )
+        .unwrap();
         let (status, body) = ask(
             markets.clone(),
             "/v1/accounts/hyperliquid/acct/now",

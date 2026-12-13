@@ -301,7 +301,18 @@ pub struct Meta {
     /// Recorded 2026-11-26: `0` for the main dex and for `xyz`.
     #[serde(default, rename = "collateralToken")]
     pub collateral_token: Option<u32>,
+    /// **Each coin's category, as `perpCategories` states it**, composed
+    /// into the recorded answer by [`super::client::Client::meta`] for a
+    /// builder dex (`redesign-desk-markets`, design D1): `[coin, category]`
+    /// pairs of this dex's coins. Absent in an answer recorded before it,
+    /// and for the main dex, whose coins the venue states no category for.
+    #[serde(default, rename = "galataCategories")]
+    pub categories: Vec<(String, String)>,
 }
+
+/// The request type that reads every builder-dex coin's category in one
+/// answer: `[[coin, category], ...]`.
+pub const PERP_CATEGORIES: &str = "perpCategories";
 
 /// The request type that reads every spot pair with its context, and the
 /// channel its answer is recorded under (`summary-algo-windows-usd-trades`).

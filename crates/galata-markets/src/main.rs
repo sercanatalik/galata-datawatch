@@ -116,6 +116,8 @@ async fn serve(listen: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let tokens = Tokens::from_source(&EnvSecrets).map_err(|e| e.to_string())?;
     let admitted = galata_markets::admit::Admitted::from_config(config.markets.as_ref())?;
+    let asset_classes =
+        galata_markets::asset_class::Declared::from_config(config.markets.as_ref())?;
     let environment = galata_markets::admit::Environment::from_config(
         config.markets.as_ref(),
         config.exec.as_ref(),
@@ -159,6 +161,7 @@ async fn serve(listen: &str) -> Result<(), String> {
     // as galata-exec reads them (add-exec-shared-accounts): a malformed limit
     // refuses the start.
     markets.exec_shared = galata_markets::exec_shared_of(config.exec.as_ref())?;
+    markets.asset_classes = asset_classes;
     // Every change to the broker's authoritative buckets, kept on the host
     // (add-state-backup): a folder that is not there, or that others can
     // read, refuses the start.

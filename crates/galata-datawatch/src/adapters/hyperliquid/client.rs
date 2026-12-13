@@ -162,6 +162,23 @@ impl Client {
             venue: VENUE,
             detail: e.to_string(),
         })?;
+        // A builder dex's coins' categories, composed into what is recorded
+        // so that the reference rows normalised from it can state each coin's
+        // asset class (`redesign-desk-markets`, design D1). One more request
+        // per refresh of the dex; an answer that does not come leaves the
+        // universe as the venue sent it, and the class unstated.
+        if dex.is_empty() {
+            return Ok(meta_page(bytes, now_micros));
+        }
+        let categories = self
+            .post(&serde_json::json!({ "type": wire::PERP_CATEGORIES }))
+            .await
+            .ok()
+            .and_then(|answer| serde_json::from_slice::<Vec<(String, String)>>(&answer).ok());
+        let bytes = match categories {
+            Some(all) => compose_categories(&bytes, dex, all).unwrap_or(bytes),
+            None => bytes,
+        };
         Ok(meta_page(bytes, now_micros))
     }
 
@@ -449,6 +466,23 @@ pub fn candle_page(symbol: &str, bytes: Vec<u8>, recv_micros: i64) -> Payload {
         origin: Origin::Fetched,
         payload: bytes,
     }
+}
+
+/// **A dex's `meta` answer with its coins' categories beside it**: the
+/// venue's universe untouched, and `galataCategories` holding the
+/// `[coin, category]` pairs of `dex`'s coins from a `perpCategories` answer.
+/// `None` where the answer is not a JSON object.
+pub fn compose_categories(meta: &[u8], dex: &str, all: Vec<(String, String)>) -> Option<Vec<u8>> {
+    let mut answer: serde_json::Value = serde_json::from_slice(meta).ok()?;
+    let prefix = format!("{dex}:");
+    let ours: Vec<(String, String)> = all
+        .into_iter()
+        .filter(|(coin, _)| coin.starts_with(&prefix))
+        .collect();
+    answer
+        .as_object_mut()?
+        .insert("galataCategories".into(), serde_json::json!(ours));
+    serde_json::to_vec(&answer).ok()
 }
 
 #[cfg(test)]

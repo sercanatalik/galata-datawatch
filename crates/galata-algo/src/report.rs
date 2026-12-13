@@ -79,6 +79,11 @@ pub struct Report {
     /// each it runs with. Always present, empty for an algo that declares
     /// none, so that a reader can tell it from a runner that predates params.
     pub params: Params,
+    /// **Its own check of each order it tracks** (`algo-runner`, "The
+    /// runner reports its tracked orders' checks"): client id, check and
+    /// since when; an ended order leaves it. Empty for an algo that tracks
+    /// none. Never a size or a price.
+    pub checks: Vec<crate::tracked::Check>,
     /// When the report was written.
     pub written_at_micros: i64,
 }
@@ -118,6 +123,7 @@ impl Writer {
                 last_reset: None,
                 counters: BTreeMap::new(),
                 params: Params::default(),
+                checks: Vec::new(),
                 written_at_micros: 0,
             },
             dirty: true,
@@ -192,6 +198,11 @@ mod tests {
                 instrument: "hyperliquid:GOLD".into(),
                 at_micros: 7,
             });
+            r.checks.push(crate::tracked::Check {
+                client_order_id: "a1-r7-4".into(),
+                check: "cancel_unconfirmed",
+                since_micros: 9,
+            });
         });
         writer.flush(10, false).unwrap();
         let text = std::fs::read_to_string(dir.path().join("algo-a1.json")).unwrap();
@@ -204,6 +215,10 @@ mod tests {
         assert_eq!(written["enabled"], true);
         assert_eq!(written["paused"], false);
         assert_eq!(written["counters"]["stops"], 2);
+        assert_eq!(
+            written["checks"],
+            serde_json::json!([{"client_order_id": "a1-r7-4", "check": "cancel_unconfirmed", "since_micros": 9}])
+        );
         // Every number in it is a time, or a declared counter's count.
         fn numbers(v: &serde_json::Value, at: &str, out: &mut Vec<String>) {
             match v {

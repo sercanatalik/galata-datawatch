@@ -85,6 +85,11 @@ pub struct Book {
     /// Σ|exposure| over holdings before netting; `None` when a holding
     /// could not be valued.
     pub gross_usd: Option<f64>,
+    /// **The book's net exposure** (`book-risk`): every factor's netted
+    /// exposure summed, signed, positive when the book is long. Stated
+    /// whether or not the VaR is measured; `None`, as the gross is, while a
+    /// holding could not be valued.
+    pub net_usd: Option<f64>,
     /// Factor → its exposure by leg; `net_usd` equals `exposures[factor]`.
     pub breakdown: BTreeMap<String, Breakdown>,
     /// The stablecoins held.
@@ -154,9 +159,13 @@ pub fn book(holdings: &[Holding], prices: &BTreeMap<String, f64>, assets: &Asset
         .collect();
     // No gross while anything is unvalued, named or priced.
     let gross_usd = e.gross.filter(|_| unmeasured.is_empty());
+    let net_usd = unmeasured
+        .is_empty()
+        .then(|| e.by_factor.values().map(|legs| legs.net).sum());
     Book {
         exposures,
         gross_usd,
+        net_usd,
         breakdown,
         stablecoins,
         unmeasured,
@@ -224,6 +233,26 @@ mod tests {
         assert_eq!(b.exposures["BTC"], 1.5 * 90_000.0);
         assert_eq!(b.gross_usd, Some(2.5 * 90_000.0));
         assert!(b.unmeasured.is_empty());
+    }
+
+    #[test]
+    fn the_net_exposure_sums_every_factor_signed() {
+        // book-risk: "A book long on balance" (+10,000 −4,000 +2,000 → +8,000).
+        let long = book(
+            &[hl("A", 10_000.0), hl("B", -4_000.0), hl("C", 2_000.0)],
+            &[("A", 1.0), ("B", 1.0), ("C", 1.0)]
+                .into_iter()
+                .map(|(f, p)| (f.to_string(), p))
+                .collect(),
+            &Assets::default(),
+        );
+        assert_eq!(long.net_usd, Some(8_000.0));
+        // A short book is negative.
+        let short = of(&[hl("BTC", -1.0), hl("ETH", 2.0)]);
+        assert_eq!(short.net_usd, Some(-90_000.0 + 3_200.0));
+        // A holding that cannot be valued withholds it, as it does the gross.
+        let unvalued = of(&[hl("BTC", 1.0), hl("SOL", 3.0)]);
+        assert_eq!(unvalued.net_usd, None);
     }
 
     #[test]

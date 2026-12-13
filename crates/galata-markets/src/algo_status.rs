@@ -134,9 +134,33 @@ pub fn status(record: &Record, files: &Files, now_micros: i64, allowance: Durati
             "what": f.get("what").and_then(Value::as_str),
         })
     });
+    // The algo's own check of each order it tracks (`algo-status`): its
+    // client id, the venue client id it was sent under where the record
+    // gives the algo's number, the check and since when, each by name. A
+    // runner from before checks states none: `null`, apart from an algo
+    // that tracks no order, `[]`.
+    let checks = report["checks"].as_array().map(|all| {
+        all.iter()
+            .filter_map(|c| {
+                let id = c["client_order_id"].as_str()?;
+                let cloid = record.number.and_then(|number| {
+                    galata_wire::algo_id::AlgoId::from_runner_id(number, id)
+                        .ok()
+                        .map(|a| a.to_cloid())
+                });
+                Some(json!({
+                    "client_order_id": id,
+                    "cloid": cloid,
+                    "check": c["check"].as_str(),
+                    "since_micros": c["since_micros"].as_i64(),
+                }))
+            })
+            .collect::<Vec<_>>()
+    });
     json!({
         "freshness": if fresh { "fresh" } else { "stale" },
         "follows": follows,
+        "checks": checks,
         "written_at_micros": written,
         "run": report["run"].as_str(),
         "phase": report["phase"].as_str(),
@@ -271,6 +295,7 @@ mod tests {
         assert_eq!(
             names,
             [
+                "checks",
                 "enabled",
                 "follows",
                 "freshness",
@@ -284,6 +309,26 @@ mod tests {
                 "written_at_micros"
             ]
         );
+    }
+
+    #[test]
+    fn each_tracked_orders_check_is_served_and_none_from_a_runner_before_checks() {
+        // algo-status: a cancel not confirmed is served with its since.
+        let mut r = report(2, true, Some(false));
+        r["checks"] = json!([{
+            "client_order_id": "a1-r1-4", "check": "cancel_unconfirmed",
+            "since_micros": NOW - 40 * SEC, "size": "2", "price": "101.5"
+        }]);
+        let s = served(&record(true, false), Some(r));
+        assert_eq!(s["checks"][0]["client_order_id"], "a1-r1-4");
+        assert_eq!(s["checks"][0]["check"], "cancel_unconfirmed");
+        assert_eq!(s["checks"][0]["since_micros"], NOW - 40 * SEC);
+        // A check holds no size or price, whatever the report holds.
+        let text = s["checks"].to_string();
+        assert!(!text.contains("size") && !text.contains("price"), "{text}");
+        // A runner from before checks: none stated.
+        let before = served(&record(true, false), Some(report(2, true, Some(false))));
+        assert_eq!(before["checks"], Value::Null);
     }
 
     #[test]

@@ -1386,6 +1386,23 @@ pub(crate) fn accounts(markets: &Shared, who: &Client) -> Result<Response, Respo
     let mut listed = Vec::new();
     for venue in venues {
         let report = status_report(markets, &format!("exec-{venue}.json"));
+        // The guard's report on the venue's accounts (design D5 of
+        // `redesign-desk-algos`): when it last checked them and when it
+        // last cancelled on them, and how many; `null` where no guard
+        // reports on the venue.
+        let guard_report = status_report(markets, &format!("exec-guard-{venue}.json"));
+        let guard = guard_report.as_ref().map_or(Value::Null, |g| {
+            let cancelled = g["last_cancelled"]
+                .as_array()
+                .and_then(|c| {
+                    Some(json!({"at_ms": c.first()?.as_u64()?, "orders": c.get(1)?.as_u64()?}))
+                })
+                .unwrap_or(Value::Null);
+            json!({
+                "checked_ms": g["checked_ms"].as_u64(),
+                "last_cancelled": cancelled,
+            })
+        });
         let halted = |alias: &str| -> Value {
             report
                 .as_ref()
@@ -1399,6 +1416,7 @@ pub(crate) fn accounts(markets: &Shared, who: &Client) -> Result<Response, Respo
                 "kind": "algo",
                 "named": false,
                 "halted": halted(alias),
+                "guard": guard,
             }));
         }
         let Some(shared) = markets.exec_shared.get(venue) else {
@@ -1411,6 +1429,7 @@ pub(crate) fn accounts(markets: &Shared, who: &Client) -> Result<Response, Respo
                 "kind": "shared",
                 "named": false,
                 "halted": halted(alias),
+                "guard": guard,
             });
             if let Some(rules) = shared.rules(client, alias) {
                 let mut missing = Vec::new();
@@ -1676,6 +1695,46 @@ mod tests {
         assert_eq!(rules.limits.order_usd, Some(figure("order_usd")));
         assert_eq!(rules.limits.instrument_usd, Some(figure("instrument_usd")));
         assert_eq!(rules.price_band_pct, figure("price_band_pct"));
+    }
+
+    #[tokio::test]
+    async fn the_guard_on_an_account_and_an_account_whose_guard_reports_nothing() {
+        // shared-account-orders: "The guard on an account".
+        let (dir, markets) = where_clients_trade(Some("5000"));
+        let (_, body) = stated(accounts(&markets, &Client::named("desk")).unwrap()).await;
+        assert_eq!(
+            account(&body, "acct")["guard"],
+            Value::Null,
+            "no guard report: not stated"
+        );
+        std::fs::write(
+            dir.path().join("exec-guard-hyperliquid.json"),
+            json!({"venue": "hyperliquid", "checked_ms": 60_000, "stale": false,
+                   "last_cancelled": null})
+            .to_string(),
+        )
+        .unwrap();
+        let (_, body) = stated(accounts(&markets, &Client::named("desk")).unwrap()).await;
+        let guard = &account(&body, "acct_s2")["guard"];
+        assert_eq!(guard["checked_ms"], 60_000);
+        assert_eq!(
+            guard["last_cancelled"],
+            Value::Null,
+            "never cancelled there"
+        );
+        // A cancel: when, and how many.
+        std::fs::write(
+            dir.path().join("exec-guard-hyperliquid.json"),
+            json!({"venue": "hyperliquid", "checked_ms": 90_000, "stale": true,
+                   "last_cancelled": [85_000, 2]})
+            .to_string(),
+        )
+        .unwrap();
+        let (_, body) = stated(accounts(&markets, &Client::named("desk")).unwrap()).await;
+        assert_eq!(
+            account(&body, "acct")["guard"]["last_cancelled"],
+            json!({"at_ms": 85_000, "orders": 2})
+        );
     }
 
     #[tokio::test]

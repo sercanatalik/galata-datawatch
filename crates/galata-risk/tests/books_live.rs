@@ -71,6 +71,8 @@ async fn capture(broker: &Broker) {
         min_notional: Some(n("10")),
         max_leverage: Some(40),
         isolated_only: None,
+        asset_class: None,
+        asset_class_source: None,
     });
     let quote = Event::Quote(Quote {
         bid_px: Some(n("1000")),

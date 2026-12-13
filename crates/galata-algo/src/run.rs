@@ -463,7 +463,9 @@ pub async fn run(
                 break Err(failure.to_string());
             }
         };
+        let checks = core.checks();
         report.update(|r| {
+            r.checks = checks;
             r.enabled = core.record().is_some_and(|rec| rec.enabled);
             r.paused = core.paused();
             r.phase = phase_name(core.phase()).into();

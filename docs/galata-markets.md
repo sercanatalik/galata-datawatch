@@ -33,7 +33,7 @@ granted (`crates/galata-markets/src/access.rs`):
 | `/v1/candles?venue&ticker&period&from&to[&series][&format=json]` | candles at a period (`tape::bars`); with `series=mark` or `series=iv`, bars of the instrument's sampled mark or implied volatility, for instruments the venue gives no candles for | Arrow IPC, or JSON with `format=json` |
 | `/v1/prices?venue&tickers[&since]` | each ticker's newest mid and mark from the market window, and its range since a moment | JSON |
 | `/v1/venues` | each venue, its dexes, and its capture's latest health | JSON |
-| `/v1/instruments?venue&base&contract_type&active&at` | each instrument's reference data, in the one format | JSON |
+| `/v1/instruments?venue&base&contract_type&active&asset_class&at` | each instrument's reference data, in the one format, with its `asset_class` (`crypto`, `equity`, `commodity`, `index`, `fx`, `other`) and `asset_class_source`: `venue` where the venue states a category (Hyperliquid's builder-dex markets), `declared` where `[markets.asset_classes]` names it, an option taking its underlying's; absent, never guessed, with neither. `asset_class` filters by it | JSON |
 | `/v1/instruments/{venue}/{ticker}` | the same, and what the tape holds for it | JSON |
 | `/v1/risk` | the book's newest risk measurement across every venue, from galata-risk (`add-risk-controls`): VaR, gross, factors, the basis breakdown, the options' gamma and vega losses and the stablecoins held (schema 2, `extend-book-risk`), and each strategy's risk (below); to the clients granted risk data | JSON |
 | `/v1/risk/paper/{alias}` | a paper account's newest measurement, as `/v1/risk`'s, with its own strategies and no limits (`add-strategy-risk`); to the clients granted risk data and paper reads, and to any other the account does not exist | JSON |
@@ -58,6 +58,21 @@ hedge. The shares sum to the book's VaR; what no strategy accounts for (a fill
 between two reads) is the `unattributed` row, and `diversification_usd` is
 the sum of VaR alone less the book's. While any strategy cannot be measured,
 no strategy's figures are stated and `strategies_unmeasured` names why.
+
+**The book's net exposure and its sub-books** (`risk-by-book`) ride in the
+same measurement too, optional. `net_usd` is every factor's netted exposure
+summed, signed, positive when the book is long; it is stated whether or not
+the VaR is, and withheld, as the gross is, while a holding cannot be valued.
+Where the overlay names sub-books (`[[risk.books]]`, each a `name` and its
+`accounts` as `venue/alias` or `venue/*`), `books` lists each, in that order
+and then `other` for any account none names: its configured and holding
+accounts, `gross_usd`, `net_usd`, `exposure_usd` by factor, `var_alone_usd`,
+`var_share_usd` and `share_pct` under the book's Σ, its strategies as
+`parts`, and `vega_usd`, its options' venue-stated vegas summed, signed, USD
+per volatility point: zero with no option, `null` where an option's vega is
+not stated, which `vega_unmeasured` names. A sub-book named twice, named
+`other`, naming no account or an account not written so keeps galata-risk
+from starting. Accounts in examples: `example_s1`, never a deployment's.
 
 ```sh
 T="Authorization: Bearer $GALATA_MARKETS_TOKEN_OPERATOR"
@@ -300,10 +315,29 @@ with `403`, which names no account.
 
 | Route | Answers |
 |---|---|
-| `/v1/accounts` | each account held, by venue and alias, with its `name` (the venue's own name for it, such as a Derive subaccount's label, or `null`) and each kind's newest time |
+| `/v1/accounts` | each account held, by venue and alias, with its `name` (the venue's own name for it, such as a Derive subaccount's label, or `null`), its `role` (`master`, `sub_account`, or `null` where the ledger has recorded none; never an address), `events_read_micros` (when the ledger last finished reading the account's events from the venue, whether or not that read found rows: the oldest of its event channels' newest reads; `null` for a paper account and where none is recorded) and each kind's newest time (the newest row's, which stands still on a quiet account) |
 | `/v1/accounts/{venue}/{alias}/now` | each state kind's newest set, with the time it was read |
 | `/v1/accounts/{venue}/{alias}/{kind}?from&to` | one kind's rows over a venue-time window |
 | `/v1/accounts/live?accounts&kinds[&after\|&from]` | server-sent events from the account stream |
+
+**Who placed a fill or an order.** Every row of `fills`, `orders` and
+`order_updates` (in history, in `now` and on the live stream) carries
+`placed_by` and `protective`:
+
+| `placed_by.by` | When | `name` |
+|---|---|---|
+| `client` | the order's client id bears a granted client's mark | the client: `desk`, `mcp` |
+| `algo` | it bears an algo's mark | the algo, as the registry named it; `null` where it names none (the `number` is always given) |
+| `outside` | the order has no client id, or one with neither mark: placed at the venue by hand | `null` |
+| `unknown` | a fill whose order galata-markets does not hold: no client id was stamped on it, and none of the window's order updates is its order | `null` |
+
+A fill takes its order's client id, which the ledger stamps on `fills` as
+`client_id`; a fill projected before the stamp takes it from the order
+updates of the same window. On the live stream a fill's order is not held,
+so a streamed fill is `unknown`; read it again from history for its maker.
+`protective` is `true` for a client's take-profit or stop-loss (a trigger,
+reduce-only, by the venue's own flags) and each of its fills, `false`
+otherwise.
 
 ```sh
 T="Authorization: Bearer $GALATA_MARKETS_TOKEN_WATCHER"
@@ -802,6 +836,7 @@ execution account the deployment declares:
 | `kind` | `shared`, or `algo`: only its algos place there. |
 | `named` | Whether the configuration names it for the caller. |
 | `halted` | galata-exec's own statement, from its report. `null` where the report cannot be read: unknown, never "not halted". |
+| `guard` | galata-exec's guard on the account's venue, from its report: `checked_ms`, when it last checked, and `last_cancelled`, `{at_ms, orders}` when it last cancelled because galata-exec had stopped, `null` where it never has. `null` where no guard reports on the venue. |
 | `limits` | Only where `named`: the caller's `order_usd`, `instrument_usd` and `price_band_pct` as decimal text, `orders_per_minute`, and `missing`, the limits not stated. While one is missing the client places nothing. |
 
 These are the figures an order is refused by. A client is told its own limits
@@ -843,6 +878,16 @@ gives, or `null`), and `trades_real_accounts`. The last is not a setting: it is
 true whenever `[exec]` declares an execution account on a venue's main network,
 whatever the environment is called. The token port's `/health` still answers
 `ok`. `/v1/health`, open on the token port, is behind the login here.
+
+**What the admitted login is granted: `GET /v1/grants`**, on this listener
+alone (the token port has no such route: there a client's grants are its
+token's). It answers the client the request is served as (`desk`) with each
+grant it holds, read from the same lists and configuration the routes check,
+so it cannot state a grant a route would refuse: `reads` (markets, accounts,
+risk, paper), `writes` (watchlist, strategies, paper), `algos.switch`,
+`execution.halt` and `execution.resume`, and `real_orders`, the venue and
+alias of each shared account named for it. No limit figure, token, host or
+address: the limits are `/v1/exec/accounts`'.
 
 **What a caller on the host itself is.** The container publishes this listener
 on the host's loopback alone, the one port that is: Serve proxies only to its

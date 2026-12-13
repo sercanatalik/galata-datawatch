@@ -20,17 +20,20 @@ pub mod algo_params;
 pub mod algo_status;
 pub mod algos;
 pub mod allocator;
+pub mod asset_class;
 pub mod backup;
 pub mod exec;
 pub mod exec_client;
 pub mod fill;
 pub mod forward;
+pub mod grants;
 pub mod health;
 pub mod history;
 pub mod live;
 pub mod metadata;
 pub mod paper;
 pub mod periods;
+pub mod placed;
 pub mod prices;
 pub mod risk;
 pub mod rows;
@@ -130,6 +133,9 @@ pub struct Markets {
     /// `[exec.<venue>.clients.<name>]` (`shared-account-orders`): read by the
     /// parser galata-exec reads them with, so the two hold the same limits.
     pub exec_shared: BTreeMap<String, galata_wire::shared::Shared>,
+    /// The asset classes the deployment declares (`[markets.asset_classes]`),
+    /// applied where the venue states none.
+    pub asset_classes: asset_class::Declared,
     /// Where each galata-exec account's books begin, micros, by venue and
     /// alias, from `[exec.<venue>] books_from_ms`: a real account's strategy
     /// drill-down folds its fills from there, as galata-exec counts them
@@ -187,6 +193,7 @@ impl Markets {
             signals: signals::Signals::default(),
             exec_accounts: BTreeMap::new(),
             exec_shared: BTreeMap::new(),
+            asset_classes: asset_class::Declared::default(),
             books_from: BTreeMap::new(),
             routed: exec::Routed::default(),
             client_rates: exec_client::Rates::default(),
@@ -426,13 +433,14 @@ pub fn settings_of(table: Option<&toml::Table>) -> Result<Settings, String> {
             // ([`admit::Admitted::from_config`], [`admit::Environment::from_config`]),
             // and where the desk's watcher and voice requests are forwarded
             // ([`forward::Forwarding::from_config`]).
-            "admitted" | "environment" | "forward" => {}
+            // The declared asset classes, read by [`asset_class::Declared::from_config`].
+            "admitted" | "environment" | "forward" | "asset_classes" => {}
             other => {
                 return Err(format!(
                     "[markets] {other} is not a setting galata-markets reads; it reads \
                      algo_orders_per_minute, algo_report_allowance_secs, \
                      signals_lookback_days, signals_refresh_secs, state, and the tables \
-                     admitted and environment"
+                     admitted, environment, forward and asset_classes"
                 ));
             }
         }
@@ -528,10 +536,13 @@ pub fn admitted_service(
     let stated = environment.stated();
     // The watcher's and the voice service's prefixes are this listener's
     // alone: the token port's router ([`service`]) has neither.
+    // `/v1/grants` is this listener's alone too: on the token port each
+    // client's grants are its token's, and stated nowhere.
     let guarded = routes(markets.clone())
         .merge(
             Router::new()
                 .route("/v1/health", get(health::health_route))
+                .route("/v1/grants", get(grants::route))
                 .with_state(markets),
         )
         .merge(forward::routes(forwarding));
@@ -946,6 +957,48 @@ orders_per_minute = 10
             .await
             .unwrap();
         (status, headers, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    #[tokio::test]
+    async fn the_desk_reads_its_grants_and_a_resume_it_is_told_it_lacks_is_refused() {
+        let markets = grants::tests::markets_naming_desk(true);
+        let (status, body) = ask_admitted(
+            markets.clone(),
+            Request::get("/v1/grants"),
+            Some(admit::tests::OWNER),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(answer["client"], "desk");
+        assert_eq!(answer["execution"]["resume"], false);
+        // The route agrees: a resume from the desk is refused as forbidden.
+        let (status, _) = ask_admitted(
+            markets,
+            Request::post("/v1/exec/hyperliquid/acct/resume"),
+            Some(admit::tests::OWNER),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn the_grants_are_refused_without_an_admitted_login_and_absent_on_the_token_port() {
+        let markets = grants::tests::markets_naming_desk(true);
+        let (status, body) = ask_admitted(markets.clone(), Request::get("/v1/grants"), None).await;
+        assert_ne!(status, StatusCode::OK);
+        assert!(!body.contains("real_orders"), "{body}");
+        // The token port has no such route, whatever the token.
+        let response = service(access::tests::stand_in(), markets)
+            .oneshot(
+                Request::get("/v1/grants")
+                    .header("Authorization", "Bearer stand-in-token-for-operator")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

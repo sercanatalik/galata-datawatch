@@ -104,6 +104,7 @@ pub fn figures(
         "var_99_usd": risk.as_ref().ok().map(|r| r.var_99_usd),
         "returns": risk.as_ref().ok().map(|r| r.returns),
         "gross_usd": book.gross_usd,
+        "net_usd": book.net_usd,
         "factors": factors,
         "unmeasured": reasons(&unmeasured),
         "limits": limits.iter().map(|(n, s)| (n.clone(), state(s))).collect::<serde_json::Map<String, Value>>(),
@@ -171,6 +172,8 @@ pub fn add_books(measurement: &mut Value, b: &crate::books::Books) {
             "var_alone_usd": g.var_alone_usd,
             "var_share_usd": g.var_share_usd,
             "share_pct": g.share_pct,
+            "vega_usd": g.vega_usd,
+            "vega_unmeasured": reasons(&g.vega_unmeasured),
             "parts": g.parts.iter().map(part).collect::<Vec<_>>(),
         })
     };
@@ -239,6 +242,35 @@ mod tests {
             awaiting_settlement: Vec::new(),
             discounts: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn the_net_exposure_is_published_whether_or_not_the_var_is_measured() {
+        let prices: BTreeMap<String, f64> = [("ETH".to_string(), 2_000.0)].into();
+        let held = [Holding {
+            venue: "hyperliquid".into(),
+            account: "acct".into(),
+            instrument: "ETH".into(),
+            amount: -2.0,
+            ..Default::default()
+        }];
+        let b = book(&held, &prices, &Assets::default());
+        let o = options(&[], &prices, &Assets::default(), None, 5.0);
+        // The VaR unmeasured: the net is still there, signed.
+        let m = figures(7, "test", &b, &Err(Vec::new()), &o, &no_option_risk(), &[]);
+        assert_eq!(m["net_usd"], -4_000.0);
+        // Nothing held: zero, not absent.
+        let empty = book(&[], &prices, &Assets::default());
+        let m = figures(
+            7,
+            "test",
+            &empty,
+            &Err(Vec::new()),
+            &o,
+            &no_option_risk(),
+            &[],
+        );
+        assert_eq!(m["net_usd"], 0.0);
     }
 
     #[test]

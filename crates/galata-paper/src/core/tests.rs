@@ -43,6 +43,8 @@ fn instrument(contract: &str, max_leverage: Option<u32>) -> Instrument {
         min_notional: None,
         max_leverage,
         isolated_only: None,
+        asset_class: None,
+        asset_class_source: None,
     }
 }
 

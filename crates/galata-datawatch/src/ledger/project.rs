@@ -650,7 +650,8 @@ pub fn write_kinds(
         } else {
             rows.iter().filter(|e| e.kind() == kind).collect()
         };
-        let batch = batch_for(kind, venue, account, &of_kind)?;
+        let stamps = (kind == Kind::Fills).then(|| client_ids_of(rows));
+        let batch = batch_stamped(kind, venue, account, &of_kind, stamps.as_ref())?;
         let path = path_of(root, venue, account, kind);
         galata_segments::write_file(&path, &batch, galata_segments::Codec::Zstd)?;
         written.push(path);
@@ -658,15 +659,19 @@ pub fn write_kinds(
     Ok(written)
 }
 
-/// **Write one account's name**, the `accounts` dataset's single row: what
-/// it goes by at the venue as the ledger's bindings hold it now, `None`
-/// where it has none (`show-venue-account-labels`, design D2). The file is
-/// written whole, as every projected kind's is.
+/// **Write one account's name and role**, the `accounts` dataset's single
+/// row: what it goes by at the venue as the ledger's bindings hold it now,
+/// `None` where it has none (`show-venue-account-labels`, design D2), and
+/// its role, `master` or `sub_account`, `None` where none is recorded
+/// (`account-labels`). The file is written whole, as every projected kind's
+/// is.
 pub fn write_name(
     root: &Path,
     venue: &str,
     account: &str,
     name: Option<&str>,
+    role: Option<&str>,
+    events_read_micros: Option<i64>,
     recv_micros: i64,
 ) -> Result<PathBuf, ProjectError> {
     crate::ledger::accounts::check_root(root)?;
@@ -700,6 +705,16 @@ pub fn write_name(
         {
             let mut b = StringBuilder::new();
             b.append_option(name);
+            Arc::new(b.finish())
+        },
+        {
+            let mut b = StringBuilder::new();
+            b.append_option(role);
+            Arc::new(b.finish())
+        },
+        {
+            let mut b = Int64Builder::with_capacity(1);
+            b.append_option(events_read_micros);
             Arc::new(b.finish())
         },
     ];
@@ -796,6 +811,11 @@ pub fn schema_for(kind: Kind) -> Option<SchemaRef> {
             // The venue a paper row's instrument trades on (`add-algo-scope`):
             // null for a venue's own account, whose venue is the row's.
             Field::new("instrument_venue", DataType::Utf8, true),
+            // The client id of the fill's order, from the order history the
+            // ledger holds for the account (`account-data-access`, "A fill
+            // takes its order's maker"); null where no order with its id is
+            // held, and in a file projected before the column.
+            Field::new("client_id", DataType::Utf8, true),
         ]),
         Kind::FundingPayments => fields.extend([
             // As the venue signs it: negative when the position paid.
@@ -989,10 +1009,22 @@ pub fn schema_for(kind: Kind) -> Option<SchemaRef> {
             Field::new("maintenance_margin", MONEY, true),
         ]),
         // One row: the name the account goes by at the venue, null where it
-        // has none (`show-venue-account-labels`, design D2). Written by
-        // [`write_names`] from the ledger's bindings, never from rows: no
-        // fingerprint, ordinal or master is projected.
-        Kind::Accounts => fields.push(Field::new("name", DataType::Utf8, true)),
+        // has none (`show-venue-account-labels`, design D2), and its role,
+        // `master` or `sub_account`, null where none is recorded
+        // (`account-labels`). Written by [`write_name`] from the ledger's
+        // bindings and discovery, never from rows: no fingerprint, ordinal or
+        // master's address is projected. A file written before the role has
+        // no such column, which reads as none recorded.
+        Kind::Accounts => fields.extend([
+            Field::new("name", DataType::Utf8, true),
+            Field::new("role", DataType::Utf8, true),
+            // When the ledger last finished reading the account's events
+            // from the venue, the oldest of its event channels' newest reads,
+            // whether or not a read found rows (`account-data-access`, "Each
+            // account says when its ledger last read it"); null where none
+            // is recorded, and in a file written before the column.
+            Field::new("events_read_micros", DataType::Int64, true),
+        ]),
         _ => return None,
     }
     Some(Arc::new(Schema::new(fields)))
@@ -1187,11 +1219,43 @@ fn collateral_of(e: &Envelope) -> Option<&Collateral> {
     }
 }
 
+/// Each order's client id, by the venue's order id, from the `orders` and
+/// `order_updates` rows among `rows`: what a fill is stamped with. The
+/// newest row that states one wins.
+pub fn client_ids_of(rows: &[Envelope]) -> std::collections::HashMap<String, String> {
+    let mut ids = std::collections::HashMap::new();
+    let mut ordered: Vec<&Envelope> = rows
+        .iter()
+        .filter(|e| matches!(e.kind(), Kind::Orders | Kind::OrderUpdates))
+        .collect();
+    ordered.sort_by_key(|e| e.recv_micros);
+    for e in ordered {
+        if let Some(order) = order_of(e)
+            && let Some(id) = order.client_id.as_deref()
+        {
+            ids.insert(order.order_id.clone(), id.to_string());
+        }
+    }
+    ids
+}
+
 fn batch_for(
     kind: Kind,
     venue: &str,
     account: &str,
     rows: &[&Envelope],
+) -> Result<RecordBatch, ProjectError> {
+    batch_stamped(kind, venue, account, rows, None)
+}
+
+/// [`batch_for`], each fill stamped with its order's client id from
+/// `client_ids` where given ([`client_ids_of`]).
+fn batch_stamped(
+    kind: Kind,
+    venue: &str,
+    account: &str,
+    rows: &[&Envelope],
+    client_ids: Option<&std::collections::HashMap<String, String>>,
 ) -> Result<RecordBatch, ProjectError> {
     let schema = schema_for(kind).expect("only projected kinds are built");
     let mut columns: Vec<ArrayRef> = vec![
@@ -1240,6 +1304,15 @@ fn batch_for(
             columns.push(text(rows, |e| {
                 fill_of(e).and_then(|x| x.instrument_venue.as_deref())
             }));
+            columns.push({
+                let mut b = StringBuilder::with_capacity(rows.len(), rows.len() * 34);
+                for e in rows {
+                    let id = fill_of(e)
+                        .and_then(|fill| client_ids.and_then(|ids| ids.get(&fill.order_id)));
+                    b.append_option(id);
+                }
+                Arc::new(b.finish())
+            });
         }
         Kind::FundingPayments => {
             let each = |g: fn(&FundingPayment) -> Option<Num>| {
@@ -2094,6 +2167,36 @@ mod tests {
         .unwrap();
         assert!(written.is_empty());
         assert!(!path_of(root.path(), "hyperliquid", "acct", Kind::Orders).exists());
+    }
+
+    #[test]
+    fn a_fill_is_stamped_with_its_orders_client_id_and_null_where_none_is_held() {
+        // account-data-access: "A fill takes its order's maker".
+        let root = owner_only();
+        let mut update = resting("7", 5);
+        if let Event::Order(o) = update.event.clone() {
+            update.event = Event::OrderUpdate(Order {
+                client_id: Some("0x67630002000000000000000000000001".into()),
+                status: Some("filled".into()),
+                ..o
+            });
+        }
+        // Its order is held; the other fill's order 99 is not.
+        let rows = [update, fill(1, 7, 10), fill(2, 99, 20)];
+        write_kinds(
+            root.path(),
+            "hyperliquid",
+            "acct",
+            &rows,
+            &[Kind::Fills],
+            None,
+        )
+        .unwrap();
+        let fills = read_kind(root.path(), Kind::Fills);
+        assert_eq!(
+            strings(&fills, "client_id"),
+            [Some("0x67630002000000000000000000000001".to_string()), None]
+        );
     }
 
     #[test]

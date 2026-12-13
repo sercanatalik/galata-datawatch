@@ -748,6 +748,24 @@ pub struct Session {
 
 /// Reference data for one instrument. Slowly changing.
 ///
+/// **The asset classes an instrument may be in** (`instrument-reference`).
+pub const ASSET_CLASSES: [&str; 6] = ["crypto", "equity", "commodity", "index", "fx", "other"];
+
+/// **A venue's market category as one of [`ASSET_CLASSES`]**
+/// (`redesign-desk-markets`, design D1): stock and pre-IPO are `equity`,
+/// commodities `commodity`, indices `index`, crypto `crypto`, fx `fx`, and
+/// any other word `other`.
+pub fn asset_class_of_category(category: &str) -> &'static str {
+    match category {
+        "stocks" | "stock" | "preipo" => "equity",
+        "commodities" | "commodity" => "commodity",
+        "indices" | "index" => "index",
+        "crypto" => "crypto",
+        "fx" => "fx",
+        _ => "other",
+    }
+}
+
 /// **One format for every venue**, stating each venue's rules without loss
 /// (`normalise-instrument-reference`). A field the venue does not state is
 /// absent, never a guess: Derive states a fixed tick and a size minimum, and
@@ -824,6 +842,17 @@ pub struct Instrument {
     /// market.
     #[serde(default)]
     pub dex: Option<String>,
+    /// **Its asset class** (`instrument-reference`): `crypto`, `equity`,
+    /// `commodity`, `index`, `fx` or `other`, where the venue states a
+    /// category for it. Defaulted, so a row written before it still reads;
+    /// absent, never guessed, where the venue states none.
+    #[serde(default)]
+    pub asset_class: Option<String>,
+    /// Where [`Self::asset_class`] came from: `venue` here; `declared` where
+    /// galata-markets applies the deployment's declaration when it serves the
+    /// row.
+    #[serde(default)]
+    pub asset_class_source: Option<String>,
     /// The most significant figures a price may have, where the venue limits
     /// them: 5 for a Hyperliquid perp. A whole-number price is valid whatever
     /// its figures. Absent where the grid alone decides, as on Derive.
@@ -2333,6 +2362,8 @@ mod tests {
             min_notional: num("10"),
             max_leverage: Some(20),
             isolated_only: Some(false),
+            asset_class: None,
+            asset_class_source: None,
         }
     }
 
@@ -2348,6 +2379,24 @@ mod tests {
         assert_eq!(instrument.min_notional, None);
         assert_eq!(instrument.max_leverage, None);
         assert_eq!(instrument.isolated_only, None);
+    }
+
+    #[test]
+    fn an_instrument_written_before_its_asset_class_reads_with_none_and_one_round_trips() {
+        // instrument-reference: both fields defaulted, so an older row reads.
+        let old = r#"{"tick_size":"0.5","lot_size":"0.01","min_size":"0.01","contract_type":"perp","base":"BTC","quote":"USDC","hours":"continuous","active":true,"venue_index":null,"ui_multiplier":null,"observed_at":5,"strike":null,"expiry_micros":null,"right":null}"#;
+        let instrument: Instrument = serde_json::from_str(old).unwrap();
+        assert_eq!(
+            (instrument.asset_class, instrument.asset_class_source),
+            (None, None)
+        );
+        let classed = Instrument {
+            asset_class: Some("equity".into()),
+            asset_class_source: Some("venue".into()),
+            ..a_hyperliquid_perp()
+        };
+        let json = serde_json::to_string(&classed).unwrap();
+        assert_eq!(serde_json::from_str::<Instrument>(&json).unwrap(), classed);
     }
 
     #[test]

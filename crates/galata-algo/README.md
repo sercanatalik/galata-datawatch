@@ -144,6 +144,14 @@ run began, and the algo's **params**: what it declared and the value of each
 it runs with. galata-markets serves both with the algo's record, and a reader
 such as galata-controlroom draws them without knowing any by name.
 
+It carries, too, **the algo's own check of each order it tracks**
+(`checks`): the order's client id, where it stands (`resting`,
+`not_acknowledged`, `cancel_unconfirmed` or `crossed_not_filled`) and since
+when. An order that has ended leaves the list; an algo that tracks none
+reports an empty one. The runner asks for them after every callback through
+`Algo::checks`, which an algo answers with `Tracked::check` of each order it
+follows; the default answers none. Still no size or price.
+
 ## Params, classes and limits
 
 An algo declares what it can be tuned by with `Declared::with_params`
@@ -298,6 +306,11 @@ impl Mine {
         if let Some(fill) = heard.unmatched(envelope) {
             eprintln!("unmatched fill of {} {} at {}", fill.size, fill.ticker, fill.price);
         }
+    }
+
+    // For the runner's report: where its order stands.
+    fn checks(&self) -> Vec<galata_algo::tracked::Check> {
+        self.order.iter().filter_map(Tracked::check).collect()
     }
 
     // From the algo's `on_market` or `on_timer`.

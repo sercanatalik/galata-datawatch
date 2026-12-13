@@ -281,6 +281,11 @@ impl Core {
         &self.counts
     }
 
+    /// The algo's own check of each order it tracks ([`Algo::checks`]).
+    pub fn checks(&self) -> Vec<crate::tracked::Check> {
+        self.algo.checks()
+    }
+
     /// **Each declared param's value in use** (`add-algo-params`): for a param
     /// set per class or per instrument, its value for each class or instrument
     /// of the scope, keyed as the record keys it. What the report says the
