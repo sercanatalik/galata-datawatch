@@ -32,6 +32,7 @@ pub mod live;
 pub mod metadata;
 pub mod paper;
 pub mod periods;
+pub mod placed;
 pub mod prices;
 pub mod risk;
 pub mod rows;

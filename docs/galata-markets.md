@@ -305,6 +305,25 @@ with `403`, which names no account.
 | `/v1/accounts/{venue}/{alias}/{kind}?from&to` | one kind's rows over a venue-time window |
 | `/v1/accounts/live?accounts&kinds[&after\|&from]` | server-sent events from the account stream |
 
+**Who placed a fill or an order.** Every row of `fills`, `orders` and
+`order_updates` (in history, in `now` and on the live stream) carries
+`placed_by` and `protective`:
+
+| `placed_by.by` | When | `name` |
+|---|---|---|
+| `client` | the order's client id bears a granted client's mark | the client: `desk`, `mcp` |
+| `algo` | it bears an algo's mark | the algo, as the registry named it; `null` where it names none (the `number` is always given) |
+| `outside` | the order has no client id, or one with neither mark: placed at the venue by hand | `null` |
+| `unknown` | a fill whose order galata-markets does not hold: no client id was stamped on it, and none of the window's order updates is its order | `null` |
+
+A fill takes its order's client id, which the ledger stamps on `fills` as
+`client_id`; a fill projected before the stamp takes it from the order
+updates of the same window. On the live stream a fill's order is not held,
+so a streamed fill is `unknown`; read it again from history for its maker.
+`protective` is `true` for a client's take-profit or stop-loss (a trigger,
+reduce-only, by the venue's own flags) and each of its fills, `false`
+otherwise.
+
 ```sh
 T="Authorization: Bearer $GALATA_MARKETS_TOKEN_WATCHER"
 

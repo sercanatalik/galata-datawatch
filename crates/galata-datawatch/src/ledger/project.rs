@@ -650,7 +650,8 @@ pub fn write_kinds(
         } else {
             rows.iter().filter(|e| e.kind() == kind).collect()
         };
-        let batch = batch_for(kind, venue, account, &of_kind)?;
+        let stamps = (kind == Kind::Fills).then(|| client_ids_of(rows));
+        let batch = batch_stamped(kind, venue, account, &of_kind, stamps.as_ref())?;
         let path = path_of(root, venue, account, kind);
         galata_segments::write_file(&path, &batch, galata_segments::Codec::Zstd)?;
         written.push(path);
@@ -804,6 +805,11 @@ pub fn schema_for(kind: Kind) -> Option<SchemaRef> {
             // The venue a paper row's instrument trades on (`add-algo-scope`):
             // null for a venue's own account, whose venue is the row's.
             Field::new("instrument_venue", DataType::Utf8, true),
+            // The client id of the fill's order, from the order history the
+            // ledger holds for the account (`account-data-access`, "A fill
+            // takes its order's maker"); null where no order with its id is
+            // held, and in a file projected before the column.
+            Field::new("client_id", DataType::Utf8, true),
         ]),
         Kind::FundingPayments => fields.extend([
             // As the venue signs it: negative when the position paid.
@@ -1201,11 +1207,43 @@ fn collateral_of(e: &Envelope) -> Option<&Collateral> {
     }
 }
 
+/// Each order's client id, by the venue's order id, from the `orders` and
+/// `order_updates` rows among `rows`: what a fill is stamped with. The
+/// newest row that states one wins.
+pub fn client_ids_of(rows: &[Envelope]) -> std::collections::HashMap<String, String> {
+    let mut ids = std::collections::HashMap::new();
+    let mut ordered: Vec<&Envelope> = rows
+        .iter()
+        .filter(|e| matches!(e.kind(), Kind::Orders | Kind::OrderUpdates))
+        .collect();
+    ordered.sort_by_key(|e| e.recv_micros);
+    for e in ordered {
+        if let Some(order) = order_of(e)
+            && let Some(id) = order.client_id.as_deref()
+        {
+            ids.insert(order.order_id.clone(), id.to_string());
+        }
+    }
+    ids
+}
+
 fn batch_for(
     kind: Kind,
     venue: &str,
     account: &str,
     rows: &[&Envelope],
+) -> Result<RecordBatch, ProjectError> {
+    batch_stamped(kind, venue, account, rows, None)
+}
+
+/// [`batch_for`], each fill stamped with its order's client id from
+/// `client_ids` where given ([`client_ids_of`]).
+fn batch_stamped(
+    kind: Kind,
+    venue: &str,
+    account: &str,
+    rows: &[&Envelope],
+    client_ids: Option<&std::collections::HashMap<String, String>>,
 ) -> Result<RecordBatch, ProjectError> {
     let schema = schema_for(kind).expect("only projected kinds are built");
     let mut columns: Vec<ArrayRef> = vec![
@@ -1254,6 +1292,15 @@ fn batch_for(
             columns.push(text(rows, |e| {
                 fill_of(e).and_then(|x| x.instrument_venue.as_deref())
             }));
+            columns.push({
+                let mut b = StringBuilder::with_capacity(rows.len(), rows.len() * 34);
+                for e in rows {
+                    let id = fill_of(e)
+                        .and_then(|fill| client_ids.and_then(|ids| ids.get(&fill.order_id)));
+                    b.append_option(id);
+                }
+                Arc::new(b.finish())
+            });
         }
         Kind::FundingPayments => {
             let each = |g: fn(&FundingPayment) -> Option<Num>| {
@@ -2108,6 +2155,39 @@ mod tests {
         .unwrap();
         assert!(written.is_empty());
         assert!(!path_of(root.path(), "hyperliquid", "acct", Kind::Orders).exists());
+    }
+
+    #[test]
+    fn a_fill_is_stamped_with_its_orders_client_id_and_null_where_none_is_held() {
+        // account-data-access: "A fill takes its order's maker".
+        let root = owner_only();
+        let mut update = resting("7", 5);
+        if let Event::Order(o) = update.event.clone() {
+            update.event = Event::OrderUpdate(Order {
+                client_id: Some("0x67630002000000000000000000000001".into()),
+                status: Some("filled".into()),
+                ..o
+            });
+        }
+        // Its order is held; the other fill's order 99 is not.
+        let rows = [update, fill(1, 7, 10), fill(2, 99, 20)];
+        write_kinds(
+            root.path(),
+            "hyperliquid",
+            "acct",
+            &rows,
+            &[Kind::Fills],
+            None,
+        )
+        .unwrap();
+        let fills = read_kind(root.path(), Kind::Fills);
+        assert_eq!(
+            strings(&fills, "client_id"),
+            [
+                Some("0x67630002000000000000000000000001".to_string()),
+                None
+            ]
+        );
     }
 
     #[test]

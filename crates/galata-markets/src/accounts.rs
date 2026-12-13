@@ -596,7 +596,8 @@ async fn history(
     } else {
         window
     };
-    let answer = rows_between(markets, venue, alias, kind, (window.from, window.to)).await?;
+    let mut answer = rows_between(markets, venue, alias, kind, (window.from, window.to)).await?;
+    mark_placed(markets, venue, alias, kind, (window.from, window.to), &mut answer.rows).await;
     Ok(json!({
         "venue": venue,
         "alias": alias,
@@ -608,6 +609,35 @@ async fn history(
         "position": answer.position,
         "rows": answer.rows,
     }))
+}
+
+/// **Who placed each row** of a fills, orders or order-updates answer
+/// (`account-data-access`): every other kind is left as it is. A fills
+/// answer reads the account's order updates over the same window, for the
+/// client id of a fill projected before the stamp and for every fill's
+/// order flags; one that cannot be read leaves those fills as their own
+/// stamp says, or unknown.
+async fn mark_placed(
+    markets: &Shared,
+    venue: &str,
+    alias: &str,
+    kind: Kind,
+    window: (i64, i64),
+    rows: &mut [Row],
+) {
+    if !matches!(kind, Kind::Fills | Kind::Orders | Kind::OrderUpdates) || rows.is_empty() {
+        return;
+    }
+    let numbers = crate::algos::numbers(markets).await.unwrap_or_default();
+    let orders = if kind == Kind::Fills {
+        rows_between(markets, venue, alias, Kind::OrderUpdates, window)
+            .await
+            .map(|held| crate::placed::known_orders(&held.rows))
+            .unwrap_or_default()
+    } else {
+        std::collections::HashMap::new()
+    };
+    crate::placed::mark(rows, kind, &numbers, &orders);
 }
 
 /// **One kind's rows of an account inside `[from, to)`**: the projection's,
@@ -879,6 +909,14 @@ pub(crate) async fn positions_now(
     Ok(Some(held))
 }
 
+/// Who placed each open order of a state set: its own client id and flags.
+async fn mark_now(markets: &Shared, kind: Kind, rows: &mut [Row]) {
+    if kind == Kind::Orders && !rows.is_empty() {
+        let numbers = crate::algos::numbers(markets).await.unwrap_or_default();
+        crate::placed::mark(rows, kind, &numbers, &std::collections::HashMap::new());
+    }
+}
+
 pub(crate) async fn now(markets: &Shared, venue: &str, alias: &str) -> Result<Value, Refused> {
     name("venue", venue)?;
     name("alias", alias)?;
@@ -898,11 +936,13 @@ pub(crate) async fn now(markets: &Shared, venue: &str, alias: &str) -> Result<Va
         {
             match newest_on(js, &subject(venue, alias, kind)).await {
                 Ok(Some((position, envelope))) if matches!(envelope.event, Event::StateSet(_)) => {
+                    let mut rows = stream_rows(kind, venue, alias, std::slice::from_ref(&envelope))?;
+                    mark_now(markets, kind, &mut rows).await;
                     found = Some(json!({
                         "read_micros": envelope.recv_micros,
                         "source": "stream",
                         "position": position,
-                        "rows": stream_rows(kind, venue, alias, std::slice::from_ref(&envelope))?,
+                        "rows": rows,
                     }));
                 }
                 Ok(_) => {}
@@ -916,9 +956,12 @@ pub(crate) async fn now(markets: &Shared, venue: &str, alias: &str) -> Result<Va
             && let Some(root) = projection_root(markets, venue)
         {
             let (v, a) = (venue.to_string(), alias.to_string());
-            let held = tokio::task::spawn_blocking(move || projected_newest(&root, &v, &a, kind))
+            let mut held = tokio::task::spawn_blocking(move || projected_newest(&root, &v, &a, kind))
                 .await
                 .map_err(unreadable)??;
+            if let Some((_, rows)) = held.as_mut() {
+                mark_now(markets, kind, rows).await;
+            }
             found = held.map(|(read, rows)| {
                 json!({
                     "read_micros": read,
@@ -1328,6 +1371,7 @@ async fn pump(
     deliver_policy: DeliverPolicy,
     queue: tokio::sync::mpsc::Sender<Sent>,
     behind: Arc<AtomicBool>,
+    numbers: crate::algos::Numbers,
 ) {
     let opened = async {
         js.get_stream(ACCOUNT_STREAM)
@@ -1354,9 +1398,12 @@ async fn pump(
     while let Some(message) = messages.next().await {
         let Ok(message) = message else { break };
         let Ok(info) = message.info() else { continue };
+        let data = String::from_utf8_lossy(&message.payload).into_owned();
+        // A fill or an order says who placed it (`account-data-access`).
+        let data = crate::placed::mark_live(&data, &numbers).unwrap_or(data);
         let sent = Sent::Event {
             id: info.stream_sequence,
-            data: String::from_utf8_lossy(&message.payload).into_owned(),
+            data,
         };
         match queue.try_send(sent) {
             Ok(()) => {}
@@ -1398,7 +1445,8 @@ pub async fn live_route(
     };
     let (queue, receiver) = tokio::sync::mpsc::channel(markets.queue);
     let behind = Arc::new(AtomicBool::new(false));
-    tokio::spawn(pump(js, sub, deliver, queue, behind.clone()));
+    let numbers = crate::algos::numbers(&markets).await.unwrap_or_default();
+    tokio::spawn(pump(js, sub, deliver, queue, behind.clone(), numbers));
     Sse::new(crate::live::events(receiver, behind))
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response()
