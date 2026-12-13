@@ -141,6 +141,7 @@
     "gross_usd": 623470.0,
     "limits": {},
     "measured_at": 1795900000000000,
+    "net_usd": 524470.0,
     "option_risk": {
       "awaiting_settlement": [],
       "discounts": {
@@ -475,6 +476,7 @@
     "gross_usd": null,
     "limits": {},
     "measured_at": 1795900000000000,
+    "net_usd": null,
     "option_risk": {
       "awaiting_settlement": [],
       "discounts": {
