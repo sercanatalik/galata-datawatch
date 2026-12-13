@@ -26,6 +26,18 @@ break. `galata_broker::grants::Grant` gains `leaf_only`, the same again.
 
 ### Added
 
+**A granted client's TWAP order on a shared account** (`add-exec-twap-orders`).
+A client places the venue's own time-weighted order on a Hyperliquid shared
+account (`type: twap`, `minutes`), held to a new optional limit, `twap_usd`,
+at the newest mid; the venue slices it, within its own slippage cap.
+`galata_wire::exec` gains `Command::PlaceTwap` and `Command::CancelTwap`
+(schema 3), `TwapRecord`, `ClientLimits::twap_usd`, and `twap`/`minutes` on
+an open order and an order update, which breaks a struct literal written
+against them. `galata_broker` gains the `EXEC_TWAPS` bucket and an identity,
+`exec-guard`, that reads it alone: its password must be in the vault before
+the new authorization table is deployed. A restart leaves a running TWAP
+running; a halt and the guard stop galata's, and leave one started by hand.
+
 **Capture: a walked bar width resumes from the record, and the status states
 the request weight spent** (`resume-walk-and-report-capture-weight`). On boot
 each `walk_candles` width is asked, per instrument, from the newest closed bar
@@ -804,7 +816,9 @@ commands share one budget, where each had the whole share. The guard's share
 follows what it guards (one look over every account and dex a minute, half
 as much again) in place of a fixed 0.02; it reads first the dexes
 galata-exec reported orders on, and cancels what it could read on an algo
-account where another dex could not be read.
+account where another dex could not be read. The API wallet's daily check, whose
+first ask comes at start when the budget is often spent, is asked again five
+minutes after the venue did not answer, until it does; it used to wait a day.
 
 **`galata-exec`: nothing from before a start is sent**
 (`skip-commands-before-start`). On an algo account on Hyperliquid, a command

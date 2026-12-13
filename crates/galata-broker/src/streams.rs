@@ -114,7 +114,7 @@ pub const FILE_STORE_BYTES: i64 = 4096 * MIB;
 /// **What each stream with no byte cap is allowed in the budget**: bounded by
 /// message count or small by nature, each named so that a new uncapped stream
 /// must be sized before it is deployed.
-pub const UNCAPPED_ALLOWANCE: [(&str, i64); 10] = [
+pub const UNCAPPED_ALLOWANCE: [(&str, i64); 11] = [
     (STATUS_STREAM, MIB),
     (LISTINGS_STREAM, 16 * MIB),
     (WATCHLIST_STREAM, MIB),
@@ -125,6 +125,8 @@ pub const UNCAPPED_ALLOWANCE: [(&str, i64); 10] = [
     (EXEC_ORDER_STREAM, 64 * MIB),
     (STRATEGY_WINDOW_STREAM, 64 * MIB),
     (EXEC_STREAM, MIB),
+    // A few hundred bytes a TWAP, one key each, history one.
+    (EXEC_TWAPS_STREAM, 4 * MIB),
 ];
 
 /// The bytes the table may come to: each cap, and each uncapped stream's
@@ -308,13 +310,15 @@ pub async fn apply(client: &AdminClient) -> Vec<Applied> {
 pub const BACKUP_CONSUMER: &str = "backup";
 
 /// The streams the backup host follows.
-pub const BACKED_UP: [&str; 5] = [
+pub const BACKED_UP: [&str; 6] = [
     ALGOS_STREAM,
     STRATEGIES_STREAM,
     WATCHLIST_STREAM,
     ALGO_CHANGES_STREAM,
     // The execution halts (add-hyperliquid-algo-execution).
     EXEC_STREAM,
+    // The TWAP records (add-exec-twap-orders): attribution rests on them.
+    EXEC_TWAPS_STREAM,
 ];
 
 /// The backup consumer's settings: every message from the first, each
@@ -440,6 +444,15 @@ pub const EXEC_STREAM: &str = "KV_EXEC";
 /// and when, as far back as anyone will ask.
 pub const EXEC_HISTORY: i64 = 64;
 
+/// **galata's record of each TWAP it started** (`twap-orders`, design D2): one
+/// key per TWAP, `<venue>.<alias>.<twap id>`, written by galata-exec alone and
+/// kept without age, since a slice's fill is attributed through it for as
+/// long as fills are read.
+pub const EXEC_TWAPS_BUCKET: &str = "EXEC_TWAPS";
+
+/// The stream behind [`EXEC_TWAPS_BUCKET`].
+pub const EXEC_TWAPS_STREAM: &str = "KV_EXEC_TWAPS";
+
 /// The subject one algo's changes are published under.
 pub fn algo_changes_subject(name: &str) -> String {
     format!("algos.changes.{name}")
@@ -563,6 +576,15 @@ pub fn table() -> Vec<Stream> {
             max_age: Duration::ZERO,
             max_bytes: -1,
             max_messages_per_subject: EXEC_HISTORY,
+            duplicate_window: Duration::ZERO,
+        },
+        Stream {
+            kind: Kind::KeyValue,
+            name: EXEC_TWAPS_STREAM,
+            subjects: vec![format!("$KV.{EXEC_TWAPS_BUCKET}.>")],
+            max_age: Duration::ZERO,
+            max_bytes: -1,
+            max_messages_per_subject: 1,
             duplicate_window: Duration::ZERO,
         },
     ]
@@ -764,7 +786,7 @@ mod tests {
     }
 
     #[test]
-    fn the_backup_host_follows_the_five_authoritative_streams_from_the_first_message() {
+    fn the_backup_host_follows_the_six_authoritative_streams_from_the_first_message() {
         let names: Vec<&str> = table().iter().map(|s| s.name).collect();
         for stream in BACKED_UP {
             assert!(names.contains(&stream), "{stream} is declared");
@@ -776,7 +798,8 @@ mod tests {
                 "KV_STRATEGIES",
                 "KV_WATCHLIST",
                 "ALGO_CHANGES",
-                "KV_EXEC"
+                "KV_EXEC",
+                "KV_EXEC_TWAPS"
             ]
         );
         let c = backup_consumer();

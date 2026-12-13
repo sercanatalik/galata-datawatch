@@ -54,7 +54,10 @@ class Horizon:
     def declared(cls, name: str, table: dict) -> "Horizon":
         if name not in WIDTH_US:
             raise ValueError(f"varcov.{name}: not a width this calculator builds ({', '.join(WIDTH_US)})")
-        known = {"bars", "corr", "model", "dist", "lam", "deseasonalise", "min_obs", "instruments"}
+        # `verdict` names the recorded re-run a fitted horizon rests on: the
+        # Rust calculator requires it (port-fitted-covariance-to-rust), this
+        # one only reads past it.
+        known = {"bars", "corr", "model", "dist", "lam", "deseasonalise", "min_obs", "instruments", "verdict"}
         unknown = set(table) - known
         if unknown:
             raise ValueError(f"varcov.{name}: unknown key(s) {', '.join(sorted(unknown))}")
@@ -65,6 +68,7 @@ class Horizon:
             if not isinstance(names, list) or len(set(names)) != len(names) or len(names) < 2 or not all(isinstance(n, str) and n for n in names):
                 raise ValueError(f"varcov.{name}: instruments must name at least two tickers, each once")
             table = {**table, "instruments": tuple(sorted(names))}
+        table = {k: v for k, v in table.items() if k != "verdict"}
         return cls(name=name, **table)
 
     @property

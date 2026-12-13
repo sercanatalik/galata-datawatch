@@ -259,6 +259,12 @@ def an_undeclarable_correlation_model_is_refused():
         varcov.Horizon.declared("4h", {"bars": "4h", "corr": "bekk"})
 
 
+def a_fitted_horizons_verdict_is_read_past():
+    """The Rust calculator needs `verdict`; this one reads the same file and ignores it."""
+    hz = varcov.Horizon.declared("4h", {"bars": "4h", "model": "garch", "dist": "t", "corr": "ccc", "verdict": "planning/preregistered/fitted-rerun-in-rust.md"})
+    assert (hz.model, hz.corr, hz.fitted) == ("garch", "ccc", True)
+
+
 def an_unknown_key_is_a_bad_argument(tmp_path):
     (tmp_path / "tape").mkdir()
     config = tmp_path / "signals.toml"

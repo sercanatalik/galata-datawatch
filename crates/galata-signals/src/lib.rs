@@ -7,6 +7,9 @@
 //! 1m bars, 1d and 1w from 1d, λ = 0.94) with what is derived from their Σ:
 //! beta to BTC, absorption, surprise and turbulence. The rows are the signals
 //! schema's, as `py/signals` writes them for these horizons, field for field.
+//! `varcov`'s fitted horizons (5m, 1h, 4h: a GARCH-family margin per
+//! instrument and CCC or DCC) follow in [`fitted`]
+//! (`port-fitted-covariance-to-rust`), once each names its recorded re-run.
 //!
 //! **The tape is the cursor**: a horizon is computed only when its newest
 //! closed bar is later than the newest `asof` stored for it, and history is
@@ -25,6 +28,7 @@ pub mod carry;
 pub mod cascade;
 pub mod compare;
 pub mod declared;
+pub mod fitted;
 pub mod flow;
 pub mod frontier;
 pub mod funding;

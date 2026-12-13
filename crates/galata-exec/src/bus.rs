@@ -25,7 +25,7 @@
 //!                                                            .refusals
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -33,8 +33,8 @@ use async_nats::jetstream::consumer::{DeliverPolicy, pull::OrderedConfig};
 use async_nats::jetstream::{self, consumer::AckPolicy, consumer::pull, kv};
 use futures_util::StreamExt;
 use galata_broker::streams::{
-    ACCOUNT_STREAM, ALGOS_BUCKET, EXEC_BUCKET, EXEC_ORDER_STREAM, exec_orders_subject,
-    strategy_subject,
+    ACCOUNT_STREAM, ALGOS_BUCKET, EXEC_BUCKET, EXEC_ORDER_STREAM, EXEC_TWAPS_BUCKET,
+    exec_orders_subject, strategy_subject,
 };
 use galata_broker::{GALATA_EXEC, GALATA_EXEC_INBOX};
 use galata_wire::client_id::{self, ClientId};
@@ -65,6 +65,23 @@ pub const DEADLINE_RENEW: Duration = Duration::from_secs(20);
 /// How often a refused venue deadline, the wallet and the margins are asked again.
 pub const DAILY: Duration = Duration::from_secs(86_400);
 
+/// How soon the daily check is made again when the venue did not answer the
+/// wallet's question. Its first ask comes at start, when the venue budget is
+/// often spent, and a refused ask used to leave the wallet unread for a day
+/// (`bound-exec-venue-waits`).
+pub const WALLET_RETRY: Duration = Duration::from_secs(300);
+
+/// When the daily check is next made after asking the wallet: `None` keeps
+/// the day's period; a question the venue did not answer is asked again
+/// after [`WALLET_RETRY`]. An expired or unapproved wallet is not retried:
+/// it ends galata-exec.
+fn wallet_retry<T>(read: &Result<T, StartRefusal>) -> Option<Duration> {
+    match read {
+        Ok(_) | Err(StartRefusal::Expired(_)) | Err(StartRefusal::NotApproved) => None,
+        Err(_) => Some(WALLET_RETRY),
+    }
+}
+
 /// How far before the rebuild the account window is replayed from.
 pub const REPLAY_BEFORE_MS: u64 = 5 * 60_000;
 
@@ -79,6 +96,308 @@ pub(crate) async fn send<T: serde::Serialize>(js: &jetstream::Context, subject: 
     if let Err(e) = stored.await {
         tracing::warn!(subject, error = %e, "the strategy window was not published");
     }
+}
+
+/// **A TWAP's word to its client** (`twap-orders`): `running`, `finished`
+/// or `cancelled`, with its total size and length; `order_id` is its TWAP id.
+pub(crate) fn twap_update(
+    t: &crate::exec::Twap,
+    status: &str,
+    reason: Option<String>,
+) -> OrderUpdate {
+    OrderUpdate {
+        cloid: t.cloid.clone(),
+        order_id: Some(t.twap_id.to_string()),
+        by: "exec".into(),
+        status: status.into(),
+        coin: Some(t.coin.clone()),
+        side: Some(t.side),
+        size: Some(t.size),
+        remaining: Some(t.remaining()),
+        price: None,
+        reduce_only: false,
+        trigger: None,
+        reason,
+        twap: true,
+        minutes: Some(t.minutes),
+        at_ms: now_ms(),
+    }
+}
+
+/// **A client's complete open set on `alias`**: its resting orders as the
+/// ledger last stated them, and its running TWAPs (design D9).
+pub(crate) fn client_open<V: Venue>(exec: &mut Exec<V>, alias: &str, name: &str) -> Vec<OpenOrder> {
+    let mut orders: Vec<OpenOrder> = exec
+        .book_mut(alias)
+        .open_orders
+        .get(name)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|o| !o.twap)
+        .collect();
+    orders.extend(
+        exec.twaps_on(alias)
+            .into_iter()
+            .filter(|t| client_id::window_name(&t.client) == name)
+            .map(crate::exec::Twap::open_order),
+    );
+    orders
+}
+
+/// **What became of galata's TWAPs since last asked** (`twap-orders`): each
+/// one started is recorded and told to its client, each one ended is told,
+/// and each client concerned is sent its open set with its running TWAPs.
+pub(crate) async fn publish_twaps<V: Venue>(
+    js: &jetstream::Context,
+    exec: &mut Exec<V>,
+    venue: &str,
+    records: Option<&kv::Store>,
+) {
+    let started = exec.take_started_twaps();
+    let ended = exec.take_ended_twaps();
+    let mut touched: BTreeSet<(String, String)> = BTreeSet::new();
+    for t in &started {
+        let record = galata_wire::exec::TwapRecord {
+            venue: galata_wire::Venue::new(venue).expect("a venue galata-exec serves"),
+            alias: galata_wire::Account::new(&t.alias).expect("an account galata-exec serves"),
+            twap_id: t.twap_id,
+            client: t.client.clone(),
+            cloid: t.cloid.clone(),
+            strategy: t.strategy.clone(),
+            ticker: t.ticker.clone(),
+            dex: t.dex.clone(),
+            recorded_micros: i64::try_from(now_ms())
+                .unwrap_or(i64::MAX)
+                .saturating_mul(1000),
+        };
+        let kept = match records {
+            Some(kv) => kv
+                .put(
+                    record.key(),
+                    serde_json::to_vec(&record).expect("serialises").into(),
+                )
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            None => Err("the TWAP records are not open".into()),
+        };
+        if let Err(e) = kept {
+            // A halt or the guard then takes it as one placed by hand, until
+            // its length has passed: said loudly.
+            tracing::error!(alias = t.alias, twap_id = t.twap_id, error = %e, "a TWAP was not recorded");
+            exec.fail(format!(
+                "{}: TWAP {} was not recorded: {e}",
+                t.alias, t.twap_id
+            ));
+        }
+        let name = client_id::window_name(&t.client);
+        send(
+            js,
+            strategy_subject(venue, &t.alias, &name, "order_updates"),
+            &twap_update(t, "running", None),
+        )
+        .await;
+        touched.insert((t.alias.clone(), name));
+    }
+    for (t, why) in &ended {
+        let (status, reason) = if why == "finished" {
+            ("finished", None)
+        } else {
+            ("cancelled", Some(why.clone()))
+        };
+        let name = client_id::window_name(&t.client);
+        send(
+            js,
+            strategy_subject(venue, &t.alias, &name, "order_updates"),
+            &twap_update(t, status, reason),
+        )
+        .await;
+        touched.insert((t.alias.clone(), name));
+    }
+    for (alias, name) in touched {
+        let set = OpenOrders {
+            as_of_ms: now_ms(),
+            orders: client_open(exec, &alias, &name),
+        };
+        send(
+            js,
+            strategy_subject(venue, &alias, &name, "open_orders"),
+            &set,
+        )
+        .await;
+    }
+}
+
+/// **Take back the TWAPs galata started on `alias` before this run**
+/// (design D10): each one its record names whose placement the order stream
+/// still holds and whose length has not passed, with what the venue says
+/// its slices filled. The record holds no size: the placement does. A start
+/// cancel never touches a TWAP, so these run on whatever galata-exec did.
+pub(crate) async fn retake_twaps<V: Venue>(
+    js: &jetstream::Context,
+    exec: &mut Exec<V>,
+    venue: &V,
+    venue_name: &str,
+    alias: &str,
+    records: Option<&kv::Store>,
+) {
+    let Some(kv) = records else { return };
+    let recorded = match twap_records_of(kv, venue_name, alias).await {
+        Ok(recorded) => recorded,
+        Err(why) => {
+            exec.fail(format!(
+                "{alias}: the TWAP records could not be read: {why}"
+            ));
+            return;
+        }
+    };
+    if recorded.is_empty() {
+        return;
+    }
+    let placed = match twap_placements(js, venue_name, alias).await {
+        Ok(placed) => placed,
+        Err(why) => {
+            exec.fail(format!(
+                "{alias}: the TWAP placements could not be read: {why}"
+            ));
+            return;
+        }
+    };
+    // What each TWAP's slices filled, by its TWAP id, as the venue says.
+    let mut filled: BTreeMap<u64, (Decimal, BTreeSet<String>)> = BTreeMap::new();
+    if let Some(sub) = exec.sub_of(alias) {
+        match venue
+            .info(serde_json::json!({"type": "userTwapSliceFills", "user": sub.text()}))
+            .await
+        {
+            Ok(fills) => {
+                for row in fills.as_array().into_iter().flatten() {
+                    let size = row["fill"]["sz"]
+                        .as_str()
+                        .and_then(|s| s.parse::<Decimal>().ok());
+                    let trade = match &row["fill"]["tid"] {
+                        serde_json::Value::String(t) => Some(t.clone()),
+                        serde_json::Value::Number(t) => Some(t.to_string()),
+                        _ => None,
+                    };
+                    if let (Some(id), Some(size), Some(trade)) =
+                        (row["twapId"].as_u64(), size, trade)
+                    {
+                        let (sum, seen) = filled.entry(id).or_default();
+                        if seen.insert(trade) {
+                            *sum += size;
+                        }
+                    }
+                }
+            }
+            Err(e) => tracing::warn!(alias, error = %e, "the TWAP slice fills could not be read"),
+        }
+    }
+    let now = now_ms();
+    for record in recorded {
+        let Some((t, received_micros)) = placed.get(&record.cloid) else {
+            tracing::warn!(
+                alias,
+                twap_id = record.twap_id,
+                "a recorded TWAP's placement is no longer held: taken as ended"
+            );
+            continue;
+        };
+        let twap = crate::exec::Twap {
+            alias: alias.to_string(),
+            twap_id: record.twap_id,
+            cloid: record.cloid.clone(),
+            client: record.client.clone(),
+            strategy: record.strategy.clone(),
+            ticker: t.ticker.clone(),
+            dex: t.dex.clone(),
+            coin: Assets::coin(t.ticker.as_str(), t.dex.as_deref()),
+            side: t.side,
+            size: t.size,
+            filled: filled
+                .get(&record.twap_id)
+                .map(|(sum, _)| *sum)
+                .unwrap_or_default(),
+            counted: filled
+                .remove(&record.twap_id)
+                .map(|(_, seen)| seen)
+                .unwrap_or_default(),
+            minutes: t.minutes,
+            started_ms: u64::try_from(received_micros / 1000).unwrap_or(0),
+        };
+        if twap.ends_ms() <= now || twap.filled >= twap.size {
+            continue;
+        }
+        tracing::info!(
+            alias,
+            twap_id = twap.twap_id,
+            "a running TWAP is taken back"
+        );
+        exec.adopt_twap(twap);
+    }
+}
+
+/// **Every TWAP record of `alias`**, read from the bucket.
+pub(crate) async fn twap_records_of(
+    kv: &kv::Store,
+    venue: &str,
+    alias: &str,
+) -> Result<Vec<galata_wire::exec::TwapRecord>, String> {
+    let prefix = format!("{venue}.{alias}.");
+    let mut keys = kv.keys().await.map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    while let Some(key) = keys.next().await {
+        let key = key.map_err(|e| e.to_string())?;
+        if !key.starts_with(&prefix) {
+            continue;
+        }
+        if let Some(value) = kv.get(&key).await.map_err(|e| e.to_string())?
+            && let Ok(record) = serde_json::from_slice(&value)
+        {
+            out.push(record);
+        }
+    }
+    Ok(out)
+}
+
+/// **Every TWAP placement the order stream still holds for `alias`**, by
+/// client id, with when galata-markets received it.
+pub(crate) async fn twap_placements(
+    js: &jetstream::Context,
+    venue: &str,
+    alias: &str,
+) -> Result<BTreeMap<String, (galata_wire::exec::PlaceTwap, i64)>, String> {
+    let consumer = js
+        .get_stream(EXEC_ORDER_STREAM)
+        .await
+        .map_err(|e| e.to_string())?
+        .create_consumer(OrderedConfig {
+            filter_subject: exec_orders_subject(venue, alias),
+            deliver_policy: DeliverPolicy::All,
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut pending = consumer.cached_info().num_pending;
+    let mut out = BTreeMap::new();
+    if pending == 0 {
+        return Ok(out);
+    }
+    let mut messages = consumer.messages().await.map_err(|e| e.to_string())?;
+    while pending > 0 {
+        let Some(message) = messages.next().await else {
+            break;
+        };
+        let message = message.map_err(|e| e.to_string())?;
+        if let Ok(m) = serde_json::from_slice::<Message>(&message.payload)
+            && let Command::PlaceTwap(t) = m.command
+        {
+            out.insert(t.cloid.clone(), (t, m.received_micros));
+        }
+        pending = message.info().map(|i| i.pending).unwrap_or(0);
+    }
+    Ok(out)
 }
 
 /// A strategy's complete set of positions.
@@ -446,6 +765,7 @@ async fn record_shared<V: Venue>(
             remaining: o["sz"].as_str().and_then(|s| s.parse().ok()),
             price: price.as_str().and_then(|s| s.parse().ok()),
             trigger,
+            twap: false,
         });
     }
     Ok((held, at_ms, by))
@@ -504,6 +824,9 @@ fn exec_update(command: &Command, outcome: &Outcome) -> Option<OrderUpdate> {
             None,
         ),
         Command::CancelStrategy | Command::CancelStrategyProtective => return None,
+        // A TWAP's life is told by galata's record of it, not as an order
+        // update (`twap-orders`).
+        Command::PlaceTwap(_) | Command::CancelTwap { .. } => return None,
     };
     Some(OrderUpdate {
         cloid,
@@ -516,6 +839,8 @@ fn exec_update(command: &Command, outcome: &Outcome) -> Option<OrderUpdate> {
         remaining: None,
         price,
         reduce_only,
+        twap: false,
+        minutes: None,
         at_ms: now_ms(),
         trigger,
         reason: None,
@@ -571,6 +896,8 @@ pub fn venue_update(o: &galata_wire::Order, cloid: &str, happened_ms: u64) -> Op
         // What the venue's update states of it; its reduce-only flag is on
         // galata-exec's own update of the placement.
         reduce_only: false,
+        twap: false,
+        minutes: None,
         at_ms: happened_ms,
         trigger,
         reason: o.reason.clone(),
@@ -588,6 +915,7 @@ pub fn open_order_of(o: &galata_wire::Order, cloid: &str) -> OpenOrder {
         remaining: o.remaining,
         price: stated_price(o),
         trigger: trigger_of(o),
+        twap: false,
     }
 }
 
@@ -605,6 +933,37 @@ pub async fn connect(url: &str, password: &str) -> Result<async_nats::Client, St
         .connect(url)
         .await
         .map_err(|e| format!("the bus at {url} could not be reached as {GALATA_EXEC}: {e}"))
+}
+
+/// **Connect as the guard** (`exec-guard`, `add-exec-twap-orders`): it reads
+/// galata's TWAP records and nothing else.
+pub async fn connect_guard(url: &str, password: &str) -> Result<async_nats::Client, String> {
+    async_nats::ConnectOptions::with_user_and_password(
+        galata_broker::GALATA_EXEC_GUARD.into(),
+        password.into(),
+    )
+    .custom_inbox_prefix(galata_broker::GALATA_EXEC_GUARD_INBOX)
+    .request_timeout(Some(Duration::from_secs(5)))
+    .connect(url)
+    .await
+    .map_err(|e| format!("the bus at {url} could not be reached as exec-guard: {e}"))
+}
+
+/// **galata's TWAP records on `aliases`**, as the guard reads them.
+pub async fn guard_twap_records(
+    client: &async_nats::Client,
+    venue: &str,
+    aliases: &[String],
+) -> Result<Vec<galata_wire::exec::TwapRecord>, String> {
+    let kv = jetstream::new(client.clone())
+        .get_key_value(EXEC_TWAPS_BUCKET)
+        .await
+        .map_err(|e| format!("the TWAP records could not be opened: {e}"))?;
+    let mut out = Vec::new();
+    for alias in aliases {
+        out.extend(twap_records_of(&kv, venue, alias).await?);
+    }
+    Ok(out)
 }
 
 /// The halt key of an account.
@@ -779,6 +1138,16 @@ pub async fn serve<V: Venue>(
         }
     }
     read_trust(&mut exec, &status, venue_name, aliases);
+    // The TWAP records (`twap-orders`): written as each TWAP starts. Not
+    // being able to open them never holds the start back; each TWAP not
+    // recorded is then said as a failure.
+    let twap_records = match js.get_key_value(EXEC_TWAPS_BUCKET).await {
+        Ok(kv) => Some(kv),
+        Err(e) => {
+            tracing::warn!(error = %e, "the TWAP records could not be opened");
+            None
+        }
+    };
     // On a shared account the start cancel tells an algo's order by its
     // number, so the numbers are read first where one is declared. Not being
     // able to read them never holds the start cancel back: a client's orders
@@ -863,6 +1232,21 @@ pub async fn serve<V: Venue>(
             keep_positions(&mut exec, alias, strategy, &window);
         }
         windows.insert(alias.clone(), window);
+    }
+    // The TWAPs galata started before this run, still running: taken back
+    // from their records and their placements (`twap-orders`, design D10).
+    for alias in aliases {
+        if exec.is_shared(alias) {
+            retake_twaps(
+                &js,
+                &mut exec,
+                venue,
+                venue_name,
+                alias,
+                twap_records.as_ref(),
+            )
+            .await;
+        }
     }
     write(&exec);
 
@@ -1034,6 +1418,7 @@ pub async fn serve<V: Venue>(
                         }
                         Err(e) => tracing::warn!(error = %e, "a command that is not one was acknowledged and dropped"),
                     }
+                    publish_twaps(&js, &mut exec, venue_name, twap_records.as_ref()).await;
                     write(&exec);
                 }
                 Some(frame) = account_frames.next() => {
@@ -1081,6 +1466,13 @@ pub async fn serve<V: Venue>(
                             // asked whose a fill is: most here are the
                             // owner's own, and a client's order is known by
                             // the id the venue gave it when it was placed.
+                            // A slice of a TWAP galata started bears no
+                            // client id: it is the client's by its TWAP id.
+                            if let Some(twap_id) = f.twap_id
+                                && let Some(cloid) = exec.twap_filled(&alias, twap_id, &f.trade_id, f.size)
+                            {
+                                window.learn(&f.order_id, &cloid);
+                            }
                             let mut fill = account_fill(f);
                             fill.time_ms = happened_ms;
                             if let Some((Some(name), published)) = window.take(fill, client_window) {
@@ -1091,6 +1483,7 @@ pub async fn serve<V: Venue>(
                             if window.reconcile(now_ms()) {
                                 tracing::warn!(alias, mismatched = ?window.mismatched, "the shared account against the venue");
                             }
+                            publish_twaps(&js, &mut exec, venue_name, twap_records.as_ref()).await;
                         }
                         Event::Fill(f) => {
                             let mut fill = account_fill(f);
@@ -1126,9 +1519,10 @@ pub async fn serve<V: Venue>(
                                 }
                             }
                             exec.book_mut(&alias).open_orders = by.clone();
-                            for (name, orders) in by {
-                                let set = OpenOrders { as_of_ms: at_ms, orders };
-                                send(&js, strategy_subject(venue_name, &alias, &name, "open_orders"), &set)
+                            for name in by.keys() {
+                                // Its running TWAPs with its resting orders.
+                                let set = OpenOrders { as_of_ms: at_ms, orders: client_open(&mut exec, &alias, name) };
+                                send(&js, strategy_subject(venue_name, &alias, name, "open_orders"), &set)
                                     .await;
                             }
                         }
@@ -1155,6 +1549,7 @@ pub async fn serve<V: Venue>(
                                         remaining: o.remaining,
                                         price: o.limit_price,
                                         trigger: None,
+                                        twap: false,
                                     });
                                 }
                             }
@@ -1231,6 +1626,8 @@ pub async fn serve<V: Venue>(
                     exec.set_halt(&alias, on).await;
                 let (by, at) = if on { who(&entry.value) } else { (None, None) };
                 exec.halted_by(&alias, by, at);
+                    // The TWAPs a halt cancelled, told to their clients.
+                    publish_twaps(&js, &mut exec, venue_name, twap_records.as_ref()).await;
                     write(&exec);
                 }
                 _ = heartbeat.tick() => {
@@ -1246,6 +1643,9 @@ pub async fn serve<V: Venue>(
                         exec.set_window(alias, window, unbuilt);
                     }
                     read_trust(&mut exec, &status, venue_name, aliases);
+                    // A TWAP whose length has passed runs no more.
+                    exec.expire_twaps(now_ms());
+                    publish_twaps(&js, &mut exec, venue_name, twap_records.as_ref()).await;
                     exec.beat();
                     write(&exec);
                 }
@@ -1307,13 +1707,22 @@ pub async fn serve<V: Venue>(
                     if !exec.deadline_set() {
                         exec.deadline().await;
                     }
-                    match accounts::wallet(venue, wallet.master, wallet.agent, now_ms(), wallet.warn_days).await {
+                    let read = accounts::wallet(venue, wallet.master, wallet.agent, now_ms(), wallet.warn_days).await;
+                    let retry = wallet_retry(&read);
+                    match read {
                         Ok(w) => exec.set_wallet(&w),
                         Err(e @ StartRefusal::Expired(_)) | Err(e @ StartRefusal::NotApproved) => {
                             write(&exec);
                             return Err(e.to_string());
                         }
-                        Err(e) => tracing::warn!(error = %e, "the wallet could not be checked today"),
+                        Err(e) => tracing::warn!(
+                            error = %e,
+                            retry_in_s = WALLET_RETRY.as_secs(),
+                            "the wallet could not be checked: asked again shortly"
+                        ),
+                    }
+                    if let Some(after) = retry {
+                        daily.reset_after(after);
                     }
                     write(&exec);
                 }
@@ -1323,6 +1732,47 @@ pub async fn serve<V: Venue>(
 
 #[cfg(test)]
 mod tests {
+    // --- The wallet asked again soon when the venue did not answer.
+
+    #[test]
+    fn a_wallet_question_the_venue_did_not_answer_is_asked_again_soon_and_no_other() {
+        use super::{StartRefusal, WALLET_RETRY, wallet_retry};
+        use crate::venue::VenueError;
+        let unanswered: Result<(), StartRefusal> = Err(StartRefusal::Unasked(VenueError {
+            what: "extraAgents".into(),
+            why: "the venue budget is spent".into(),
+        }));
+        assert_eq!(wallet_retry(&unanswered), Some(WALLET_RETRY));
+        assert_eq!(
+            wallet_retry(&Ok::<(), StartRefusal>(())),
+            None,
+            "an answer keeps the day"
+        );
+        // These end galata-exec; nothing is asked again.
+        assert_eq!(wallet_retry(&Err::<(), _>(StartRefusal::NotApproved)), None);
+        assert_eq!(
+            wallet_retry(&Err::<(), _>(StartRefusal::Expired("then".into()))),
+            None
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_an_unanswered_ask_the_daily_check_comes_back_in_minutes_then_keeps_the_day() {
+        use super::{DAILY, WALLET_RETRY};
+        let mut daily = tokio::time::interval(DAILY);
+        let start = tokio::time::Instant::now();
+        daily.tick().await; // the ask at start, refused
+        daily.reset_after(WALLET_RETRY);
+        daily.tick().await; // asked again, answered
+        assert_eq!(start.elapsed(), WALLET_RETRY);
+        daily.tick().await;
+        assert_eq!(
+            start.elapsed(),
+            WALLET_RETRY + DAILY,
+            "the day runs from the answer"
+        );
+    }
+
     // --- A turn that held the loop does not end it (`keep-exec-up`).
 
     #[test]

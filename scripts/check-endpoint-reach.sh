@@ -162,6 +162,10 @@ EXPOSE_ALLOWED = {
     # (`Secret::expose`). Added 2026-12-02 with `add-hyperliquid-algo-execution`.
     "crates/galata-exec/src/run.rs",
     "crates/galata-exec/src/bin/galata-exec.rs",
+    # The guard's `exec-guard` bus password, to the connection, for galata's
+    # TWAP records (`Secret::expose`). Added 2026-12-13 with
+    # `add-exec-twap-orders`.
+    "crates/galata-exec/src/bin/galata-exec-guard.rs",
     # An address and the fingerprint key into the HMAC, never out of it
     # (`Secret::expose`). Added with the same change;
     # `check-no-address-in-names.sh` holds where an address may go.

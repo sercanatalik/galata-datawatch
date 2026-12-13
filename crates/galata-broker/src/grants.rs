@@ -250,6 +250,7 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
         crate::streams::EXEC_ORDER_STREAM,
         crate::streams::STRATEGY_WINDOW_STREAM,
         crate::streams::EXEC_STREAM,
+        crate::streams::EXEC_TWAPS_STREAM,
     ] {
         markets.push(format!("$JS.API.STREAM.INFO.{stream}"));
         // An unnamed consumer — an ordered replay — is created on the stream's
@@ -318,6 +319,13 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
     ));
     markets.push(format!("$JS.FC.{}.>", crate::streams::EXEC_STREAM));
     markets.push(format!("$KV.{}.>", crate::streams::EXEC_BUCKET));
+    // **The TWAP records, read only** (`add-exec-twap-orders`, design D2):
+    // galata-exec writes them; galata-markets reads a key directly, and
+    // watches the bucket through the consumers above.
+    markets.push(format!(
+        "$JS.API.DIRECT.GET.{}.>",
+        crate::streams::EXEC_TWAPS_STREAM
+    ));
     markets.push(format!(
         "$JS.API.STREAM.MSG.GET.{}",
         crate::streams::STRATEGY_WINDOW_STREAM
@@ -352,14 +360,16 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
     // (`add-hyperliquid-algo-execution`). It reads the real algo orders,
     // acknowledging each, the account window its fills arrive on, the algo
     // records and the halts, through consumers of its own, and publishes each
-    // strategy's own book under `strategies.>` and nothing else. It writes no
-    // record, no halt and no order: those are galata-markets'.
+    // strategy's own book under `strategies.>`, and the TWAP records it
+    // alone writes (below). It writes no algo record, no halt and no order:
+    // those are galata-markets'.
     let mut exec = vec!["strategies.>".into()];
     for stream in [
         crate::streams::EXEC_ORDER_STREAM,
         crate::streams::ACCOUNT_STREAM,
         crate::streams::ALGOS_STREAM,
         crate::streams::EXEC_STREAM,
+        crate::streams::EXEC_TWAPS_STREAM,
     ] {
         exec.push(format!("$JS.API.STREAM.INFO.{stream}"));
         exec.push(format!("$JS.API.CONSUMER.CREATE.{stream}"));
@@ -380,6 +390,15 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
         "$JS.API.STREAM.INFO.{}",
         crate::streams::STRATEGY_WINDOW_STREAM
     ));
+    // **Its one write: the TWAP records** (`add-exec-twap-orders`, design
+    // D2): a put of one TWAP's key, a key read directly, never the bucket's
+    // purge. Nobody else writes one.
+    exec.push(format!(
+        "$JS.API.DIRECT.GET.{}.>",
+        crate::streams::EXEC_TWAPS_STREAM
+    ));
+    exec.push(format!("$JS.FC.{}.>", crate::streams::EXEC_TWAPS_STREAM));
+    exec.push(format!("$KV.{}.>", crate::streams::EXEC_TWAPS_BUCKET));
     grants.push(Grant {
         identity: GALATA_EXEC.into(),
         publish: exec,
@@ -406,6 +425,25 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
         identity: GALATA_BACKUP.into(),
         publish: backup,
         subscribe: vec![format!("{GALATA_BACKUP_INBOX}.>")],
+        leaf_only: false,
+    });
+    // **galata-exec's guard, which only reads the TWAP records**
+    // (`add-exec-twap-orders`, design D2): the bucket's stream described, its
+    // keys listed through a consumer of its own, a key read directly. No
+    // write, no data subject, no other stream.
+    let twaps = crate::streams::EXEC_TWAPS_STREAM;
+    let mut guard = vec![
+        format!("$JS.API.STREAM.INFO.{twaps}"),
+        format!("$JS.API.CONSUMER.CREATE.{twaps}"),
+    ];
+    for verb in ["CREATE", "DELETE", "INFO", "MSG.NEXT"] {
+        guard.push(format!("$JS.API.CONSUMER.{verb}.{twaps}.>"));
+    }
+    guard.push(format!("$JS.API.DIRECT.GET.{twaps}.>"));
+    grants.push(Grant {
+        identity: GALATA_EXEC_GUARD.into(),
+        publish: guard,
+        subscribe: vec![format!("{GALATA_EXEC_GUARD_INBOX}.>")],
         leaf_only: false,
     });
     Grants(grants)
@@ -509,6 +547,14 @@ pub const GALATA_EXEC: &str = "exec";
 /// The inbox prefix [`GALATA_EXEC`] connects with, and the only one it may
 /// hear on.
 pub const GALATA_EXEC_INBOX: &str = "_INBOX_EXEC";
+
+/// **galata-exec's guard** (`add-exec-twap-orders`, design D2): it reads
+/// galata's TWAP records, to tell galata's running TWAPs from ones placed by
+/// hand while galata-exec is down, and nothing else.
+pub const GALATA_EXEC_GUARD: &str = "exec-guard";
+
+/// The inbox prefix [`GALATA_EXEC_GUARD`] connects with.
+pub const GALATA_EXEC_GUARD_INBOX: &str = "_INBOX_EXEC_GUARD";
 /// The backup host's identity (`add-state-backup`): it may only fetch from and
 /// acknowledge its own consumers.
 pub const GALATA_BACKUP: &str = "backup";
@@ -866,6 +912,8 @@ mod tests {
             assert!(markets.publish.contains(get), "missing {get}");
         }
         assert!(markets.publish.contains(&"$KV.WATCHLIST.>".to_string()));
+        // The TWAP records are galata-exec's to write: it reads them alone.
+        assert!(!markets.publish.contains(&"$KV.EXEC_TWAPS.>".to_string()));
         // Its one data subject: the paper orders it has checked
         // (`add-paper-trading`, design D2).
         assert!(markets.publish.contains(&"paper.orders.>".to_string()));
@@ -894,6 +942,7 @@ mod tests {
                     || subject == "$JS.API.DIRECT.GET.KV_EXEC.>"
                     || subject == "$JS.FC.KV_EXEC.>"
                     || subject == "$KV.EXEC.>"
+                    || subject == "$JS.API.DIRECT.GET.KV_EXEC_TWAPS.>"
                     || gets.contains(subject),
                 "it administers no stream and publishes no data: {subject}"
             );
@@ -972,7 +1021,12 @@ mod tests {
     #[test]
     fn only_galata_markets_writes_the_watchlist() {
         for grant in table(&["hyperliquid", "derive-xyz"], &["hyperliquid"]).iter() {
-            let writes = grant.publish.iter().any(|s| s.starts_with("$KV."));
+            // galata-exec writes one bucket, the TWAP records
+            // (`add-exec-twap-orders`), and no other.
+            let writes = grant
+                .publish
+                .iter()
+                .any(|s| s.starts_with("$KV.") && s != "$KV.EXEC_TWAPS.>");
             assert_eq!(
                 writes,
                 grant.identity == GALATA_MARKETS,
@@ -1007,6 +1061,7 @@ mod tests {
                 || grant.identity == GALATA_PAPER
                 || grant.identity == GALATA_ALGOS
                 || grant.identity == GALATA_EXEC
+                || grant.identity == GALATA_EXEC_GUARD
                 || grant.identity == GALATA_BACKUP
                 || grant.identity.starts_with("datawatch-")
             {
@@ -1093,6 +1148,13 @@ mod tests {
     fn galata_exec_reads_its_orders_and_publishes_the_strategy_window_alone() {
         let grants = table(&["hyperliquid"], &["hyperliquid"]);
         let exec = grants.iter().find(|g| g.identity == GALATA_EXEC).unwrap();
+        // Its one write to a bucket: the TWAP records.
+        let kv: Vec<&String> = exec
+            .publish
+            .iter()
+            .filter(|s| s.starts_with("$KV."))
+            .collect();
+        assert_eq!(kv, vec!["$KV.EXEC_TWAPS.>"]);
         let data: Vec<&String> = exec
             .publish
             .iter()
@@ -1106,6 +1168,7 @@ mod tests {
                     ".ACCOUNTS",
                     ".KV_ALGOS",
                     ".KV_EXEC",
+                    ".EXEC_TWAPS",
                     ".STRATEGY_WINDOW"
                 ]
                 .iter()
@@ -1115,7 +1178,10 @@ mod tests {
             for forbidden in ["STREAM.CREATE", "STREAM.UPDATE", "STREAM.DELETE", "PURGE"] {
                 assert!(!subject.contains(forbidden), "{subject}");
             }
-            assert!(!subject.starts_with("$KV."), "it writes no key: {subject}");
+            assert!(
+                !subject.starts_with("$KV.") || subject == "$KV.EXEC_TWAPS.>",
+                "it writes no key but a TWAP record: {subject}"
+            );
         }
         assert_eq!(exec.subscribe, vec![format!("{GALATA_EXEC_INBOX}.>")]);
         // Nobody but galata-markets places a real order, and nobody but
@@ -1130,14 +1196,57 @@ mod tests {
             );
             let window = grant.publish.iter().any(|s| s.starts_with("strategies."));
             assert_eq!(window, grant.identity == GALATA_EXEC, "{}", grant.identity);
-            let halts = grant.publish.iter().any(|s| s.starts_with("$KV.EXEC"));
+            let halts = grant.publish.iter().any(|s| s.starts_with("$KV.EXEC."));
             assert_eq!(
                 halts,
                 grant.identity == GALATA_MARKETS,
                 "{}",
                 grant.identity
             );
+            // And nobody but galata-exec records a TWAP.
+            let twaps = grant
+                .publish
+                .iter()
+                .any(|s| s.starts_with("$KV.EXEC_TWAPS."));
+            assert_eq!(twaps, grant.identity == GALATA_EXEC, "{}", grant.identity);
         }
+    }
+
+    #[test]
+    fn the_guard_reads_the_twap_records_alone() {
+        let grants = table(&["hyperliquid"], &["hyperliquid"]);
+        let guard = grants
+            .iter()
+            .find(|g| g.identity == GALATA_EXEC_GUARD)
+            .unwrap();
+        for subject in &guard.publish {
+            assert!(
+                subject.contains(".KV_EXEC_TWAPS"),
+                "only the TWAP records: {subject}"
+            );
+            assert!(
+                subject.starts_with("$JS.API."),
+                "no data subject, no write: {subject}"
+            );
+            for forbidden in [
+                "STREAM.CREATE",
+                "STREAM.UPDATE",
+                "STREAM.DELETE",
+                "PURGE",
+                "MSG.DELETE",
+            ] {
+                assert!(!subject.contains(forbidden), "{subject}");
+            }
+        }
+        assert!(
+            guard
+                .publish
+                .contains(&"$JS.API.DIRECT.GET.KV_EXEC_TWAPS.>".to_string())
+        );
+        assert_eq!(
+            guard.subscribe,
+            vec![format!("{GALATA_EXEC_GUARD_INBOX}.>")]
+        );
     }
 
     #[test]

@@ -93,6 +93,11 @@ pub struct State {
     /// The info reads the venue does not answer, by type, while the rest of
     /// it is up.
     pub silent: Vec<String>,
+    /// **Running TWAPs** (`twap-orders`), by account address text: each one's
+    /// TWAP id and asset.
+    pub twaps: BTreeMap<String, Vec<(u64, u32)>>,
+    /// What `userTwapSliceFills` answers.
+    pub twap_slice_fills: Vec<Value>,
     next_oid: u64,
 }
 
@@ -260,6 +265,7 @@ impl Venue for Standin {
                 {"name": "ETH", "szDecimals": 4},
             ]}),
             "perpDexs" => json!([null, {"name": "xyz"}]),
+            "userTwapSliceFills" => Value::Array(s.twap_slice_fills.clone()),
             "userFillsByTime" => {
                 let from = body["startTime"].as_u64().unwrap_or(0);
                 Value::Array(
@@ -405,6 +411,32 @@ impl Venue for Standin {
                     let n = body["action"]["modifies"].as_array().map_or(0, Vec::len);
                     json!({"status": "ok", "response": {"type": "order",
                            "data": {"statuses": vec![json!({"resting": {"oid": 1}}); n]}}})
+                }
+                "twapOrder" => {
+                    if let Some(why) = &s.refusing {
+                        return json!({"status": "ok", "response": {"type": "twapOrder",
+                            "data": {"status": {"error": why}}}});
+                    }
+                    s.next_oid += 1;
+                    let id = 70_000 + s.next_oid;
+                    let asset = body["action"]["twap"]["a"].as_u64().unwrap_or(0) as u32;
+                    s.twaps.entry(vault.clone()).or_default().push((id, asset));
+                    json!({"status": "ok", "response": {"type": "twapOrder",
+                        "data": {"status": {"running": {"twapId": id}}}}})
+                }
+                "twapCancel" => {
+                    let id = body["action"]["t"].as_u64().unwrap_or(0);
+                    let running = s.twaps.entry(vault.clone()).or_default();
+                    let before = running.len();
+                    running.retain(|(t, _)| *t != id);
+                    if running.len() < before {
+                        json!({"status": "ok", "response": {"type": "twapCancel",
+                            "data": {"status": "success"}}})
+                    } else {
+                        json!({"status": "ok", "response": {"type": "twapCancel",
+                            "data": {"status": {"error":
+                                "TWAP was never placed, already canceled, or filled."}}}})
+                    }
                 }
                 "scheduleCancel" if s.deadline_refused => json!({
                     "status": "err",

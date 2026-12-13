@@ -137,10 +137,19 @@ cd py && CEREYAN_HOME=~/.cereyan-galata uv run cereyan serve . --no-open
   wrote them (held to it on the record, `design/measured.md`). galata-quant is
   the one implementation of proven arithmetic: galata-research's
   `gr.models.corr` calls the same code through its Python bindings. It is the
-  covariance's one writer: `derive-the-signals` runs no `varcov`. The
-  fitted horizons (5m, 1h, 4h) follow in galata-quant's next slice. A
-  horizon may declare its `instruments` (30m covers seven liquid markets);
-  a close where one of them has no return is written absent, naming it.
+  covariance's one writer: `derive-the-signals` runs no `varcov`. The same
+  tool computes the fitted horizons (5m, 1h, 4h;
+  `port-fitted-covariance-to-rust`): a GARCH-family margin per instrument
+  fitted by galata-quant at every run, CCC, and Σ of the next bar, with
+  hour-of-day factors at 5m and 1h. A fitted horizon is computed only when
+  it names in `verdict` the recorded re-run its declaration rests on
+  (galata-research `planning/preregistered/fitted-rerun-in-rust.md`);
+  without one it is skipped, and the run says so. A horizon may declare its
+  `instruments` (30m, 5m, 1h and 4h cover seven liquid markets, the owner's
+  choice); a close where one of them has no return is written absent,
+  naming it. A fitted horizon under its `min_obs` (500 joint returns) is
+  written absent with the count and the instrument whose first return starts
+  the sample.
 - **Every signal is computed and committed in Rust** (`port-ten-signals-to-rust`,
   `port-realvol-to-rust`). `galata-quant-signals <signal>` reads the tape,
   computes with galata-quant and writes `kind=signals` through
@@ -277,6 +286,16 @@ cd py && CEREYAN_HOME=~/.cereyan-galata uv run cereyan serve . --no-open
   zero; the report counts the pairs that agreed only by it. `jumps`, like
   `varcov`, takes no `--asof`: it is compared on a copy ending the day
   before the instant.
+
+  **The fitted horizons are compared with `--reported 5m,1h,4h`**
+  (`port-fitted-covariance-to-rust`, design D6): two fits find their own
+  optimum, and a fitted model is accepted by re-running its registered study,
+  not by a tolerance. Their figures are measured and reported, a largest
+  relative difference per signal and measure; their keys, absent reasons,
+  spans, model and the words of their params are still held exactly, and
+  their turbulence, which no model makes, at `--tolerance`. Where each
+  galata-quant fit stands against arch's likelihood is checked apart
+  (`design/measured.md`, 2026-12-13).
 
   It is not in the flows image: it needs `py/signals`' environment
   (`py/signals/.venv/bin/galata-signals`, or `--python`), which only a

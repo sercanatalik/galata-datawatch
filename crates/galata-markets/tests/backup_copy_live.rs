@@ -83,7 +83,7 @@ async fn an_unacknowledged_change_is_counted_and_an_acknowledgement_clears_it() 
     copy_one().await;
     read(&js, &watch).await;
     let lags = watch.lags().expect("the backup host has read: judged");
-    assert_eq!(lags.len(), 5, "{lags:?}");
+    assert_eq!(lags.len(), streams::BACKED_UP.len(), "{lags:?}");
     let strategies = lags.iter().find(|l| l.stream == STRATEGIES_STREAM).unwrap();
     assert_eq!(strategies.unacknowledged, 0);
     assert_eq!(strategies.behind_since_micros, None);

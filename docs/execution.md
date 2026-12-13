@@ -349,6 +349,7 @@ order_usd = "<USD>"            # the most one order may be worth
 instrument_usd = "<USD>"       # the most the position in one instrument may be worth
 price_band_pct = 5             # how far past the mid a price may be, in percent
 orders_per_minute = 10         # placements and amendments; a cancel is never counted
+twap_usd = "<USD>"             # the most one TWAP may be worth at the mid; left out, no TWAP
 ```
 
 No new key or wallet is needed: the API wallets the master approved sign for
@@ -400,7 +401,8 @@ it selects on:
 | guard, on a stale heartbeat | every open order | client orders, except protective ones; a hand limit or stop still rests |
 | halt | every open order | galata's orders, except protective ones; a hand limit or stop still rests |
 | venue cancel deadline | asked and renewed | **never asked** |
-| a client's cancel-all | (none) | that client's orders alone, its protective ones only when it asks for them |
+| a client's cancel-all | (none) | that client's orders alone, its protective ones only when it asks for them, and its running TWAPs |
+| a running TWAP galata started | (none) | start: left running; guard and halt: cancelled; one started by hand: left |
 
 galata-exec waits at start only for the orders it was to cancel, so hand orders
 and protective orders resting on the account do not hold it back.
@@ -438,6 +440,38 @@ while galata-exec was stopped. Neither states a size or a price.
 **Rolling back to an image from before this** cancels them: an earlier
 galata-exec's start cancel takes every order bearing a galata mark, a stop
 included. Cancel or note the resting triggers first.
+
+**A client's TWAP order** (`twap-orders`) is the venue's own: one signed
+action, after which the venue places each slice, and nothing on galata's side
+needs to stay up for it to finish. galata-exec signs it (never with
+randomised slices), keeps the venue's TWAP id, and writes a record of it to
+the `EXEC_TWAPS` bucket: TWAP id, client, client id, strategy, venue and
+account, **no size and no price**. A slice's fill bears no client id; it is
+the client's by its TWAP id. A TWAP ends when the client cancels it, when its
+slices have filled it, or once its length and two minutes have passed.
+
+- **A restart leaves it running.** No order listing shows a TWAP, so the
+  start cancel never touches one. galata-exec takes each running one back:
+  the record says it is galata's, its placement on the order stream gives its
+  size and length (kept seven days, longer than a TWAP runs), and the
+  venue's `userTwapSliceFills` what has filled, each fill counted once.
+- **A halt cancels galata's running TWAPs** on the account, by the venue's
+  TWAP cancel, and refuses new ones. One started on the venue's own site runs
+  on.
+- **The guard cancels them too**, while galata-exec's heartbeat is stale. It
+  reads the records from the bus as its own identity, `exec-guard`, which
+  may read that bucket and nothing else; its password,
+  `GALATA_BROKER_PASSWORD_EXEC_GUARD`, is among its secrets on Hyperliquid.
+  It stops each TWAP recorded within the longest length a TWAP can have, once.
+  **When the records cannot be read**, the guard says so in its report and
+  cancels none: until a read of the venue's running TWAPs is known (task 1.1
+  of the change), nothing finds them, and a TWAP galata started may still be
+  running. Its limit orders are cancelled as ever.
+- The guard's report states `last_twaps_cancelled`, when and how many.
+
+**Rolling back to an image from before TWAPs**: cancel galata's running
+TWAPs first (a halt and a resume of each shared account does it). An earlier
+galata-exec and guard do not see them, and they would run on unwatched.
 
 **There is no dead-man's switch on a shared account.** The venue's deadline
 cancels every order on an account, the owner's stops among them, so it is

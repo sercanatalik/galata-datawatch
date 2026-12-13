@@ -495,6 +495,10 @@ instruments = []
 #   # placements and amendments are taken in a rolling minute.
 #   price_band_pct = 5
 #   orders_per_minute = 10
+#   # The most one TWAP order may be worth at the newest mid, in USD
+#   # (twap-orders): the venue slices it, within its own slippage cap and no
+#   # price band. Optional: left out, the client places no TWAP.
+#   twap_usd = "<USD>"
 
 # --- The book's risk (galata-risk) ---------------------------------------
 #
