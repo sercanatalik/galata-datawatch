@@ -786,6 +786,14 @@ trades by hand** (`galata-wire`, `galata-exec`, `galata-markets`,
 
 ### Changed
 
+**`galata-markets`: the tape reduced to the newest row of each span**
+(`serve-tape-newest-each`). `/v1/tape/{kind}` takes `every=<microseconds>`
+and answers, for each ticker and each span of that length, the newest row in
+it, unchanged, in either form. A row is placed by its venue time, or by when
+it was received where the venue stated none. The row limit counts what is
+answered. Funding is every update the venue sends, about 160,000 rows a
+market a day, so a chart asks with `every=3600000000`: 30 days is 720 rows.
+
 **`galata-exec`: a spent venue budget refuses, it does not hold the loop**
 (`bound-exec-venue-waits`). Once it takes orders, a request that would wait
 more than 2 s for `exec_share` fails with "the venue budget is spent", and

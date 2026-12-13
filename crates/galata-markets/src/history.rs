@@ -21,7 +21,9 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, BooleanArray, StringArray, new_null_array};
+use arrow::array::{
+    Array, ArrayRef, BooleanArray, Int64Array, StringArray, UInt32Array, new_null_array,
+};
 use arrow::compute::{
     SortColumn, SortOptions, concat_batches, filter_record_batch, lexsort_to_indices,
     take_record_batch,
@@ -98,6 +100,12 @@ pub struct TapeQuery {
     /// nothing, for the Arrow IPC stream.
     #[serde(default)]
     pub format: Option<String>,
+    /// A span in microseconds: with it, the answer holds one row for each
+    /// ticker and each span of that length, the newest in it
+    /// (`serve-tape-newest-each`). A row is placed by its venue time, or by
+    /// when it was received where the venue stated none.
+    #[serde(default)]
+    pub every: Option<i64>,
 }
 
 /// Why an answer was not given.
@@ -155,6 +163,9 @@ pub enum Refusal {
     /// A format not offered.
     #[error("format {0:?} is not offered; ask for json, or leave it out for Arrow IPC")]
     Format(String),
+    /// A span to reduce by that is not a positive count of microseconds.
+    #[error("every={0} is not a span; give a positive count of microseconds")]
+    Every(i64),
     /// The tape would not read.
     #[error("the tape could not be read: {0}")]
     Unreadable(String),
@@ -196,6 +207,11 @@ pub fn read(root: &Path, kind: Kind, query: &TapeQuery, limits: Limits) -> Resul
             from: query.from,
             to: query.to,
         });
+    }
+    if let Some(every) = query.every
+        && every <= 0
+    {
+        return Err(Refusal::Every(every));
     }
     let longest = if kind == Kind::Quotes {
         if query.ticker.is_none() {
@@ -250,6 +266,10 @@ pub fn read(root: &Path, kind: Kind, query: &TapeQuery, limits: Limits) -> Resul
         if mine.num_rows() > 0 {
             rows.push(mine);
         }
+    }
+    // Reduced before it is counted: the limit is on what the answer holds.
+    if let Some(every) = query.every {
+        rows = newest_each(&rows, every, query.from, query.to)?;
     }
     let held: usize = rows.iter().map(RecordBatch::num_rows).sum();
     if held > limits.rows {
@@ -377,6 +397,77 @@ fn of_venue(batch: &RecordBatch, venue: &str) -> Result<RecordBatch, Refusal> {
     filter_record_batch(batch, &mask).map_err(unreadable)
 }
 
+/// **One row for each ticker and each span of `every` microseconds, the
+/// newest in it** (`serve-tape-newest-each`). A row is placed by its venue
+/// time, or by when it was received where the venue stated none, and one
+/// placed outside `[from, to)` is left out. The rows kept are the tape's own,
+/// unchanged. Spans are counted from the epoch, so an hour is a clock hour.
+fn newest_each(
+    batches: &[RecordBatch],
+    every: i64,
+    from: i64,
+    to: i64,
+) -> Result<Vec<RecordBatch>, Refusal> {
+    fn micros<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a Int64Array, Refusal> {
+        batch
+            .column_by_name(name)
+            .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
+            .ok_or_else(|| Refusal::Unreadable(format!("no {name} column of microseconds")))
+    }
+    let mut tickers: HashMap<String, u32> = HashMap::new();
+    // (ticker, span) -> (time, received, batch, row) of the newest seen.
+    let mut newest: HashMap<(u32, i64), (i64, i64, usize, u32)> = HashMap::new();
+    for (b, batch) in batches.iter().enumerate() {
+        let at = micros(batch, "at_micros")?;
+        let received = micros(batch, "recv_micros")?;
+        let ticker = batch
+            .column_by_name("ticker")
+            .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+            .ok_or_else(|| Refusal::Unreadable("no ticker column".into()))?;
+        for row in 0..batch.num_rows() {
+            let time = if at.is_null(row) {
+                received.value(row)
+            } else {
+                at.value(row)
+            };
+            if time < from || time >= to {
+                continue;
+            }
+            let name = ticker.value(row);
+            let id = match tickers.get(name) {
+                Some(id) => *id,
+                None => {
+                    let id = tickers.len() as u32;
+                    tickers.insert(name.to_string(), id);
+                    id
+                }
+            };
+            let this = (time, received.value(row), b, row as u32);
+            newest
+                .entry((id, time.div_euclid(every)))
+                .and_modify(|kept| {
+                    if (this.0, this.1) >= (kept.0, kept.1) {
+                        *kept = this;
+                    }
+                })
+                .or_insert(this);
+        }
+    }
+    let mut kept: Vec<Vec<u32>> = vec![Vec::new(); batches.len()];
+    for (_, _, b, row) in newest.into_values() {
+        kept[b].push(row);
+    }
+    let mut out = Vec::new();
+    for (batch, mut rows) in batches.iter().zip(kept) {
+        if rows.is_empty() {
+            continue;
+        }
+        rows.sort_unstable();
+        out.push(take_record_batch(batch, &UInt32Array::from(rows)).map_err(unreadable)?);
+    }
+    Ok(out)
+}
+
 /// Oldest first, by venue time and then receipt time, so a row with no venue
 /// time sits by when it arrived; ticker last.
 fn oldest_first(batch: &RecordBatch) -> Result<RecordBatch, Refusal> {
@@ -467,7 +558,136 @@ mod tests {
             from,
             to,
             format: None,
+            every: None,
         }
+    }
+
+    /// A funding row the venue stated no time for, received `second`s into
+    /// `hour`.
+    fn untimed(ticker: &str, hour: i64, second: i64, rate: &str, seq: u64) -> Row {
+        let mut row = funding("hyperliquid", ticker, hour, rate, seq);
+        let received = T0 + hour * HOUR + second * 1_000_000;
+        row.source_recv_micros = received;
+        row.envelope = Envelope::new(
+            Venue::new("hyperliquid").unwrap(),
+            Ticker::new(ticker).unwrap(),
+            None,
+            received,
+            Event::Funding(Funding {
+                rate: Num::from_str(rate).unwrap(),
+                next_micros: None,
+                premium: None,
+            }),
+        );
+        row
+    }
+
+    fn rates(json: &serde_json::Value) -> Vec<(String, String)> {
+        json["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["ticker"].as_str().unwrap().to_string(),
+                    r["rate"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn with_a_span_the_answer_holds_the_newest_row_of_each_and_places_an_untimed_row_by_receipt() {
+        let root = tempfile::tempdir().unwrap();
+        let mut tape = Tape::open(root.path());
+        let mut seq = 0;
+        // Three hours, forty updates in each with no venue time, written
+        // newest first; the rate says which it is.
+        for hour in (0..3).rev() {
+            for second in (0..40).rev() {
+                seq += 1;
+                let rate = format!("0.0{hour}{second:02}");
+                tape.take(untimed("BTC", hour, second, &rate, seq));
+                tape.take(untimed("ETH", hour, second, "0.5", 1_000 + seq));
+            }
+        }
+        tape.commit().unwrap();
+
+        let mut asked = query(Some("BTC"), T0, T0 + 3 * HOUR);
+        let whole = read(root.path(), Kind::Funding, &asked, Limits::default()).unwrap();
+        assert_eq!(
+            as_json(Kind::Funding, &asked, &whole)["rows"]
+                .as_array()
+                .unwrap()
+                .len(),
+            120
+        );
+
+        asked.every = Some(HOUR);
+        let limits = Limits {
+            rows: 3,
+            ..Limits::default()
+        };
+        let answer = read(root.path(), Kind::Funding, &asked, limits)
+            .expect("counted after it is reduced: three rows, not 120");
+        let json = as_json(Kind::Funding, &asked, &answer);
+        assert_eq!(
+            rates(&json),
+            [("BTC", "0.0039"), ("BTC", "0.0139"), ("BTC", "0.0239")]
+                .map(|(t, r)| (t.to_string(), r.to_string())),
+            "the newest of each hour, oldest first"
+        );
+        let first = &json["rows"][0];
+        assert!(
+            first["at_micros"].is_null(),
+            "the tape's own row, unchanged"
+        );
+        assert_eq!(first["recv_micros"], T0 + 39 * 1_000_000);
+
+        // Every ticker: one row an hour for each.
+        asked.ticker = None;
+        let answer = read(root.path(), Kind::Funding, &asked, Limits::default()).unwrap();
+        assert_eq!(
+            as_json(Kind::Funding, &asked, &answer)["rows"]
+                .as_array()
+                .unwrap()
+                .len(),
+            6
+        );
+
+        // A row placed outside the window is left out.
+        let mut part = query(Some("BTC"), T0 + HOUR, T0 + 2 * HOUR);
+        part.every = Some(HOUR);
+        let answer = read(root.path(), Kind::Funding, &part, Limits::default()).unwrap();
+        assert_eq!(
+            rates(&as_json(Kind::Funding, &part, &answer)),
+            [("BTC".to_string(), "0.0139".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_span_keeps_a_timed_row_by_its_venue_time_and_refuses_one_that_is_no_span() {
+        let root = a_day();
+        let mut asked = query(Some("BTC"), T0, T0 + 24 * HOUR);
+        asked.every = Some(6 * HOUR);
+        let answer = read(root.path(), Kind::Funding, &asked, Limits::default()).unwrap();
+        let json = as_json(Kind::Funding, &asked, &answer);
+        let at: Vec<i64> = json["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["at_micros"].as_i64().unwrap())
+            .collect();
+        assert_eq!(at, [5, 11, 17, 23].map(|hour| T0 + hour * HOUR));
+
+        asked.every = Some(0);
+        let refusal = read(root.path(), Kind::Funding, &asked, Limits::default()).unwrap_err();
+        assert_eq!(refusal, Refusal::Every(0));
+        assert!(
+            refusal
+                .to_string()
+                .contains("positive count of microseconds")
+        );
     }
 
     #[test]

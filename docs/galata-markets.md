@@ -29,7 +29,7 @@ granted (`crates/galata-markets/src/access.rs`):
 
 | Route | Answers | As |
 |---|---|---|
-| `/v1/tape/{kind}?venue&ticker&from&to[&format=json]` | one dataset's rows over a venue-time window | Arrow IPC, or JSON with `format=json` |
+| `/v1/tape/{kind}?venue&ticker&from&to[&format=json][&every]` | one dataset's rows over a venue-time window | Arrow IPC, or JSON with `format=json` |
 | `/v1/candles?venue&ticker&period&from&to[&series][&format=json]` | candles at a period (`tape::bars`); with `series=mark` or `series=iv`, bars of the instrument's sampled mark or implied volatility, for instruments the venue gives no candles for | Arrow IPC, or JSON with `format=json` |
 | `/v1/prices?venue&tickers[&since]` | each ticker's newest mid and mark from the market window, and its range since a moment | JSON |
 | `/v1/venues` | each venue, its dexes, and its capture's latest health | JSON |
@@ -68,6 +68,9 @@ curl -sH "$T" "$M/v1/tape/funding?venue=hyperliquid&ticker=BTC&from=179556480000
 
 # The same day's funding as JSON.
 curl -sH "$T" "$M/v1/tape/funding?venue=hyperliquid&ticker=BTC&from=1795564800000000&to=1795651200000000&format=json"
+
+# 30 days of BTC's funding, one row an hour.
+curl -sH "$T" "$M/v1/tape/funding?venue=hyperliquid&ticker=BTC&from=1795564800000000&to=1798156800000000&format=json&every=3600000000"
 
 # BTC's 5m candles over an hour.
 curl -sH "$T" "$M/v1/candles?venue=hyperliquid&ticker=BTC&period=5m&from=1795687200000000&to=1795690800000000" -o btc-5m.arrows
@@ -132,6 +135,14 @@ curl -sH "$T" "$M/v1/watchlist/candidates/derive-xyz/BTC/2026-12-25"
   `kind`, `venue`, `ticker`, `from` and `to` as asked and `bound` (where the
   tape ends, `null` where it holds none of the venue). The same limits apply.
   A format that is not offered is refused. Arrow stays the default.
+- **History reduced** (`every=<microseconds>`, `serve-tape-newest-each`): for
+  each ticker and each span of that length, the newest row in it, the tape's
+  own and unchanged. A row is placed by `at_micros`, or by `recv_micros`
+  where the venue stated no time, and one placed outside the window is left
+  out. Funding is every update the venue sends, about 160,000 rows a market a
+  day, most with no venue time: `every=3600000000` answers one an hour. The
+  row limit counts what is answered; the window is still read whole. Spans
+  are counted from the epoch, so an hour is a clock hour.
 - **Limits are refused, never cut short**, naming the limit: quotes one ticker
   at a time and a day per request, other datasets 31 days, an answer at most
   2,000,000 rows, candles at most 200,000 bars.
