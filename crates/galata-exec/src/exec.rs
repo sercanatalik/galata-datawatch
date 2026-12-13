@@ -127,6 +127,64 @@ impl Twap {
     }
 }
 
+/// The longest a TWAP can still be running after it was recorded: the
+/// venue's longest length and the grace. An older record names one that has
+/// ended, and is never cancelled again.
+pub const TWAP_RECORD_LIVE_MS: u64 =
+    *galata_wire::exec::checks::TWAP_MINUTES.end() as u64 * 60_000 + TWAP_GRACE_MS;
+
+/// **Which running TWAPs a halt or the guard cancels on a shared account**
+/// (`twap-orders`, "The safety paths treat a recorded TWAP as galata's";
+/// design D5), by TWAP id with its coin:
+///
+/// | the venue's running TWAPs | galata's record | cancelled |
+/// |---|---|---|
+/// | read | read | the running ones the record holds |
+/// | read | unreadable | every running one |
+/// | not read | read | every one the record holds still young enough to run |
+/// | not read | unreadable | none: nothing tells them apart, or finds them |
+///
+/// No read of the venue's running TWAPs is known yet (design, Risks; task
+/// 1.1), so the guard and a halt pass `None` for it today. The last case is
+/// returned as `Err`, for the caller to say loudly.
+pub fn twaps_to_cancel(
+    running: Option<&BTreeMap<u64, String>>,
+    recorded: Option<&BTreeMap<u64, String>>,
+) -> Result<BTreeMap<u64, String>, String> {
+    match (running, recorded) {
+        (Some(running), Some(recorded)) => Ok(running
+            .iter()
+            .filter(|(id, _)| recorded.contains_key(id))
+            .map(|(id, coin)| (*id, coin.clone()))
+            .collect()),
+        (Some(running), None) => Ok(running.clone()),
+        (None, Some(recorded)) => Ok(recorded.clone()),
+        (None, None) => Err(
+            "galata's TWAP record could not be read, and no read of the venue's running \
+             TWAPs is known: a TWAP galata started may still be running"
+                .into(),
+        ),
+    }
+}
+
+/// **The TWAPs a record names on `alias` that may still be running**, by TWAP
+/// id with their coin: the ones recorded within [`TWAP_RECORD_LIVE_MS`].
+pub fn recorded_live(
+    records: &[galata_wire::exec::TwapRecord],
+    venue: &str,
+    alias: &str,
+    now_ms: u64,
+) -> BTreeMap<u64, String> {
+    let since_micros =
+        i64::try_from(now_ms.saturating_sub(TWAP_RECORD_LIVE_MS)).unwrap_or(0) * 1000;
+    records
+        .iter()
+        .filter(|r| r.venue.as_str() == venue && r.alias.as_str() == alias)
+        .filter(|r| r.recorded_micros >= since_micros)
+        .map(|r| (r.twap_id, Assets::coin(r.ticker.as_str(), r.dex.as_deref())))
+        .collect()
+}
+
 /// The venue's answer to a TWAP placement: its TWAP id, or the outcome.
 fn read_twap(answer: &Value) -> Result<u64, Outcome> {
     if answer["status"] != "ok" {
@@ -1865,7 +1923,14 @@ impl<V: Venue> Exec<V> {
             let first = self.halted.insert(alias.to_string());
             if first {
                 let mine = self.swept(alias);
-                return Some(self.cancel_open(alias, mine).await);
+                let orders = self.cancel_open(alias, mine).await;
+                // And every running TWAP galata started there (`twap-orders`):
+                // a halt stops what adds exposure. One placed by hand runs on.
+                let twaps = self.cancel_twaps(alias, |_| true, "operator").await;
+                return Some(match (&orders, twaps) {
+                    (Outcome::Sent(_) | Outcome::Repeat, failed @ Outcome::Failed(_)) => failed,
+                    _ => orders,
+                });
             }
         } else {
             self.halted.remove(alias);
@@ -3386,6 +3451,108 @@ mod tests {
             assert!(e.take_ended_twaps().is_empty());
             e.expire_twaps(ends);
             assert_eq!(e.take_ended_twaps()[0].0.twap_id, two);
+        }
+
+        #[test]
+        fn which_twaps_a_halt_or_the_guard_cancels() {
+            let of = |ids: &[u64]| -> BTreeMap<u64, String> {
+                ids.iter().map(|id| (*id, "BTC".to_string())).collect()
+            };
+            let ids = |m: BTreeMap<u64, String>| m.into_keys().collect::<Vec<u64>>();
+            // Both read: the running ones galata recorded, and no hand one.
+            assert_eq!(
+                ids(twaps_to_cancel(Some(&of(&[1, 2])), Some(&of(&[2, 3]))).unwrap()),
+                vec![2]
+            );
+            // The record unreadable: every running one.
+            assert_eq!(
+                ids(twaps_to_cancel(Some(&of(&[1, 2])), None).unwrap()),
+                vec![1, 2]
+            );
+            // No read of the venue's: every recorded one.
+            assert_eq!(
+                ids(twaps_to_cancel(None, Some(&of(&[2, 3]))).unwrap()),
+                vec![2, 3]
+            );
+            // None running, or none recorded: nothing.
+            assert!(
+                twaps_to_cancel(Some(&of(&[])), Some(&of(&[2])))
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(twaps_to_cancel(None, Some(&of(&[]))).unwrap().is_empty());
+            // Neither: said, never taken as "none".
+            let why = twaps_to_cancel(None, None).unwrap_err();
+            assert!(why.contains("may still be running"), "{why}");
+        }
+
+        #[test]
+        fn only_a_record_young_enough_to_run_is_cancelled_again() {
+            let now = 10 * TWAP_RECORD_LIVE_MS;
+            let record = |id: u64, alias: &str, ms: u64| galata_wire::exec::TwapRecord {
+                venue: VenueName::new("hyperliquid").unwrap(),
+                alias: Account::new(alias).unwrap(),
+                twap_id: id,
+                client: "mcp".into(),
+                cloid: mine("tw"),
+                strategy: "hyperliquid".into(),
+                ticker: Ticker::new("BTC").unwrap(),
+                dex: None,
+                recorded_micros: (ms * 1000) as i64,
+            };
+            let records = vec![
+                record(1, "acct", now - 1_000),
+                record(2, "acct", now - TWAP_RECORD_LIVE_MS - 1),
+                record(3, "acct_s3", now - 1_000),
+            ];
+            let live = recorded_live(&records, "hyperliquid", "acct", now);
+            assert_eq!(live.keys().copied().collect::<Vec<_>>(), vec![1]);
+            assert_eq!(live[&1], "BTC");
+        }
+
+        #[tokio::test]
+        async fn a_halt_cancels_galatas_running_twaps_and_leaves_a_hand_one() {
+            let v = Standin::default();
+            let mut e = exec_with(&v, twap_rules("3000")).await;
+            e.handle(
+                &from_client("acct", twap(&mine("tw-1"), Side::Bid, "1", false)),
+                false,
+            )
+            .await;
+            let ours = e.take_started_twaps()[0].twap_id;
+            // One started on the venue's own site.
+            v.with(|s| {
+                s.twaps
+                    .entry(MASTER.to_lowercase())
+                    .or_default()
+                    .push((99_999, 0))
+            });
+            e.set_halt("acct", true).await;
+            let running: Vec<u64> = v.with(|s| {
+                s.twaps[&MASTER.to_lowercase()]
+                    .iter()
+                    .map(|t| t.0)
+                    .collect()
+            });
+            assert_eq!(
+                running,
+                vec![99_999],
+                "the hand TWAP runs on, galata's {ours} is cancelled"
+            );
+            let ended = e.take_ended_twaps();
+            assert_eq!(
+                (ended[0].0.twap_id, ended[0].1.as_str()),
+                (ours, "operator")
+            );
+            // A new TWAP is refused while halted; a cancel is still taken.
+            let why = refused(
+                e.handle(
+                    &from_client("acct", twap(&mine("tw-2"), Side::Bid, "1", false)),
+                    false,
+                )
+                .await,
+            );
+            assert!(why.contains("halted"), "{why}");
         }
 
         #[tokio::test]

@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use galata_datawatch::adapters;
-use galata_datawatch::config::{Adapters, Config, EnvSecrets, FileSource};
+use galata_datawatch::config::{Adapters, Config, EnvSecrets, FileSource, SecretSource};
 use galata_exec::config::Network;
 use galata_exec::guard::{Canceller, Guard};
 use galata_exec::run::{Metered, Started, guard_status, heartbeat, key, write_status};
@@ -118,6 +118,25 @@ async fn start(venue: &str) -> Result<(), String> {
         started.shared_master(),
     );
     tracing::info!(venue, shared = ?started.exec.shared, share, "guarding");
+    // **The bus, for galata's TWAP records** (add-exec-twap-orders, design
+    // D2), as `exec-guard`: asked only while galata-exec is stopped, and
+    // never needed to cancel an order. A guard that cannot reach it says so
+    // and keeps guarding the orders.
+    let shared_aliases: Vec<String> = started.exec.shared.iter().cloned().collect();
+    let bus_password = if shared_aliases.is_empty() {
+        None
+    } else {
+        Some(
+            secrets
+                .secret(&galata_broker::password_var(
+                    galata_broker::GALATA_EXEC_GUARD,
+                ))
+                .map_err(|e| e.to_string())?,
+        )
+    };
+    let bus_url = config.broker.as_ref().map(|b| b.url.clone());
+    let mut bus: Option<async_nats::Client> = None;
+    let stale_ms = started.exec.heartbeat_stale_secs * 1_000;
     let mut tick = tokio::time::interval(EVERY);
     loop {
         tokio::select! {
@@ -125,6 +144,25 @@ async fn start(venue: &str) -> Result<(), String> {
             _ = tick.tick() => {
                 let beat = heartbeat(&started.status, venue);
                 guard.set_known(galata_exec::run::open_dexes(&started.status, venue));
+                let stale = beat.is_none_or(|h| now_ms().saturating_sub(h) > stale_ms);
+                if stale && let Some(password) = &bus_password {
+                    let read = match (&bus, &bus_url) {
+                        (_, None) => Err("[broker] is not declared".to_string()),
+                        (Some(client), _) => Ok(client.clone()),
+                        (None, Some(url)) => galata_exec::bus::connect_guard(url, password.expose()).await,
+                    };
+                    let records = match read {
+                        Ok(client) => {
+                            bus = Some(client.clone());
+                            galata_exec::bus::guard_twap_records(&client, venue, &shared_aliases).await
+                        }
+                        Err(why) => Err(why),
+                    };
+                    if let Err(why) = &records {
+                        tracing::error!(why, "galata's TWAP records could not be read");
+                    }
+                    guard.set_twap_records(records);
+                }
                 let n = guard.check(beat, now_ms()).await;
                 if n > 0 {
                     tracing::warn!(cancelled = n, "galata-exec's heartbeat is stale: its orders were cancelled");

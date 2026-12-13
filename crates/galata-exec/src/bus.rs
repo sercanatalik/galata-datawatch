@@ -918,6 +918,37 @@ pub async fn connect(url: &str, password: &str) -> Result<async_nats::Client, St
         .map_err(|e| format!("the bus at {url} could not be reached as {GALATA_EXEC}: {e}"))
 }
 
+/// **Connect as the guard** (`exec-guard`, `add-exec-twap-orders`): it reads
+/// galata's TWAP records and nothing else.
+pub async fn connect_guard(url: &str, password: &str) -> Result<async_nats::Client, String> {
+    async_nats::ConnectOptions::with_user_and_password(
+        galata_broker::GALATA_EXEC_GUARD.into(),
+        password.into(),
+    )
+    .custom_inbox_prefix(galata_broker::GALATA_EXEC_GUARD_INBOX)
+    .request_timeout(Some(Duration::from_secs(5)))
+    .connect(url)
+    .await
+    .map_err(|e| format!("the bus at {url} could not be reached as exec-guard: {e}"))
+}
+
+/// **galata's TWAP records on `aliases`**, as the guard reads them.
+pub async fn guard_twap_records(
+    client: &async_nats::Client,
+    venue: &str,
+    aliases: &[String],
+) -> Result<Vec<galata_wire::exec::TwapRecord>, String> {
+    let kv = jetstream::new(client.clone())
+        .get_key_value(EXEC_TWAPS_BUCKET)
+        .await
+        .map_err(|e| format!("the TWAP records could not be opened: {e}"))?;
+    let mut out = Vec::new();
+    for alias in aliases {
+        out.extend(twap_records_of(&kv, venue, alias).await?);
+    }
+    Ok(out)
+}
+
 /// The halt key of an account.
 pub fn halt_key(venue: &str, alias: &str) -> String {
     format!("{venue}.{alias}")
@@ -1578,6 +1609,8 @@ pub async fn serve<V: Venue>(
                     exec.set_halt(&alias, on).await;
                 let (by, at) = if on { who(&entry.value) } else { (None, None) };
                 exec.halted_by(&alias, by, at);
+                    // The TWAPs a halt cancelled, told to their clients.
+                    publish_twaps(&js, &mut exec, venue_name, twap_records.as_ref()).await;
                     write(&exec);
                 }
                 _ = heartbeat.tick() => {

@@ -427,6 +427,25 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
         subscribe: vec![format!("{GALATA_BACKUP_INBOX}.>")],
         leaf_only: false,
     });
+    // **galata-exec's guard, which only reads the TWAP records**
+    // (`add-exec-twap-orders`, design D2): the bucket's stream described, its
+    // keys listed through a consumer of its own, a key read directly. No
+    // write, no data subject, no other stream.
+    let twaps = crate::streams::EXEC_TWAPS_STREAM;
+    let mut guard = vec![
+        format!("$JS.API.STREAM.INFO.{twaps}"),
+        format!("$JS.API.CONSUMER.CREATE.{twaps}"),
+    ];
+    for verb in ["CREATE", "DELETE", "INFO", "MSG.NEXT"] {
+        guard.push(format!("$JS.API.CONSUMER.{verb}.{twaps}.>"));
+    }
+    guard.push(format!("$JS.API.DIRECT.GET.{twaps}.>"));
+    grants.push(Grant {
+        identity: GALATA_EXEC_GUARD.into(),
+        publish: guard,
+        subscribe: vec![format!("{GALATA_EXEC_GUARD_INBOX}.>")],
+        leaf_only: false,
+    });
     Grants(grants)
 }
 
@@ -528,6 +547,14 @@ pub const GALATA_EXEC: &str = "exec";
 /// The inbox prefix [`GALATA_EXEC`] connects with, and the only one it may
 /// hear on.
 pub const GALATA_EXEC_INBOX: &str = "_INBOX_EXEC";
+
+/// **galata-exec's guard** (`add-exec-twap-orders`, design D2): it reads
+/// galata's TWAP records, to tell galata's running TWAPs from ones placed by
+/// hand while galata-exec is down, and nothing else.
+pub const GALATA_EXEC_GUARD: &str = "exec-guard";
+
+/// The inbox prefix [`GALATA_EXEC_GUARD`] connects with.
+pub const GALATA_EXEC_GUARD_INBOX: &str = "_INBOX_EXEC_GUARD";
 /// The backup host's identity (`add-state-backup`): it may only fetch from and
 /// acknowledge its own consumers.
 pub const GALATA_BACKUP: &str = "backup";
@@ -1034,6 +1061,7 @@ mod tests {
                 || grant.identity == GALATA_PAPER
                 || grant.identity == GALATA_ALGOS
                 || grant.identity == GALATA_EXEC
+                || grant.identity == GALATA_EXEC_GUARD
                 || grant.identity == GALATA_BACKUP
                 || grant.identity.starts_with("datawatch-")
             {
@@ -1182,6 +1210,43 @@ mod tests {
                 .any(|s| s.starts_with("$KV.EXEC_TWAPS."));
             assert_eq!(twaps, grant.identity == GALATA_EXEC, "{}", grant.identity);
         }
+    }
+
+    #[test]
+    fn the_guard_reads_the_twap_records_alone() {
+        let grants = table(&["hyperliquid"], &["hyperliquid"]);
+        let guard = grants
+            .iter()
+            .find(|g| g.identity == GALATA_EXEC_GUARD)
+            .unwrap();
+        for subject in &guard.publish {
+            assert!(
+                subject.contains(".KV_EXEC_TWAPS"),
+                "only the TWAP records: {subject}"
+            );
+            assert!(
+                subject.starts_with("$JS.API."),
+                "no data subject, no write: {subject}"
+            );
+            for forbidden in [
+                "STREAM.CREATE",
+                "STREAM.UPDATE",
+                "STREAM.DELETE",
+                "PURGE",
+                "MSG.DELETE",
+            ] {
+                assert!(!subject.contains(forbidden), "{subject}");
+            }
+        }
+        assert!(
+            guard
+                .publish
+                .contains(&"$JS.API.DIRECT.GET.KV_EXEC_TWAPS.>".to_string())
+        );
+        assert_eq!(
+            guard.subscribe,
+            vec![format!("{GALATA_EXEC_GUARD_INBOX}.>")]
+        );
     }
 
     #[test]
