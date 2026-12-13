@@ -15,6 +15,11 @@ use galata_exec::run::{Metered, Started, guard_status, heartbeat, key, write_sta
 use galata_exec::sign;
 use galata_exec::venue::{Http, Signer, now_ms};
 
+/// The longest one check may take (GAL-52): a round the venue holds up is
+/// left, said, and the report written, so health never reads a working guard
+/// as stopped. Each request already gives up within seconds.
+const CHECK_LIMIT: Duration = Duration::from_secs(45);
+
 /// How often the guard reads the heartbeat.
 const EVERY: Duration = Duration::from_secs(5);
 
@@ -163,7 +168,7 @@ async fn start(venue: &str) -> Result<(), String> {
                     }
                     guard.set_twap_records(records);
                 }
-                let n = guard.check(beat, now_ms()).await;
+                let n = guard.check_within(beat, now_ms(), CHECK_LIMIT).await;
                 if n > 0 {
                     tracing::warn!(cancelled = n, "galata-exec's heartbeat is stale: its orders were cancelled");
                 }
