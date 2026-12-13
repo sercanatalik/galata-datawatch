@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 use crate::accounts::{Resolved, Wallet};
 use crate::sign::{
     Action, Address, CancelByCloid, CancelOne, Grouping, Modify, Oid, OrderKind, OrderWire, Tpsl,
-    Trigger,
+    Trigger, TwapWire,
 };
 use crate::venue::{Signer, Venue, now_ms, signing_of};
 
@@ -55,6 +55,110 @@ pub enum Outcome {
     VenueRefused(String),
     /// Sent, and no answer could be read.
     Failed(String),
+}
+
+/// **A TWAP galata-exec started and takes as running** (`twap-orders`): the
+/// venue's id of it, whose it is, and what it was asked to fill. Held until
+/// it is cancelled, filled, or its length has passed (design D10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Twap {
+    /// The shared account.
+    pub alias: String,
+    /// The venue's TWAP id: what its slices' fills carry.
+    pub twap_id: u64,
+    /// galata's client id for it.
+    pub cloid: String,
+    /// The client that placed it.
+    pub client: String,
+    /// The strategy its fills belong to.
+    pub strategy: String,
+    /// The instrument, as the bus names it.
+    pub ticker: galata_wire::Ticker,
+    /// The dex, where it is not the main.
+    pub dex: Option<String>,
+    /// The venue's coin name.
+    pub coin: String,
+    /// Its side.
+    pub side: Side,
+    /// Its total size.
+    pub size: Decimal,
+    /// What its slices have filled, as seen since it was started or taken
+    /// back after a restart.
+    pub filled: Decimal,
+    /// The trade ids of the slice fills counted in `filled`: a fill read
+    /// from the venue at a restart and replayed by the account window is
+    /// counted once.
+    pub counted: BTreeSet<String>,
+    /// Its length, in minutes.
+    pub minutes: u32,
+    /// When it was started, in ms.
+    pub started_ms: u64,
+}
+
+/// How long after a TWAP's length has passed it is still taken as running:
+/// the venue's last slice and its fill arriving.
+pub const TWAP_GRACE_MS: u64 = 120_000;
+
+impl Twap {
+    /// When its length has passed, and the grace after it, in ms.
+    pub fn ends_ms(&self) -> u64 {
+        self.started_ms
+            .saturating_add(u64::from(self.minutes) * 60_000)
+            .saturating_add(TWAP_GRACE_MS)
+    }
+
+    /// What its slices have yet to fill.
+    pub fn remaining(&self) -> Decimal {
+        (self.size - self.filled).max(Decimal::ZERO)
+    }
+
+    /// As the client's open set lists it.
+    pub fn open_order(&self) -> galata_wire::exec::window::OpenOrder {
+        galata_wire::exec::window::OpenOrder {
+            coin: self.coin.clone(),
+            side: self.side,
+            cloid: self.cloid.clone(),
+            order_id: self.twap_id.to_string(),
+            remaining: Some(self.remaining()),
+            price: None,
+            trigger: None,
+            twap: true,
+        }
+    }
+}
+
+/// The venue's answer to a TWAP placement: its TWAP id, or the outcome.
+fn read_twap(answer: &Value) -> Result<u64, Outcome> {
+    if answer["status"] != "ok" {
+        return Err(read(answer));
+    }
+    let status = &answer["response"]["data"]["status"];
+    if let Some(id) = status["running"]["twapId"].as_u64() {
+        return Ok(id);
+    }
+    if let Some(why) = status["error"].as_str() {
+        return Err(Outcome::VenueRefused(why.to_string()));
+    }
+    Err(Outcome::Failed(format!(
+        "the venue's answer to a TWAP states no TWAP id: {answer}"
+    )))
+}
+
+/// The venue's answer to a TWAP cancel.
+fn read_twap_cancel(answer: &Value) -> Outcome {
+    if answer["status"] != "ok" {
+        return read(answer);
+    }
+    let status = &answer["response"]["data"]["status"];
+    if status == "success" {
+        return Outcome::Sent("cancelled".into());
+    }
+    if let Some(why) = status["error"].as_str() {
+        return Outcome::VenueRefused(why.to_string());
+    }
+    Outcome::Failed(format!(
+        "the venue's answer to a TWAP cancel says nothing: {answer}"
+    ))
 }
 
 /// What the report says in place of a refusal's reason.
@@ -842,6 +946,13 @@ pub struct Exec<V: Venue> {
     /// The venue's order id of each order placed since last asked, with its
     /// client id: what tells a later fill whose it is.
     learned: Vec<(String, String)>,
+    /// **The TWAPs it takes as running**, by client id (`twap-orders`).
+    twaps: BTreeMap<String, Twap>,
+    /// TWAPs started since last asked: for the record and the client's window.
+    started_twaps: Vec<Twap>,
+    /// TWAPs ended since last asked, with why: `client`, `venue: ...`,
+    /// `finished`.
+    ended_twaps: Vec<(Twap, String)>,
     /// What it reports.
     pub report: Report,
 }
@@ -883,8 +994,129 @@ impl<V: Venue> Exec<V> {
             shared: Shared::default(),
             master: None,
             learned: Vec::new(),
+            twaps: BTreeMap::new(),
+            started_twaps: Vec::new(),
+            ended_twaps: Vec::new(),
             report,
         }
+    }
+
+    /// The TWAPs started since last asked (`twap-orders`).
+    pub fn take_started_twaps(&mut self) -> Vec<Twap> {
+        std::mem::take(&mut self.started_twaps)
+    }
+
+    /// The TWAPs ended since last asked, each with why.
+    pub fn take_ended_twaps(&mut self) -> Vec<(Twap, String)> {
+        std::mem::take(&mut self.ended_twaps)
+    }
+
+    /// **A TWAP taken back after a restart** (design D10): from its record
+    /// and its placement on the order stream.
+    pub fn adopt_twap(&mut self, twap: Twap) {
+        self.executed.insert(twap.cloid.clone());
+        self.twaps.insert(twap.cloid.clone(), twap);
+    }
+
+    /// The running TWAPs on `alias`.
+    pub fn twaps_on(&self, alias: &str) -> Vec<&Twap> {
+        self.twaps.values().filter(|t| t.alias == alias).collect()
+    }
+
+    /// **A slice of a running TWAP filled** `size`: the TWAP's client id, for
+    /// the fill to be taken as the client's. A TWAP filled whole has ended.
+    pub fn twap_filled(
+        &mut self,
+        alias: &str,
+        twap_id: u64,
+        trade_id: &str,
+        size: Decimal,
+    ) -> Option<String> {
+        let cloid = self
+            .twaps
+            .values()
+            .find(|t| t.alias == alias && t.twap_id == twap_id)?
+            .cloid
+            .clone();
+        let twap = self.twaps.get_mut(&cloid)?;
+        if !twap.counted.insert(trade_id.to_string()) {
+            return Some(cloid);
+        }
+        twap.filled += size;
+        if twap.filled >= twap.size
+            && let Some(done) = self.twaps.remove(&cloid)
+        {
+            self.ended_twaps.push((done, "finished".into()));
+        }
+        Some(cloid)
+    }
+
+    /// **TWAPs whose length has passed**, with the grace: ended as finished.
+    pub fn expire_twaps(&mut self, now_ms: u64) {
+        let due: Vec<String> = self
+            .twaps
+            .values()
+            .filter(|t| t.ends_ms() <= now_ms)
+            .map(|t| t.cloid.clone())
+            .collect();
+        for cloid in due {
+            if let Some(done) = self.twaps.remove(&cloid) {
+                self.ended_twaps.push((done, "finished".into()));
+            }
+        }
+    }
+
+    /// **Cancel the running TWAPs on `alias` that `which` selects**: each by
+    /// the venue's TWAP cancel. One the venue says is no longer running is
+    /// ended all the same. The first failure, where any, is the outcome.
+    pub async fn cancel_twaps(
+        &mut self,
+        alias: &str,
+        which: impl Fn(&Twap) -> bool,
+        why: &str,
+    ) -> Outcome {
+        let chosen: Vec<Twap> = self
+            .twaps
+            .values()
+            .filter(|t| t.alias == alias && which(t))
+            .cloned()
+            .collect();
+        let mut outcome = Outcome::Sent(format!("{} TWAPs cancelled", chosen.len()));
+        for twap in chosen {
+            let one = self.cancel_twap(&twap, why).await;
+            if matches!(one, Outcome::Failed(_)) && matches!(outcome, Outcome::Sent(_)) {
+                outcome = one;
+            }
+        }
+        outcome
+    }
+
+    async fn cancel_twap(&mut self, twap: &Twap, why: &str) -> Outcome {
+        let Some((asset, _)) = self.assets.of(&twap.coin) else {
+            return Outcome::Refused(format!("the venue lists no {}", twap.coin));
+        };
+        let action = Action::TwapCancel {
+            a: asset,
+            t: twap.twap_id,
+        };
+        let outcome = match self.send(&twap.alias, &action).await {
+            Err(why) => Outcome::Failed(why),
+            Ok(answer) => read_twap_cancel(&answer),
+        };
+        match &outcome {
+            Outcome::Sent(_) => {
+                self.twaps.remove(&twap.cloid);
+                self.ended_twaps.push((twap.clone(), why.to_string()));
+            }
+            // Never placed, already cancelled, or filled: it runs no more.
+            Outcome::VenueRefused(said) => {
+                self.twaps.remove(&twap.cloid);
+                self.ended_twaps
+                    .push((twap.clone(), format!("venue: {said}")));
+            }
+            _ => {}
+        }
+        outcome
     }
 
     /// The venue's instruments, as read at start.
@@ -943,9 +1175,20 @@ impl<V: Venue> Exec<V> {
         let account = self.report.accounts.get(alias);
         checks::ClientView {
             positions: book.map(|b| b.account.clone()).unwrap_or_default(),
+            // Its resting orders and its running TWAPs, counted alike
+            // (`twap-orders`, design D9).
             open_orders: book
                 .and_then(|b| b.open_orders.get(&client_id::window_name(client)).cloned())
-                .unwrap_or_default(),
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|o| !o.twap)
+                .chain(
+                    self.twaps
+                        .values()
+                        .filter(|t| t.alias == alias && t.client == client)
+                        .map(Twap::open_order),
+                )
+                .collect(),
             mismatched: account.map(|a| a.mismatched.clone()).unwrap_or_default(),
             baseline: account.is_some_and(|a| a.window_rebuilt),
             untrusted: book.and_then(|b| b.untrusted.clone()),
@@ -1095,7 +1338,7 @@ impl<V: Venue> Exec<V> {
         self.report.accounts.entry(alias.to_string()).or_default()
     }
 
-    fn fail(&mut self, why: String) {
+    pub(crate) fn fail(&mut self, why: String) {
         self.report.last_failure = Some((now_ms(), why));
     }
 
@@ -1236,20 +1479,80 @@ impl<V: Venue> Exec<V> {
                 };
                 self.answered(alias, &action).await
             }
-            // Signed once task 4.1 of `add-exec-twap-orders` lands; until
-            // then galata-markets publishes none, and one stored on the
-            // stream is refused rather than read as anything else.
-            Command::PlaceTwap(_) | Command::CancelTwap { .. } => {
-                Outcome::Refused("TWAP orders are not taken yet".into())
+            // **A TWAP order** (`twap-orders`): the venue's own, one signed
+            // action; the venue slices it, and its id is kept for its fills
+            // and its cancel.
+            Command::PlaceTwap(t) => {
+                let Some((client, _)) = &client else {
+                    return Outcome::Refused(
+                        "a TWAP is a granted client's, on a shared account".into(),
+                    );
+                };
+                if self.executed.contains(&t.cloid) {
+                    return Outcome::Repeat;
+                }
+                let coin = Assets::coin(t.ticker.as_str(), t.dex.as_deref());
+                let Some((asset, _)) = self.assets.of(&coin) else {
+                    return Outcome::Refused(format!("the venue lists no {coin}"));
+                };
+                let action = Action::TwapOrder {
+                    twap: TwapWire {
+                        a: asset,
+                        b: t.side == Side::Bid,
+                        s: wire(t.size),
+                        r: t.venue_reduce_only,
+                        m: t.minutes,
+                        t: false,
+                    },
+                };
+                self.executed.insert(t.cloid.clone());
+                // A lost answer is reported as unknown: no read of running
+                // TWAPs is known to match it by (design D3, Risks).
+                let answer = match self.send(alias, &action).await {
+                    Err(why) => return Outcome::Failed(why),
+                    Ok(answer) => answer,
+                };
+                match read_twap(&answer) {
+                    Err(outcome) => outcome,
+                    Ok(twap_id) => {
+                        let twap = Twap {
+                            alias: alias.to_string(),
+                            twap_id,
+                            cloid: t.cloid.clone(),
+                            client: client.clone(),
+                            strategy: m.strategy.clone(),
+                            ticker: t.ticker.clone(),
+                            dex: t.dex.clone(),
+                            coin,
+                            side: t.side,
+                            size: t.size,
+                            filled: Decimal::ZERO,
+                            counted: BTreeSet::new(),
+                            minutes: t.minutes,
+                            started_ms: now_ms(),
+                        };
+                        self.twaps.insert(twap.cloid.clone(), twap.clone());
+                        self.started_twaps.push(twap);
+                        Outcome::Sent("running".into())
+                    }
+                }
+            }
+            Command::CancelTwap { cloid, .. } => {
+                let Some(twap) = self.twaps.get(cloid).filter(|t| t.alias == alias).cloned() else {
+                    return Outcome::Refused(format!(
+                        "no running TWAP {cloid} that galata recorded on {alias}"
+                    ));
+                };
+                self.cancel_twap(&twap, "client").await
             }
             Command::CancelStrategy | Command::CancelStrategyProtective => {
                 // A client's cancel-all: its own client orders, and no order
                 // placed by hand or by another client.
                 // Its protective orders rest unless it asked for them too
                 // (design D7).
-                if let Some((_, number)) = client {
+                if let Some((name, number)) = client {
                     let all = matches!(m.command, Command::CancelStrategyProtective);
-                    return self
+                    let orders = self
                         .cancel_open(alias, move |o| {
                             matches!(
                                 Placed::of(o["cloid"].as_str()),
@@ -1257,6 +1560,14 @@ impl<V: Venue> Exec<V> {
                             ) && (all || !protective(o))
                         })
                         .await;
+                    // Its running TWAPs with them (`shared-account-orders`).
+                    let twaps = self
+                        .cancel_twaps(alias, |t| t.client == name, "client")
+                        .await;
+                    return match (&orders, twaps) {
+                        (Outcome::Sent(_) | Outcome::Repeat, failed @ Outcome::Failed(_)) => failed,
+                        _ => orders,
+                    };
                 }
                 let Some(number) = self.numbers.get(&m.strategy).copied() else {
                     return Outcome::Refused(format!(
@@ -2878,6 +3189,216 @@ mod tests {
 
         fn sent(v: &Standin) -> Vec<Value> {
             v.with(|s| s.sent.clone())
+        }
+
+        // --- add-exec-twap-orders: a TWAP from a granted client
+
+        fn twap_rules(twap_usd: &str) -> Shared {
+            let table = ClientTable {
+                accounts: vec!["acct".into()],
+                order_usd: Some("1000".into()),
+                instrument_usd: Some("5000".into()),
+                twap_usd: Some(twap_usd.into()),
+                price_band_pct: Written::Whole(5),
+                orders_per_minute: 10,
+            };
+            Shared::resolve(
+                "hyperliquid",
+                &["acct_s1".to_string()],
+                &["acct".to_string()],
+                &BTreeMap::from([("mcp".to_string(), table)]),
+            )
+            .unwrap()
+        }
+
+        /// `mcp`'s TWAP on BTC: `size` over 60 minutes, valued at a mid of 100.
+        fn twap(c: &str, side: Side, size: &str, reduce: bool) -> Command {
+            Command::PlaceTwap(galata_wire::exec::PlaceTwap {
+                cloid: c.into(),
+                ticker: Ticker::new("BTC").unwrap(),
+                dex: None,
+                side,
+                size: Decimal::from_str(size).unwrap(),
+                minutes: 60,
+                mid: Decimal::from(100),
+                venue_reduce_only: reduce,
+            })
+        }
+
+        fn twap_cancel(c: &str) -> Command {
+            Command::CancelTwap {
+                cloid: c.into(),
+                ticker: Ticker::new("BTC").unwrap(),
+                dex: None,
+            }
+        }
+
+        #[tokio::test]
+        async fn a_twap_is_checked_again_signed_as_the_venues_own_and_recorded() {
+            let v = Standin::default();
+            let mut e = exec_with(&v, twap_rules("3000")).await;
+            // 40 at a mid of 100 is 4,000 USD: above the TWAP limit.
+            let big = from_client("acct", twap(&mine("tw-1"), Side::Bid, "40", false));
+            let why = refused(e.handle(&big, false).await);
+            assert!(why.contains("twap_usd"), "{why}");
+            assert!(sent(&v).is_empty(), "not signed");
+
+            let m = from_client("acct", twap(&mine("tw-2"), Side::Bid, "20", false));
+            assert_eq!(e.handle(&m, false).await, Outcome::Sent("running".into()));
+            let all = sent(&v);
+            assert_eq!(all.len(), 1);
+            // The venue's own action, on the master with no vault, never
+            // randomised.
+            assert!(all[0]["vaultAddress"].is_null(), "{}", all[0]);
+            assert_eq!(
+                all[0]["action"],
+                json!({"type": "twapOrder", "twap": {
+                    "a": all[0]["action"]["twap"]["a"], "b": true, "s": "20",
+                    "r": false, "m": 60, "t": false}})
+            );
+            let started = e.take_started_twaps();
+            assert_eq!(started.len(), 1);
+            assert_eq!(started[0].cloid, mine("tw-2"));
+            assert_eq!(started[0].client, "mcp");
+            assert_eq!(started[0].strategy, "hyperliquid");
+            assert!(started[0].twap_id > 0);
+            // A repeat is not sent again.
+            assert_eq!(e.handle(&m, false).await, Outcome::Repeat);
+            assert_eq!(sent(&v).len(), 1);
+            // It is listed with the client's own orders, for the instrument
+            // limit to count: 20 running (2,000) and 9 more (900) pass 5,000.
+            let more = from_client("acct", order(&mine("o-1"), Side::Bid, "9", "100", false));
+            assert_eq!(
+                e.handle(&more, false).await,
+                Outcome::Sent("resting".into())
+            );
+            let view = e.client_view("acct", "mcp");
+            assert!(
+                view.open_orders
+                    .iter()
+                    .any(|o| o.twap && o.cloid == mine("tw-2"))
+            );
+        }
+
+        #[tokio::test]
+        async fn a_twap_the_venue_refuses_is_said_in_its_words_and_not_kept() {
+            let v = Standin::default();
+            let mut e = exec_with(&v, twap_rules("3000")).await;
+            v.with(|s| s.refusing = Some("Invalid TWAP duration: 1 min(s)".into()));
+            let m = from_client("acct", twap(&mine("tw-1"), Side::Bid, "1", false));
+            assert_eq!(
+                e.handle(&m, false).await,
+                Outcome::VenueRefused("Invalid TWAP duration: 1 min(s)".into())
+            );
+            assert!(e.take_started_twaps().is_empty());
+            assert!(e.twaps_on("acct").is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_twap_is_cancelled_by_its_id_and_ends_for_its_client() {
+            let v = Standin::default();
+            let mut e = exec_with(&v, twap_rules("3000")).await;
+            let m = from_client("acct", twap(&mine("tw-1"), Side::Bid, "1", false));
+            e.handle(&m, false).await;
+            let id = e.take_started_twaps()[0].twap_id;
+            let c = from_client("acct", twap_cancel(&mine("tw-1")));
+            assert_eq!(e.handle(&c, false).await, Outcome::Sent("cancelled".into()));
+            let last = sent(&v).last().unwrap().clone();
+            assert_eq!(last["action"]["type"], "twapCancel");
+            assert_eq!(last["action"]["t"], id);
+            let ended = e.take_ended_twaps();
+            assert_eq!(ended.len(), 1);
+            assert_eq!(ended[0].1, "client");
+            // One galata never recorded is refused, unsigned.
+            let before = sent(&v).len();
+            let why = refused(
+                e.handle(&from_client("acct", twap_cancel(&mine("tw-9"))), false)
+                    .await,
+            );
+            assert!(why.contains("no running TWAP"), "{why}");
+            assert_eq!(sent(&v).len(), before);
+        }
+
+        #[tokio::test]
+        async fn a_clients_cancel_all_stops_its_twaps_with_its_orders() {
+            let v = Standin::default();
+            let mut e = exec_with(&v, twap_rules("3000")).await;
+            e.handle(
+                &from_client("acct", twap(&mine("tw-1"), Side::Bid, "1", false)),
+                false,
+            )
+            .await;
+            e.handle(&from_client("acct", buy(&mine("o-1"))), false)
+                .await;
+            let all = from_client("acct", Command::CancelStrategy);
+            assert!(matches!(e.handle(&all, false).await, Outcome::Sent(_)));
+            assert!(e.twaps_on("acct").is_empty());
+            assert!(
+                v.with(|s| s.twaps.values().all(Vec::is_empty)),
+                "the venue's TWAP is cancelled"
+            );
+            assert!(v.open_on(MASTER).is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_twap_ends_when_its_slices_fill_it_or_its_length_passes() {
+            let v = Standin::default();
+            let mut e = exec_with(&v, twap_rules("3000")).await;
+            e.handle(
+                &from_client("acct", twap(&mine("tw-1"), Side::Bid, "2", false)),
+                false,
+            )
+            .await;
+            e.handle(
+                &from_client("acct", twap(&mine("tw-2"), Side::Ask, "1", false)),
+                false,
+            )
+            .await;
+            let started = e.take_started_twaps();
+            let (one, two) = (started[0].twap_id, started[1].twap_id);
+            // A slice is the client's by its TWAP id; another TWAP's id, or
+            // none galata started, is nobody's.
+            assert_eq!(
+                e.twap_filled("acct", one, "t-1", Decimal::ONE),
+                Some(mine("tw-1"))
+            );
+            // The same fill again, as a replay brings it: counted once.
+            assert_eq!(
+                e.twap_filled("acct", one, "t-1", Decimal::ONE),
+                Some(mine("tw-1"))
+            );
+            assert_eq!(e.twap_filled("acct", 424_242, "t-9", Decimal::ONE), None);
+            let left = e.client_view("acct", "mcp");
+            let listed = left
+                .open_orders
+                .iter()
+                .find(|o| o.cloid == mine("tw-1"))
+                .unwrap();
+            assert_eq!(listed.remaining, Some(Decimal::ONE));
+            // Filled whole: finished.
+            e.twap_filled("acct", one, "t-2", Decimal::ONE);
+            let ended = e.take_ended_twaps();
+            assert_eq!(ended.len(), 1);
+            assert_eq!((ended[0].0.twap_id, ended[0].1.as_str()), (one, "finished"));
+            // Its length and the grace passed: finished.
+            let ends = e.twaps_on("acct")[0].ends_ms();
+            e.expire_twaps(ends - 1);
+            assert!(e.take_ended_twaps().is_empty());
+            e.expire_twaps(ends);
+            assert_eq!(e.take_ended_twaps()[0].0.twap_id, two);
+        }
+
+        #[tokio::test]
+        async fn an_algo_or_an_algo_account_is_refused_a_twap_unsigned() {
+            let v = Standin::default();
+            let mut e = exec_with(&v, twap_rules("3000")).await;
+            let algo = message("acct_s1", "s1", twap(&cloid(7, 1), Side::Bid, "1", false));
+            let why = refused(e.handle(&algo, false).await);
+            assert!(why.contains("granted client"), "{why}");
+            let on_algo_account =
+                from_client("acct_s1", twap(&mine("tw-1"), Side::Bid, "1", false));
+            refused(e.handle(&on_algo_account, false).await);
+            assert!(sent(&v).is_empty());
         }
 
         // --- 3.1: the master is signed for only where it is declared shared

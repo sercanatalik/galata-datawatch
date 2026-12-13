@@ -818,6 +818,114 @@
    "r": "0x30c5c365841bfb05f53bd39165d515614af482dd20e9e1d15d9c88e28b59fa0b",
    "s": "0x21edbe578f9463d0646356580d03d9b4dc8a973c550949e5dd9a14d4707e9beb",
    "v": 27
+  },
+  {
+   "name": "twap_order",
+   "mainnet": true,
+   "action": {
+    "type": "twapOrder",
+    "twap": {
+     "a": 5,
+     "b": true,
+     "s": "2",
+     "r": false,
+     "m": 60,
+     "t": false
+    }
+   },
+   "msgpack": "82a474797065a9747761704f72646572a47477617086a16105a162c3a173a132a172c2a16d3ca174c2",
+   "hash": "fe9ef3ee3f2d7228733da4651e3629bda78aba3759ea6a738db627f61064c862",
+   "r": "0x2db0222042e342807c64150cffb22c3f1176cea32ccedcd980d482a58e02e84e",
+   "s": "0x3b114a2fa40c9f37052d9e8953b783488965b99aed657a88b80d436bd6b8a273",
+   "v": 28
+  },
+  {
+   "name": "twap_order",
+   "mainnet": false,
+   "action": {
+    "type": "twapOrder",
+    "twap": {
+     "a": 5,
+     "b": true,
+     "s": "2",
+     "r": false,
+     "m": 60,
+     "t": false
+    }
+   },
+   "msgpack": "82a474797065a9747761704f72646572a47477617086a16105a162c3a173a132a172c2a16d3ca174c2",
+   "hash": "fe9ef3ee3f2d7228733da4651e3629bda78aba3759ea6a738db627f61064c862",
+   "r": "0xcc92ccc92328df20daeca064b1963b63f3c52fc5a074fefd3d4653e32377842c",
+   "s": "0x63f3c119b57adb073858d99e7aada1e86cd34f4bce788f46a738519b0634a0fe",
+   "v": 28
+  },
+  {
+   "name": "twap_order_reduce_only",
+   "mainnet": true,
+   "action": {
+    "type": "twapOrder",
+    "twap": {
+     "a": 110003,
+     "b": false,
+     "s": "0.015",
+     "r": true,
+     "m": 1440,
+     "t": false
+    }
+   },
+   "msgpack": "82a474797065a9747761704f72646572a47477617086a161ce0001adb3a162c2a173a5302e303135a172c3a16dcd05a0a174c2",
+   "hash": "5dbb86a847e201ce44e25918902be83750cafa116181bcbdd31e6961745cfc2a",
+   "r": "0xc260edb53e6ce481fad0d7f82e2e441f027bb455fd1102918df3c926bad8708",
+   "s": "0x41b54ff60c2907053870283a5d12607e52d15a8ca5d4d7476bd99bba0fb50339",
+   "v": 27
+  },
+  {
+   "name": "twap_order_reduce_only",
+   "mainnet": false,
+   "action": {
+    "type": "twapOrder",
+    "twap": {
+     "a": 110003,
+     "b": false,
+     "s": "0.015",
+     "r": true,
+     "m": 1440,
+     "t": false
+    }
+   },
+   "msgpack": "82a474797065a9747761704f72646572a47477617086a161ce0001adb3a162c2a173a5302e303135a172c3a16dcd05a0a174c2",
+   "hash": "5dbb86a847e201ce44e25918902be83750cafa116181bcbdd31e6961745cfc2a",
+   "r": "0x9a4d7e0db5c72de97003e1a35dca00ed7e6cf1222011c6ee25beffb42ca849e1",
+   "s": "0x7424472c59522385404977975644339f28892ad6d8a319cbfcac49c184afdaa",
+   "v": 27
+  },
+  {
+   "name": "twap_cancel",
+   "mainnet": true,
+   "action": {
+    "type": "twapCancel",
+    "a": 5,
+    "t": 77738308
+   },
+   "msgpack": "83a474797065aa7477617043616e63656ca16105a174ce04a23144",
+   "hash": "246bafb32871573075c17171f6c4387ef5665466255f5b704c437dd429e22032",
+   "r": "0xa36b724c7f5c5d80bcac9db09d96d6bfa5059792b93f709543f08d286906f1fa",
+   "s": "0x6d049cd42652ad75bc9ba346ca8668410926a17600070bbd2973103228fece0e",
+   "v": 27
+  },
+  {
+   "name": "twap_cancel",
+   "mainnet": false,
+   "action": {
+    "type": "twapCancel",
+    "a": 5,
+    "t": 77738308
+   },
+   "msgpack": "83a474797065aa7477617043616e63656ca16105a174ce04a23144",
+   "hash": "246bafb32871573075c17171f6c4387ef5665466255f5b704c437dd429e22032",
+   "r": "0x332a82884c8c6fe654ecadb663e5454f563b92815c012882cefb35f50ffa30a3",
+   "s": "0x16c40c8b00c3b4df57e521c14c0d997d1254a65b812dfb504ebb384a6e8cdda1",
+   "v": 28
   }
  ]
 }
