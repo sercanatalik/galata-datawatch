@@ -2,8 +2,9 @@
 //! `    [--now <ISO 8601>] [--asof <ISO 8601>] [--redo] [--out <file>]`
 //!
 //! Computes one signal from the tape under `<root>/tape` and commits it
-//! there: `varcov`'s EWMA horizons (`add-galata-quant`), and the calculators
-//! without a fitted model (`port-ten-signals-to-rust`). The one place this
+//! there: `varcov`'s EWMA horizons (`add-galata-quant`) and its fitted ones
+//! (`port-fitted-covariance-to-rust`), and the calculators without a fitted
+//! model (`port-ten-signals-to-rust`). The one place this
 //! crate reads the clock; `--now` sets it.
 //!
 //! **`--asof <period end>`** names the period to compute instead of the
@@ -276,7 +277,7 @@ fn period(
     }
 }
 
-/// One run of `varcov`'s EWMA horizons.
+/// One run of `varcov`: its EWMA horizons, then its fitted ones.
 fn run(
     tape: &Path,
     declared: &declared::Declared,
@@ -284,7 +285,9 @@ fn run(
     out: Option<&Path>,
 ) -> Result<bool, String> {
     for name in &declared.skipped {
-        println!("{name}: skipped, a fitted horizon (slice 2 of galata-quant)");
+        println!(
+            "{name}: skipped, a fitted horizon awaiting its verdict (port-fitted-covariance-to-rust)"
+        );
     }
     let run = varcov::Run {
         computed_micros,
@@ -323,6 +326,35 @@ fn run(
                 &bars::log_returns(&built),
                 stored.get(&hz.name).copied(),
                 &run,
+            );
+            println!("{}", outcome.said);
+            rows.extend(outcome.rows);
+        }
+        let mut critical = galata_signals::fitted::Critical::default();
+        for hz in &declared.fitted {
+            if !sources.contains_key(&hz.bars) {
+                let width = declared::width(&hz.bars).expect("declared::read checked it");
+                sources.insert(hz.bars.clone(), bars::candles(tape, &hz.bars, width)?);
+            }
+            let fine = &sources[&hz.bars];
+            let (fw, cw) = (
+                declared::width(&hz.bars).expect("checked"),
+                declared::width(&hz.name).expect("checked"),
+            );
+            let built = if fw == cw {
+                fine.clone()
+            } else {
+                fine.iter()
+                    .map(|(t, b)| (t.clone(), bars::build(b, fw, cw)))
+                    .filter(|(_, b)| !b.is_empty())
+                    .collect()
+            };
+            let outcome = galata_signals::fitted::compute(
+                hz,
+                &bars::log_returns(&built),
+                stored.get(&hz.name).copied(),
+                &run,
+                &mut critical,
             );
             println!("{}", outcome.said);
             rows.extend(outcome.rows);

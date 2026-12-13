@@ -1,6 +1,6 @@
 //! `galata-signals-compare <signal> --var <scratch root> --config <signals.toml> --now <ISO 8601>`
 //! `    [--asof <ISO 8601>] [--horizons a,b] [--tolerance 1e-12] [--floor 0]`
-//! `    [--fitted a,b --fitted-tolerance 1e-10]`
+//! `    [--fitted a,b --fitted-tolerance 1e-10] [--reported 5m,1h,4h]`
 //! `    [--record <root>]... [--python <cmd>] [--rust <cmd>]`
 //!
 //! **`--asof <period end>`** has both compute that period, stored or not
@@ -15,6 +15,13 @@
 //! measures, which come out of a least-squares fit, to their own tolerance,
 //! at most 1e-8; every other measure keeps `--tolerance`. Given together or
 //! not at all; the report states both and the largest difference under each.
+//!
+//! **`--reported <horizons>`** measures the named horizons' fitted figures
+//! and reports their largest differences, without failing on them: two fits
+//! find their own optimum, and a fitted model is accepted by its re-run, not
+//! by a tolerance (`port-fitted-covariance-to-rust`, D6). Their keys, absent
+//! reasons, spans, model and the words of their params are still held
+//! exactly; their turbulence, which no model makes, at `--tolerance`.
 //!
 //! Runs `py/signals`' calculator and this crate's for one signal at one
 //! instant, each to a hand-off under `<root>/compare/`, and compares the rows
@@ -51,7 +58,7 @@ fn usage() -> ExitCode {
     eprintln!(
         "usage: galata-signals-compare <signal> --var <scratch root> --config <signals.toml> --now <ISO 8601 with a zone> \
          [--asof <ISO 8601 with a zone>] [--horizons a,b] [--tolerance 1e-12] [--floor 0] \
-         [--fitted a,b --fitted-tolerance 1e-10] [--record <root>]... [--python <cmd>] [--rust <cmd>]"
+         [--fitted a,b --fitted-tolerance 1e-10] [--reported 5m,1h,4h] [--record <root>]... [--python <cmd>] [--rust <cmd>]"
     );
     ExitCode::from(BAD_ARGUMENT)
 }
@@ -155,6 +162,7 @@ fn main() -> ExitCode {
     let (mut horizons, mut tolerance, mut floor) = (None, compare::TOLERANCE, 0.0);
     let mut asof = None;
     let (mut fitted, mut fitted_tolerance) = (None, None);
+    let mut reported: Option<Vec<String>> = None;
     let (mut python, mut rust) = (None, None);
     let mut records: Vec<PathBuf> = std::env::var_os("GALATA_VAR")
         .map(PathBuf::from)
@@ -208,6 +216,9 @@ fn main() -> ExitCode {
                     return ExitCode::from(BAD_ARGUMENT);
                 }
             },
+            ("--reported", Some(v)) => {
+                reported = Some(v.split(',').map(|h| h.trim().to_string()).collect())
+            }
             ("--asof", Some(v)) => asof = Some(v.clone()),
             ("--record", Some(v)) => records.push(PathBuf::from(v)),
             ("--python", Some(v)) => python = Some(PathBuf::from(v)),
@@ -314,13 +325,14 @@ fn main() -> ExitCode {
         }
         (Ran::Wrote(p), Ran::Wrote(r)) => (p, r),
     };
-    let report = compare::compare_fitted(
+    let report = compare::compare_reported(
         &py_rows,
         &rs_rows,
         horizons.as_deref(),
         tolerance,
         floor,
         fitted,
+        reported,
     );
     print!("{}", report.text());
     ExitCode::from(if report.agrees() { AGREE } else { DIFFER })

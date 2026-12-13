@@ -113,6 +113,15 @@ pub struct Report {
     pub missing_from_rust: Vec<String>,
     pub duplicates: Vec<String>,
     pub differences: Vec<Difference>,
+    /// Horizons whose fitted figures are reported, not held
+    /// (`port-fitted-covariance-to-rust`, D6): two fits find their own
+    /// optimum. Their keys, reasons, spans, model and the words of their
+    /// params are held exactly; turbulence, which no model makes, is held
+    /// at the tolerance.
+    pub reported: Option<Vec<String>>,
+    /// Each reported (signal, measure)'s largest relative difference in its
+    /// values and in the numbers of its params, and how many pairs.
+    pub reported_largest: BTreeMap<(String, String), (f64, usize)>,
 }
 
 impl Report {
@@ -150,6 +159,17 @@ impl Report {
             "floor: {:e} absolute; pairs that agreed only by it: {}\n",
             self.floor, self.by_floor
         ));
+        if let Some(h) = &self.reported {
+            out.push_str(&format!(
+                "reported, not held: the fitted figures of {}\n",
+                h.join(", ")
+            ));
+            for ((signal, measure), (d, n)) in &self.reported_largest {
+                out.push_str(&format!(
+                    "reported: {signal} {measure}: largest relative difference {d:e} over {n} pair(s)\n"
+                ));
+            }
+        }
         for k in &self.missing_from_rust {
             out.push_str(&format!("missing from rust: {k}\n"));
         }
@@ -265,7 +285,92 @@ fn json_differs(
     }
 }
 
+/// Whether a row's numbers are reported rather than held.
+fn is_reported(report: &Report, row: &Row) -> bool {
+    row.signal != "turbulence"
+        && report
+            .reported
+            .as_ref()
+            .is_some_and(|h| h.contains(&row.horizon))
+}
+
 fn pair(key: &str, python: &Row, rust: &Row, rule: Rule, report: &mut Report) {
+    if is_reported(report, python) {
+        // Every number is measured and folded into the report; none fails it.
+        let loose = Rule {
+            tolerance: f64::INFINITY,
+            floor: 0.0,
+        };
+        let (mut largest, mut floor) = (0.0f64, 0usize);
+        for (p, r) in [(python.value, rust.value), (python.n_eff, rust.n_eff)] {
+            if let (Some(a), Some(b)) = (p, r) {
+                let d = relative(a, b);
+                if d.is_finite() {
+                    largest = largest.max(d);
+                }
+            }
+        }
+        if let (Ok(p), Ok(r)) = (
+            serde_json::from_str::<serde_json::Value>(&python.params),
+            serde_json::from_str::<serde_json::Value>(&rust.params),
+        ) {
+            let mut in_params = 0.0f64;
+            let mut nums = Vec::new();
+            collect_numbers(&p, &r, &mut nums);
+            for (a, b) in nums {
+                let d = relative(a, b);
+                if d.is_finite() {
+                    in_params = in_params.max(d);
+                }
+            }
+            largest = largest.max(in_params);
+            let _ = json_differs(&p, &r, loose, &mut 0.0, &mut floor, "params");
+        }
+        let entry = report
+            .reported_largest
+            .entry((python.signal.clone(), python.measure.clone()))
+            .or_insert((0.0, 0));
+        entry.0 = entry.0.max(largest);
+        entry.1 += 1;
+        // What is not a fitted number is held: a value against a refusal,
+        // the reasons, the spans, the model and the words of the params.
+        let held = Rule {
+            tolerance: f64::INFINITY,
+            floor: 0.0,
+        };
+        let before = report.largest;
+        held_fields(key, python, rust, held, report);
+        report.largest = before;
+        return;
+    }
+    held_fields(key, python, rust, rule, report);
+}
+
+/// The pairs of numbers at the same place in two JSON values of one shape.
+fn collect_numbers(a: &serde_json::Value, b: &serde_json::Value, out: &mut Vec<(f64, f64)>) {
+    use serde_json::Value;
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => out.push((
+            x.as_f64().unwrap_or(f64::NAN),
+            y.as_f64().unwrap_or(f64::NAN),
+        )),
+        (Value::Object(x), Value::Object(y)) => {
+            for (k, p) in x {
+                if let Some(q) = y.get(k) {
+                    collect_numbers(p, q, out);
+                }
+            }
+        }
+        (Value::Array(x), Value::Array(y)) => {
+            for (p, q) in x.iter().zip(y) {
+                collect_numbers(p, q, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn held_fields(key: &str, python: &Row, rust: &Row, rule: Rule, report: &mut Report) {
     // A fitted measure's row is held to the fitted tolerance, and its
     // differences are counted apart.
     let fitted = report
@@ -401,12 +506,27 @@ pub fn compare_fitted(
     floor: f64,
     fitted: Option<Fitted>,
 ) -> Report {
+    compare_reported(python, rust, horizons, tolerance, floor, fitted, None)
+}
+
+/// [`compare_fitted`], with the fitted figures of the `reported` horizons
+/// measured and reported but not held (`port-fitted-covariance-to-rust`, D6).
+pub fn compare_reported(
+    python: &[Row],
+    rust: &[Row],
+    horizons: Option<&[String]>,
+    tolerance: f64,
+    floor: f64,
+    fitted: Option<Fitted>,
+    reported: Option<Vec<String>>,
+) -> Report {
     let rule = Rule { tolerance, floor };
     let mut report = Report {
         horizons: horizons.map(<[String]>::to_vec),
         tolerance,
         floor,
         fitted,
+        reported,
         ..Report::default()
     };
     let index = |rows: &[Row], report: &mut Report| -> BTreeMap<Key, Row> {
@@ -459,6 +579,49 @@ pub fn compare_fitted(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reported_horizon_measures_its_figures_and_holds_its_words() {
+        let mut p = row("1h", "covariance", Some("ETH"), 1.0);
+        let mut r = row("1h", "covariance", Some("ETH"), 1.5);
+        let report = compare_reported(
+            &[p.clone()],
+            &[r.clone()],
+            None,
+            1e-12,
+            0.0,
+            None,
+            Some(vec!["1h".into()]),
+        );
+        assert!(report.agrees(), "{}", report.text());
+        let (d, n) = report.reported_largest[&("varcov".to_string(), "covariance".to_string())];
+        assert!((d - 1.0 / 3.0).abs() < 1e-15 && n == 1);
+        assert!(
+            report
+                .text()
+                .contains("reported: varcov covariance: largest relative difference")
+        );
+        // A different reason, model or value-against-refusal still fails.
+        r.model = "gjr-t/ccc".into();
+        assert!(
+            !compare_reported(
+                &[p.clone()],
+                &[r.clone()],
+                None,
+                1e-12,
+                0.0,
+                None,
+                Some(vec!["1h".into()])
+            )
+            .agrees()
+        );
+        r.model = p.model.clone();
+        p.value = None;
+        p.absent = Some("too short".into());
+        assert!(
+            !compare_reported(&[p], &[r], None, 1e-12, 0.0, None, Some(vec!["1h".into()])).agrees()
+        );
+    }
 
     fn row(horizon: &str, measure: &str, j: Option<&str>, value: f64) -> Row {
         Row {
