@@ -628,6 +628,10 @@ pub fn record_stop(file: &StatusFile, venue: &str, reason: &str, now_micros: i64
     }
 }
 
+/// What an account's `accounts` row last held: name, role and when its
+/// events were last read.
+type Projected = (Option<String>, Option<&'static str>, Option<i64>);
+
 /// The role a declared master is projected with (`account-labels`).
 pub const ROLE_MASTER: &str = "master";
 
@@ -690,7 +694,11 @@ pub struct LedgerRun<V: AccountVenue, C: Clock> {
     settle_allowance_micros: Option<i64>,
     /// The name last projected for each sub-account, so an unchanged one is
     /// not written again (`show-venue-account-labels`, design D2).
-    names_projected: BTreeMap<Account, (Option<String>, Option<&'static str>)>,
+    names_projected: BTreeMap<Account, Projected>,
+    /// When each account's events were last read whole, as the newest fold
+    /// found it in the record: what [`Self::project_names`] writes beside
+    /// the name and role.
+    events_read: BTreeMap<Account, Option<i64>>,
     /// The venue's account stream, where it has one.
     stream: Option<StreamSource>,
     /// The waits between reconnections.
@@ -789,6 +797,7 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
             projection: None,
             settle_allowance_micros: None,
             names_projected: BTreeMap::new(),
+            events_read: BTreeMap::new(),
             stream: None,
             reconnect: Backoff::new(Duration::from_secs(1), Duration::from_secs(60), 0.2),
             due: None,
@@ -923,6 +932,23 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
             .collect();
         let by_wallet = self.venue.reads_by_wallet();
         let orders_answer = self.venue.orders_answer();
+        // The channels each account's events are read on: per kind where the
+        // venue reads them by account, else its wallet's history reads.
+        let event_channels: Vec<&'static str> = {
+            let direct: Vec<&'static str> = crate::ledger::events::EVENT_KINDS
+                .iter()
+                .filter_map(|k| self.venue.events_channel(*k))
+                .collect();
+            if direct.is_empty() && by_wallet {
+                [Ask::TradeHistory, Ask::FundingHistory, Ask::TransferHistory]
+                    .into_iter()
+                    .map(|ask| self.venue.channel(ask))
+                    .collect()
+            } else {
+                direct
+            }
+        };
+        let mut read_times: Vec<(String, Option<i64>)> = Vec::new();
         let projection = self.projection.clone();
         let today = crate::calendar::date_of(now);
         for account in self.polled() {
@@ -972,6 +998,22 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
                     rows,
                     "rows arrived after the fold had passed their venue time; folded late"
                 );
+            }
+            // When its events were last read whole: the oldest channel's
+            // newest read, none while any channel was never read.
+            let events_read = (!event_channels.is_empty())
+                .then(|| {
+                    event_channels
+                        .iter()
+                        .map(|c| history.read_at(c))
+                        .collect::<Option<Vec<i64>>>()
+                        .and_then(|reads| reads.into_iter().min())
+                })
+                .flatten();
+            if by_wallet {
+                read_times.extend(subs.iter().map(|s| (s.clone(), events_read)));
+            } else {
+                read_times.push((account.alias.to_string(), events_read));
             }
             // The projection. Best effort, as the report's own write is: a
             // projection that cannot be written must not stop the ledger
@@ -1117,6 +1159,13 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
         if let Ok(json) = serde_json::to_string_pretty(&report) {
             let _ = file.write(&json);
         }
+        // Each account's read time, written beside its name and role.
+        for (alias, at) in read_times {
+            if let Ok(alias) = Account::new(&alias) {
+                self.events_read.insert(alias, at);
+            }
+        }
+        self.project_names();
         Ok(Some(report))
     }
 
@@ -1136,32 +1185,44 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
             return;
         };
         let now = self.clock.now_micros();
-        let mut rows: Vec<(Account, String, Option<String>, Option<&'static str>)> = self
+        let read = |alias: &Account| self.events_read.get(alias).copied().flatten();
+        let mut rows: Vec<(Account, String, Projected)> = self
             .subs
             .iter()
             .map(|(alias, (master, sub))| {
                 (
                     alias.clone(),
                     sub.venue.as_str().to_string(),
-                    self.bindings.name_of(master, &sub.fingerprint),
-                    Some(ROLE_SUB_ACCOUNT),
+                    (
+                        self.bindings.name_of(master, &sub.fingerprint),
+                        Some(ROLE_SUB_ACCOUNT),
+                        read(alias),
+                    ),
                 )
             })
             .collect();
-        if self.venue.has_roles() {
-            for master in &self.masters {
-                if !self.role_unverified.contains(&master.alias) {
-                    rows.push((
-                        master.alias.clone(),
-                        master.venue.as_str().to_string(),
-                        None,
-                        Some(ROLE_MASTER),
-                    ));
-                }
+        for master in &self.masters {
+            // A master's role, once the venue has said it; one not read
+            // keeps what was last written for it.
+            let role = if !self.venue.has_roles() {
+                None
+            } else if self.role_unverified.contains(&master.alias) {
+                self.names_projected.get(&master.alias).and_then(|p| p.1)
+            } else {
+                Some(ROLE_MASTER)
+            };
+            let events = read(&master.alias);
+            // A wallet read by its subaccounts is no account of its own.
+            if role.is_none() && events.is_none() {
+                continue;
             }
+            rows.push((
+                master.alias.clone(),
+                master.venue.as_str().to_string(),
+                (None, role, events),
+            ));
         }
-        for (alias, venue, name, role) in rows {
-            let projected = (name, role);
+        for (alias, venue, projected) in rows {
             if self.names_projected.get(&alias) == Some(&projected) {
                 continue;
             }
@@ -1171,6 +1232,7 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
                 alias.as_str(),
                 projected.0.as_deref(),
                 projected.1,
+                projected.2,
                 now,
             ) {
                 Ok(_) => {
@@ -2886,6 +2948,8 @@ mod tests {
         normaliser: hl::LedgerNormaliser,
         snapshot: Mutex<Result<Vec<u8>, Refusal>>,
         listing: Mutex<Result<Vec<u8>, Refusal>>,
+        /// An event kind the venue stops answering, for a stalled channel.
+        stalled: Mutex<Option<Kind>>,
         role: Mutex<Result<Vec<u8>, Refusal>>,
         /// (address, kind) → the pages it will answer, in order; `[]` after.
         events: Mutex<Scripts>,
@@ -2929,6 +2993,7 @@ mod tests {
                     .with_key(FingerprintKey::new(Secret::new("deployment-key"))),
                 snapshot: Mutex::new(Ok(FLAT.to_vec())),
                 listing: Mutex::new(Ok(b"null".to_vec())),
+                stalled: Mutex::new(None),
                 role: Mutex::new(Ok(br#"{"role":"user"}"#.to_vec())),
                 events: Mutex::new(BTreeMap::new()),
                 asked: Mutex::new(Vec::new()),
@@ -3138,6 +3203,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((address.clone(), kind, start));
+            if *self.stalled.lock().unwrap() == Some(kind) {
+                return Err(Refusal::Unreachable);
+            }
             Ok(self
                 .events
                 .lock()
@@ -5774,6 +5842,57 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The `accounts` dataset's `events_read_micros` for `alias`.
+    fn projected_read(tape: &std::path::Path, alias: &str) -> Option<i64> {
+        use arrow::array::{Array, Int64Array};
+        let path = crate::ledger::project::path_of(tape, "hyperliquid", alias, Kind::Accounts);
+        let batches = galata_segments::read_segment(&path).ok()?;
+        let column = batches
+            .first()?
+            .column_by_name("events_read_micros")?
+            .clone();
+        let values = column.as_any().downcast_ref::<Int64Array>()?;
+        values.is_valid(0).then(|| values.value(0))
+    }
+
+    #[tokio::test]
+    async fn the_read_time_advances_with_no_new_row_is_null_before_any_and_shows_a_stalled_channel()
+    {
+        // account-data-access: "Each account says when its ledger last read it".
+        let dir = tempfile::tempdir().unwrap();
+        let (mut run, _root, tape) = projecting(dir.path());
+        run.boot().await.unwrap();
+        run.fold_all().unwrap();
+        assert_eq!(projected_read(&tape, "acct"), None, "never read: null");
+
+        // A read with a fill: every event channel read at this time.
+        run.venue
+            .pages(MAIN, Kind::Fills, &[&page(&[fill(1, 1, 1000)])]);
+        run.events_all().await.unwrap();
+        run.fold_all().unwrap();
+        let first = projected_read(&tape, "acct").expect("read");
+        let fills = projected_rows(&tape, Kind::Fills);
+
+        // A quiet read later: the read time moves, the fills do not.
+        run.clock.advance_secs(60);
+        run.events_all().await.unwrap();
+        run.fold_all().unwrap();
+        let second = projected_read(&tape, "acct").expect("read");
+        assert!(second > first, "{first} then {second}");
+        assert_eq!(projected_rows(&tape, Kind::Fills), fills);
+
+        // One channel stalls: the older read shows.
+        *run.venue.stalled.lock().unwrap() = Some(Kind::FundingPayments);
+        run.clock.advance_secs(60);
+        let _ = run.events_all().await;
+        run.fold_all().unwrap();
+        assert_eq!(
+            projected_read(&tape, "acct"),
+            Some(second),
+            "the stalled channel's read"
+        );
     }
 
     #[tokio::test]

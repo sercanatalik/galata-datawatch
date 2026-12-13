@@ -671,6 +671,7 @@ pub fn write_name(
     account: &str,
     name: Option<&str>,
     role: Option<&str>,
+    events_read_micros: Option<i64>,
     recv_micros: i64,
 ) -> Result<PathBuf, ProjectError> {
     crate::ledger::accounts::check_root(root)?;
@@ -709,6 +710,11 @@ pub fn write_name(
         {
             let mut b = StringBuilder::new();
             b.append_option(role);
+            Arc::new(b.finish())
+        },
+        {
+            let mut b = Int64Builder::with_capacity(1);
+            b.append_option(events_read_micros);
             Arc::new(b.finish())
         },
     ];
@@ -1012,6 +1018,12 @@ pub fn schema_for(kind: Kind) -> Option<SchemaRef> {
         Kind::Accounts => fields.extend([
             Field::new("name", DataType::Utf8, true),
             Field::new("role", DataType::Utf8, true),
+            // When the ledger last finished reading the account's events
+            // from the venue, the oldest of its event channels' newest reads,
+            // whether or not a read found rows (`account-data-access`, "Each
+            // account says when its ledger last read it"); null where none
+            // is recorded, and in a file written before the column.
+            Field::new("events_read_micros", DataType::Int64, true),
         ]),
         _ => return None,
     }

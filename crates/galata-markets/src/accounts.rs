@@ -1112,6 +1112,8 @@ pub struct Labels {
     pub name: Option<String>,
     /// `master` or `sub_account`.
     pub role: Option<String>,
+    /// When the ledger last finished reading the account's events.
+    pub events_read_micros: Option<i64>,
 }
 
 /// The projected name of each of `accounts`.
@@ -1130,9 +1132,15 @@ pub fn names<'a>(root: &Path, accounts: impl Iterator<Item = &'a (String, String
                     .downcast_ref::<arrow::array::StringArray>()?;
                 (values.len() > 0 && values.is_valid(0)).then(|| values.value(0).to_string())
             };
+            let events_read_micros = batch.as_ref().and_then(|b| {
+                let column = b.column_by_name("events_read_micros")?;
+                let values = column.as_any().downcast_ref::<arrow::array::Int64Array>()?;
+                (!values.is_empty() && values.is_valid(0)).then(|| values.value(0))
+            });
             let labels = Labels {
                 name: text("name"),
                 role: text("role"),
+                events_read_micros,
             };
             ((venue.clone(), alias.clone()), labels)
         })
@@ -1162,6 +1170,7 @@ pub fn listing(projected: Held, streamed: Held, stream_reached: bool, names: &Na
                 "alias": alias,
                 "name": labels.name,
                 "role": labels.role,
+                "events_read_micros": labels.events_read_micros,
                 "kinds": kinds,
             })
         })
@@ -2041,6 +2050,7 @@ mod tests {
                 Labels {
                     name: None,
                     role: Some("master".into()),
+                    events_read_micros: Some(60),
                 },
             ),
             (
@@ -2048,6 +2058,7 @@ mod tests {
                 Labels {
                     name: None,
                     role: Some("sub_account".into()),
+                    events_read_micros: None,
                 },
             ),
         ]);
@@ -2064,6 +2075,18 @@ mod tests {
         assert_eq!(role("main"), "master");
         assert_eq!(role("main_s2"), "sub_account");
         assert_eq!(role("other"), Value::Null);
+        // account-data-access: "Each account says when its ledger last read it".
+        let read = |alias: &str| {
+            listed["accounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["alias"] == alias)
+                .unwrap()["events_read_micros"]
+                .clone()
+        };
+        assert_eq!(read("main"), 60);
+        assert_eq!(read("main_s2"), Value::Null, "never read: null");
         assert!(!listed.to_string().contains("0x"), "no address");
     }
 
@@ -2088,6 +2111,7 @@ mod tests {
             "purse_s3",
             Some("hedge book"),
             None,
+            None,
             90,
         )
         .unwrap();
@@ -2098,6 +2122,7 @@ mod tests {
             "purse_s3",
             Some("vol <book>"),
             Some("sub_account"),
+            Some(95),
             100,
         )
         .unwrap();
@@ -2118,6 +2143,8 @@ mod tests {
         assert_eq!(of("purse_s3")["name"], "vol <book>");
         assert_eq!(of("acct")["name"], Value::Null, "no name projected: null");
         assert_eq!(of("purse_s3")["role"], "sub_account");
+        assert_eq!(of("purse_s3")["events_read_micros"], 95);
+        assert_eq!(of("acct")["events_read_micros"], Value::Null);
         assert_eq!(of("acct")["role"], Value::Null, "no role recorded: null");
         // No fingerprint, ordinal or address: the role's word may appear,
         // an address may not (`account-data-access`).
@@ -2133,6 +2160,7 @@ mod tests {
             "acct",
             Some("named"),
             Some("master"),
+            None,
             100,
         )
         .unwrap();

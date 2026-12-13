@@ -293,6 +293,8 @@ async fn a_paper_account_is_seen_only_by_clients_granted_paper_data() {
         .await;
     let alpha = paper_alpha(&listed).unwrap();
     assert_eq!(alpha["paper"], true);
+    // A paper account says no ledger read: `null` (`account-data-access`).
+    assert_eq!(alpha["events_read_micros"], Value::Null);
     assert_eq!(alpha["epoch"], 1);
 
     // galata-risk reads paper accounts, marked paper, to measure each as a

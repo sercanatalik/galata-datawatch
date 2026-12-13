@@ -239,6 +239,12 @@ session_key_warn_days = 14
   galata-markets serves it as the account's `role`. A master whose role
   could not be read keeps what was last projected, and nothing new is
   written. Neither the account's nor its master's address is projected.
+- **When each account's events were last read is projected beside it**
+  (`events_read_micros`): the oldest of its event channels' newest finished
+  reads (fills, funding, ledger updates; a Derive wallet's trade, funding
+  and transfer history), from the receipts the record holds, whether or not
+  a read found rows. It moves on a quiet account, where each kind's newest
+  row time does not. `null` until every channel has been read once.
 - **Its history is read a whole window at a time**: every page of the window,
   recorded under the wallet only when every page answered. A window with a
   missing page is a gap for each subaccount.
