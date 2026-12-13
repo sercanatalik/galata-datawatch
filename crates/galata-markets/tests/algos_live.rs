@@ -3168,3 +3168,137 @@ async fn a_chain_admits_its_options_within_its_horizon_and_adds_nothing_to_the_w
         .await;
     assert_eq!(status, StatusCode::OK, "the account grant reads it too");
 }
+
+/// `add-mcp-algo-switches`: galata-mcp (`mcp`) stops an algo and never
+/// enables one. It pauses and disables on any account, resumes a paper algo,
+/// and is refused resuming one on a real account; each change it makes is
+/// kept as made by `mcp`.
+#[tokio::test(flavor = "multi_thread")]
+async fn mcp_stops_an_algo_resumes_only_a_paper_one_and_never_enables() {
+    let rig = rig().await;
+    reports(&rig, &[], now_ms());
+    rig.account("p1").await;
+    assert_eq!(
+        rig.record("a1", "s1", "p1", A1).await.0,
+        StatusCode::CREATED
+    );
+    let (status, body) = rig
+        .op(
+            "PUT",
+            "/v1/algos/a2",
+            Some(json!({
+                "strategy": "s2", "venue": "hyperliquid", "alias": "acct_s2",
+                "token_sha256": digest(A2.as_bytes()),
+                "scope": [{"venue": "hyperliquid", "ticker": "BTC"}],
+                "limits": {"order_usd": "1000", "instrument_usd": "5000", "gross_usd": "8000"},
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let mcp = || Who::Client("mcp");
+    let verb = |name: &'static str, verb: &'static str| {
+        let rig = &rig;
+        async move {
+            rig.ask("POST", &format!("/v1/algos/{name}/{verb}"), mcp(), None)
+                .await
+        }
+    };
+
+    // It never enables, on paper or on a real account.
+    for name in ["a1", "a2"] {
+        let (status, body) = rig.switch(name, true, mcp()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{name}: {body}");
+        let (_, read) = rig.op("GET", &format!("/v1/algos/{name}"), None).await;
+        assert_eq!(read["enabled"], false, "{read}");
+    }
+
+    // A paper algo: paused, resumed and disabled by mcp.
+    rig.switch("a1", true, Who::Client("controlboard")).await;
+    let (status, body) = verb("a1", "pause").await;
+    assert_eq!(
+        (status, &body["changed"]),
+        (StatusCode::OK, &json!(true)),
+        "{body}"
+    );
+    let (status, body) = verb("a1", "resume").await;
+    assert_eq!(
+        (status, &body["changed"]),
+        (StatusCode::OK, &json!(true)),
+        "{body}"
+    );
+    let (status, body) = rig.switch("a1", false, mcp()).await;
+    assert_eq!(
+        (status, &body["changed"]),
+        (StatusCode::OK, &json!(true)),
+        "{body}"
+    );
+    let (status, body) = rig.switch("a1", false, mcp()).await;
+    assert_eq!(
+        (status, &body["changed"]),
+        (StatusCode::OK, &json!(false)),
+        "{body}"
+    );
+    let (_, changes) = rig.op("GET", "/v1/algos/a1/changes", None).await;
+    let actions: Vec<(&str, &str)> = changes["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["action"].as_str().unwrap(), c["by"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        actions,
+        vec![
+            ("create", "operator"),
+            ("enable", "controlboard"),
+            ("pause", "mcp"),
+            ("resume", "mcp"),
+            ("disable", "mcp"),
+        ],
+        "{changes}"
+    );
+
+    // A real-account algo: paused by mcp, but resumed only from the desk.
+    let (status, body) = rig.switch("a2", true, Who::Client("controlboard")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = verb("a2", "pause").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = verb("a2", "resume").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("resumed from the desk"),
+        "{body}"
+    );
+    let (_, read) = rig.op("GET", "/v1/algos/a2", None).await;
+    assert_eq!(
+        (&read["enabled"], &read["paused"]),
+        (&json!(true), &json!(true)),
+        "{read}"
+    );
+    let (status, body) = verb("a2", "resume").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    // controlboard still resumes it; mcp disables it.
+    let (status, body) = rig
+        .ask(
+            "POST",
+            "/v1/algos/a2/resume",
+            Who::Client("controlboard"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = rig.switch("a2", false, mcp()).await;
+    assert_eq!(
+        (status, &body["changed"]),
+        (StatusCode::OK, &json!(true)),
+        "{body}"
+    );
+
+    // Any other client is still refused every switch.
+    for client in ["watcher", "risk"] {
+        let (status, _) = rig.switch("a2", false, Who::Client(client)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{client}");
+    }
+}

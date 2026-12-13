@@ -977,10 +977,11 @@ GET    /v1/algos/{name}/activity[?epoch=N]         its counts, by period    acco
 PUT    /v1/algos/{name}  {strategy, venue?, alias, token_sha256, scope, limits?}
                                                    create or change         operator, while disabled
 DELETE /v1/algos/{name}                                                       operator, while disabled
-POST   /v1/algos/{name}/enable                                                controlboard, operator
-POST   /v1/algos/{name}/disable   -> {cancelled, unacknowledged}              controlboard, operator
-POST   /v1/algos/{name}/pause     -> {changed, cancelled, unacknowledged}     controlboard, operator
-POST   /v1/algos/{name}/resume    -> {changed}                                controlboard, operator
+POST   /v1/algos/{name}/enable                                                controlboard, operator, desk
+POST   /v1/algos/{name}/disable   -> {cancelled, unacknowledged}              controlboard, operator, desk, mcp
+POST   /v1/algos/{name}/pause     -> {changed, cancelled, unacknowledged}     controlboard, operator, desk, mcp
+POST   /v1/algos/{name}/resume    -> {changed}                                controlboard, operator, desk;
+                                                                              mcp, a paper algo only
 PUT    /v1/algos/{name}/params  {set?, clear?} -> {params, changed}           controlboard, operator
 PUT    /v1/algos/{name}/limits  {order_usd, instrument_usd, gross_usd, classes?, greeks?}
                                   -> {limits, changed, cancelled}             controlboard, operator
@@ -989,6 +990,11 @@ GET    /v1/algos/{name}/chains  -> {chains: [{venue, underlying, max_days, read_
                                                                               the algo, account grant
 ```
 
+- **galata-mcp stops an algo and never starts one** (`add-mcp-algo-switches`):
+  `mcp` disables and pauses any algo, resumes one on a paper account, and is
+  refused (403) enabling any algo or resuming one on a real account, which is
+  resumed from the desk. Its changes are kept as made by `mcp`; galata-mcp's
+  own record names the person behind each.
 - **A record starts disabled.** A strategy, a paper account and a token's
   digest each belong to one algo (409, naming the holder); the account must
   exist (422). A name is a token of at most 40 characters.
