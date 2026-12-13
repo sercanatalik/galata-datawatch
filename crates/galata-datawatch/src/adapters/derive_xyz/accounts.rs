@@ -1597,6 +1597,42 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn each_bound_subaccount_is_projected_as_a_sub_account() {
+            // account-labels: "A Derive subaccount". Derive has no roles to
+            // ask, and its wallet is no account of its own: no master row.
+            let dir = tempfile::tempdir().unwrap();
+            let tape = dir.path().join("ledger-tape");
+            let (run, _, _routes) = ledger_over(dir.path(), &IDS).await;
+            let mut run = run.with_projection(Some(tape.clone()));
+            run.boot().await.unwrap();
+            run.snapshot_all().await.unwrap();
+            run.fold_all().unwrap();
+            for alias in ["purse_s1", "purse_s2"] {
+                let (_, batch) = crate::ledger::project::newest(
+                    &tape,
+                    "derive-xyz",
+                    alias,
+                    galata_wire::Kind::Accounts,
+                )
+                .unwrap()
+                .unwrap();
+                let roles = batch
+                    .column_by_name("role")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<arrow::array::StringArray>()
+                    .unwrap()
+                    .clone();
+                assert_eq!(roles.value(0), "sub_account", "{alias}");
+            }
+            assert!(
+                !crate::ledger::project::path_of(&tape, "derive-xyz", "purse", galata_wire::Kind::Accounts)
+                    .exists(),
+                "the wallet is projected no role"
+            );
+        }
+
+        #[tokio::test]
         async fn a_snapshot_binds_no_subaccount_discovery_has_not() {
             let dir = tempfile::tempdir().unwrap();
             let (mut run, _, routes) = ledger_over(dir.path(), &IDS[..2]).await;

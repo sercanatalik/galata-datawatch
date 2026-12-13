@@ -628,6 +628,13 @@ pub fn record_stop(file: &StatusFile, venue: &str, reason: &str, now_micros: i64
     }
 }
 
+/// The role a declared master is projected with (`account-labels`).
+pub const ROLE_MASTER: &str = "master";
+
+/// The role a bound sub-account is projected with, on every venue: a Derive
+/// subaccount too (`account-labels`).
+pub const ROLE_SUB_ACCOUNT: &str = "sub_account";
+
 /// The ledger for one venue.
 pub struct LedgerRun<V: AccountVenue, C: Clock> {
     venue: V,
@@ -683,7 +690,7 @@ pub struct LedgerRun<V: AccountVenue, C: Clock> {
     settle_allowance_micros: Option<i64>,
     /// The name last projected for each sub-account, so an unchanged one is
     /// not written again (`show-venue-account-labels`, design D2).
-    names_projected: BTreeMap<Account, Option<String>>,
+    names_projected: BTreeMap<Account, (Option<String>, Option<&'static str>)>,
     /// The venue's account stream, where it has one.
     stream: Option<StreamSource>,
     /// The waits between reconnections.
@@ -1118,25 +1125,56 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
     /// sub-account's own records hold its bindings, which are not projected.
     /// Written when it changed since last written. Best effort, as every
     /// projection write is.
+    ///
+    /// **Each account's role beside it** (`account-labels`): a bound
+    /// sub-account is `sub_account`, on every venue; a declared master is
+    /// `master` once the venue has said it is one ([`Self::check_role`]), on
+    /// a venue that has roles. A master whose role could not be read keeps
+    /// whatever was last written for it, and nothing new is written.
     fn project_names(&mut self) {
         let Some(root) = self.projection.clone() else {
             return;
         };
         let now = self.clock.now_micros();
-        for (alias, (master, sub)) in &self.subs {
-            let name = self.bindings.name_of(master, &sub.fingerprint);
-            if self.names_projected.get(alias) == Some(&name) {
+        let mut rows: Vec<(Account, String, Option<String>, Option<&'static str>)> = self
+            .subs
+            .iter()
+            .map(|(alias, (master, sub))| {
+                (
+                    alias.clone(),
+                    sub.venue.as_str().to_string(),
+                    self.bindings.name_of(master, &sub.fingerprint),
+                    Some(ROLE_SUB_ACCOUNT),
+                )
+            })
+            .collect();
+        if self.venue.has_roles() {
+            for master in &self.masters {
+                if !self.role_unverified.contains(&master.alias) {
+                    rows.push((
+                        master.alias.clone(),
+                        master.venue.as_str().to_string(),
+                        None,
+                        Some(ROLE_MASTER),
+                    ));
+                }
+            }
+        }
+        for (alias, venue, name, role) in rows {
+            let projected = (name, role);
+            if self.names_projected.get(&alias) == Some(&projected) {
                 continue;
             }
             match crate::ledger::project::write_name(
                 &root,
-                sub.venue.as_str(),
+                &venue,
                 alias.as_str(),
-                name.as_deref(),
+                projected.0.as_deref(),
+                projected.1,
                 now,
             ) {
                 Ok(_) => {
-                    self.names_projected.insert(alias.clone(), name);
+                    self.names_projected.insert(alias.clone(), projected);
                 }
                 Err(error) => {
                     tracing::warn!(account = alias.as_str(), %error, "the account's name was not projected")
@@ -5689,6 +5727,73 @@ mod tests {
             "the transfer was published before the restart"
         );
         assert_eq!(again.status().unlabelled_segments, Some(0));
+    }
+
+    /// The `accounts` dataset's row for `alias`: its name and role.
+    fn projected_name_and_role(
+        tape: &std::path::Path,
+        alias: &str,
+    ) -> Option<(Option<String>, Option<String>)> {
+        use arrow::array::{Array, StringArray};
+        let path = crate::ledger::project::path_of(tape, "hyperliquid", alias, Kind::Accounts);
+        let batches = galata_segments::read_segment(&path).ok()?;
+        let batch = batches.first()?;
+        let text = |column: &str| {
+            let a = batch.column_by_name(column)?;
+            let a = a.as_any().downcast_ref::<StringArray>()?;
+            a.is_valid(0).then(|| a.value(0).to_string())
+        };
+        Some((text("name"), text("role")))
+    }
+
+    #[tokio::test]
+    async fn a_master_and_its_bound_sub_account_are_projected_with_their_roles() {
+        // account-labels: "A Hyperliquid master and sub-account".
+        let dir = tempfile::tempdir().unwrap();
+        let (mut run, _root, tape) = projecting(dir.path());
+        *run.venue.listing.lock().unwrap() = Ok(Scripted::listing_of(&[(SUB_A, "arb")]));
+        run.boot().await.unwrap();
+        run.fold_all().unwrap();
+        assert_eq!(
+            projected_name_and_role(&tape, "acct"),
+            Some((None, Some("master".into())))
+        );
+        assert_eq!(
+            projected_name_and_role(&tape, "acct_s1"),
+            Some((Some("arb".into()), Some("sub_account".into())))
+        );
+        // No address of either, nor the master's, is projected.
+        for alias in ["acct", "acct_s1"] {
+            let path = crate::ledger::project::path_of(&tape, "hyperliquid", alias, Kind::Accounts);
+            let bytes = std::fs::read(path).unwrap();
+            for address in [MAIN, SUB_A] {
+                let hex = address.trim_start_matches("0x");
+                assert!(
+                    !bytes.windows(hex.len()).any(|w| w == hex.as_bytes()),
+                    "{alias} carries an address"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_master_whose_role_was_not_read_is_not_written_a_role() {
+        // account-labels: "The venue does not answer".
+        let dir = tempfile::tempdir().unwrap();
+        let (mut run, _root, tape) = projecting(dir.path());
+        *run.venue.role.lock().unwrap() = Err(Refusal::Unreachable);
+        run.boot().await.unwrap();
+        run.fold_all().unwrap();
+        assert_eq!(projected_name_and_role(&tape, "acct"), None, "nothing new recorded");
+
+        // Answered later: the master's role is written then.
+        *run.venue.role.lock().unwrap() = Ok(br#"{"role":"user"}"#.to_vec());
+        run.discover().await.unwrap();
+        run.fold_all().unwrap();
+        assert_eq!(
+            projected_name_and_role(&tape, "acct"),
+            Some((None, Some("master".into())))
+        );
     }
 
     #[tokio::test]

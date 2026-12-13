@@ -658,15 +658,18 @@ pub fn write_kinds(
     Ok(written)
 }
 
-/// **Write one account's name**, the `accounts` dataset's single row: what
-/// it goes by at the venue as the ledger's bindings hold it now, `None`
-/// where it has none (`show-venue-account-labels`, design D2). The file is
-/// written whole, as every projected kind's is.
+/// **Write one account's name and role**, the `accounts` dataset's single
+/// row: what it goes by at the venue as the ledger's bindings hold it now,
+/// `None` where it has none (`show-venue-account-labels`, design D2), and
+/// its role, `master` or `sub_account`, `None` where none is recorded
+/// (`account-labels`). The file is written whole, as every projected kind's
+/// is.
 pub fn write_name(
     root: &Path,
     venue: &str,
     account: &str,
     name: Option<&str>,
+    role: Option<&str>,
     recv_micros: i64,
 ) -> Result<PathBuf, ProjectError> {
     crate::ledger::accounts::check_root(root)?;
@@ -700,6 +703,11 @@ pub fn write_name(
         {
             let mut b = StringBuilder::new();
             b.append_option(name);
+            Arc::new(b.finish())
+        },
+        {
+            let mut b = StringBuilder::new();
+            b.append_option(role);
             Arc::new(b.finish())
         },
     ];
@@ -989,10 +997,16 @@ pub fn schema_for(kind: Kind) -> Option<SchemaRef> {
             Field::new("maintenance_margin", MONEY, true),
         ]),
         // One row: the name the account goes by at the venue, null where it
-        // has none (`show-venue-account-labels`, design D2). Written by
-        // [`write_names`] from the ledger's bindings, never from rows: no
-        // fingerprint, ordinal or master is projected.
-        Kind::Accounts => fields.push(Field::new("name", DataType::Utf8, true)),
+        // has none (`show-venue-account-labels`, design D2), and its role,
+        // `master` or `sub_account`, null where none is recorded
+        // (`account-labels`). Written by [`write_name`] from the ledger's
+        // bindings and discovery, never from rows: no fingerprint, ordinal or
+        // master's address is projected. A file written before the role has
+        // no such column, which reads as none recorded.
+        Kind::Accounts => fields.extend([
+            Field::new("name", DataType::Utf8, true),
+            Field::new("role", DataType::Utf8, true),
+        ]),
         _ => return None,
     }
     Some(Arc::new(Schema::new(fields)))

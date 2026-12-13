@@ -300,7 +300,7 @@ with `403`, which names no account.
 
 | Route | Answers |
 |---|---|
-| `/v1/accounts` | each account held, by venue and alias, with its `name` (the venue's own name for it, such as a Derive subaccount's label, or `null`) and each kind's newest time |
+| `/v1/accounts` | each account held, by venue and alias, with its `name` (the venue's own name for it, such as a Derive subaccount's label, or `null`), its `role` (`master`, `sub_account`, or `null` where the ledger has recorded none; never an address) and each kind's newest time |
 | `/v1/accounts/{venue}/{alias}/now` | each state kind's newest set, with the time it was read |
 | `/v1/accounts/{venue}/{alias}/{kind}?from&to` | one kind's rows over a venue-time window |
 | `/v1/accounts/live?accounts&kinds[&after\|&from]` | server-sent events from the account stream |
