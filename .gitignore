@@ -24,7 +24,3 @@ __pycache__/
 # The operator's bls.gov contact, which the retired reference update read
 # beside a committed configuration; nothing reads it now. var/ is ignored already.
 /config/reference.local.toml
-
-# What build-images.sh hands an image build and removes after it: the commit of
-# galata-research py/signals pins, as a git bundle (containerise-the-signals-lane D1).
-/build/

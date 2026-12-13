@@ -483,6 +483,31 @@ prove "check-python-flows (a job is handed GV_TOKEN)" \
       '"NO_COLOR": NO_COLOR}' \
       '"NO_COLOR": NO_COLOR, "GV_TOKEN": ""}'
 
+# No research library and no Python signals calculator in the lane
+# (retire-galata-research-from-production, design D7): three plants, a flow
+# and two ways back into the image.
+
+# 1. derive-the-signals spawning the Python calculator again.
+prove "check-no-research-in-lane (a flow spawns galata-signals)" \
+      ./scripts/check-no-research-in-lane.sh \
+      py/flows/signals.py replace \
+      '_runner.run("galata-quant-signals", [signal,' \
+      '_runner.run("galata-signals", [signal,'
+
+# 2. py/signals' environment copied into the flows image.
+prove "check-no-research-in-lane (the image builds py/signals' environment)" \
+      ./scripts/check-no-research-in-lane.sh \
+      deploy/container/Containerfile.flows replace \
+      $'COPY py/signals/signals.toml ./signals/signals.toml\n' \
+      $'COPY py/signals/signals.toml ./signals/signals.toml\nCOPY py/signals/pyproject.toml py/signals/uv.lock ./signals/\n'
+
+# 3. galata-research installed from a pinned commit.
+prove "check-no-research-in-lane (the image installs galata-research)" \
+      ./scripts/check-no-research-in-lane.sh \
+      deploy/container/Containerfile.flows replace \
+      $'RUN uv sync --frozen --no-dev\n' \
+      $'ARG RESEARCH_COMMIT\nRUN uv sync --frozen --no-dev && uv pip install "galata-research @ git+https://github.com/example/galata-research@$RESEARCH_COMMIT"\n'
+
 # A tool that does not connect reaching for a secret source — the rebuild, which
 # the scheduled lane runs with no credential in its environment.
 prove "check-secret-reach (a tool that does not connect names a secret source)" \
