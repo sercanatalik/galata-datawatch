@@ -12,7 +12,9 @@
 # margins' standardised returns (Q-bar normalised), a = b = 0.
 #   - For DCC: the registered study (galata-research,
 #     planning/preregistered/correlation-models.md) found DCC beats CCC on R
-#     alone for BTC/ETH/HYPE at 4h (Holm p 1e-6, 1,985 origins).
+#     alone for BTC/ETH/HYPE at 4h (Holm p 1e-6, 1,985 origins). Re-run under
+#     galata-quant's fit (fitted-rerun-in-rust, 2026-12-13): supported again
+#     (DM -5.10, Holm p 1.5e-6). CCC stays the operator's choice.
 #   - For CCC: on the six instruments declared here, measured descriptively on
 #     a copy of the record, one-step multivariate QLIKE, DCC minus CCC:
 #     4h +0.155 (p 0.34, 787 origins), 1h +0.020 (p 0.74, 2,531),
@@ -22,13 +24,26 @@
 #     `surprise` and `turbulence` still register such an episode.
 
 [varcov.5m]
-# From 1m bars (captured since 2026-09-20). GARCH-t: the study's baseline;
-# nothing supports GJR below 4h. Deseasonalised: the daily cycle.
+# From 1m bars (captured since 2026-09-20), declared on the 1h evidence: no
+# cell of the studies is fitted from 5m bars. GARCH-t: t beats normal in
+# every cell, and no leverage effect at 1h. Deseasonalised: the daily cycle
+# is divided out of the returns; on six years it does not remove 1h's
+# alpha+beta ~ 1 (see 1h). Computed by galata-quant since
+# port-fitted-covariance-to-rust, the verdicts re-run under its fit
+# (galata-research planning/preregistered/fitted-rerun-in-rust.md,
+# 2026-12-13: every verdict repeated arch's).
+#
+# THE FITTED HORIZONS' UNIVERSE: 30m's seven, chosen by the owner on
+# 2026-12-13. Every instrument together never reaches min_obs: 0, 89 and 121
+# joint returns at 5m, 1h and 4h on 2026-12-13 (design/measured.md); the
+# seven held 4,404, 5,635 and 2,044.
 bars = "1m"
 model = "garch"
 dist = "t"
 corr = "ccc"
 deseasonalise = true
+instruments = ["BTC", "ETH", "HYPE", "CL", "XYZ100", "GOLD", "NVDA"]
+verdict = "planning/preregistered/fitted-rerun-in-rust.md"
 
 [varcov.30m]
 # From 1m bars: ~336 joint returns on 2026-09-28, under min_obs. Declared
@@ -48,19 +63,34 @@ lam = 0.94
 instruments = ["BTC", "ETH", "HYPE", "CL", "XYZ100", "GOLD", "NVDA"]
 
 [varcov.1h]
-# GARCH-t deseasonalised: the study's 1h finding (α+β≈1 is the daily cycle).
+# GARCH-t deseasonalised. Re-run under galata-quant's fit (fitted-rerun-in-rust,
+# 2026-12-13), BTC and ETH 1h on six years: t beats normal (delta BIC -14,196
+# and -11,711); no leverage effect (gamma +0.008 and +0.013); and
+# deseasonalising leaves alpha+beta at 1.0000, so the record's finding that
+# alpha+beta ~ 1 is the daily cycle did not hold on long history. The factors
+# stay: they take the daily cycle out of the returns, which is not a fitted
+# claim.
 bars = "1h"
 model = "garch"
 dist = "t"
 corr = "ccc"
 deseasonalise = true
+instruments = ["BTC", "ETH", "HYPE", "CL", "XYZ100", "GOLD", "NVDA"]
+verdict = "planning/preregistered/fitted-rerun-in-rust.md"
 
 [varcov.4h]
-# GJR-t: the leverage effect was found at BTC 4h.
+# GARCH-t since 2026-12-13. It was GJR-t, for the leverage effect the record
+# showed at BTC 4h (gamma +0.106, 2024-06 to 2026-09). Re-run under
+# galata-quant's fit on six years (fitted-rerun-in-rust): no leverage effect
+# in either 4h cell (BTC gamma +0.011, se 0.006; ETH +0.008, se 0.007), as
+# arch found on the same span; by the rule registered beforehand, 4h falls
+# back to GARCH. t beats normal (delta BIC -2,930 and -2,225).
 bars = "4h"
-model = "gjr"
+model = "garch"
 dist = "t"
 corr = "ccc"
+instruments = ["BTC", "ETH", "HYPE", "CL", "XYZ100", "GOLD", "NVDA"]
+verdict = "planning/preregistered/fitted-rerun-in-rust.md"
 
 [varcov.1d]
 # CL's 265 days are under min_obs until about May 2027.

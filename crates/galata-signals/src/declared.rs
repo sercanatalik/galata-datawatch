@@ -361,7 +361,35 @@ deseasonalise = true
         let d = read(&text).unwrap();
         let names: Vec<&str> = d.ewma.iter().map(|h| h.name.as_str()).collect();
         assert_eq!(names, vec!["1d", "1w", "30m"]);
-        assert_eq!(d.skipped.len(), 3);
+        assert!(
+            d.skipped.is_empty(),
+            "every fitted horizon names its verdict"
+        );
+        let fitted: Vec<&str> = d.fitted.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(fitted, vec!["1h", "4h", "5m"]);
+    }
+
+    /// `fitted-model-reruns`, "Leverage is not supported at 4h": the re-run
+    /// found no leverage effect in either 4h cell, so 4h declares GARCH, and
+    /// every fitted horizon cites the addendum and covers the seven.
+    #[test]
+    fn the_declaration_follows_the_recorded_verdict() {
+        let d = read(include_str!("../../../py/signals/signals.toml")).unwrap();
+        let seven: Vec<String> = ["BTC", "CL", "ETH", "GOLD", "HYPE", "NVDA", "XYZ100"]
+            .iter()
+            .map(|t| t.to_string())
+            .collect();
+        for h in &d.fitted {
+            assert_eq!(h.verdict, "planning/preregistered/fitted-rerun-in-rust.md");
+            assert_eq!(
+                (h.model.as_str(), h.dist.as_str(), h.corr.as_str()),
+                ("garch", "t", "ccc"),
+                "{}",
+                h.name
+            );
+            assert_eq!(h.instruments.as_ref(), Some(&seven), "{}", h.name);
+            assert_eq!(h.deseasonalise, h.name != "4h", "{}", h.name);
+        }
     }
 }
 

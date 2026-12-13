@@ -1,10 +1,13 @@
-"""Derive the EWMA covariance signals in Rust. Every 30 minutes, at :15 and :45.
+"""Derive the covariance signals in Rust. Every 30 minutes, at :15 and :45.
 
 **One tool, and no figure here** (`add-galata-quant`). ``galata-quant-signals
 varcov`` reads the tape's candles, computes `varcov`'s EWMA horizons (30m, 1d,
-1w) and what is derived from their Σ with galata-quant — the arithmetic
-galata-research's ``gr.models.corr`` calls too — and commits the rows to the
-tape itself. This only gives it a cadence.
+1w) and its fitted ones (5m, 1h, 4h: a GARCH-t margin per instrument and
+constant correlation, `port-fitted-covariance-to-rust`), and what is derived
+from their Σ, with galata-quant — the arithmetic galata-research's
+``gr.models`` calls too — and commits the rows to the tape itself. A fitted
+horizon is computed only when ``signals.toml`` names its recorded verdict.
+This only gives it a cadence.
 
 **The tape is the cursor**, as for every calculator: a horizon whose bar has
 not closed since the newest stored figure is skipped, and ``nothing to do``
@@ -13,8 +16,8 @@ newest bar; history is not backfilled.
 
 **One writer of the record at a time.** It holds ``galata-record`` like the
 other writers; :15 and :45 keep it clear of the projection at :40 and the
-watch at :05. ``derive-the-signals``, py/signals' flow, is not in the image
-while galata-research is set aside, so this is the one signals writer.
+watch at :05. ``derive-the-signals`` runs no ``varcov``: this is the
+covariance's one writer.
 """
 
 from __future__ import annotations
@@ -43,5 +46,5 @@ def compute_and_commit(config: str, var: str) -> str:
     resources={"galata-record": 1},
 )
 def derive_the_covariance(config: str = str(_runner.CONFIG)) -> str:
-    """The EWMA covariance, computed and committed by one tool."""
+    """The covariance, EWMA and fitted, computed and committed by one tool."""
     return compute_and_commit(config, str(_runner.REPO / "var"))
