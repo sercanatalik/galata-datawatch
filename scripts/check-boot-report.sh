@@ -78,7 +78,8 @@ plist com.galata.old true
 report || problems+=("a report with every job running failed: $(cat "$T/out")")
 [[ "$(field 'v["schema"]')" == 1 ]] || problems+=("the report is not schema 1")
 [[ "$(field 'v["boot_ms"]')" == 1797167728000 ]] || problems+=("the boot is not named by kern.boottime: $(field 'v["boot_ms"]')")
-[[ "$(field 'v["took_s"]')" == 0 ]] || problems+=("every job running did not give took_s 0: $(field 'v["took_s"]')")
+# Whole seconds from the start: a run that crosses a second's edge reads 1.
+[[ "$(field 'v["took_s"]')" =~ ^[01]$ ]] || problems+=("every job running did not give took_s 0 or 1: $(field 'v["took_s"]')")
 [[ "$(field 'v["jobs"]')" == 2 ]] || problems+=("it waited for $(field 'v["jobs"]') jobs, not the 2 loaded and kept alive")
 [[ "$(field 'v["missing"]')" == "[]" ]] || problems+=("every job running still listed: $(field 'v["missing"]')")
 [[ "$(field '[h["name"] for h in v["host"]]')" == *"automatic login"* ]] || problems+=("the report does not carry the HOST settings")

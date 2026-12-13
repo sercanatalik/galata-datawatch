@@ -76,7 +76,13 @@ kept_alive() {
     for plist in "$AGENTS"/com.galata.*.plist; do
         [[ -f "$plist" ]] || continue
         label="$(basename "$plist" .plist)"
-        [[ "$(plutil -extract KeepAlive raw -o - "$plist" 2>/dev/null)" == true ]] || continue
+        # KeepAlive set to true alone, read with Python's plistlib: plutil is
+        # macOS's, and the guard runs on Linux too.
+        [[ "$(python3 -c 'import plistlib, sys
+try:
+    print(plistlib.load(open(sys.argv[1], "rb")).get("KeepAlive") is True)
+except Exception:
+    print(False)' "$plist" 2>/dev/null)" == True ]] || continue
         printf '%s\n' "$label"
     done
 }
