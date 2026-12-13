@@ -261,7 +261,15 @@ mod tests {
         assert_eq!(m["net_usd"], -4_000.0);
         // Nothing held: zero, not absent.
         let empty = book(&[], &prices, &Assets::default());
-        let m = figures(7, "test", &empty, &Err(Vec::new()), &o, &no_option_risk(), &[]);
+        let m = figures(
+            7,
+            "test",
+            &empty,
+            &Err(Vec::new()),
+            &o,
+            &no_option_risk(),
+            &[],
+        );
         assert_eq!(m["net_usd"], 0.0);
     }
 

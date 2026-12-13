@@ -691,7 +691,10 @@ mod tests {
         let cancel_at = rig.now;
         rig.run(|ctx| order.cancel(ctx));
         let stuck = order.check().unwrap();
-        assert_eq!((stuck.check, stuck.since_micros), ("cancel_unconfirmed", cancel_at));
+        assert_eq!(
+            (stuck.check, stuck.since_micros),
+            ("cancel_unconfirmed", cancel_at)
+        );
         // Ended: it leaves the report.
         order.on_account(&update(&id, "cancelled"), rig.now);
         assert_eq!(order.check(), None);

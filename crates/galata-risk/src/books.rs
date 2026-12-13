@@ -525,7 +525,7 @@ mod tests {
             leg: galata_book::holdings::Leg::Option,
             amount,
             delta: Some(0.5),
-            vega: vega,
+            vega,
             ..Default::default()
         }
     }
@@ -561,12 +561,21 @@ mod tests {
         let options = &out.groups[0];
         assert_eq!(options.vega_usd, None);
         assert_eq!(options.vega_unmeasured.len(), 1);
-        assert!(options.vega_unmeasured[0].what.contains("o2"), "{:?}", options.vega_unmeasured);
+        assert!(
+            options.vega_unmeasured[0].what.contains("o2"),
+            "{:?}",
+            options.vega_unmeasured
+        );
         // Published so: no vega, and the option named.
         let mut m = serde_json::json!({});
         crate::message::add_books(&mut m, &out);
         assert_eq!(m["books"][0]["vega_usd"], serde_json::Value::Null);
-        assert!(m["books"][0]["vega_unmeasured"][0]["what"].as_str().unwrap().contains("o2"));
+        assert!(
+            m["books"][0]["vega_unmeasured"][0]["what"]
+                .as_str()
+                .unwrap()
+                .contains("o2")
+        );
     }
 
     #[test]

@@ -452,10 +452,22 @@ pub(crate) mod tests {
                 "/probe",
                 axum::routing::post(|| async {
                     let desk = crate::algos::change_body(
-                        "a1", "enable", None, None, DESK, 7, &serde_json::json!({}),
+                        "a1",
+                        "enable",
+                        None,
+                        None,
+                        DESK,
+                        7,
+                        &serde_json::json!({}),
                     );
                     let operator = crate::algos::change_body(
-                        "a1", "enable", None, None, "operator", 7, &serde_json::json!({}),
+                        "a1",
+                        "enable",
+                        None,
+                        None,
+                        "operator",
+                        7,
+                        &serde_json::json!({}),
                     );
                     axum::Json(serde_json::json!([desk, operator]))
                 }),
@@ -469,7 +481,9 @@ pub(crate) mod tests {
             request.headers_mut().insert(name, value.clone());
         }
         let response = app.oneshot(request).await.unwrap();
-        let body = axum::body::to_bytes(response.into_body(), 1 << 16).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .unwrap();
         let both: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(both[0]["by"], "desk");
         assert_eq!(both[0]["login"], OWNER);

@@ -5784,7 +5784,11 @@ mod tests {
         *run.venue.role.lock().unwrap() = Err(Refusal::Unreachable);
         run.boot().await.unwrap();
         run.fold_all().unwrap();
-        assert_eq!(projected_name_and_role(&tape, "acct"), None, "nothing new recorded");
+        assert_eq!(
+            projected_name_and_role(&tape, "acct"),
+            None,
+            "nothing new recorded"
+        );
 
         // Answered later: the master's role is written then.
         *run.venue.role.lock().unwrap() = Ok(br#"{"role":"user"}"#.to_vec());

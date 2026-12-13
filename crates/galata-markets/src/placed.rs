@@ -95,7 +95,11 @@ fn is_client(number: u16) -> bool {
 
 /// Whether an order with this client id and these flags is a client's
 /// take-profit or stop-loss: the one rule galata-exec reads it by.
-pub fn protective(cloid: Option<&str>, is_trigger: Option<bool>, reduce_only: Option<bool>) -> bool {
+pub fn protective(
+    cloid: Option<&str>,
+    is_trigger: Option<bool>,
+    reduce_only: Option<bool>,
+) -> bool {
     client_id::is_protective(cloid, is_trigger, reduce_only, is_client)
 }
 
@@ -130,9 +134,8 @@ pub fn mark(rows: &mut [Row], kind: Kind, numbers: &Numbers, orders: &HashMap<St
                     (None, Some(_), _) => placed_by(None, numbers),
                     (None, None, _) => unknown(),
                 };
-                let shields = order.is_some_and(|o| {
-                    protective(cloid.as_deref(), o.is_trigger, o.reduce_only)
-                });
+                let shields = order
+                    .is_some_and(|o| protective(cloid.as_deref(), o.is_trigger, o.reduce_only));
                 row.insert("placed_by".into(), by);
                 row.insert("protective".into(), Value::Bool(shields));
             }
@@ -204,7 +207,10 @@ mod tests {
         ];
         let mut orders = vec![row(&[("order_id", json!("3")), ("client_id", Value::Null)])];
         mark(&mut fills, Kind::Fills, &numbers, &known_orders(&orders));
-        assert_eq!(fills[0]["placed_by"], json!({"by": "client", "name": "desk", "number": 2}));
+        assert_eq!(
+            fills[0]["placed_by"],
+            json!({"by": "client", "name": "desk", "number": 2})
+        );
         assert_eq!(
             fills[1]["placed_by"],
             json!({"by": "algo", "name": "example-algo-1", "number": 7})
@@ -220,7 +226,10 @@ mod tests {
     #[test]
     fn a_fill_takes_its_orders_maker_and_is_unknown_where_the_order_is_not_held() {
         let numbers = numbers_naming_7();
-        let orders = vec![row(&[("order_id", json!("9")), ("client_id", json!(ALGO_7))])];
+        let orders = vec![row(&[
+            ("order_id", json!("9")),
+            ("client_id", json!(ALGO_7)),
+        ])];
         let mut fills = vec![
             // Projected before the column: no client id of its own.
             row(&[("order_id", json!("9"))]),
@@ -233,9 +242,20 @@ mod tests {
 
     #[test]
     fn an_algo_the_registry_names_no_longer_is_named_by_its_number() {
-        let mut orders = vec![row(&[("order_id", json!("1")), ("client_id", json!(ALGO_7))])];
-        mark(&mut orders, Kind::Orders, &Numbers::default(), &HashMap::new());
-        assert_eq!(orders[0]["placed_by"], json!({"by": "algo", "name": null, "number": 7}));
+        let mut orders = vec![row(&[
+            ("order_id", json!("1")),
+            ("client_id", json!(ALGO_7)),
+        ])];
+        mark(
+            &mut orders,
+            Kind::Orders,
+            &Numbers::default(),
+            &HashMap::new(),
+        );
+        assert_eq!(
+            orders[0]["placed_by"],
+            json!({"by": "algo", "name": null, "number": 7})
+        );
     }
 
     #[test]
@@ -286,7 +306,10 @@ mod tests {
             serde_json::from_str(&mark_live(&order.to_string(), &numbers).unwrap()).unwrap();
         assert_eq!(marked["placed_by"]["name"], "desk");
         assert_eq!(marked["protective"], true);
-        assert_eq!(marked["event"], order["event"], "the event itself is unchanged");
+        assert_eq!(
+            marked["event"], order["event"],
+            "the event itself is unchanged"
+        );
         let fill = json!({"event": {"Fill": {"order_id": "s"}}});
         let marked: Value =
             serde_json::from_str(&mark_live(&fill.to_string(), &numbers).unwrap()).unwrap();

@@ -1626,8 +1626,13 @@ mod tests {
                 assert_eq!(roles.value(0), "sub_account", "{alias}");
             }
             assert!(
-                !crate::ledger::project::path_of(&tape, "derive-xyz", "purse", galata_wire::Kind::Accounts)
-                    .exists(),
+                !crate::ledger::project::path_of(
+                    &tape,
+                    "derive-xyz",
+                    "purse",
+                    galata_wire::Kind::Accounts
+                )
+                .exists(),
                 "the wallet is projected no role"
             );
         }

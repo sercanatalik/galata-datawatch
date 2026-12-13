@@ -144,7 +144,10 @@ pub(crate) mod tests {
                     &answer["reads"]["accounts"],
                     granted(&access::ACCOUNT_CLIENTS, &who),
                 ),
-                (&answer["reads"]["risk"], granted(&access::RISK_CLIENTS, &who)),
+                (
+                    &answer["reads"]["risk"],
+                    granted(&access::RISK_CLIENTS, &who),
+                ),
                 (
                     &answer["reads"]["paper"],
                     granted(&access::PAPER_READ_CLIENTS, &who),

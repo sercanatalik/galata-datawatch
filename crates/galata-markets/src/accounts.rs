@@ -597,7 +597,15 @@ async fn history(
         window
     };
     let mut answer = rows_between(markets, venue, alias, kind, (window.from, window.to)).await?;
-    mark_placed(markets, venue, alias, kind, (window.from, window.to), &mut answer.rows).await;
+    mark_placed(
+        markets,
+        venue,
+        alias,
+        kind,
+        (window.from, window.to),
+        &mut answer.rows,
+    )
+    .await;
     Ok(json!({
         "venue": venue,
         "alias": alias,
@@ -936,7 +944,8 @@ pub(crate) async fn now(markets: &Shared, venue: &str, alias: &str) -> Result<Va
         {
             match newest_on(js, &subject(venue, alias, kind)).await {
                 Ok(Some((position, envelope))) if matches!(envelope.event, Event::StateSet(_)) => {
-                    let mut rows = stream_rows(kind, venue, alias, std::slice::from_ref(&envelope))?;
+                    let mut rows =
+                        stream_rows(kind, venue, alias, std::slice::from_ref(&envelope))?;
                     mark_now(markets, kind, &mut rows).await;
                     found = Some(json!({
                         "read_micros": envelope.recv_micros,
@@ -956,9 +965,10 @@ pub(crate) async fn now(markets: &Shared, venue: &str, alias: &str) -> Result<Va
             && let Some(root) = projection_root(markets, venue)
         {
             let (v, a) = (venue.to_string(), alias.to_string());
-            let mut held = tokio::task::spawn_blocking(move || projected_newest(&root, &v, &a, kind))
-                .await
-                .map_err(unreadable)??;
+            let mut held =
+                tokio::task::spawn_blocking(move || projected_newest(&root, &v, &a, kind))
+                    .await
+                    .map_err(unreadable)??;
             if let Some((_, rows)) = held.as_mut() {
                 mark_now(markets, kind, rows).await;
             }
@@ -2026,8 +2036,20 @@ mod tests {
             held.insert(key(alias), BTreeMap::new());
         }
         let names: Names = BTreeMap::from([
-            (key("main"), Labels { name: None, role: Some("master".into()) }),
-            (key("main_s2"), Labels { name: None, role: Some("sub_account".into()) }),
+            (
+                key("main"),
+                Labels {
+                    name: None,
+                    role: Some("master".into()),
+                },
+            ),
+            (
+                key("main_s2"),
+                Labels {
+                    name: None,
+                    role: Some("sub_account".into()),
+                },
+            ),
         ]);
         let listed = listing(held, Held::new(), true, &names);
         let role = |alias: &str| {
@@ -2060,7 +2082,15 @@ mod tests {
             None,
         )
         .unwrap();
-        project::write_name(dir.path(), "derive-xyz", "purse_s3", Some("hedge book"), None, 90).unwrap();
+        project::write_name(
+            dir.path(),
+            "derive-xyz",
+            "purse_s3",
+            Some("hedge book"),
+            None,
+            90,
+        )
+        .unwrap();
         // Renamed since: the newest name is served.
         project::write_name(
             dir.path(),
@@ -2097,7 +2127,15 @@ mod tests {
         );
 
         // Not an account kind a client reads.
-        project::write_name(dir.path(), "hyperliquid", "acct", Some("named"), Some("master"), 100).unwrap();
+        project::write_name(
+            dir.path(),
+            "hyperliquid",
+            "acct",
+            Some("named"),
+            Some("master"),
+            100,
+        )
+        .unwrap();
         let (status, body) = ask(
             markets.clone(),
             "/v1/accounts/hyperliquid/acct/now",

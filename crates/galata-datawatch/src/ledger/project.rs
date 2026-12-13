@@ -2183,10 +2183,7 @@ mod tests {
         let fills = read_kind(root.path(), Kind::Fills);
         assert_eq!(
             strings(&fills, "client_id"),
-            [
-                Some("0x67630002000000000000000000000001".to_string()),
-                None
-            ]
+            [Some("0x67630002000000000000000000000001".to_string()), None]
         );
     }
 
