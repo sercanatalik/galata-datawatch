@@ -810,9 +810,12 @@ whatever the environment is called. The token port's `/health` still answers
 on the host's loopback alone, the one port that is: Serve proxies only to its
 own machine. A process run under the host's own account can reach it, could
 write the login header itself, and is treated as the owner; that account
-already reads the vault. A container on the host cannot reach it, by the
-tailnet name, the container network's gateway or loopback, and a check at each
-deploy holds that.
+already reads the vault. A container on the host is never admitted. It cannot
+connect by the container network's gateway or by its own loopback. Through
+Serve, by the tailnet name, it either cannot connect (Tailscale's Mac app) or
+connects with no login stated and is refused (Homebrew's `tailscaled`: Serve
+passes on the container's own address). A check at each deploy holds that,
+asking the listener through Serve from a container when it connects.
 
 **The watcher and the voice service, through it.** Each takes one bearer
 token, and the desk holds none. So two prefixes on this listener pass the
