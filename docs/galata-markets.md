@@ -798,6 +798,7 @@ execution account the deployment declares:
 | `kind` | `shared`, or `algo`: only its algos place there. |
 | `named` | Whether the configuration names it for the caller. |
 | `halted` | galata-exec's own statement, from its report. `null` where the report cannot be read: unknown, never "not halted". |
+| `guard` | galata-exec's guard on the account's venue, from its report: `checked_ms`, when it last checked, and `last_cancelled`, `{at_ms, orders}` when it last cancelled because galata-exec had stopped, `null` where it never has. `null` where no guard reports on the venue. |
 | `limits` | Only where `named`: the caller's `order_usd`, `instrument_usd` and `price_band_pct` as decimal text, `orders_per_minute`, and `missing`, the limits not stated. While one is missing the client places nothing. |
 
 These are the figures an order is refused by. A client is told its own limits
