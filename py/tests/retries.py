@@ -46,8 +46,6 @@ def no_scheduled_flow_retries():
         retain.report,
         watch.judge,
         covariance.compute_and_commit,
-        signals.compute,
-        signals.commit_signals,
         signals.compute_and_commit_signal,
     ):
         assert task.retries == 0, task

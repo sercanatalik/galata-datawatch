@@ -25,6 +25,7 @@ __pycache__/
 # beside a committed configuration; nothing reads it now. var/ is ignored already.
 /config/reference.local.toml
 
-# What build-images.sh hands an image build and removes after it: the commit of
-# galata-research py/signals pins, as a git bundle (containerise-the-signals-lane D1).
+# A folder of local build leftovers (once the signals lane's research bundle).
+# Nothing writes it now, but a Mac may still hold one, and an untracked file
+# there makes build-images.sh refuse the tree as uncommitted work.
 /build/

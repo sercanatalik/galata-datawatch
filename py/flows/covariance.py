@@ -16,8 +16,8 @@ newest bar; history is not backfilled.
 
 **One writer of the record at a time.** It holds ``galata-record`` like the
 other writers; :15 and :45 keep it clear of the projection at :40 and the
-watch at :05. ``derive-the-signals`` runs no ``varcov``: this is the
-covariance's one writer.
+watch at :05. ``derive-the-signals`` runs the other signals with the same
+tool and never ``varcov``, so this is ``varcov``'s one writer.
 """
 
 from __future__ import annotations

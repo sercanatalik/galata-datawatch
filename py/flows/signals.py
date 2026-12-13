@@ -3,23 +3,18 @@
 **Each signal has one writer, and no figure is computed here**
 (design/roadmap.md, Tier 16). The signals run in one order — ``carry``,
 ``jumps``, ``liquidity`` and the rest, ``macro`` (every third hour)
-last — whichever tool writes each:
+last — each by ``galata-quant-signals <signal>``, which computes and commits
+its own rows, as ``derive-the-covariance``'s does: no hand-off, no commit
+step.
 
-- a signal in ``PYTHON`` is ``py/signals``' (``galata-signals <signal>``): it
-  reads the tape through galata-research and writes one run's rows as an
-  Arrow IPC file, and the commit, ``galata-signals-commit``, checks them
-  against the dataset's schema and writes them to the tape;
-- a signal in ``RUST`` is ``galata-quant-signals <signal>``'s
-  (``port-ten-signals-to-rust``): one tool computes and commits, as
-  ``derive-the-covariance``'s does, with no hand-off and no commit step.
-
-Every signal is in ``RUST`` since ``realvol`` moved (``port-realvol-to-rust``),
-so a run starts no Python calculator. ``PYTHON`` and its two steps stay until
-``py/signals`` leaves the image, so that reverting a move gives a signal back.
-
-A signal changes writer by moving from one list to the other, in a commit of
-its own, once the two writers agreed over its span (``design/measured.md``);
-reverting that commit gives it back. This only gives the tools a cadence.
+**No Python calculator.** Every signal moved to Rust
+(``port-ten-signals-to-rust``, ``port-realvol-to-rust``), and the Python
+writer left the lane and the image with it
+(``retire-galata-research-from-production``). ``py/signals`` stays in the
+repository as a development oracle, run from a developer's environment;
+nothing here spawns it, which ``scripts/check-no-research-in-lane.sh``
+holds. Giving a signal back to Python is a revert of that change and a
+rebuild, not an edit here.
 
 **Not the covariance.** ``varcov``'s EWMA horizons have one writer,
 ``derive-the-covariance`` (``galata-quant-signals``, ``covariance-signals``),
@@ -47,33 +42,16 @@ from . import _runner
 # engine), rather than left to queue: the next run catches up the newest bar.
 SCHEDULE = Cron("15,45 * * * *", timezone="UTC", start_deadline=900)
 
-# The signals, in the order of a run.
+# The signals, in the order of a run, each written by galata-quant-signals.
 CALCULATORS = ("carry", "jumps", "liquidity", "basis", "flow", "moments", "cascade", "leadlag", "activity", "realvol", "macro")
-# Written by py/signals, each with its own hand-off inside the record's root.
-# A commit removes its hand-off; a commit that failed leaves it, and that
-# calculator's next run writes over it.
-PYTHON: tuple[str, ...] = ()
-# Written by galata-quant-signals, which commits its own rows.
-RUST: tuple[str, ...] = ("macro", "carry", "basis", "cascade", "moments", "jumps", "activity", "liquidity", "flow", "leadlag", "realvol")
-STAGING = _runner.REPO / "var" / "signals-staging"
 # The declared horizons, models and baselines: a committed file, named here
 # rather than found by the calculator relative to wherever it is installed.
 DECLARED = _runner.REPO / "py" / "signals" / "signals.toml"
 
 
 @task(retries=0)
-def compute(config: str, signal: str, var: str, out: str) -> str:
-    return _runner.run("galata-signals", [signal, "--var", var, "--out", out, "--config", str(DECLARED)], config)
-
-
-@task(retries=0)
 def compute_and_commit_signal(config: str, signal: str, var: str) -> str:
     return _runner.run("galata-quant-signals", [signal, "--var", var, "--config", str(DECLARED)], config)
-
-
-@task(retries=0)
-def commit_signals(config: str, out: str) -> str:
-    return _runner.run("galata-signals-commit", [out], config)
 
 
 @flow(
@@ -84,25 +62,15 @@ def commit_signals(config: str, out: str) -> str:
     resources={"galata-record": 1},
 )
 def derive_the_signals(config: str = str(_runner.CONFIG)) -> dict[str, str]:
-    """Every signal by its one writer: the Rust calculator, which commits, or
-    the Python calculator and then its commit. One that refuses does not stop
-    the next; the run fails after all of them, naming each refusal, as
-    `project-the-recent-days` does across venues."""
-    writers = sorted(PYTHON + RUST)
-    if writers != sorted(CALCULATORS):
-        raise _runner.Broken(f"each signal needs one writer: {sorted(CALCULATORS)} are run, {writers} are written")
+    """Every signal by the Rust calculator, which commits. One that refuses
+    does not stop the next; the run fails after all of them, naming each
+    refusal, as `project-the-recent-days` does across venues."""
     said: dict[str, str] = {}
     refused: list[str] = []
     var = str(_runner.REPO / "var")
     for signal in CALCULATORS:
-        out = str(STAGING / f"{signal}.arrow")
         try:
-            if signal in RUST:
-                said[signal] = compute_and_commit_signal(config, signal, var)
-                continue
-            said[signal] = compute(config, signal, var, out)
-            if not said[signal].startswith("nothing to do"):
-                said[f"{signal} commit"] = commit_signals(config, out)
+            said[signal] = compute_and_commit_signal(config, signal, var)
         except _runner.Refused as refusal:
             refused.append(f"{signal}: {refusal}")
     if refused:

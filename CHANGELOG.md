@@ -1095,6 +1095,22 @@ take tens of seconds.
 
 ### Removed
 
+- **No Python signals calculator and no research library in production**
+  (`retire-galata-research-from-production`). Every signal is computed and
+  committed by `galata-quant-signals`, so `derive-the-signals` loses its
+  `PYTHON` branch, its hand-off under `var/signals-staging` and its
+  `galata-signals-commit` step, and the lane's runner no longer knows
+  `galata-signals`. The flows image no longer builds `py/signals`'
+  environment, installs galata-research or carries `galata-signals-commit`,
+  and `scripts/build-images.sh` no longer fetches or bundles galata-research
+  (`RESEARCH_URL`, `RESEARCH_COMMIT`, `GALATA_RESEARCH` and `build/` are
+  gone): building the image needs no checkout or credential of a private
+  repository. `py/signals` stays as a development oracle, run from a
+  developer's environment by `galata-signals-compare` and
+  `scripts/compare-signal-span.sh`. `scripts/check-no-research-in-lane.sh`
+  fails if a flow names the Python calculator or the image definition names
+  galata-research or `py/signals`' environment. A machine that built the
+  image before may delete `var/cache/galata-research.git`.
 - **The `jump_risk` signal is retired, and the lane no longer fetches
   history** (`consolidate-market-data-fetch`). `punter`, the signal's only
   reader, no longer reads it: `galata-signals jump_risk`, `[jump_risk.1h]` and
@@ -1121,6 +1137,18 @@ take tens of seconds.
   through galata-markets' STATUS consumer.
 
 ### Fixed
+
+**The admitted listener's check asks who a container is, not only whether it
+connects** (`scripts/admitted-listener-check.sh`). On a host running Homebrew's
+`tailscaled`, a container reaches Tailscale Serve by the tailnet name, and the
+check failed there as if the container would be served as the owner. Measured
+on 2026-12-13, Serve passes such a request on with the container's own address
+and no login, and the listener refuses it (`no_login`). The check now sends a
+container that connects through Serve to `/v1/health`, with the image's own
+`openssl s_client`. It passes only when the listener refuses the container for
+who it is ("no login was stated" or "this login is not admitted"). An answer
+that admits it, or one that cannot be read, fails as before. On a host whose
+containers cannot connect through Serve, nothing changes.
 
 **A report missing for a moment refuses no order and makes no finding**
 (`galata-markets`, `keep-last-status-read`)

@@ -29,6 +29,11 @@
 # whenever a build names no size, so every build here names one.
 # GALATA_BUILDER_CPUS and GALATA_BUILDER_MEMORY move it.
 #
+# **Every image builds from this tree alone.** None needs a checkout, a
+# bundle or a credential of a private repository: the flows image carries no
+# research library (retire-galata-research-from-production). The Rust build
+# fetches galata-quant, which is public, by its tag.
+#
 # Building is not deploying: a running service keeps the image it started
 # with until it is restarted (scripts/install-services.sh).
 
@@ -57,56 +62,6 @@ if [[ -n "$(git status --porcelain 2>/dev/null)" ]]; then
     tree="$tree-dirty"
 fi
 
-# **galata-research enters the flows image at the commit py/signals pins**
-# (containerise-the-signals-lane D1). The pin names its repository, never a
-# path on this machine. The repository is private, so the image build does
-# not fetch it: the commit is fetched here, with the operator's own git
-# credentials, into a bare copy under var/cache (ignored by git and by the
-# build context), and bundled into build/, which git ignores (the tree stays
-# clean for its label) and the build context keeps. The image's build stage
-# clones the bundle and points the pin's address at it, and keeps only the
-# installed package: no credential, history or bundle. A commit the copy
-# already holds is not fetched again, so a rebuild needs no network for it.
-# GALATA_RESEARCH names a local checkout to take the commit from instead; a
-# pin neither holds is refused here.
-research_bundle() {
-    local pin url rev from full ref said
-    pin="$(python3 - "$ROOT/py/signals/pyproject.toml" <<'PY'
-import sys, tomllib
-source = tomllib.load(open(sys.argv[1], "rb"))["tool"]["uv"]["sources"]["galata-research"]
-url = source["git"]
-if url.startswith("file:") or url.startswith("/"):
-    sys.exit(f"py/signals pins galata-research at {url}, a path on one machine: pin its repository")
-print(url, source["rev"], sep="\t")
-PY
-)" || refuse "cannot read py/signals' galata-research pin: $pin"
-    url="${pin%%$'\t'*}"; rev="${pin#*$'\t'}"
-    if [[ -n "${GALATA_RESEARCH:-}" ]]; then
-        from="$GALATA_RESEARCH"
-        full="$(git -C "$from" rev-parse --verify --quiet "$rev^{commit}" 2>/dev/null)" \
-            || refuse "py/signals pins galata-research $rev, and GALATA_RESEARCH=$from does not hold that commit"
-    else
-        from="$ROOT/var/cache/galata-research.git"
-        [[ -d "$from" ]] || git init -q --bare "$from" || refuse "could not make $from"
-        if ! full="$(git -C "$from" rev-parse --verify --quiet "$rev^{commit}" 2>/dev/null)"; then
-            said="$(git -C "$from" fetch -q --no-tags "$url" '+refs/heads/*:refs/remotes/origin/*' 2>&1)" \
-                || refuse "could not fetch galata-research from $url: $(tail -n 1 <<<"$said") — or name a checkout that holds $rev in GALATA_RESEARCH"
-            full="$(git -C "$from" rev-parse --verify --quiet "$rev^{commit}" 2>/dev/null)" \
-                || refuse "py/signals pins galata-research $rev, and $url does not hold that commit on any branch"
-        fi
-    fi
-    mkdir -p "$ROOT/build"
-    ref="refs/galata-build/pin-$$"
-    git -C "$from" update-ref "$ref" "$full" || refuse "could not name $full in $from"
-    if ! git -C "$from" bundle create "$ROOT/build/galata-research.bundle" "$ref" >/dev/null 2>&1; then
-        git -C "$from" update-ref -d "$ref"
-        refuse "could not bundle galata-research $full"
-    fi
-    git -C "$from" update-ref -d "$ref"
-    RESEARCH_ARGS=(--build-arg "RESEARCH_URL=$url" --build-arg "RESEARCH_COMMIT=$full")
-    echo "galata-research $full from $from, bundled"
-}
-
 cpus="${GALATA_BUILDER_CPUS:-8}"
 memory="${GALATA_BUILDER_MEMORY:-12G}"
 
@@ -124,13 +79,10 @@ for image in "${images[@]}"; do
     PLATFORM_ARGS=()
     [[ "$image" == backup ]] && PLATFORM_ARGS=(--platform linux/amd64)
     [[ -f "$file" ]] || refuse "no $file"
-    RESEARCH_ARGS=()
-    [[ "$image" == flows ]] && research_bundle
     echo "building galata-$image:latest from $tree"
     built=0
     "$tool" build -t "galata-$image:latest" -f "$file" "${PLATFORM_ARGS[@]+"${PLATFORM_ARGS[@]}"}" \
-        --build-arg "SOURCE_TREE=$tree" "${RESEARCH_ARGS[@]+"${RESEARCH_ARGS[@]}"}" --cpus "$cpus" --memory "$memory" . && built=1
-    rm -f "$ROOT/build/galata-research.bundle"
+        --build-arg "SOURCE_TREE=$tree" --cpus "$cpus" --memory "$memory" . && built=1
     (( built )) || refuse "galata-$image did not build"
     # Read back, not assumed: the label is what --status will report.
     labelled="$(image_source_tree "$tool" "galata-$image:latest" 2>&1)" \

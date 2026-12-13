@@ -63,7 +63,7 @@ TRAILING_DAYS = 3
 # behind the 00:20 compaction that folds yesterday. It must be the first:
 # yesterday's last twenty minutes reach the tape only by it, and the :45
 # signals take the hour that closed at :00 as whole once the tape is past it
-# (galata_signals.frontier), so a later hour would leave 23:00 computed from
+# (galata-quant-signals' `frontier::period`), so a later hour would leave 23:00 computed from
 # 40 of its 60 minutes.
 NIGHTLY_HOUR = 0
 

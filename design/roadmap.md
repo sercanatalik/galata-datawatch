@@ -948,6 +948,17 @@ galata-research's reference store, that store's mount and its backup job. No
 scheduled process reads or writes a reference store. Historical data is
 fetched by hand with `galata-history`, into `~/marketdata`.
 
+**Every signal in Rust, and no research library in production — 2026-12-13**
+(`port-ten-signals-to-rust`, `port-realvol-to-rust`,
+`retire-galata-research-from-production`). `galata-quant-signals` computes and
+commits every signal, `realvol` the last to move, so `derive-the-signals` runs
+no Python calculator and no commit step. The flows image no longer builds
+`py/signals`' environment or installs galata-research, and building it needs
+no galata-research checkout or bundle. `py/signals` stays in the repository as
+a development oracle, run from a developer's environment: the comparison of the
+two writers and the Rust tests' fixtures read what it writes.
+`check-no-research-in-lane.sh` holds the rule.
+
 **Liquidity — 2026-09-28** (`derive-the-liquidity`). `galata-signals
 liquidity`, per closed hour and instrument:
 - the time-weighted quoted spread and touch depth (median and 10th

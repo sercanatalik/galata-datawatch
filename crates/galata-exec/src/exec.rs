@@ -1602,7 +1602,12 @@ fn read(answer: &Value) -> Outcome {
         Some(s) if s.get("resting").is_some() => Outcome::Sent("resting".into()),
         Some(s) if s.get("filled").is_some() => Outcome::Sent("filled".into()),
         Some(s) if s.as_str() == Some("success") => Outcome::Sent("cancelled".into()),
-        Some(s) => Outcome::Sent(s.to_string()),
+        // A take-profit or stop-loss rests waiting for its price: the venue
+        // answers its placement with that word alone, and no order id.
+        Some(s) if s.as_str() == Some("waitingForTrigger") => Outcome::Sent("resting".into()),
+        // Any other word of the venue's is passed on as the word, never as
+        // its JSON text (quotes and all).
+        Some(s) => Outcome::Sent(s.as_str().map_or_else(|| s.to_string(), str::to_string)),
         None => Outcome::Sent("accepted".into()),
     }
 }
@@ -1711,6 +1716,24 @@ mod tests {
             ticker: Ticker::new("BTC").unwrap(),
             dex: None,
         }
+    }
+
+    #[test]
+    fn a_trigger_placed_rests_and_a_bare_word_of_the_venues_is_passed_on_without_quotes() {
+        let answer = |status: Value| json!({"status": "ok", "response": {"type": "order", "data": {"statuses": [status]}}});
+        // What the venue answered a position stop-loss with, on 2026-12-13.
+        assert_eq!(
+            read(&answer(json!("waitingForTrigger"))),
+            Outcome::Sent("resting".into())
+        );
+        assert_eq!(
+            read(&answer(json!("someNewWord"))),
+            Outcome::Sent("someNewWord".into())
+        );
+        assert_eq!(
+            read(&answer(json!({"resting": {"oid": 7}}))),
+            Outcome::Sent("resting".into())
+        );
     }
 
     #[test]
