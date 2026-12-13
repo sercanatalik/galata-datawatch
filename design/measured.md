@@ -7849,3 +7849,43 @@ folder, not the 122 regressions an instrument is fitted.
 galata-research 187c56b; this branch pins 3547006. Between the two,
 `timeseries.py` differs in the words of two error messages and
 `models/vol.py` not at all, so the oracle's arithmetic is the pin's.
+
+## The fitted horizons' joint samples, and the re-run's frozen spans — 2026-12-13
+
+`port-fitted-covariance-to-rust` tasks 1.2 and 1.3.
+
+**The spans the addendum re-runs are still held as registered.**
+- galata-research's reference store holds Binance USDⓈ-M BTCUSDT and
+  ETHUSDT 1m klines for each of the 2,462 days from 2020-01-01 to
+  2026-09-27: 3,545,280 bars each, 1,440 a day, none missing. These are the
+  data of `vol-study-long-history.md` and its 1h addendum.
+- `correlation-models.md`'s sample, rebuilt by its driver's own cell from
+  the record (`gr.market.candles` of BTC, ETH and HYPE at 4h through
+  `mask_gaps`, closes to 2026-09-28): 3,969 joint returns from
+  2024-12-05 12:00, the split at 2025-11-01 04:00, as the driver asserts.
+
+**Every instrument together never reaches `min_obs`.** Joint returns on a
+scratch copy of the development Mac's candles, newest closes 2026-12-13
+(5m from 1m bars, which this tape holds from 2026-11-13):
+
+```text
+horizon   instruments   joint returns   cut by
+5m        27            0               DYDX's first return, 2026-12-07
+1h        30            89              ANT's, 2026-10-26
+4h        30            121             ANT's
+```
+
+So, as at 30m (2026-11-29), each fitted horizon needs its universe
+declared. Candidates, same copy:
+
+```text
+                         5m       1h       4h
+30m's seven              4,404    5,635    2,044   (cut by NVDA, HYPE, CL)
+BTC, ETH, HYPE           7,880    5,635    4,427
+the seven and SILVER     3,947    5,635    2,044
+nine crypto perps           10    5,039    4,427
+```
+
+**The owner chose 30m's seven for 5m, 1h and 4h** (BTC, ETH, HYPE, CL,
+XYZ100, GOLD, NVDA), on 2026-12-13. Every horizon then clears 500 several
+times over. 4h's sample starts at CL's first 4h bar, 2026-01-06.
