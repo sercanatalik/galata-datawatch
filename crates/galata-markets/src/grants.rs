@@ -85,6 +85,7 @@ pub(crate) mod tests {
                     accounts: vec!["acct".into()],
                     order_usd: Some("1000".into()),
                     instrument_usd: Some("5000".into()),
+                    twap_usd: None,
                     price_band_pct: Written::Whole(5),
                     orders_per_minute: 30,
                 },
