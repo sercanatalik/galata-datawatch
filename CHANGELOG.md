@@ -1152,6 +1152,15 @@ take tens of seconds.
 
 ### Fixed
 
+**A copy set aside in the ledger tree no longer takes the book's risk down**
+(`galata-markets`, GAL-53). `GET /v1/accounts` listed every `venue=` folder
+of the ledger tree as a venue, a copy kept beside a venue's ledger
+(`venue=hyperliquid.prod-copy-1`) among them; asking that "venue's" accounts
+was refused, and galata-risk, which reads every account listed, failed the
+whole book. A venue, account or kind folder whose value is not a name
+(letters, digits, `-` and `_`) is now left out of the listing, and said once
+in galata-markets' log.
+
 **An exec guard that cancelled keeps saying so through a gap, and a slow
 check no longer reads as a stopped guard** (GAL-46, GAL-52).
 - galata-markets' health used to drop a guard's standing `cancelled` finding
