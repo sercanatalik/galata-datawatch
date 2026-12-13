@@ -510,9 +510,11 @@ scripts/install-services.sh --status                     # CONTAINER: state, ima
   whose overlay declares `[markets.admitted]`; the launcher reads the port
   from that table, so the port published is the port listened on. Its
   credential is the login Serve states, never a token, and it refuses a
-  request that did not come through Serve. A container on the host does not
-  reach it, which is how Tailscale and `container` behave and not a promise
-  of either: run `scripts/admitted-listener-check.sh <Serve's port>` after a
+  request that did not come through Serve. A container on the host is not
+  admitted: it cannot connect round Serve, and through Serve it either cannot
+  connect (Tailscale's Mac app) or is refused for stating no login
+  (Homebrew's `tailscaled`). That is how Tailscale and `container` behave and
+  not a promise of either: run `scripts/admitted-listener-check.sh <Serve's port>` after a
   deploy and after an update of either. A process under this Mac's own
   account does reach it and is treated as the owner, as it already reads the
   vault. [The service page](galata-markets.md) has the setup.
