@@ -1023,7 +1023,11 @@ pub async fn now_route(
 /// (`None` where a kind is held with no row to time it).
 pub type Held = BTreeMap<(String, String), BTreeMap<String, Option<i64>>>;
 
-/// The `name=value` folders under a directory, by value.
+/// The `name=value` folders under a directory, by value. **A folder whose
+/// value is not a name** (letters, digits, `-` and `_`), such as a copy set
+/// aside beside a venue's ledger (`venue=hyperliquid.copy-1`), is no venue,
+/// account or kind: it is left out, and said once, so one stray folder does
+/// not make every reader of the listing refuse the whole book (GAL-53).
 fn folders(dir: &Path, name: &str) -> Result<Vec<String>, Refused> {
     let prefix = format!("{name}=");
     let mut out = Vec::new();
@@ -1040,11 +1044,30 @@ fn folders(dir: &Path, name: &str) -> Result<Vec<String>, Refused> {
             .and_then(|f| f.strip_prefix(&prefix))
             && entry.path().is_dir()
         {
-            out.push(value.to_string());
+            if self::name(name, value).is_ok() {
+                out.push(value.to_string());
+            } else {
+                said_once(&entry.path());
+            }
         }
     }
     out.sort();
     Ok(out)
+}
+
+/// Say once per run that a folder is left out of the listing.
+fn said_once(path: &Path) {
+    static SAID: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>>,
+    > = std::sync::OnceLock::new();
+    let said = SAID.get_or_init(Default::default);
+    let mut said = said.lock().unwrap_or_else(|p| p.into_inner());
+    if said.insert(path.to_path_buf()) {
+        tracing::warn!(
+            path = %path.display(),
+            "a ledger folder whose name is not a venue, account or kind name is left out of the accounts"
+        );
+    }
 }
 
 /// **The accounts the projection holds**, and each kind's newest receipt.
@@ -1875,6 +1898,28 @@ mod tests {
 
     /// A projection made as the ledger makes one: recorded frames, through
     /// the ledger's own normaliser, written by alias.
+    #[test]
+    fn a_copy_set_aside_in_the_ledger_tree_is_left_out_and_the_venue_is_listed() {
+        // GAL-53: a copy of a venue's ledger kept beside it, as
+        // `venue=hyperliquid.prod-copy-1`, was listed as a venue; asking its
+        // accounts was refused, and the whole book's risk went down.
+        let (dir, _) = recorded_projection();
+        let copied = std::process::Command::new("cp")
+            .arg("-R")
+            .arg(dir.path().join("venue=hyperliquid"))
+            .arg(dir.path().join("venue=hyperliquid.prod-copy-1"))
+            .status()
+            .unwrap();
+        assert!(copied.success());
+        let held = projected(dir.path()).unwrap();
+        let listed: Vec<&(String, String)> = held.keys().collect();
+        assert_eq!(
+            listed,
+            vec![&("hyperliquid".to_string(), "acct".to_string())],
+            "the real venue is listed, and the copy is not"
+        );
+    }
+
     fn recorded_projection() -> (tempfile::TempDir, Vec<String>) {
         let key = galata_datawatch::ledger::FingerprintKey::new(Secret::new("deployment-key"));
         let venue = Venue::new("hyperliquid").unwrap();
