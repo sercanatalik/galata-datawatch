@@ -29,7 +29,7 @@ galata-datawatch = { version = "0.1.0", path = "../galata-datawatch", default-fe
 galata-segments = { version = "0.1.0", path = "../galata-segments" }
 galata-wire = { version = "0.1.0", path = "../galata-wire" }
 # The arithmetic: one implementation, galata-research's oracle behind it.
-galata-quant = { git = "https://github.com/sercanatalik/galata-quant", tag = "v0.7.0" }
+galata-quant = { git = "https://github.com/sercanatalik/galata-quant", tag = "v0.8.0" }
 nalgebra = { version = "0.35", default-features = false, features = ["std"] }
 arrow.workspace = true
 parquet.workspace = true

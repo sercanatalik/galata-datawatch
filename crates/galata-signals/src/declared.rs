@@ -1,7 +1,10 @@
 //! **The declared horizons**: `py/signals/signals.toml`'s `[varcov.<name>]`
-//! tables, the one file both calculators read. Slice 1 computes the EWMA ones
-//! (`corr = "ewma"`); a fitted horizon is named as skipped, never computed
-//! here and never written absent on its behalf.
+//! tables, the one file both calculators read. The EWMA horizons
+//! (`corr = "ewma"`) since `add-galata-quant`; the fitted ones (`ccc`, `dcc`)
+//! since `port-fitted-covariance-to-rust`, and only once the horizon names in
+//! `verdict` the recorded re-run its declaration rests on. A fitted horizon
+//! without one is named as skipped, never computed and never written absent
+//! on its behalf.
 
 use std::collections::BTreeMap;
 
@@ -20,12 +23,45 @@ pub struct Horizon {
     pub instruments: Option<Vec<String>>,
 }
 
+/// One fitted horizon: a GARCH-family margin per instrument and a
+/// correlation step, refitted at every run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fitted {
+    /// `5m`, `1h`, `4h`.
+    pub name: String,
+    /// The captured bars it is built from.
+    pub bars: String,
+    /// `garch` or `gjr`.
+    pub model: String,
+    /// `t` or `normal`.
+    pub dist: String,
+    /// `ccc` or `dcc`.
+    pub corr: String,
+    /// Whether returns are divided by an hour-of-day factor first.
+    pub deseasonalise: bool,
+    /// The fewest joint returns a fit is made from.
+    pub min_obs: usize,
+    /// The instruments it covers, as an EWMA horizon's.
+    pub instruments: Option<Vec<String>>,
+    /// The recorded re-run the declaration rests on (`fitted-model-reruns`).
+    pub verdict: String,
+}
+
+impl Fitted {
+    /// The model's label in a row: `garch-t/ccc`.
+    pub fn label(&self) -> String {
+        format!("{}-{}/{}", self.model, self.dist, self.corr)
+    }
+}
+
 /// What `signals.toml` declares for `varcov`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Declared {
-    /// The horizons this slice computes.
+    /// The EWMA horizons.
     pub ewma: Vec<Horizon>,
-    /// The fitted horizons, by name: later slices'.
+    /// The fitted horizons that name their verdict.
+    pub fitted: Vec<Fitted>,
+    /// The fitted horizons that do not yet, by name: skipped.
     pub skipped: Vec<String>,
 }
 
@@ -64,6 +100,7 @@ pub fn read(text: &str) -> Result<Declared, String> {
         "deseasonalise",
         "min_obs",
         "instruments",
+        "verdict",
     ];
     let mut out = Declared::default();
     let tables: BTreeMap<&String, &toml::Value> = varcov.iter().collect();
@@ -79,10 +116,6 @@ pub fn read(text: &str) -> Result<Declared, String> {
             return Err(format!(
                 "varcov.{name}: corr must be dcc, cdcc, ccc or ewma"
             ));
-        }
-        if corr != "ewma" {
-            out.skipped.push(name.clone());
-            continue;
         }
         let bars = table
             .get("bars")
@@ -134,6 +167,67 @@ pub fn read(text: &str) -> Result<Declared, String> {
                 Some(names)
             }
         };
+        if corr != "ewma" {
+            let Some(verdict) = table.get("verdict") else {
+                out.skipped.push(name.clone());
+                continue;
+            };
+            let verdict = verdict
+                .as_str()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| format!("varcov.{name}: verdict is not a path"))?;
+            let text = |key: &str, default: &str| -> Result<String, String> {
+                match table.get(key) {
+                    None => Ok(default.to_string()),
+                    Some(v) => v
+                        .as_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| format!("varcov.{name}: {key} is not a word")),
+                }
+            };
+            let (model, dist) = (text("model", "garch")?, text("dist", "t")?);
+            if !matches!(model.as_str(), "garch" | "gjr") {
+                return Err(format!(
+                    "varcov.{name}: model={model} is not one galata-quant fits (garch, gjr)"
+                ));
+            }
+            if !matches!(dist.as_str(), "t" | "normal") {
+                return Err(format!(
+                    "varcov.{name}: dist={dist} is not one galata-quant fits (t, normal)"
+                ));
+            }
+            if !matches!(corr, "ccc" | "dcc") {
+                return Err(format!(
+                    "varcov.{name}: corr={corr} is not one galata-quant fits (ccc, dcc)"
+                ));
+            }
+            let deseasonalise = match table.get("deseasonalise") {
+                None => false,
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| format!("varcov.{name}: deseasonalise is not true or false"))?,
+            };
+            let min_obs = match table.get("min_obs") {
+                None => 500,
+                Some(v) => v
+                    .as_integer()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| format!("varcov.{name}: min_obs is not a positive count"))?
+                    as usize,
+            };
+            out.fitted.push(Fitted {
+                name: name.clone(),
+                bars: bars.to_string(),
+                model,
+                dist,
+                corr: corr.to_string(),
+                deseasonalise,
+                min_obs,
+                instruments,
+                verdict: verdict.to_string(),
+            });
+            continue;
+        }
         out.ewma.push(Horizon {
             name: name.clone(),
             bars: bars.to_string(),
@@ -211,6 +305,50 @@ corr = "ewma"
         );
         assert_eq!(d.ewma[0].lam, 0.94);
         assert_eq!(d.skipped, vec!["5m"]);
+    }
+
+    #[test]
+    fn a_fitted_horizon_is_computed_only_with_its_verdict() {
+        let d = read(
+            r#"
+[varcov.4h]
+bars = "4h"
+model = "gjr"
+dist = "t"
+corr = "ccc"
+instruments = ["BTC", "ETH"]
+verdict = "planning/preregistered/fitted-rerun-in-rust.md"
+[varcov.1h]
+bars = "1h"
+corr = "ccc"
+deseasonalise = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(d.skipped, vec!["1h"], "no verdict: skipped");
+        let h4 = &d.fitted[0];
+        assert_eq!(
+            (h4.name.as_str(), h4.label().as_str(), h4.min_obs),
+            ("4h", "gjr-t/ccc", 500)
+        );
+        assert!(!h4.deseasonalise);
+        for bad in [
+            "model = \"egarch\"",
+            "dist = \"skewt\"",
+            "verdict = \"\"",
+            "min_obs = 0",
+        ] {
+            let text =
+                format!("[varcov.4h]\nbars = \"4h\"\ncorr = \"ccc\"\nverdict = \"v.md\"\n{bad}\n");
+            let text = text.replacen("verdict = \"v.md\"\nverdict", "verdict", 1);
+            assert!(read(&text).is_err(), "{bad}");
+        }
+        let cdcc = "[varcov.4h]\nbars = \"4h\"\ncorr = \"cdcc\"\nverdict = \"v.md\"\n";
+        assert!(
+            read(cdcc)
+                .unwrap_err()
+                .contains("not one galata-quant fits")
+        );
     }
 
     #[test]
