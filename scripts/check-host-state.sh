@@ -22,13 +22,23 @@ trap 'rm -rf "$T"' EXIT
 me="$(id -un)"
 printf '#!/usr/bin/env bash\necho " autorestart          $(cat "%s/restart")"\n' "$T" > "$T/pmset"
 printf '#!/usr/bin/env bash\necho "x sysadminctl[1:2] screenLock delay is $(cat "%s/lock")" >&2\n' "$T" > "$T/sysadminctl"
-chmod 755 "$T/pmset" "$T/sysadminctl"
+# A stub `defaults` (macOS's alone): `write <domain> autoLoginUser <who>`
+# keeps <who> in <domain>.user, and `read` answers it, or fails where unset.
+cat > "$T/defaults" <<'STUB'
+#!/usr/bin/env bash
+case "$1" in
+    write) printf '%s' "$4" > "$2.user" ;;
+    read) [[ -f "$2.user" ]] && cat "$2.user" ;;
+    *) exit 1 ;;
+esac
+STUB
+chmod 755 "$T/pmset" "$T/sysadminctl" "$T/defaults"
 
 state() {  # state <login|-> <restart> <lock>: host_state's lines in $T/out
-    rm -f "$T/lw.plist"
-    [[ "$1" != - ]] && defaults write "$T/lw" autoLoginUser "$1"
+    rm -f "$T/lw.user"
+    [[ "$1" != - ]] && "$T/defaults" write "$T/lw" autoLoginUser "$1"
     printf '%s' "$2" > "$T/restart"; printf '%s' "$3" > "$T/lock"
-    GALATA_LOGINWINDOW_PLIST="$T/lw" GALATA_PMSET_BIN="$T/pmset" GALATA_SYSADMINCTL_BIN="$T/sysadminctl" \
+    GALATA_DEFAULTS_BIN="$T/defaults" GALATA_LOGINWINDOW_PLIST="$T/lw" GALATA_PMSET_BIN="$T/pmset" GALATA_SYSADMINCTL_BIN="$T/sysadminctl" \
         host_state > "$T/out"
 }
 line() { grep "^$1"$'\t' "$T/out" | cut -f2; }

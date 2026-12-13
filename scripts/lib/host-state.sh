@@ -20,7 +20,9 @@ host_state() {
     local root="${ROOT:?host_state needs ROOT}" me who said restart
     me="$(id -un)"
 
-    if who="$(defaults read "${GALATA_LOGINWINDOW_PLIST:-/Library/Preferences/com.apple.loginwindow}" autoLoginUser 2>/dev/null)"; then
+    # `defaults` is macOS's; GALATA_DEFAULTS_BIN lets the guard, which also
+    # runs on Linux, read a file of its own instead.
+    if who="$("${GALATA_DEFAULTS_BIN:-defaults}" read "${GALATA_LOGINWINDOW_PLIST:-/Library/Preferences/com.apple.loginwindow}" autoLoginUser 2>/dev/null)"; then
         if [[ "$who" == "$me" ]]; then
             printf 'automatic login\tok: as %s\n' "$who"
         else
