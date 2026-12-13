@@ -11,15 +11,14 @@
 # /app/target/release and /app/config are where a checkout has them, and the
 # runner is not taught that it is in a container.
 #
-# **Seven flows** (containerise-the-signals-lane). `derive-the-signals` runs
-# here with py/signals' environment, which pins
-# galata-research by commit, from its repository. galata-research is private,
-# so this build does not fetch it: build-images.sh fetches that commit with the
-# operator's credentials and bundles it into build/, the `signals` stage below
-# clones the bundle and has git answer the lock's address from it, and the
-# image keeps only the installed package (no history, no bundle, no token).
-# The EWMA covariance stays `derive-the-covariance`'s, in Rust (add-galata-quant):
-# derive-the-signals runs neither `varcov` nor `backtest`. A flow that is not in
+# **Seven flows** (containerise-the-signals-lane). Every signal is computed
+# and committed by `galata-quant-signals`, a release binary built below:
+# `derive-the-signals` runs it for each signal and `derive-the-covariance` for
+# `varcov`. **No research library and no Python signals environment**
+# (retire-galata-research-from-production): the image holds the lane's own
+# environment and the release binaries, and building it needs no checkout,
+# bundle or credential of another repository. scripts/check-no-research-in-lane.sh
+# fails if this file names that library or the Python calculator again. A flow that is not in
 # the image is not registered, so it is neither scheduled nor startable:
 # registration is the exposure boundary (py/flows/__init__.py).
 #
@@ -47,46 +46,12 @@ RUN cargo build --release --locked -p galata-datawatch --bins -p galata-signals 
  && cp target/release/galata-datawatch target/release/galata-ledger \
        target/release/galata-compact target/release/galata-tape-rebuild \
        target/release/galata-retain target/release/galata-watch \
-       target/release/galata-derive target/release/galata-signals-commit \
-       target/release/galata-quant-signals /out/
+       target/release/galata-derive target/release/galata-quant-signals /out/
 
-# **py/signals' environment**, at the path the runtime has it, on the runtime's
-# own Python, so the venv's interpreter link holds when it is copied across.
-# galata-research's models extra builds galata-quant's Python bindings with
-# maturin, which needs a C toolchain and Rust; neither reaches the runtime.
-# Measured 2026-12-01 (container 1.7.1, 8 CPUs, 12 GB, cold cache): the whole
-# image in 119 s, and the runtime holds galata-research at the pinned commit,
-# no bundle and no galata-research history.
-# uv once, as a stage of its own: two stages each copying from the image pull
-# it at once, and Apple's builder (container 1.7.1) fails the second with
-# "failed to copy: unsupported offset" (measured 2026-12-01).
+# uv, from its image, in a stage of its own: when two stages copied it at
+# once, Apple's builder (container 1.7.1) failed the second with "failed to
+# copy: unsupported offset" (measured 2026-12-01). One stage copies it now.
 FROM ghcr.io/astral-sh/uv:0.13.8 AS uv
-
-FROM python:3.12-slim-bookworm AS signals
-COPY --from=uv /uv /usr/local/bin/uv
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates curl git \
- && rm -rf /var/lib/apt/lists/* \
- && curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.98.1
-ENV PATH=/root/.cargo/bin:$PATH \
-    UV_PYTHON_DOWNLOADS=never \
-    UV_PYTHON=/usr/local/bin/python3.12
-ARG RESEARCH_URL
-ARG RESEARCH_COMMIT
-# The pinned commit, from the bundle, answering at the address the lock names
-# (with and without `.git`); refused if either argument is absent. Nothing
-# here reaches the repository itself.
-COPY build/galata-research.bundle /tmp/galata-research.bundle
-RUN test -n "$RESEARCH_URL" && test -n "$RESEARCH_COMMIT" \
- && git init -q /opt/galata-research \
- && git -C /opt/galata-research fetch -q /tmp/galata-research.bundle 'refs/galata-build/*:refs/galata-build/*' \
- && git -C /opt/galata-research -c advice.detachedHead=false checkout -q "$RESEARCH_COMMIT" \
- && git config --global url."file:///opt/galata-research".insteadOf "$RESEARCH_URL" \
- && git config --global --add url."file:///opt/galata-research".insteadOf "${RESEARCH_URL%.git}"
-WORKDIR /app/py/signals
-COPY py/signals/pyproject.toml py/signals/uv.lock ./
-COPY py/signals/_src ./_src
-RUN uv sync --frozen --no-dev --no-editable \
- && .venv/bin/python -c 'import json, importlib.metadata as m; c = json.loads(m.distribution("galata-research").read_text("direct_url.json"))["vcs_info"]["commit_id"]; import os; assert c == os.environ["RESEARCH_COMMIT"], c; print("galata-research", c)'
 
 FROM python:3.12-slim-bookworm
 COPY --from=uv /uv /usr/local/bin/uv
@@ -108,11 +73,9 @@ COPY py/flows/__init__.py py/flows/_runner.py py/flows/compact.py \
      py/flows/project.py py/flows/rebuild.py py/flows/retain.py \
      py/flows/watch.py py/flows/covariance.py py/flows/signals.py ./flows/
 # The declared horizons and models, which derive-the-covariance and
-# derive-the-signals read; and py/signals' environment, where _runner finds
-# galata-signals. Only the environment: not galata-research's
-# source, history or bundle.
+# derive-the-signals hand galata-quant-signals: one committed data file, at
+# the path the flows name. Nothing else of that folder, and no environment.
 COPY py/signals/signals.toml ./signals/signals.toml
-COPY --from=signals --chown=galata /app/py/signals/.venv ./signals/.venv
 COPY --from=build /out/ /app/target/release/
 
 ARG SOURCE_TREE=unknown
