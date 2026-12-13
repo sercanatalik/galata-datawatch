@@ -804,7 +804,9 @@ commands share one budget, where each had the whole share. The guard's share
 follows what it guards (one look over every account and dex a minute, half
 as much again) in place of a fixed 0.02; it reads first the dexes
 galata-exec reported orders on, and cancels what it could read on an algo
-account where another dex could not be read.
+account where another dex could not be read. The API wallet's daily check, whose
+first ask comes at start when the budget is often spent, is asked again five
+minutes after the venue did not answer, until it does; it used to wait a day.
 
 **`galata-exec`: nothing from before a start is sent**
 (`skip-commands-before-start`). On an algo account on Hyperliquid, a command
