@@ -108,7 +108,7 @@ whose flows only call the release binaries as subprocesses.
 | `judge-the-record` | `galata-watch`, which writes its report to `var/status/watch.json` | hourly at :05 |
 | `rebuild-one-day` | `galata-tape-rebuild --replace <venue> <date>` | on demand, for backfills |
 | `derive-the-covariance` | `galata-quant-signals varcov`: the EWMA covariance, computed and committed in Rust | :15 and :45 |
-| `derive-the-signals` | `carry`, `jumps`, `liquidity`, `basis`, `flow`, `moments`, `cascade`, `leadlag`, `activity`, `realvol` and `macro`, in that order, each by `galata-quant-signals <signal>`, which computes and commits: every signal is in `RUST` (`py/flows/signals.py`) since `realvol` moved, so a run starts no Python calculator. One moved back to `PYTHON` would be run by `galata-signals <signal>` and then `galata-signals-commit` when it wrote rows. Not `varcov`, whose writer is `derive-the-covariance`, nor `backtest`, which reads `varcov`'s horizons | :15 and :45 |
+| `derive-the-signals` | `carry`, `jumps`, `liquidity`, `basis`, `flow`, `moments`, `cascade`, `leadlag`, `activity`, `realvol` and `macro`, in that order, each by `galata-quant-signals <signal>`, which computes and commits. The lane has no Python calculator (`retire-galata-research-from-production`). Not `varcov`, whose writer is `derive-the-covariance`, nor `backtest`, which reads `varcov`'s horizons | :15 and :45 |
 
 **The record's judge reports where its report can be read.** On every run,
 `galata-watch` writes `watch.json` to the status folder:
@@ -126,7 +126,6 @@ By hand, for development:
 ```sh
 cargo build --release              # add --features rh-chain if it is declared
 uv sync --project py
-uv sync --project py/signals       # the signal calculator's own environment
 cd py && CEREYAN_HOME=~/.cereyan-galata uv run cereyan serve . --no-open
 ```
 
@@ -142,14 +141,25 @@ cd py && CEREYAN_HOME=~/.cereyan-galata uv run cereyan serve . --no-open
   fitted horizons (5m, 1h, 4h) follow in galata-quant's next slice. A
   horizon may declare its `instruments` (30m covers seven liquid markets);
   a close where one of them has no return is written absent, naming it.
-- **Signals are computed outside the lane and committed by Rust.**
-  `py/signals` holds the calculators (numpy, arch and galata-research, pinned
-  by commit), in an environment of their own: cereyan runs every engine under
-  one interpreter, and the lane's carries none of them. `galata-signals varcov`
-  writes one run's rows as an Arrow IPC file. `galata-signals-commit` refuses
-  it unless it is the signals schema exactly, then writes `kind=signals`
-  through `galata_datawatch::signals`. Each horizon's model is declared in
-  `py/signals/signals.toml`. A row is appended only when a bar of its width
+- **Every signal is computed and committed in Rust** (`port-ten-signals-to-rust`,
+  `port-realvol-to-rust`). `galata-quant-signals <signal>` reads the tape,
+  computes with galata-quant and writes `kind=signals` through
+  `galata_datawatch::signals` itself. Each horizon's model is declared in
+  `py/signals/signals.toml`, the one file of that folder the flows image
+  holds. **`py/signals` is a development oracle**
+  (`retire-galata-research-from-production`): the Python calculators the
+  signals below were first written in, kept to compare the Rust writer
+  against and to write the Rust tests' fixtures, and run only from a
+  developer's environment (`uv sync --project py/signals`, which fetches
+  galata-research, private and pinned by commit, with your own git
+  credentials). The flows image holds no Python signals environment and no
+  research library, and building it needs neither;
+  `scripts/check-no-research-in-lane.sh` fails if a flow names the Python
+  calculator or the image definition names galata-research or `py/signals`'
+  environment. Its tests are not in CI, which cannot fetch a private
+  repository: the Rust tests, which are, read the fixtures it wrote. The
+  descriptions below name each signal by its Python calculator, as it was
+  first written. A row is appended only when a bar of its width
   has closed, so a figure is stale when `now > asof + width + 30 min`.
   The same run writes `beta` (to BTC), `absorption`, `surprise` (the last bar
   against the Σ forecast before it) and `turbulence`, all from the same fit.
@@ -269,8 +279,8 @@ cd py && CEREYAN_HOME=~/.cereyan-galata uv run cereyan serve . --no-open
   before the instant.
 
   It is not in the flows image: it needs `py/signals`' environment
-  (`py/signals/.venv/bin/galata-signals`, or `--python`), and it goes when
-  `py/signals` does.
+  (`py/signals/.venv/bin/galata-signals`, or `--python`), which only a
+  developer's environment has.
 
 - **The session calendar's closures file.** `basis` and `moments` judge an
   instrument of a session dex only in Globex's external session. The hours
@@ -316,10 +326,11 @@ cd py && CEREYAN_HOME=~/.cereyan-galata uv run cereyan serve . --no-open
   Without `--redo` a period already stored is left alone (status 3), and a
   time that is not a period's end, or a period the tape does not yet hold
   whole, is refused (status 2). `jumps` and `varcov` follow their bars'
-  closes and take no `--asof`. No signal is in `PYTHON` now; one moved back
-  would be computed by `galata-signals` and handed to
-  `galata-signals-commit`. The hours stored
-  before `wait-for-the-tape` and `hold-the-tape` were repaired so:
+  closes and take no `--asof`. Before every signal moved to Rust, a
+  period was repaired from a developer's environment with the Python
+  calculator and `galata-signals-commit`; the hours stored before
+  `wait-for-the-tape` and `hold-the-tape` were repaired so, and the commands
+  are kept as the record of it:
 
   ```sh
   # from the repository's root, with the deployment's configuration
@@ -473,7 +484,7 @@ scripts/install-services.sh --status                     # CONTAINER: state, ima
 | `capture:<venue>` | `galata-datawatch` | the archive and the status folder; where `[capture] staging` is stated, its staging volume `galata-capture-<venue>-staging` too | nowhere |
 | `ledger:<venue>` | `galata-datawatch` | its record, its projection and the status folder | nowhere |
 | `nats` | `galata-nats` | its server configuration, the generated authorization file and a volume of its own | this Mac's tailnet name, port 4222 |
-| `flows` | `galata-flows` | the archive, the tape, the status folder (the record judge's report) and the signals' state (`var/signals-state`), and a volume of its own | nowhere |
+| `flows` | `galata-flows` | the archive, the tape, the status folder (the record judge's report) and the signals' state (`var/signals-state`, which no calculator writes now), and a volume of its own | nowhere |
 | `markets` | `galata-markets` | the archive, the tape, the status folder and the ledger's projection, **read-only**; never the ledger's record | this Mac's tailnet name, port 8780; and, where `[markets.admitted]` is declared, this Mac's loopback at the port it names, for Tailscale Serve |
 | `risk` | `galata-markets` (it builds `galata-risk`) | the composed configuration only; the book is read from galata-markets | none |
 | `algo:<name>` | named on this Mac alone (`GALATA_ALGOS_IMAGE`, or `var/algos.image`); built in the algo's own repository | the composed configuration and the status folder, for its report; nothing of the record | none |
@@ -580,16 +591,14 @@ scripts/install-services.sh --status                     # CONTAINER: state, ima
   them, and a copy of the configuration taken at each start. A root that
   does not exist is refused, never created.
 - **The lane runs every flow in its container, the signals lane among them**
-  (`containerise-the-signals-lane`). `derive-the-signals` needs
-  galata-research, which is private and pinned
-  by commit in `py/signals`, from its repository and not from a path on
-  this machine: `build-images.sh flows` fetches that commit with your own git
-  credentials into `var/cache/galata-research.git` (once: a commit it holds
-  is not fetched again) and bundles it, and the image installs it from the
-  bundle and keeps only the installed package, so no credential enters a
-  build. `GALATA_RESEARCH=<checkout>` takes the commit from a local checkout
-  instead; a pin neither holds is refused. `var/signals-state` is mounted
-  read-write; no reference store is mounted.
+  (`containerise-the-signals-lane`). Its signals are `galata-quant-signals`'s,
+  a release binary of this repository, so `build-images.sh flows` needs no
+  galata-research checkout, bundle or credential
+  (`retire-galata-research-from-production`); the image holds no research
+  library and no Python signals environment. A machine that built the
+  image before keeps `var/cache/galata-research.git`, which nothing reads
+  now and can be deleted. `var/signals-state` is mounted read-write; no
+  reference store is mounted.
   `container exec galata-flows cereyan runs ls` looks at the lane.
 - **Images are built from a tree someone can name.** `build-images.sh`
   refuses uncommitted work, labels each image with `git describe`, and

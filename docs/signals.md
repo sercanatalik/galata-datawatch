@@ -29,3 +29,12 @@ curl -s -H "Authorization: Bearer $TOKEN" \
   `signals_refresh_secs` (30) reads only the segments computed since, by their
   names. A newly committed run is answered within one refresh; a poll reads no
   file, however many clients poll.
+- **Written by one calculator.** Every signal, `varcov` included, is computed
+  and committed by `galata-quant-signals` in the flows lane
+  (`derive-the-signals`, `derive-the-covariance`), and the flows image holds
+  no research library and no Python signals environment
+  (`retire-galata-research-from-production`). `py/signals`, the Python
+  calculators the signals were first written in, is a development oracle: it
+  runs from a developer's environment to compare against the Rust writer
+  (`galata-signals-compare`, `scripts/compare-signal-span.sh`) and to write
+  the Rust tests' fixtures, which CI reads ([operations](operations.md)).

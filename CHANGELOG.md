@@ -1095,6 +1095,22 @@ take tens of seconds.
 
 ### Removed
 
+- **No Python signals calculator and no research library in production**
+  (`retire-galata-research-from-production`). Every signal is computed and
+  committed by `galata-quant-signals`, so `derive-the-signals` loses its
+  `PYTHON` branch, its hand-off under `var/signals-staging` and its
+  `galata-signals-commit` step, and the lane's runner no longer knows
+  `galata-signals`. The flows image no longer builds `py/signals`'
+  environment, installs galata-research or carries `galata-signals-commit`,
+  and `scripts/build-images.sh` no longer fetches or bundles galata-research
+  (`RESEARCH_URL`, `RESEARCH_COMMIT`, `GALATA_RESEARCH` and `build/` are
+  gone): building the image needs no checkout or credential of a private
+  repository. `py/signals` stays as a development oracle, run from a
+  developer's environment by `galata-signals-compare` and
+  `scripts/compare-signal-span.sh`. `scripts/check-no-research-in-lane.sh`
+  fails if a flow names the Python calculator or the image definition names
+  galata-research or `py/signals`' environment. A machine that built the
+  image before may delete `var/cache/galata-research.git`.
 - **The `jump_risk` signal is retired, and the lane no longer fetches
   history** (`consolidate-market-data-fetch`). `punter`, the signal's only
   reader, no longer reads it: `galata-signals jump_risk`, `[jump_risk.1h]` and
