@@ -287,6 +287,14 @@ pub struct StagingStatus {
     /// Why the last promotion failed, until one succeeds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub promote_error: Option<String>,
+    /// Staged segments set aside since this process started because they
+    /// did not read: their rows are not in the archive. Absent at zero.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub set_aside: usize,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// What this capture makes of the shared watchlist.
