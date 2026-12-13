@@ -7956,4 +7956,21 @@ the same returns × 100.
 instrument and horizon costs, twice (each walk and the surprise's), from
 six starts: a 4h series of 2,000 returns fits in 66 ms, a 1h series of
 5,600 in 141 ms. The monitor's critical value is simulated once a run
-(about 1.2 s). Cost on Linux in the flows image follows (task 4.5).
+(about 1.2 s).
+
+**What a run costs on Linux** (task 4.5): `galata-flows:84f0ce4` on the
+development Mac, 4 CPUs and 20 GB as the lane, the 2026-12-10 copy,
+`galata-quant-signals varcov --out`, VmHWM sampled every 20 ms, twice each:
+
+```text
+declared            VmHWM       time        what it computed
+5m alone            174 MB      30-32 s     5m: 7 instruments, 4,112 joint returns
+every horizon       177 MB      108-117 s   30m, 1d, 1w (EWMA); 5m, 1h, 4h (fitted)
+```
+
+Memory is not what binds; time is. A run holds `galata-record` while it
+fits, and production's 5m sample is longer than this copy's (1m bars since
+2026-09-20 there, since 2026-11-13 here): about three times, so 5m's share
+of a run may be about a minute and a half. A fitted horizon is computed only
+when its bar has closed since the stored one: 5m at every run, 1h at the
+:15 run, 4h every fourth hour. Under the ten minutes design D9 stops at.
