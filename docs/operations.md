@@ -417,11 +417,21 @@ scripts/run-service.sh --check markets             # a start's preconditions, to
 scripts/vet-config.sh new.toml                   # would every deployed binary accept this document? ask first
 ```
 
-The vault is not one of these services. Secrets come from the hosted vault,
-which [galata-vault](https://github.com/sercanatalik/galata-vault) runs in a
+Secrets come from the hosted vault, which
+[galata-vault](https://github.com/sercanatalik/galata-vault) runs in a
 container of its own (`deploy/apple-container`), on this Mac's loopback at
-`127.0.0.1:8750` and on the tailnet. `--uninstall vault` removes the agent
-of the vault this deployment once ran itself.
+`127.0.0.1:8750` and on the tailnet. It is kept running like a service, as
+`vault-hosted`: `gv-container run` from the galata-vault checkout beside this
+one (`GALATA_VAULT_CHECKOUT` moves it), in the foreground under `KeepAlive`.
+It starts sealed, and services don't mind: each reads `gv-server` with its
+own token whether `gv-web` is sealed or not. Unsealing is for a person using
+the UI. `--uninstall vault` removes the agent of the vault this deployment
+once ran itself (`gv-server local`), and `vault` installs nothing.
+
+```sh
+../galata-vault/deploy/apple-container/gv-container down   # the copy `up` started, if any
+scripts/install-services.sh vault-hosted                   # launchd keeps it running from here
+```
 
 First-time setup on a new machine, once the hosted vault answers:
 
@@ -452,14 +462,44 @@ keychain.
   allow-list rather than starting the command without it.
 - **The vault's client is the installed release.** The scripts run `gv` from
   `~/.cargo/bin`, where its installer puts it; set `GALATA_VAULT_BIN` to use
-  another directory. No galata-vault checkout is needed, and these scripts
-  start no vault server.
+  another directory. Only `vault-hosted` needs a galata-vault checkout, for
+  its launcher; the services themselves need none.
 - **A vault that does not answer is not a refused token.** A service does
   not start without its secrets, and its log says which of the two it was:
   start the vault, or re-mint the token.
 - **The recovery kit** is written to `var/galata-datawatch-recovery.gvkit`.
   It is the only way to recover the project, so move it to offline storage
   and delete that copy.
+
+### After a reboot, with nobody here
+
+The deployment comes back by itself after a reboot, including one after a
+power cut (unattended-restart). The chain, and what holds each link:
+
+| Step | What does it | If it is missing |
+|---|---|---|
+| The Mac powers on after a power cut | `pmset autorestart 1` | it stays off |
+| The session starts | automatic login, as this user | nothing below runs until someone logs in |
+| The console locks | `console-lock`, with screen lock `immediate` | the session stays open at the console |
+| The container system starts | `container-system` | every service is refused, and retried every 10 s |
+| The vault starts, sealed | `vault-hosted` | every service that reads a secret is refused, and retried every 10 s |
+| Every service starts | each agent's `KeepAlive`, retrying every 10 s until its dependencies answer | — |
+| Someone is told | `boot-report`, through the watcher: back within 5 minutes, or which job is not and why | nobody knows it rebooted |
+
+```sh
+scripts/install-services.sh vault-hosted container-system console-lock boot-report
+scripts/install-services.sh --status   # HOST: automatic login, screen lock, restart after power loss
+```
+
+The three HOST settings are a person's to make, and `--status` flags each one
+that is missing with what to do. Automatic login is in System Settings > Users
+& Groups > Automatically log in as. It needs the admin password, and FileVault
+off (it is). **Installing `console-lock` locks the screen**, since loading it
+runs it.
+
+Not covered: while the Mac is off, a resting order on Hyperliquid stays on the
+book (no dead-man's switch on the sub-account, `docs/execution.md`). Coming
+back by itself shortens that gap; it does not close it.
 - **Tokens expire** after 365 days, the server's maximum. `--status` shows
   each one's date and days left. Inside 30 days it reads `WARN`, and every
   start of that service logs a warning (`galata-token-expiry` asks

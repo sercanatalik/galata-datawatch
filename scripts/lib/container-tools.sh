@@ -266,6 +266,9 @@ container_name() {
         exec:*) printf 'galata-exec-%s' "${1#exec:}" ;;
         exec-guard:*) printf 'galata-exec-guard-%s' "${1#exec-guard:}" ;;
         backup:*) printf 'galata-backup-%s' "${1#backup:}" ;;
+        # The hosted vault's container is named by galata-vault's launcher
+        # (gv-container, GV_CONTAINER_NAME), not by this rule.
+        vault-hosted) printf '%s' "${GV_CONTAINER_NAME:-galata-vault}" ;;
         *) printf 'galata-%s' "$1" ;;
     esac
 }

@@ -6,19 +6,36 @@
 #   install-services.sh --status
 #
 #   services: nats  capture:<venue>  ledger:<venue>  flows  markets  risk  paper
-#             algo:<name>  exec:<venue>  exec-guard:<venue>  tailnet
+#             algo:<name>  exec:<venue>  exec-guard:<venue>  vault-hosted
+#             tailnet  container-system  console-lock  boot-report
 #             (default: all four below, with capture:hyperliquid; a ledger is
 #             installed only when named, since it needs accounts in the vault
 #             first)
 #
-# **`tailnet` is a watch, not a container**: every ten minutes it starts
-# Tailscale if it is stopped (scripts/tailnet-up.sh). Every other service
-# answers on the tailnet address, so it is the one that runs on this Mac
-# itself, with no image, no limits and no secret.
+# **Host jobs, not containers**: a script run on this Mac itself, with no
+# image, no limits and no secret (host_script below).
+#   tailnet            every ten minutes, starts Tailscale if it is stopped
+#                      (scripts/tailnet-up.sh); every other service answers
+#                      on the tailnet address
+#   container-system   at login and every five minutes, starts Apple's
+#                      container system if it is stopped
+#                      (scripts/container-system-up.sh)
+#   console-lock       once per session, locks the console after the
+#                      automatic login (scripts/console-lock.sh). Loading it
+#                      runs it: installing it locks the screen
+#   boot-report        once per session, says whether every long-running job
+#                      came back, through the watcher (scripts/boot-report.sh)
+# The last three are what make a reboot with nobody present come back by
+# itself (unattended-restart), with the HOST settings --status reports.
 #
-# **Not the vault.** It was a service here once (`gv-server local`). The
-# deployment's vault is now the hosted one, which galata-vault runs itself;
-# `--uninstall vault` still removes the old agent, and nothing installs it.
+# **The vault: `vault-hosted`.** The deployment's vault is the hosted one
+# (galata-vault: deploy/apple-container), run here in the foreground by
+# `gv-container run` and kept alive like any service. It starts sealed, which
+# services do not mind: they read gv-server with their own tokens. Installing
+# it removes a container under its name that launchd did not start — one left
+# by `gv-container up` — and uninstalling it stops the vault. `vault` is the
+# old `gv-server local` agent: `--uninstall vault` still removes it, and
+# nothing installs it.
 #
 # **Not the tower.** galata-tower, the operator UI, was the one native
 # service; it was retired on 2026-11-28 (`retire-galata-tower`), and every
@@ -43,6 +60,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT/scripts/lib/vault-tools.sh"
 # shellcheck source=scripts/lib/container-tools.sh
 source "$ROOT/scripts/lib/container-tools.sh"
+# shellcheck source=scripts/lib/host-state.sh
+source "$ROOT/scripts/lib/host-state.sh"
 # The installed galata-vault tool (gv): vetted before a restart like anything
 # else freshly installed.
 VAULT_BIN="$(vault_bin_dir)"
@@ -53,6 +72,22 @@ JOB_TEMPLATE="$ROOT/deploy/launchd/com.galata.job.plist.in"
 WATCH_TEMPLATE="$ROOT/deploy/launchd/com.galata.watch.plist.in"
 # How often the tailnet watch looks, in seconds: ten minutes.
 TAILNET_EVERY=600
+# How often the container-system watch looks: five minutes (unattended-restart).
+CONTAINER_SYSTEM_EVERY=300
+# The jobs run once per session, at login (unattended-restart).
+ONCE_TEMPLATE="$ROOT/deploy/launchd/com.galata.once.plist.in"
+
+# **Host jobs**: a script run on this Mac itself, with no container, no image
+# and no secret. Each is its own script, which answers --check.
+#   host_script <service>   the script's name under scripts/, or nothing
+host_script() {
+    case "$1" in
+        tailnet) echo tailnet-up.sh ;;
+        container-system) echo container-system-up.sh ;;
+        console-lock) echo console-lock.sh ;;
+        boot-report) echo boot-report.sh ;;
+    esac
+}
 AGENTS="$HOME/Library/LaunchAgents"
 DOMAIN="gui/$(id -u)"
 
@@ -230,7 +265,7 @@ if [[ "${1:-}" == --status ]]; then
     printf '%-34s %-10s %s\n' LABEL "PID/EXIT" MANAGED
     launchctl list | awk '$3 ~ /^com\.galata\./ {print $1, $2, $3}' | sort -k3 | while read -r pid status label; do
         case "$label" in
-            com.galata.nats|com.galata.flows|com.galata.markets|com.galata.risk|com.galata.paper|com.galata.capture.*|com.galata.ledger.*|com.galata.algo.*|com.galata.exec.*|com.galata.exec-guard.*|com.galata.backup.*|com.galata.tailnet) managed=yes ;;
+            com.galata.nats|com.galata.flows|com.galata.markets|com.galata.risk|com.galata.paper|com.galata.capture.*|com.galata.ledger.*|com.galata.algo.*|com.galata.exec.*|com.galata.exec-guard.*|com.galata.backup.*|com.galata.vault-hosted|com.galata.container-system|com.galata.console-lock|com.galata.boot-report|com.galata.tailnet) managed=yes ;;
             com.galata.vault) managed="NO — the vault is no longer a service here; --uninstall vault removes it" ;;
             *) managed="NO — not rendered by this installer" ;;
         esac
@@ -252,13 +287,15 @@ if [[ "${1:-}" == --status ]]; then
             com.galata.exec.*) args=(exec "${label#com.galata.exec.}") ;;
             com.galata.exec-guard.*) args=(exec-guard "${label#com.galata.exec-guard.}") ;;
             com.galata.backup.*) args=(backup "${label#com.galata.backup.}") ;;
-            com.galata.nats|com.galata.flows|com.galata.markets|com.galata.risk|com.galata.paper) args=("${label#com.galata.}") ;;
-            # The watch: its own check, since run-service.sh does not run it.
-            com.galata.tailnet)
-                if said="$("$ROOT/scripts/tailnet-up.sh" --check 2>&1)"; then
+            com.galata.nats|com.galata.flows|com.galata.markets|com.galata.risk|com.galata.paper|com.galata.vault-hosted) args=("${label#com.galata.}") ;;
+            # The host jobs: each its own check, since run-service.sh does not
+            # run them.
+            com.galata.tailnet|com.galata.container-system|com.galata.console-lock|com.galata.boot-report)
+                script="$(host_script "${label#com.galata.}")"
+                if said="$("$ROOT/scripts/$script" --check 2>&1)"; then
                     printf '%-34s %s\n' "$label" "ready"
                 else
-                    printf '%-34s %s\n' "$label" "NO — ${said#tailnet-up: REFUSED — }"
+                    printf '%-34s %s\n' "$label" "NO — ${said#*: REFUSED — }"
                 fi
                 continue ;;
             *) continue ;;
@@ -272,12 +309,22 @@ if [[ "${1:-}" == --status ]]; then
         fi
     done
 
+    # The host: what an unattended restart needs of this Mac itself
+    # (unattended-restart). Each a setting only a person can make, and each
+    # silently undone by nothing more than a click in System Settings.
+    echo
+    printf '%-34s %s\n' HOST "AFTER A REBOOT WITH NOBODY HERE"
+    while IFS=$'\t' read -r name verdict; do
+        printf '%-34s %s\n' "$name" "$verdict"
+    done < <(host_state)
+
     # Twins: a managed service's binary running outside launchd. A debug
     # build ran beside the launchd one for a day with nothing saying so.
     echo
     printf '%-34s %s\n' TWIN "PID  COMMAND"
     twin_count=0
     managed_specs=(nats flows markets risk paper)
+    [[ -f "$AGENTS/com.galata.vault-hosted.plist" ]] && managed_specs+=(vault-hosted)
     for plist in "$AGENTS"/com.galata.capture.*.plist "$AGENTS"/com.galata.ledger.*.plist "$AGENTS"/com.galata.algo.*.plist "$AGENTS"/com.galata.exec.*.plist "$AGENTS"/com.galata.exec-guard.*.plist; do
         [[ -f "$plist" ]] || continue
         l="$(basename "$plist" .plist)"
@@ -313,6 +360,8 @@ if [[ "${1:-}" == --status ]]; then
     # repository, which starts nothing here.
     [[ -f "$conf" ]] && specs="$(awk '!/^[[:space:]]*(#|$)/ && $1 != "reserve" {print $1}' "$conf")"
     for spec in "${managed_specs[@]}"; do
+        # The vault's container and its limits are galata-vault's to state.
+        [[ "$spec" == vault-hosted ]] && continue
         [[ -f "$AGENTS/$(label_of "$spec").plist" ]] || continue
         grep -qxF -- "$spec" <<< "$specs" || specs="${specs:+$specs$'\n'}$spec"
     done
@@ -459,7 +508,12 @@ for spec in "${services[@]}"; do
     case "$spec" in
         nats|flows|markets|risk|paper) service="$spec"; arg="" ;;
         tailnet) service=tailnet; arg="" ;;
-        vault) (( UNINSTALL )) || refuse "the vault is no longer a service of this deployment: it is the hosted vault, which galata-vault runs (deploy/apple-container/gv-container up). --uninstall vault removes the old agent"
+        # The hosted vault, supervised (unattended-restart): galata-vault's own
+        # launcher in the foreground. Not `vault`, which named the old
+        # `gv-server local` agent and is kept only to remove it.
+        vault-hosted) service=vault-hosted; arg="" ;;
+        container-system|console-lock|boot-report) service="$spec"; arg="" ;;
+        vault) (( UNINSTALL )) || refuse "the vault is no longer a service of this deployment: it is the hosted vault: install-services.sh vault-hosted. --uninstall vault removes the old agent"
                service=vault; arg="" ;;
         capture:*) service=capture; arg="${spec#capture:}"
                    [[ "$arg" =~ ^[a-z0-9-]+$ ]] || refuse "venue must be a token, got '$arg'" ;;
@@ -477,7 +531,7 @@ for spec in "${services[@]}"; do
         backup:*) service=backup; arg="${spec#backup:}"
                   [[ "$arg" == records || "$arg" == market || "$arg" == restore-test ]] \
                       || refuse "a backup is records, market or restore-test, got '$arg'" ;;
-        *) refuse "unknown service '$spec' (nats, capture:<venue>, ledger:<venue>, flows, markets, risk, paper, algo:<name>, exec:<venue>, exec-guard:<venue>, backup:<records|market|restore-test>, tape-copy, tailnet)" ;;
+        *) refuse "unknown service '$spec' (nats, capture:<venue>, ledger:<venue>, flows, markets, risk, paper, algo:<name>, exec:<venue>, exec-guard:<venue>, backup:<records|market|restore-test>, tape-copy, tailnet, vault-hosted, container-system, console-lock, boot-report)" ;;
     esac
     # **The deployment's role** (feed-dev-from-production-markets): a
     # development deployment takes its market data and its tape from
@@ -504,7 +558,7 @@ for spec in "${services[@]}"; do
         # a galata-exec whose agent was booted out went on running, and
         # trading, unsupervised, until its container was stopped by hand. The
         # container under the service's name goes with the agent.
-        if [[ "$service" != vault && "$service" != tailnet ]] && ctool="$(container_tool 2>/dev/null)" \
+        if [[ "$service" != vault && -z "$(host_script "$service")" ]] && ctool="$(container_tool 2>/dev/null)" \
             && [[ -n "$(container_state "$ctool" "$(container_name "$spec")")" ]]; then
             "$ctool" rm -f "$(container_name "$spec")" >/dev/null 2>&1 \
                 && echo "stopped its container $(container_name "$spec")" \
@@ -537,11 +591,24 @@ for spec in "${services[@]}"; do
 
     mkdir -p "$AGENTS" "$ROOT/var/logs"
     log="$ROOT/var/logs/${label#com.galata.}.log"
-    if [[ "$service" == tailnet ]]; then
-        [[ -f "$WATCH_TEMPLATE" ]] || refuse "no template at $WATCH_TEMPLATE"
-        said="$("$ROOT/scripts/tailnet-up.sh" --check 2>&1)" || refuse "${said#tailnet-up: REFUSED — }"
-        sed -e "s|@LABEL@|$label|g" -e "s|@REPO@|$ROOT|g" -e "s|@SCRIPT@|tailnet-up.sh|g" \
-            -e "s|@LOG@|$log|g" -e "s|@INTERVAL@|$TAILNET_EVERY|g" "$WATCH_TEMPLATE" > "$plist"
+    if [[ -n "$(host_script "$service")" ]]; then
+        script="$(host_script "$service")"
+        [[ -x "$ROOT/scripts/$script" ]] || refuse "no script at scripts/$script"
+        said="$("$ROOT/scripts/$script" --check 2>&1)" || refuse "${said#*: REFUSED — }"
+        case "$service" in
+            tailnet|container-system)
+                # A watch: at load, then at its interval.
+                [[ -f "$WATCH_TEMPLATE" ]] || refuse "no template at $WATCH_TEMPLATE"
+                every="$TAILNET_EVERY"
+                [[ "$service" == container-system ]] && every="$CONTAINER_SYSTEM_EVERY"
+                sed -e "s|@LABEL@|$label|g" -e "s|@REPO@|$ROOT|g" -e "s|@SCRIPT@|$script|g" \
+                    -e "s|@LOG@|$log|g" -e "s|@INTERVAL@|$every|g" "$WATCH_TEMPLATE" > "$plist" ;;
+            *)
+                # Once per session, at login.
+                [[ -f "$ONCE_TEMPLATE" ]] || refuse "no template at $ONCE_TEMPLATE"
+                sed -e "s|@LABEL@|$label|g" -e "s|@REPO@|$ROOT|g" -e "s|@SCRIPT@|$script|g" \
+                    -e "s|@LOG@|$log|g" "$ONCE_TEMPLATE" > "$plist" ;;
+        esac
     elif [[ "$service" == tape-copy ]]; then
         # Hourly at :55, after production's projection (:40) and its signals
         # (:45), so each copy carries the hour's tape (design D5).
@@ -579,7 +646,7 @@ for spec in "${services[@]}"; do
     wait_unloaded "$label"
     # A container under this service's name that launchd did not start goes
     # first: the agent is unloaded, so whatever holds the name now is a twin.
-    if [[ "$service" != tailnet ]] && ctool="$(container_tool 2>/dev/null)" && [[ -n "$(container_state "$ctool" "$(container_name "$spec")")" ]]; then
+    if [[ -z "$(host_script "$service")" ]] && ctool="$(container_tool 2>/dev/null)" && [[ -n "$(container_state "$ctool" "$(container_name "$spec")")" ]]; then
         echo "removing a container left under $(container_name "$spec")"
         "$ctool" rm -f "$(container_name "$spec")" >/dev/null 2>&1 \
             || refuse "a container under $(container_name "$spec") would not stop"
