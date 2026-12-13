@@ -122,7 +122,7 @@ async fn start(venue: &str) -> Result<(), String> {
     // D2), as `exec-guard`: asked only while galata-exec is stopped, and
     // never needed to cancel an order. A guard that cannot reach it says so
     // and keeps guarding the orders.
-    let shared_aliases: Vec<String> = started.exec.shared.iter().cloned().collect();
+    let shared_aliases: Vec<String> = started.exec.shared.to_vec();
     let bus_password = if shared_aliases.is_empty() {
         None
     } else {
