@@ -15,12 +15,13 @@
 # and committed by `galata-quant-signals`, a release binary built below:
 # `derive-the-signals` runs it for each signal and `derive-the-covariance` for
 # `varcov`. **No research library and no Python signals environment**
-# (retire-galata-research-from-production): the image holds the lane's own
-# environment and the release binaries, and building it needs no checkout,
-# bundle or credential of another repository. scripts/check-no-research-in-lane.sh
-# fails if this file names that library or the Python calculator again. A flow that is not in
-# the image is not registered, so it is neither scheduled nor startable:
-# registration is the exposure boundary (py/flows/__init__.py).
+# (design D7 of the change that retired them from production): the image
+# holds the lane's own environment and the release binaries, and building it
+# needs no checkout, bundle or credential of a private repository.
+# scripts/check-no-research-in-lane.sh fails if this file names that library
+# or the Python calculator's folder again. A flow that is not in the image is
+# not registered, so it is neither scheduled nor startable: registration is
+# the exposure boundary (py/flows/__init__.py).
 #
 # **No secret, as natively.** The lane holds no credential and is handed
 # none; this image has no `with-secrets`, because nothing is handed over.
