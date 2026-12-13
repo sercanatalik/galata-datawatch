@@ -1183,6 +1183,16 @@ take tens of seconds.
 
 ### Fixed
 
+**A staged segment that does not read no longer holds every promotion back**
+(`galata-datawatch`, GAL-38). A capture segment torn by a reboot of the host
+ended every merge of its staging partition, so the capture's promotions to
+the archive failed every interval and nothing it recorded reached the archive
+until someone looked: on 2026-12-13 a venue's quotes stayed staged for four
+hours. A segment that does not read is now renamed with `.unreadable` beside
+where it was, logged as an error, and counted in the status file's
+`staging.set_aside`; the rest is promoted. One partition's failure no longer
+stops the partitions after it being promoted either.
+
 **A copy set aside in the ledger tree no longer takes the book's risk down**
 (`galata-markets`, GAL-53). `GET /v1/accounts` listed every `venue=` folder
 of the ledger tree as a venue, a copy kept beside a venue's ledger

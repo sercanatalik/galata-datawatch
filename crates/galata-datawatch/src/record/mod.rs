@@ -230,6 +230,8 @@ pub struct Archive {
     promote_error: Option<String>,
     /// The newest receipt any promotion has put in the archive.
     promoted_through: Option<i64>,
+    /// Staged segments this process set aside for not reading.
+    set_aside: usize,
 }
 
 /// What staging holds: payloads and failure rows, their bytes, and the
@@ -253,6 +255,34 @@ pub struct Promoted {
     pub rows: usize,
     /// Staged segments found already in the archive, whole, and removed.
     pub already_there: usize,
+    /// Staged segments that did not read, set aside (see
+    /// [`UNREADABLE_SUFFIX`]).
+    pub set_aside: usize,
+}
+
+/// Appended to a staged segment that does not read, which **no listing
+/// reads**: its name no longer parses as a segment's. Kept, not removed, so
+/// whoever looks can see what was lost and when.
+pub const UNREADABLE_SUFFIX: &str = ".unreadable";
+
+/// Every segment of a staged partition that does not read whole, renamed with
+/// [`UNREADABLE_SUFFIX`]. Each is decoded, which is paid only after a merge
+/// of the partition failed. A segment that cannot be renamed is not named.
+fn set_aside_unreadable(dir: &Path) -> Vec<PathBuf> {
+    let mut set_aside = Vec::new();
+    for (_, path) in list_segments(dir) {
+        if galata_segments::read_segment(&path).is_ok() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let to = path.with_file_name(format!("{name}{UNREADABLE_SUFFIX}"));
+        if std::fs::rename(&path, &to).is_ok() {
+            set_aside.push(to);
+        }
+    }
+    set_aside
 }
 
 impl Archive {
@@ -277,6 +307,7 @@ impl Archive {
             last_promoted_micros: None,
             promote_error: None,
             promoted_through: None,
+            set_aside: 0,
         }
     }
 
@@ -804,21 +835,62 @@ impl Archive {
 
     fn promote_from(&mut self, staging: &Path) -> Result<Promoted, RecordError> {
         let mut done = Promoted::default();
+        let mut failed = None;
         for dir in galata_segments::partitions(staging) {
             let Ok(below) = dir.strip_prefix(staging) else {
                 continue;
             };
             let below = below.to_path_buf();
-            // Merged where it lies, on staging's own disk. Partitions whose
-            // segments state different labels are left as they are and each
-            // promoted alone, which is what an unstaged write gave.
-            galata_segments::compact_partition(&dir, self.codec)?;
-            for (cursor, path) in list_segments(&dir) {
-                self.promote_segment(&below, cursor, &path, &mut done)?;
+            // **One partition's failure is its own.** The others are promoted
+            // and the first error is returned once every partition was tried:
+            // ending at the first left every partition after it staged too.
+            if let Err(error) = self.promote_partition(&below, &dir, &mut done) {
+                failed.get_or_insert(error);
             }
             remove_empty_dirs(&dir, staging);
         }
-        Ok(done)
+        match failed {
+            Some(error) => Err(error),
+            None => Ok(done),
+        }
+    }
+
+    fn promote_partition(
+        &mut self,
+        below: &Path,
+        dir: &Path,
+        done: &mut Promoted,
+    ) -> Result<(), RecordError> {
+        // Merged where it lies, on staging's own disk. Partitions whose
+        // segments state different labels are left as they are and each
+        // promoted alone, which is what an unstaged write gave.
+        if let Err(error) = galata_segments::compact_partition(dir, self.codec) {
+            // **A staged segment that does not read ends every merge of its
+            // partition**, and so every promotion after it: on 2026-12-13 a
+            // segment torn by a reboot of the host kept a venue's quotes out
+            // of the archive for hours, retried every interval. Its rows are
+            // gone whatever is done here; the rest are not. It is set aside
+            // under a name no listing reads, kept for whoever looks, and the
+            // merge is asked again. Where every segment reads, the failure is
+            // the merge's own and stands.
+            let set_aside = set_aside_unreadable(dir);
+            if set_aside.is_empty() {
+                return Err(error.into());
+            }
+            for path in &set_aside {
+                tracing::error!(
+                    path = %path.display(),
+                    "a staged segment does not read; set aside, and its rows are not in the archive"
+                );
+            }
+            done.set_aside += set_aside.len();
+            self.set_aside += set_aside.len();
+            galata_segments::compact_partition(dir, self.codec)?;
+        }
+        for (cursor, path) in list_segments(dir) {
+            self.promote_segment(below, cursor, &path, done)?;
+        }
+        Ok(())
     }
 
     fn promote_segment(
@@ -950,6 +1022,11 @@ impl Archive {
     /// The newest receipt a promotion has put in the archive.
     pub fn promoted_through(&self) -> Option<i64> {
         self.promoted_through
+    }
+
+    /// Staged segments this process set aside for not reading.
+    pub fn set_aside(&self) -> usize {
+        self.set_aside
     }
 }
 
@@ -1381,6 +1458,47 @@ mod tests {
         assert_eq!(archive.staged(), Staged::default());
         assert_eq!(archive.last_promoted_micros(), Some(T0 + 60 * SEC));
         assert_eq!(archive.promoted_through(), Some(T0 + 7 * SEC));
+    }
+
+    #[test]
+    fn a_staged_segment_that_does_not_read_is_set_aside_and_the_rest_promoted() {
+        let r = roots();
+        let mut archive = staged_archive(&r);
+        three_flushes(&mut archive);
+        // What a reboot left: a segment whose name says it is whole and
+        // whose bytes are not. The middle of the three quote flushes.
+        let staged = list_segments(&quotes_dir(&r.staging));
+        let torn = staged[1].1.clone();
+        let len = std::fs::metadata(&torn).unwrap().len() as usize;
+        let mut bytes = b"PAR1".to_vec();
+        bytes.resize(len - 4, 0x0f);
+        bytes.extend_from_slice(b"PAR1");
+        std::fs::write(&torn, bytes).unwrap();
+
+        let done = archive.promote(T0 + 60 * SEC).unwrap();
+        assert_eq!(done.set_aside, 1);
+        assert_eq!(archive.set_aside(), 1);
+        assert_eq!(archive.promote_error(), None);
+        assert_eq!(
+            archived(&r.archive),
+            vec![10, 12, 20],
+            "the rest of its partition, and the partitions after it"
+        );
+        assert!(segments_under(&r.staging).is_empty());
+        let kept = torn.with_file_name(format!(
+            "{}{UNREADABLE_SUFFIX}",
+            torn.file_name().unwrap().to_str().unwrap()
+        ));
+        assert!(
+            kept.exists(),
+            "kept for whoever looks, under a name no listing reads"
+        );
+        assert_eq!(archive.staged(), Staged::default());
+        assert_eq!(
+            archive.promote(T0 + 120 * SEC).unwrap().set_aside,
+            0,
+            "set aside once"
+        );
     }
 
     #[test]

@@ -1443,6 +1443,7 @@ impl Capture {
                     oldest_staged_micros: staged.oldest_micros,
                     last_promoted_micros: self.archive.last_promoted_micros(),
                     promote_error: self.archive.promote_error().map(str::to_string),
+                    set_aside: self.archive.set_aside(),
                 }
             }),
             buffered: self.archive.buffered(),
