@@ -357,8 +357,15 @@ impl Venue for Standin {
                             }}));
                             continue;
                         }
+                        let trigger = made.is_trigger == Some(true);
                         s.open.entry(vault.clone()).or_default().push(made);
-                        statuses.push(json!({"resting": {"oid": oid, "cloid": order["c"]}}));
+                        // As the venue answers: a trigger with the word
+                        // alone, a limit order with its id.
+                        statuses.push(if trigger {
+                            json!("waitingForTrigger")
+                        } else {
+                            json!({"resting": {"oid": oid, "cloid": order["c"]}})
+                        });
                     }
                     json!({"status": "ok", "response": {"type": "order",
                            "data": {"statuses": statuses}}})
