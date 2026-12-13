@@ -1201,7 +1201,12 @@ fn exec_guard(reports: &ExecReports, now: i64) -> (String, Judged) {
             format!("a check within {EXEC_REPORT_SECS} s"),
             checked,
         );
-        return (service, judged);
+        // What its last report states still stands while it is silent: a
+        // cancellation it made is not undone by a gap, so its finding keeps
+        // its identity across one instead of going and coming back as new.
+        if reports.guard.is_none() {
+            return (service, judged);
+        }
     }
     let guard = reports.guard.as_ref().expect("checked");
     if let Some(cancelled) = guard["last_cancelled"].as_array()
@@ -2663,6 +2668,45 @@ mod tests {
         // A report from a galata-exec built before the field: as before.
         let (state, findings) = exec(json!({"window_rebuilt": true, "mismatched": []}));
         assert_eq!((state, findings.len()), (State::Well, 0));
+    }
+
+    #[test]
+    fn a_guard_that_cancelled_keeps_its_cancellation_while_it_is_silent() {
+        // GAL-46: a gap in the guard's reports used to drop its standing
+        // cancellation, which then came back as a new finding, and the
+        // watcher alerted one old cancellation again after every gap.
+        let now_ms = T / 1_000;
+        let exec = json!({"heartbeat_ms": now_ms - 1_000, "accounts": {}});
+        let cancelled = json!([now_ms - 3_600_000, 3]);
+        let reporting = exec_reports(
+            exec.clone(),
+            json!({"checked_ms": now_ms - 1_000, "last_cancelled": cancelled}),
+        );
+        let silent = exec_reports(
+            exec,
+            json!({"checked_ms": now_ms - 120_000, "last_cancelled": cancelled}),
+        );
+        assert_eq!(
+            findings_of(&judge(&reporting, T), "exec-guard:hyperliquid"),
+            vec!["exec-guard:hyperliquid/cancelled"]
+        );
+        let mut while_silent = findings_of(&judge(&silent, T), "exec-guard:hyperliquid");
+        while_silent.sort();
+        assert_eq!(
+            while_silent,
+            vec![
+                "exec-guard:hyperliquid/cancelled",
+                "exec-guard:hyperliquid/not-reporting"
+            ],
+            "the cancellation stands through the gap, under the same identity"
+        );
+        // A guard that has written nothing is only not reporting.
+        let mut none = exec_reports(json!(null), json!(null));
+        none.execs[0].guard = None;
+        assert_eq!(
+            findings_of(&judge(&none, T), "exec-guard:hyperliquid"),
+            vec!["exec-guard:hyperliquid/not-reporting"]
+        );
     }
 
     #[test]

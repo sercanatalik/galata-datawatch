@@ -224,6 +224,33 @@ impl<V: Venue> Guard<V> {
         first
     }
 
+    /// [`Guard::check`], given at most `limit`. A check that takes longer is
+    /// left where it is, said as the guard's last failure, and the next one
+    /// starts at the next tick: the guard's report is written after every
+    /// tick, so a check the venue holds up never makes a working guard read
+    /// as stopped (GAL-52). Each request already gives up after its own
+    /// timeout and a short wait for the budget; this bounds the whole round.
+    pub async fn check_within(
+        &mut self,
+        heartbeat_ms: Option<u64>,
+        now_ms: u64,
+        limit: std::time::Duration,
+    ) -> usize {
+        match tokio::time::timeout(limit, self.check(heartbeat_ms, now_ms)).await {
+            Ok(cancelled) => cancelled,
+            Err(_) => {
+                self.report.last_failure = Some((
+                    now_ms,
+                    format!(
+                        "a check took longer than {} s and was left; the next starts at once",
+                        limit.as_secs()
+                    ),
+                ));
+                0
+            }
+        }
+    }
+
     /// **One check at `now_ms`** with galata-exec's heartbeat as read (`None`
     /// where its report could not be read): while stale, every open order on
     /// every algo account is cancelled, and on every shared account each one
@@ -347,6 +374,65 @@ mod tests {
             assets,
             20,
         )
+    }
+
+    // --- A check the venue holds up is bounded, so the guard keeps
+    //     reporting (GAL-52).
+
+    /// The stand-in, except that the open-orders read never answers.
+    #[derive(Clone)]
+    struct Holding(Standin);
+
+    impl Venue for Holding {
+        async fn info(
+            &self,
+            body: serde_json::Value,
+        ) -> Result<serde_json::Value, crate::venue::VenueError> {
+            if body["type"] == crate::exec::OPEN_ORDERS {
+                std::future::pending::<()>().await;
+            }
+            self.0.info(body).await
+        }
+
+        async fn exchange(
+            &self,
+            body: serde_json::Value,
+        ) -> Result<serde_json::Value, crate::venue::VenueError> {
+            self.0.exchange(body).await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_check_the_venue_holds_up_ends_at_its_limit_and_says_so() {
+        let v = Standin::default();
+        let accounts = Resolved(BTreeMap::from([(
+            "acct_s1".to_string(),
+            Address::parse(SUB).unwrap(),
+        )]));
+        let assets = Assets::load(&v, &[]).await.unwrap();
+        let signer = Signer::new(ApiKey::parse(&"cd".repeat(32)).unwrap(), Network::Mainnet);
+        let mut g = Guard::new(
+            "hyperliquid",
+            Holding(v),
+            Canceller::new(signer),
+            accounts,
+            assets,
+            20,
+        );
+        let limit = std::time::Duration::from_secs(45);
+        let began = tokio::time::Instant::now();
+        // A stale heartbeat: the guard reads the account's orders, and the
+        // venue never answers.
+        let cancelled = g.check_within(None, 1_000_000, limit).await;
+        assert_eq!(cancelled, 0);
+        assert_eq!(began.elapsed(), limit, "it ends at its limit, not later");
+        assert_eq!(
+            g.report.checked_ms, 1_000_000,
+            "the check is still said to have happened"
+        );
+        let (at, why) = g.report.last_failure.clone().expect("the overrun is said");
+        assert_eq!(at, 1_000_000);
+        assert!(why.contains("longer than 45 s"), "{why}");
     }
 
     // --- The dexes with known orders are read first, and one that cannot

@@ -1152,6 +1152,20 @@ take tens of seconds.
 
 ### Fixed
 
+**An exec guard that cancelled keeps saying so through a gap, and a slow
+check no longer reads as a stopped guard** (GAL-46, GAL-52).
+- galata-markets' health used to drop a guard's standing `cancelled` finding
+  while the guard was not reporting, so the finding came back as new after
+  every gap, and the watcher announced one old cancellation again and again.
+  The last report's findings now stand through a gap, under the same
+  identity; a guard that has written no report is only not reporting.
+- The Hyperliquid guard gives one check at most 45 seconds. A round the venue
+  holds up is left, said as the guard's last failure, and its report written,
+  so health never reads a working guard as stopped. A slow round is how the
+  guard looked frozen after a broker restart on 2026-12-11, when its share of
+  the venue budget was a fiftieth and a stale heartbeat made it read every
+  account on every dex.
+
 **The admitted listener's check asks who a container is, not only whether it
 connects** (`scripts/admitted-listener-check.sh`). On a host running Homebrew's
 `tailscaled`, a container reaches Tailscale Serve by the tailnet name, and the
