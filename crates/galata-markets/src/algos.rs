@@ -77,8 +77,17 @@ pub const CLIENT_PREFIX: &str = "algo:";
 /// The clients that create, change and delete records.
 pub const RECORD_CLIENTS: [&str; 1] = ["operator"];
 
-/// The clients that enable and disable an algo.
+/// The clients that enable an algo, and that resume one on any account.
 pub const SWITCH_CLIENTS: [&str; 3] = ["controlboard", "operator", "desk"];
+
+/// The clients that stop an algo: disable it or pause it
+/// (`add-mcp-algo-switches`). galata-mcp (`mcp`) stops one but never
+/// enables one, and resumes only an algo on a paper account
+/// ([`MCP_CLIENT`]); stopping only lowers what an algo may do.
+pub const STOP_CLIENTS: [&str; 4] = ["controlboard", "operator", "desk", "mcp"];
+
+/// galata-mcp's client name: it stops any algo and resumes a paper one.
+pub const MCP_CLIENT: &str = "mcp";
 
 /// The longest name an algo may have: its order ids are
 /// `<name>-<run>-<seq>`, and a galata token is at most 64 characters.
@@ -1619,8 +1628,17 @@ async fn switch(
     name: &str,
     enable: bool,
 ) -> Result<Response, Response> {
-    if !granted(&SWITCH_CLIENTS, client) {
-        return Err(forbidden("algo switches"));
+    let allowed: &[&str] = if enable {
+        &SWITCH_CLIENTS
+    } else {
+        &STOP_CLIENTS
+    };
+    if !granted(allowed, client) {
+        return Err(forbidden(if enable {
+            "enabling an algo"
+        } else {
+            "algo switches"
+        }));
     }
     name_ok(name)?;
     let _one_at_a_time = markets.algos.write.lock().await;
@@ -1737,7 +1755,9 @@ async fn pause(
     name: &str,
     pause: bool,
 ) -> Result<Response, Response> {
-    if !granted(&SWITCH_CLIENTS, client) {
+    // A pause only stops; a resume lets the algo add again, so `mcp` resumes
+    // only an algo on a paper account, judged on the record read below.
+    if !granted(&STOP_CLIENTS, client) {
         return Err(forbidden("algo switches"));
     }
     name_ok(name)?;
@@ -1746,6 +1766,15 @@ async fn pause(
         .algos
         .record(name)
         .ok_or_else(|| not_recorded(name))?;
+    if !pause && client.name() == MCP_CLIENT && !before.on_paper() {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            format!(
+                "{name} trades a real account: this client resumes only a paper algo; \
+                 a real-account algo is resumed from the desk"
+            ),
+        ));
+    }
     if !before.enabled {
         return Err(refuse(
             StatusCode::CONFLICT,

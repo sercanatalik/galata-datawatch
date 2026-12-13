@@ -418,6 +418,13 @@ pub(crate) mod tests {
         ] {
             assert!(!list.contains(&"mcp"), "{list:?}");
         }
+        // It stops an algo, and never enables one (add-mcp-algo-switches):
+        // stopping is its own list, beside every client that switches.
+        assert!(crate::algos::STOP_CLIENTS.contains(&"mcp"));
+        assert_eq!(crate::algos::MCP_CLIENT, "mcp");
+        for client in crate::algos::SWITCH_CLIENTS {
+            assert!(crate::algos::STOP_CLIENTS.contains(&client), "{client}");
+        }
     }
 
     #[test]
@@ -450,7 +457,7 @@ pub(crate) mod tests {
     fn desk_holds_every_grant_controlboard_holds_and_real_orders() {
         // tailnet-admission: "desk holds the control room's grants, real
         // orders and halt".
-        let lists: [(&str, &[&str]); 10] = [
+        let lists: [(&str, &[&str]); 11] = [
             ("account", &ACCOUNT_CLIENTS),
             ("risk", &RISK_CLIENTS),
             ("watchlist", &WATCHLIST_CLIENTS),
@@ -460,6 +467,7 @@ pub(crate) mod tests {
             ("order", &ORDER_CLIENTS),
             ("algo record", &crate::algos::RECORD_CLIENTS),
             ("algo switch", &crate::algos::SWITCH_CLIENTS),
+            ("algo stop", &crate::algos::STOP_CLIENTS),
             ("halt and resume", &crate::exec::HALT_CLIENTS),
         ];
         for (grant, list) in lists {

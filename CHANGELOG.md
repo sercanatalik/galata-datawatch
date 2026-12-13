@@ -26,6 +26,12 @@ break. `galata_broker::grants::Grant` gains `leaf_only`, the same again.
 
 ### Added
 
+**galata-mcp may stop an algo** (`add-mcp-algo-switches`). galata-markets
+lets the `mcp` client disable and pause any algo and resume one on a paper
+account (`STOP_CLIENTS`). Enabling stays with controlboard, operator and desk,
+and `mcp` resuming an algo on a real account is refused (403): a resume lets
+it add again, so it is resumed from the desk.
+
 **A reboot with nobody present comes back by itself** (`unattended-restart`).
 Four new jobs for `scripts/install-services.sh`:
 - `vault-hosted` runs the hosted vault under launchd, in the foreground
