@@ -24,6 +24,7 @@ pub mod backup;
 pub mod exec;
 pub mod exec_client;
 pub mod fill;
+pub mod grants;
 pub mod forward;
 pub mod health;
 pub mod history;
@@ -528,10 +529,13 @@ pub fn admitted_service(
     let stated = environment.stated();
     // The watcher's and the voice service's prefixes are this listener's
     // alone: the token port's router ([`service`]) has neither.
+    // `/v1/grants` is this listener's alone too: on the token port each
+    // client's grants are its token's, and stated nowhere.
     let guarded = routes(markets.clone())
         .merge(
             Router::new()
                 .route("/v1/health", get(health::health_route))
+                .route("/v1/grants", get(grants::route))
                 .with_state(markets),
         )
         .merge(forward::routes(forwarding));
@@ -946,6 +950,48 @@ orders_per_minute = 10
             .await
             .unwrap();
         (status, headers, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    #[tokio::test]
+    async fn the_desk_reads_its_grants_and_a_resume_it_is_told_it_lacks_is_refused() {
+        let markets = grants::tests::markets_naming_desk(true);
+        let (status, body) = ask_admitted(
+            markets.clone(),
+            Request::get("/v1/grants"),
+            Some(admit::tests::OWNER),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let answer: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(answer["client"], "desk");
+        assert_eq!(answer["execution"]["resume"], false);
+        // The route agrees: a resume from the desk is refused as forbidden.
+        let (status, _) = ask_admitted(
+            markets,
+            Request::post("/v1/exec/hyperliquid/acct/resume"),
+            Some(admit::tests::OWNER),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn the_grants_are_refused_without_an_admitted_login_and_absent_on_the_token_port() {
+        let markets = grants::tests::markets_naming_desk(true);
+        let (status, body) = ask_admitted(markets.clone(), Request::get("/v1/grants"), None).await;
+        assert_ne!(status, StatusCode::OK);
+        assert!(!body.contains("real_orders"), "{body}");
+        // The token port has no such route, whatever the token.
+        let response = service(access::tests::stand_in(), markets)
+            .oneshot(
+                Request::get("/v1/grants")
+                    .header("Authorization", "Bearer stand-in-token-for-operator")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

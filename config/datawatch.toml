@@ -588,3 +588,5 @@ aliases = { UBTC = "BTC", UETH = "ETH", USOL = "SOL" }
 #   # The desk's own accounts and limits are a client's, as mcp's are:
 #   # [exec.<venue>.clients.desk], above. It reads them back, with which
 #   # accounts are shared, algo or halted, at GET /v1/exec/accounts.
+#   # What the login is granted, with no limit figures, it reads at
+#   # GET /v1/grants, on the admitted listener alone.

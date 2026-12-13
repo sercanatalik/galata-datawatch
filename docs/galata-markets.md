@@ -806,6 +806,16 @@ true whenever `[exec]` declares an execution account on a venue's main network,
 whatever the environment is called. The token port's `/health` still answers
 `ok`. `/v1/health`, open on the token port, is behind the login here.
 
+**What the admitted login is granted: `GET /v1/grants`**, on this listener
+alone (the token port has no such route: there a client's grants are its
+token's). It answers the client the request is served as (`desk`) with each
+grant it holds, read from the same lists and configuration the routes check,
+so it cannot state a grant a route would refuse: `reads` (markets, accounts,
+risk, paper), `writes` (watchlist, strategies, paper), `algos.switch`,
+`execution.halt` and `execution.resume`, and `real_orders`, the venue and
+alias of each shared account named for it. No limit figure, token, host or
+address: the limits are `/v1/exec/accounts`'.
+
 **What a caller on the host itself is.** The container publishes this listener
 on the host's loopback alone, the one port that is: Serve proxies only to its
 own machine. A process run under the host's own account can reach it, could
