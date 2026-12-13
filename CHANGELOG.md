@@ -26,6 +26,31 @@ break. `galata_broker::grants::Grant` gains `leaf_only`, the same again.
 
 ### Added
 
+**A reboot with nobody present comes back by itself** (`unattended-restart`).
+Four new jobs for `scripts/install-services.sh`:
+- `vault-hosted` runs the hosted vault under launchd, in the foreground
+  (galata-vault's `gv-container run`), so it starts at login and again
+  whenever it stops. It starts sealed, which services don't mind: each reads
+  `gv-server` with its own token. Installing it removes a vault container that
+  `gv-container up` started; uninstalling it stops the vault.
+- `container-system` starts Apple's container system at login and every five
+  minutes if it is stopped. Until now the datawatch services came back only
+  because the watcher's launcher happened to start it.
+- `console-lock` locks the console once per session, after the automatic
+  login, by sleeping the display (with screen lock `immediate`). Installing it
+  locks the screen.
+- `boot-report` waits up to five minutes for every kept-alive `com.galata.*`
+  job, then writes `boot-report.json` into the watcher's data directory: the
+  seconds until all ran, or each missing job with its refusal reason. The
+  watcher sends it once per boot to the ops topic.
+
+`install-services.sh --status` gains a HOST section that flags each setting a
+reboot needs and only a person can make: automatic login as this user,
+screen lock `immediate`, restart after power loss. A new run-once launchd
+template (`deploy/launchd/com.galata.once.plist.in`) serves `console-lock`
+and `boot-report`. See "After a reboot, with nobody here" in
+docs/operations.md.
+
 **A granted client's TWAP order on a shared account** (`add-exec-twap-orders`).
 A client places the venue's own time-weighted order on a Hyperliquid shared
 account (`type: twap`, `minutes`), held to a new optional limit, `twap_usd`,

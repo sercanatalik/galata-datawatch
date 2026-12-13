@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  One galata job run once per session, for launchd: a short script run when
+  the session starts (and when the agent is loaded), on this Mac itself and
+  in no container. Today: `console-lock`, which locks the console after an
+  automatic login, and `boot-report`, which says whether the deployment came
+  back (unattended-restart).
+
+  A TEMPLATE, never loaded as it stands: @LABEL@, @REPO@, @SCRIPT@ and @LOG@
+  are rendered by scripts/install-services.sh into
+  ~/Library/LaunchAgents/@LABEL@.plist, which is untracked.
+
+  No KeepAlive and no interval: it runs at load and exits, and the next
+  session runs it again. NO SECRET GOES HERE.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>@LABEL@</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/bash</string>
+        <string>@REPO@/scripts/@SCRIPT@</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>@REPO@</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>@LOG@</string>
+    <key>StandardErrorPath</key>
+    <string>@LOG@</string>
+</dict>
+</plist>

@@ -521,7 +521,25 @@ case "$service" in
         # publishes on this machine's loopback at the same port, so GV_SERVER
         # above still finds it. Said by name, because an old agent's plist
         # still asks for this.
-        refuse "the vault is no longer a service of this deployment: start the hosted vault (galata-vault: deploy/apple-container/gv-container up), and remove the old agent with scripts/install-services.sh --uninstall vault"
+        refuse "the vault is no longer a service of this deployment: install the hosted vault's agent (scripts/install-services.sh vault-hosted), and remove the old one with scripts/install-services.sh --uninstall vault"
+        ;;
+    vault-hosted)
+        # The hosted vault, kept running by launchd like any other service
+        # (unattended-restart, design D3): galata-vault's own launcher in the
+        # foreground, so this job lives as long as the container does. It
+        # starts sealed, and that is enough: every service reads gv-server
+        # with its own token whether gv-web is sealed or not. No secret here,
+        # and no container line of ours: the vault's checkout states its own.
+        checkout="${GALATA_VAULT_CHECKOUT:-$ROOT/../galata-vault}"
+        checkout="$(cd "$checkout" 2>/dev/null && pwd)" || checkout="${GALATA_VAULT_CHECKOUT:-$ROOT/../galata-vault}"
+        gvc="$checkout/deploy/apple-container/gv-container"
+        [[ -x "$gvc" ]] || refuse "no galata-vault launcher at $gvc — check out galata-vault beside this repository, or set GALATA_VAULT_CHECKOUT"
+        tool="$(container_tool 2>&1)" || refuse "$tool"
+        said="$(container_running "$tool" 2>&1)" || refuse "$said"
+        vault_image="${GV_CONTAINER_IMAGE:-galata-vault}"
+        "$tool" image inspect "$vault_image" >/dev/null 2>&1 \
+            || refuse "no image $vault_image — galata-vault: deploy/apple-container/gv-container build"
+        start "$gvc" run
         ;;
     flows)
         refuse_on_development flows
@@ -869,6 +887,6 @@ PY
         exit 0
         ;;
     *)
-        refuse "usage: run-service.sh [--check] nats | capture <venue> | ledger <venue> | flows | markets | risk | paper | algo <name> | exec <venue> | exec-guard <venue> | backup <records|market|reference|restore-test> | tape-copy"
+        refuse "usage: run-service.sh [--check] nats | capture <venue> | ledger <venue> | flows | markets | risk | paper | algo <name> | exec <venue> | exec-guard <venue> | backup <records|market|reference|restore-test> | tape-copy | vault-hosted"
         ;;
 esac
