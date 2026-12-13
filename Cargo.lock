@@ -1665,8 +1665,8 @@ dependencies = [
 
 [[package]]
 name = "galata-quant"
-version = "0.8.0"
-source = "git+https://github.com/sercanatalik/galata-quant?tag=v0.8.0#d313cddb6c8582bb4d274e969b50db9a368a8e56"
+version = "0.8.1"
+source = "git+https://github.com/sercanatalik/galata-quant?tag=v0.8.1#597445a7ac0489dabf3319e962f9fc7645118270"
 dependencies = [
  "libm",
  "nalgebra",
@@ -1716,7 +1716,7 @@ version = "0.1.0"
 dependencies = [
  "arrow",
  "galata-datawatch",
- "galata-quant 0.8.0",
+ "galata-quant 0.8.1",
  "galata-segments",
  "galata-wire",
  "jiff",
