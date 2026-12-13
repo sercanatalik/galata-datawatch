@@ -198,6 +198,24 @@ pub struct CancelByCloid {
     pub cloid: String,
 }
 
+/// **A TWAP order as the venue takes it** (`twap-orders`): its keys in the
+/// venue's order, which the signature covers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TwapWire {
+    /// Asset number.
+    pub a: u32,
+    /// Whether it buys.
+    pub b: bool,
+    /// Its total size, as the venue's decimal text.
+    pub s: String,
+    /// Whether it is reduce-only.
+    pub r: bool,
+    /// Its length in minutes.
+    pub m: u32,
+    /// Whether its slices are randomised: always `false` here.
+    pub t: bool,
+}
+
 /// One order to replace with another.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Modify {
@@ -241,6 +259,19 @@ pub enum Action {
         /// When, in milliseconds since the epoch.
         #[serde(skip_serializing_if = "Option::is_none")]
         time: Option<u64>,
+    },
+    /// **Start a TWAP order** (`twap-orders`): the venue slices it.
+    TwapOrder {
+        /// The order.
+        twap: TwapWire,
+    },
+    /// **Stop a running TWAP order** (`twap-orders`). It places nothing,
+    /// so the guard may sign it.
+    TwapCancel {
+        /// Asset number.
+        a: u32,
+        /// The venue's TWAP id.
+        t: u64,
     },
 }
 
@@ -429,6 +460,23 @@ mod tests {
                     })
                     .collect(),
             },
+            "twapOrder" => {
+                let t = &json["twap"];
+                Action::TwapOrder {
+                    twap: TwapWire {
+                        a: t["a"].as_u64().unwrap() as u32,
+                        b: t["b"].as_bool().unwrap(),
+                        s: t["s"].as_str().unwrap().into(),
+                        r: t["r"].as_bool().unwrap(),
+                        m: t["m"].as_u64().unwrap() as u32,
+                        t: t["t"].as_bool().unwrap(),
+                    },
+                }
+            }
+            "twapCancel" => Action::TwapCancel {
+                a: json["a"].as_u64().unwrap() as u32,
+                t: json["t"].as_u64().unwrap(),
+            },
             other => panic!("no such action: {other}"),
         }
     }
@@ -473,7 +521,8 @@ mod tests {
             );
             seen += 1;
         }
-        assert_eq!(seen, 24);
+        // 24 from before, and the TWAP order and cancel (`add-exec-twap-orders`).
+        assert_eq!(seen, 30);
     }
 
     #[test]

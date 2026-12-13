@@ -8,8 +8,10 @@
 galata-exec: its API wallet's key, the master's address, the ledger's
 fingerprint key (its sub-accounts are resolved through the ledger's
 bindings), and its `exec` bus password. The guard: its own API wallet's key,
-the master's address and the fingerprint key, and no bus password: it reads
-galata-exec's heartbeat from the status folder and the venue alone.
+the master's address, the fingerprint key, and on Hyperliquid its
+`exec-guard` bus password (add-exec-twap-orders): it reads galata-exec's
+heartbeat from the status folder, and from the bus galata's TWAP records
+alone.
 
 Read from the deployment's `[exec.<venue>]` and `[ledger]` so the token
 minted for each (`mint-service-tokens.sh`) and the names the service asks for
@@ -40,6 +42,11 @@ key = table["agent_key_var"] if role == "exec" else table["guard_key_var"]
 names = [key, master.get("address_var"), ledger.get("fingerprint_key_var")]
 if role == "exec":
     names.append("GALATA_BROKER_PASSWORD_EXEC")
+elif venue == "hyperliquid":
+    # The guard reads galata's TWAP records on the one venue that runs a TWAP
+    # (add-exec-twap-orders). By venue, not by whether a shared account is
+    # declared: declaring one changes no secret a launch hands over.
+    names.append("GALATA_BROKER_PASSWORD_EXEC_GUARD")
 missing = [n for n in names if not n]
 if missing:
     sys.exit(f"[exec.{venue}] names a master the ledger does not declare, or [ledger] names no fingerprint key")

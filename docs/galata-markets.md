@@ -710,6 +710,41 @@ an algo is refused both as unsupported:
   ignore the field and sign a plain limit order. Every other command is
   written as it always was.
 
+**A TWAP order** is the venue's own time-weighted order, on Hyperliquid alone
+(`twap-orders`). One request starts it; the venue then slices it over the
+stated minutes, and galata sends no slice. An algo is refused it as
+unsupported, and so is any other venue.
+
+```text
+POST /v1/exec/hyperliquid/{alias}/orders   {client_order_id, ticker, dex?, side, size,
+                                            type: "twap", minutes, reduce_only?, strategy?}
+```
+
+- **It states no price.** `price`, `time_in_force`, `trigger_price`,
+  `take_profit` and `stop_loss` are refused on it (`422`), and `minutes` on
+  any other order. The price band does not apply: **each slice is bounded
+  only by the venue's own slippage cap**, which is wider than a client's band
+  can be.
+- **`minutes` is within the venue's bounds**, 5 to 1,440, and `size` on the
+  instrument's size step where the window holds its terms (`409`, naming
+  them).
+- **`twap_usd` holds it**, in place of `order_usd`: its whole size at the
+  instrument's newest mid. A client with no `twap_usd` places no TWAP, and
+  its other orders are taken as before. **`instrument_usd` holds it whole**,
+  and counts what the client's running TWAPs on that side have yet to fill,
+  for every later order and TWAP. A reduce-only TWAP is held to the position
+  alone, as a reduce-only order is. With no mid younger than a minute it is
+  refused as `no_mid`. galata-markets writes the mid it used into the command,
+  and galata-exec checks the limits again at that figure.
+- **It counts once against the rate**; its slices are not counted.
+- **It is not amended**: the venue offers no amendment (`422`). `DELETE
+  .../orders/{client_order_id}` stops it, and is taken while the account is
+  halted. A TWAP started on the venue's own site is no client's, and is `404`.
+  `DELETE .../orders` stops the client's running TWAPs with its orders, and
+  answers `twaps_cancelled`, how many.
+- **On the order stream its placement and its cancel are written under
+  schema 3**, as commands of their own (`place_twap`, `cancel_twap`).
+
 **What became of an order** is read from the strategy window, where
 galata-exec publishes it under the client's reserved name
 (`strategies.<venue>.<alias>.client-<name>.*`, kept seven days), never from
@@ -720,7 +755,7 @@ other client is `403`.
 { "client": "mcp", "client_order_id": "o-2", "cloid": "0x6763…",
   "status": "filled", "order_id": "502", "coin": "BTC", "side": "ask",
   "size": "2", "price": "101", "remaining": null, "reduce_only": false,
-  "type": "limit", "trigger_price": null,
+  "type": "limit", "trigger_price": null, "minutes": null,
   "filled": "2", "average_price": "102",
   "cancelled_by": null, "cancel_reason": null,
   "refused_by": null, "reason": null, "last_refusal": null, "updated_ms": 14 }
@@ -733,7 +768,10 @@ other client is `403`.
   the venue's own word follows through the ledger. A cancel of every order
   names none, so each such order reads `open` until the venue's word on it
   arrives, a moment later.
-- `type` is `limit`, `take_profit` or `stop_loss`. A take-profit or stop-loss
+- `type` is `limit`, `take_profit`, `stop_loss` or `twap`. A TWAP being
+  sliced reads `running`, then `finished` once the venue ends it, and states
+  its total `size`, its `minutes` and what its slices filled; the list gives
+  its `remaining`. A take-profit or stop-loss
   that rests reads `waiting`, not `open`, and states its `trigger_price`.
   Once it triggers and fills it reads `filled`, with what filled and at what
   average price.

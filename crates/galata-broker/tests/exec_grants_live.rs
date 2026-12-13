@@ -13,8 +13,9 @@ use async_nats::jetstream::consumer::pull::Config as PullConfig;
 use futures_util::StreamExt;
 use galata_broker::streams;
 use galata_broker::{
-    BUS_ADMIN, BUS_ADMIN_INBOX, GALATA_ALGOS, GALATA_ALGOS_INBOX, GALATA_EXEC, GALATA_EXEC_INBOX,
-    GALATA_MARKETS, GALATA_MARKETS_INBOX, GALATA_PAPER, GALATA_PAPER_INBOX,
+    BUS_ADMIN, BUS_ADMIN_INBOX, GALATA_ALGOS, GALATA_ALGOS_INBOX, GALATA_EXEC, GALATA_EXEC_GUARD,
+    GALATA_EXEC_GUARD_INBOX, GALATA_EXEC_INBOX, GALATA_MARKETS, GALATA_MARKETS_INBOX, GALATA_PAPER,
+    GALATA_PAPER_INBOX,
 };
 use support::{Broker, connect_with};
 
@@ -181,4 +182,53 @@ async fn markets_alone_writes_a_halt_and_exec_reads_it() {
         !stored(exec, "$KV.EXEC.hyperliquid.acct_s2", None).await,
         "exec writes no halt"
     );
+}
+
+/// **galata-exec alone writes a TWAP record; galata-markets and the guard
+/// read it, and the guard nothing else** (`add-exec-twap-orders`, design D2).
+#[tokio::test]
+async fn exec_alone_writes_a_twap_record_and_the_guard_reads_it_alone() {
+    let broker = Broker::start();
+    ready(&broker).await;
+    let exec = as_identity(&broker, GALATA_EXEC, GALATA_EXEC_INBOX).await;
+    let kv = async_nats::jetstream::new(exec)
+        .get_key_value(streams::EXEC_TWAPS_BUCKET)
+        .await
+        .unwrap();
+    kv.put("hyperliquid.acct.71", r#"{"twap_id":71}"#.into())
+        .await
+        .expect("exec writes a TWAP record");
+
+    let markets = as_identity(&broker, GALATA_MARKETS, GALATA_MARKETS_INBOX).await;
+    let theirs = async_nats::jetstream::new(markets.clone())
+        .get_key_value(streams::EXEC_TWAPS_BUCKET)
+        .await
+        .expect("markets may open the records");
+    assert!(theirs.get("hyperliquid.acct.71").await.unwrap().is_some());
+    assert!(
+        !stored(markets, "$KV.EXEC_TWAPS.hyperliquid.acct.72", None).await,
+        "markets writes no TWAP record"
+    );
+
+    let guard = as_identity(&broker, GALATA_EXEC_GUARD, GALATA_EXEC_GUARD_INBOX).await;
+    let read = async_nats::jetstream::new(guard.clone())
+        .get_key_value(streams::EXEC_TWAPS_BUCKET)
+        .await
+        .expect("the guard may open the records");
+    assert!(read.get("hyperliquid.acct.71").await.unwrap().is_some());
+    let mut keys = read.keys().await.expect("the guard may list the keys");
+    assert_eq!(keys.next().await.unwrap().unwrap(), "hyperliquid.acct.71");
+    assert!(
+        !stored(guard.clone(), "$KV.EXEC_TWAPS.hyperliquid.acct.72", None).await,
+        "the guard writes no record"
+    );
+    assert!(
+        !stored(guard.clone(), ORDERS, None).await,
+        "the guard places no order"
+    );
+    // No other bucket.
+    let halts = async_nats::jetstream::new(guard)
+        .get_key_value(streams::EXEC_BUCKET)
+        .await;
+    assert!(halts.is_err(), "the guard opens no other bucket");
 }

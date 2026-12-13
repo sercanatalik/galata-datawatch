@@ -19,7 +19,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::accounts::Resolved;
-use crate::exec::{Assets, Protective, galatas, protective};
+use crate::exec::{Assets, Protective, galatas, protective, recorded_live, twaps_to_cancel};
 use crate::sign::{Action, CancelOne};
 use crate::venue::{Signer, Signing, Venue, signing_of};
 
@@ -43,6 +43,18 @@ impl Canceller {
     pub fn cancels_as(&self, cancels: Vec<CancelOne>, how: Signing) -> Value {
         self.0.request_as(&Action::Cancel { cancels }, how)
     }
+
+    /// **The request stopping one running TWAP** (`twap-orders`): the venue's
+    /// TWAP cancel, which places nothing.
+    pub fn twap_cancel_as(&self, asset: u32, twap_id: u64, how: Signing) -> Value {
+        self.0.request_as(
+            &Action::TwapCancel {
+                a: asset,
+                t: twap_id,
+            },
+            how,
+        )
+    }
 }
 
 /// What the guard states of itself, beside galata-exec's report.
@@ -65,6 +77,10 @@ pub struct GuardReport {
     /// price.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub protective: BTreeMap<String, Protective>,
+    /// **When it last stopped running TWAPs galata recorded, and how many**
+    /// (`twap-orders`), while galata-exec was stopped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_twaps_cancelled: Option<(u64, usize)>,
 }
 
 /// **The guard of one venue's accounts.**
@@ -81,6 +97,12 @@ pub struct Guard<V: Venue> {
     /// The dexes galata-exec last reported each account's orders on: read
     /// first. Every declared dex is read whatever this holds.
     known: BTreeMap<String, Vec<String>>,
+    /// **galata's TWAP records** as last read from the bus, or why they
+    /// could not be (`twap-orders`, design D2). Unread until set.
+    twap_records: Result<Vec<galata_wire::exec::TwapRecord>, String>,
+    /// The TWAPs it has stopped, or the venue said were no longer running:
+    /// never asked again.
+    twaps_done: BTreeSet<u64>,
     /// What it reports.
     pub report: GuardReport,
 }
@@ -104,6 +126,8 @@ impl<V: Venue> Guard<V> {
             shared: BTreeSet::new(),
             master: None,
             known: BTreeMap::new(),
+            twap_records: Err("galata's TWAP records have not been read".into()),
+            twaps_done: BTreeSet::new(),
             report: GuardReport {
                 venue: venue_name.into(),
                 ..GuardReport::default()
@@ -125,6 +149,69 @@ impl<V: Venue> Guard<V> {
     /// the first cancelled.
     pub fn set_known(&mut self, known: BTreeMap<String, Vec<String>>) {
         self.known = known;
+    }
+
+    /// **galata's TWAP records**, as just read from the bus, or why they could
+    /// not be: what tells galata's running TWAPs from ones placed by hand.
+    pub fn set_twap_records(&mut self, read: Result<Vec<galata_wire::exec::TwapRecord>, String>) {
+        self.twap_records = read;
+    }
+
+    /// **Stop the running TWAPs galata recorded on the shared account
+    /// `alias`** (`twap-orders`, "The safety paths treat a recorded TWAP as
+    /// galata's"): each by the venue's TWAP cancel. A TWAP placed by hand
+    /// runs on. How many were stopped.
+    async fn cancel_twaps(&mut self, alias: &str, sub: crate::sign::Address, now_ms: u64) -> usize {
+        let recorded = self
+            .twap_records
+            .as_ref()
+            .ok()
+            .map(|records| recorded_live(records, &self.report.venue, alias, now_ms));
+        // No read of the venue's running TWAPs is known yet (task 1.1).
+        let chosen = match twaps_to_cancel(None, recorded.as_ref()) {
+            Ok(chosen) => chosen,
+            Err(why) => {
+                let read = self
+                    .twap_records
+                    .as_ref()
+                    .err()
+                    .cloned()
+                    .unwrap_or_default();
+                self.report.last_failure = Some((now_ms, format!("{alias}: {why} ({read})")));
+                return 0;
+            }
+        };
+        let how = signing_of(alias, sub, self.master.as_deref());
+        let mut stopped = 0;
+        for (twap_id, coin) in chosen {
+            if self.twaps_done.contains(&twap_id) {
+                continue;
+            }
+            let Some((asset, _)) = self.assets.of(&coin) else {
+                self.report.last_failure =
+                    Some((now_ms, format!("{alias}: the venue lists no {coin}")));
+                continue;
+            };
+            match self
+                .venue
+                .exchange(self.canceller.twap_cancel_as(asset, twap_id, how))
+                .await
+            {
+                Ok(answer) if answer["status"] == "ok" => {
+                    // Stopped, or already not running: asked no more.
+                    self.twaps_done.insert(twap_id);
+                    if answer["response"]["data"]["status"] == "success" {
+                        stopped += 1;
+                    }
+                }
+                Ok(answer) => {
+                    self.report.last_failure =
+                        Some((now_ms, format!("{alias}: {}", answer["response"])));
+                }
+                Err(e) => self.report.last_failure = Some((now_ms, e.to_string())),
+            }
+        }
+        stopped
     }
 
     /// The declared dexes in the order `alias` is asked for them.
@@ -152,7 +239,13 @@ impl<V: Venue> Guard<V> {
             return 0;
         }
         let mut cancelled = 0;
+        let mut twaps = 0;
         for (alias, sub) in self.accounts.0.clone() {
+            // galata's running TWAPs there first: a TWAP keeps trading on
+            // its own, and no order read is needed to stop it.
+            if self.shared.contains(&alias) {
+                twaps += self.cancel_twaps(&alias, sub, now_ms).await;
+            }
             // On every dex the account trades, not the main one alone: the
             // ones galata-exec last reported orders on first. A dex that
             // cannot be read (the budget spent, the venue silent) does not
@@ -223,7 +316,10 @@ impl<V: Venue> Guard<V> {
         if cancelled > 0 {
             self.report.last_cancelled = Some((now_ms, cancelled));
         }
-        cancelled
+        if twaps > 0 {
+            self.report.last_twaps_cancelled = Some((now_ms, twaps));
+        }
+        cancelled + twaps
     }
 }
 
@@ -441,6 +537,89 @@ mod tests {
             vaults.contains(&&Value::from(SUB)),
             "the sub-account: named"
         );
+    }
+
+    fn twap_record(twap_id: u64, recorded_ms: u64) -> galata_wire::exec::TwapRecord {
+        galata_wire::exec::TwapRecord {
+            venue: galata_wire::Venue::new("hyperliquid").unwrap(),
+            alias: galata_wire::Account::new("acct").unwrap(),
+            twap_id,
+            client: "mcp".into(),
+            cloid: client_cloid("tw-1"),
+            strategy: "hyperliquid".into(),
+            ticker: galata_wire::Ticker::new("BTC").unwrap(),
+            dex: None,
+            recorded_micros: (recorded_ms * 1000) as i64,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_guard_stops_galatas_recorded_twaps_once_and_leaves_a_hand_one() {
+        let v = Standin::default();
+        let master = MASTER.to_lowercase();
+        // galata's TWAP 71, an older record whose TWAP ended long ago (72),
+        // and one started on the venue's own site (99).
+        v.with(|s| {
+            s.twaps
+                .insert(master.clone(), vec![(71, 0), (72, 0), (99, 0)]);
+        });
+        let now = 10 * crate::exec::TWAP_RECORD_LIVE_MS;
+        let mut g = guard_of_both(&v).await;
+        g.set_twap_records(Ok(vec![
+            twap_record(71, now - 60_000),
+            twap_record(72, now - crate::exec::TWAP_RECORD_LIVE_MS - 1),
+        ]));
+        assert_eq!(g.check(None, now).await, 1);
+        let running: Vec<u64> = v.with(|s| s.twaps[&master].iter().map(|t| t.0).collect());
+        assert_eq!(
+            running,
+            vec![72, 99],
+            "71 stopped; the hand one and the ended record left"
+        );
+        let twap_cancels = |v: &Standin| {
+            v.with(|s| {
+                s.sent
+                    .iter()
+                    .filter(|b| b["action"]["type"] == "twapCancel")
+                    .cloned()
+                    .collect::<Vec<Value>>()
+            })
+        };
+        let sent = twap_cancels(&v);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["action"]["t"], 71);
+        assert!(sent[0]["vaultAddress"].is_null(), "the master: no vault");
+        assert_eq!(g.report.last_twaps_cancelled, Some((now, 1)));
+        // Not asked again on the next stale check.
+        g.check(None, now + 5_000).await;
+        assert_eq!(twap_cancels(&v).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn with_the_records_unreadable_the_guard_says_so_and_still_cancels_orders() {
+        let v = Standin::default();
+        v.rest(MASTER, Some(&client_cloid("o-1")));
+        v.with(|s| s.twaps.insert(MASTER.to_lowercase(), vec![(71, 0)]));
+        let mut g = guard_of_both(&v).await;
+        g.set_twap_records(Err("the bus could not be reached".into()));
+        assert_eq!(g.check(None, 1).await, 1, "the client's order is cancelled");
+        let (_, why) = g.report.last_failure.clone().unwrap();
+        assert!(why.contains("may still be running"), "{why}");
+        assert!(why.contains("the bus could not be reached"), "{why}");
+        // Nothing tells the TWAP apart, and no read finds it: it runs on, said.
+        assert_eq!(v.with(|s| s.twaps[&MASTER.to_lowercase()].len()), 1);
+    }
+
+    #[tokio::test]
+    async fn the_guard_places_nothing_and_starts_no_twap() {
+        // Its signer builds two requests: cancels, and the TWAP cancel.
+        let v = Standin::default();
+        let g = guard_of_both(&v).await;
+        let how = crate::venue::Signing::Master;
+        let one = g.canceller.twap_cancel_as(0, 71, how);
+        assert_eq!(one["action"]["type"], "twapCancel");
+        let two = g.canceller.cancels_as(vec![CancelOne { a: 0, o: 1 }], how);
+        assert_eq!(two["action"]["type"], "cancel");
     }
 
     #[tokio::test]

@@ -136,6 +136,7 @@ fn rules() -> Shared {
         accounts: vec!["acct".into()],
         order_usd: Some("1000".into()),
         instrument_usd: Some("5000".into()),
+        twap_usd: Some("3000".into()),
         price_band_pct: Written::Whole(5),
         orders_per_minute: 10,
     };
@@ -832,5 +833,138 @@ async fn a_clients_stop_is_signed_and_its_life_is_stated_with_its_kind() {
     assert_eq!(cancelled["cloid"], mine("b-stop").as_str());
     assert_eq!(cancelled["trigger"], "stop_loss");
 
+    let _ = stop.send(());
+}
+
+// ---- add-exec-twap-orders ------------------------------------------------------------
+
+/// `mcp`'s TWAP buy of `size` BTC over 60 minutes, valued at 41,000.
+fn twap_from_client(order: &str, size: &str) -> Message {
+    let command = Command::PlaceTwap(galata_wire::exec::PlaceTwap {
+        cloid: mine(order),
+        ticker: Ticker::new("BTC").unwrap(),
+        dex: None,
+        side: Side::Bid,
+        size: rust_decimal::Decimal::from_str(size).unwrap(),
+        minutes: 60,
+        mid: rust_decimal::Decimal::from(41_000),
+        venue_reduce_only: false,
+    });
+    Message {
+        schema: command.schema(),
+        command,
+        ..from_client(order, size)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clients_twap_is_recorded_told_attributed_and_taken_back_after_a_restart() {
+    let broker = Broker::start();
+    let admin = as_identity(&broker, BUS_ADMIN, BUS_ADMIN_INBOX).await;
+    streams::apply(&admin).await;
+    let markets = as_identity(&broker, GALATA_MARKETS, GALATA_MARKETS_INBOX).await;
+    let status = tempfile::tempdir().unwrap();
+    let venue = Standin::default();
+    let stop = start(&broker, &venue, status.path()).await;
+    let report = || -> serde_json::Value {
+        std::fs::read(status.path().join("exec-hyperliquid.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    };
+    until("the shared account's position recorded", || {
+        report()["accounts"]["acct"]["window_rebuilt"] == true
+    })
+    .await;
+
+    // --- Started: the venue's own action, and its TWAP id recorded.
+    publish(&markets, &twap_from_client("tw-1", "0.04"), "acct:mcp:tw-1").await;
+    let twaps_sent = || {
+        venue.with(|s| {
+            s.sent
+                .iter()
+                .filter(|b| b["action"]["type"] == "twapOrder")
+                .count()
+        })
+    };
+    until("the TWAP's placement", || twaps_sent() == 1).await;
+    let twap_id = venue.with(|s| s.twaps.get(MASTER).unwrap()[0].0);
+    let kv = async_nats::jetstream::new(markets.clone())
+        .get_key_value(streams::EXEC_TWAPS_BUCKET)
+        .await
+        .unwrap();
+    let key = format!("hyperliquid.acct.{twap_id}");
+    until_async("the TWAP's record", || async {
+        kv.get(&key).await.ok().flatten().is_some()
+    })
+    .await;
+    let record: serde_json::Value =
+        serde_json::from_slice(&kv.get(&key).await.unwrap().unwrap()).unwrap();
+    assert_eq!(record["cloid"], mine("tw-1").as_str());
+    assert_eq!(record["client"], "mcp");
+    assert_eq!(record["strategy"], NAMED);
+    assert!(
+        record.get("size").is_none(),
+        "no size in the record: {record}"
+    );
+
+    // --- Told to its client: running, and listed with what remains.
+    until_async("the TWAP running in the client's window", || async {
+        newest(&broker, "client-mcp", "order_updates")
+            .await
+            .is_some_and(|u| u["twap"] == true && u["status"] == "running")
+    })
+    .await;
+    let open = newest(&broker, "client-mcp", "open_orders").await.unwrap();
+    assert_eq!(open["orders"][0]["twap"], true, "{open}");
+    assert_eq!(open["orders"][0]["remaining"], "0.04", "{open}");
+
+    // --- A slice's fill bears no client id: it is the client's by its TWAP id.
+    let mut slice = fill_event("90001", "t-1", "bid", "0.01");
+    if let galata_wire::Event::Fill(f) = &mut slice {
+        f.twap_id = Some(twap_id);
+    }
+    ledger(&broker, slice).await;
+    until_async("the slice's fill under the client", || async {
+        newest(&broker, "client-mcp", "fills")
+            .await
+            .is_some_and(|f| f["cloid"] == mine("tw-1").as_str())
+    })
+    .await;
+
+    // --- A restart cancels no TWAP and takes it back, with what filled.
+    let _ = stop.send(());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    venue.with(|s| {
+        s.twap_slice_fills = vec![serde_json::json!({
+            "fill": {"coin": "BTC", "sz": "0.01", "px": "41000", "side": "B", "tid": "t-1"},
+            "twapId": twap_id})]
+    });
+    let stop = start(&broker, &venue, status.path()).await;
+    until("the restart's start cancel", || {
+        report()["accounts"]["acct"]["started_clean"] == true
+    })
+    .await;
+    assert!(
+        venue.with(|s| s.sent.iter().all(|b| b["action"]["type"] != "twapCancel")),
+        "no TWAP cancelled at a start"
+    );
+    assert_eq!(venue.with(|s| s.twaps.get(MASTER).unwrap().len()), 1);
+    // The next open set states it again, as taken back.
+    ledger(
+        &broker,
+        galata_wire::Event::StateSet(
+            galata_wire::StateSet::of(galata_wire::Kind::Orders, vec![]).unwrap(),
+        ),
+    )
+    .await;
+    until_async("the TWAP listed again after the restart", || async {
+        newest(&broker, "client-mcp", "open_orders")
+            .await
+            .is_some_and(|o| {
+                o["orders"][0]["twap"] == true && o["orders"][0]["remaining"] == "0.03"
+            })
+    })
+    .await;
     let _ = stop.send(());
 }

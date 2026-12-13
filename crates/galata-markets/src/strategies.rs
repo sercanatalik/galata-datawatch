@@ -428,6 +428,71 @@ impl Labels {
     }
 }
 
+/// **Each TWAP galata started on `venue`/`alias` and its strategy**, by the
+/// venue's TWAP id (`twap-orders`, design D2), as galata-exec recorded it. A
+/// slice's fill bears no client id, so this is how it is attributed. Empty
+/// where the records cannot be read: the slices then fall to the venue's
+/// name, as any order with no strategy does, and a warning says why.
+pub(crate) async fn twap_strategies(
+    markets: &Shared,
+    venue: &str,
+    alias: &str,
+) -> BTreeMap<u64, String> {
+    use futures_util::StreamExt;
+    let read = async {
+        let bus = markets.bus.clone().ok_or("not connected to the bus")?;
+        let kv = jetstream::new(bus)
+            .get_key_value(galata_broker::streams::EXEC_TWAPS_BUCKET)
+            .await
+            .map_err(|e| e.to_string())?;
+        let prefix = format!("{venue}.{alias}.");
+        let mut keys = kv.keys().await.map_err(|e| e.to_string())?;
+        let mut out = BTreeMap::new();
+        while let Some(key) = keys.next().await {
+            let key = key.map_err(|e| e.to_string())?;
+            if !key.starts_with(&prefix) {
+                continue;
+            }
+            if let Ok(Some(value)) = kv.get(&key).await
+                && let Ok(record) = serde_json::from_slice::<galata_wire::exec::TwapRecord>(&value)
+            {
+                out.insert(record.twap_id, record.strategy);
+            }
+        }
+        Ok::<_, String>(out)
+    };
+    match read.await {
+        Ok(out) => out,
+        Err(why) => {
+            tracing::warn!(venue, alias, why, "the TWAP records could not be read");
+            BTreeMap::new()
+        }
+    }
+}
+
+/// **A slice of a recorded TWAP is placed under its TWAP's strategy**
+/// (`strategy-attribution`): below an override and a strategy it was placed
+/// with, above the venue's name. `twaps` by TWAP id.
+pub(crate) fn place_twap_slices(
+    fills: &[Row],
+    twaps: &BTreeMap<u64, String>,
+    placed: &mut BTreeMap<String, String>,
+) {
+    for row in fills {
+        let (Some(order_id), Some(twap_id)) = (
+            text(row, "order_id"),
+            row.get("twap_id").and_then(Value::as_u64),
+        ) else {
+            continue;
+        };
+        if let Some(strategy) = twaps.get(&twap_id) {
+            placed
+                .entry(order_id.to_string())
+                .or_insert_with(|| strategy.clone());
+        }
+    }
+}
+
 async fn bucket(markets: &Shared) -> Result<kv::Store, Response> {
     let bus = markets.bus.clone().ok_or_else(|| {
         refuse(
@@ -1638,6 +1703,16 @@ async fn folded(
     let store = bucket(markets).await?;
     let labels = overrides(&store, venue, alias).await?;
     let mut placed = placed(&rows.updates);
+    // A real account's TWAP slices, by their TWAP's record.
+    if span.is_none()
+        && rows
+            .fills
+            .iter()
+            .any(|r| r.get("twap_id").is_some_and(|t| !t.is_null()))
+    {
+        let twaps = twap_strategies(markets, venue, alias).await;
+        place_twap_slices(&rows.fills, &twaps, &mut placed);
+    }
     let client_of = client_ids(&rows.updates);
     // **An algo's real order is its algo's strategy** (`algo-client-ids`):
     // below an override, above what it was placed with, decoded from its
@@ -2548,6 +2623,43 @@ mod tests {
         let v = json!({"ticker": "BTC", "order_id": order, "side": side, "size": size,
             "price": price, "fee": "0", "at_micros": at, "direction": "Open Long"});
         v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn a_slice_of_a_recorded_twap_takes_its_strategy_below_an_override() {
+        let slice = |order: &str, twap: Option<u64>| {
+            let mut row = fill(order, "bid", "0.01", "100", 1);
+            row.insert("twap_id".into(), json!(twap));
+            row
+        };
+        let fills = vec![
+            // A slice of galata's TWAP 71.
+            slice("9001", Some(71)),
+            // A slice of a TWAP started on the venue's site.
+            slice("9002", Some(99)),
+            // An ordinary fill.
+            slice("9003", None),
+            // A slice moved by an override by order id.
+            slice("9004", Some(71)),
+        ];
+        let twaps = BTreeMap::from([(71, "basis-carry".to_string())]);
+        let mut placed = BTreeMap::new();
+        place_twap_slices(&fills, &twaps, &mut placed);
+        assert_eq!(placed.get("9001").map(String::as_str), Some("basis-carry"));
+        assert!(!placed.contains_key("9002") && !placed.contains_key("9003"));
+        let overrides = BTreeMap::from([("9004".to_string(), "trend".to_string())]);
+        let of = |id: &str| effective(id, &overrides, &placed, "hyperliquid");
+        assert_eq!(of("9001"), "basis-carry");
+        assert_eq!(
+            of("9002"),
+            "hyperliquid",
+            "a hand TWAP's slice is the venue's"
+        );
+        assert_eq!(of("9004"), "trend", "an override wins");
+        // A strategy an order was placed with is never replaced by a record.
+        let mut placed = BTreeMap::from([("9001".to_string(), "momentum".to_string())]);
+        place_twap_slices(&fills, &twaps, &mut placed);
+        assert_eq!(placed["9001"], "momentum");
     }
 
     fn funding(usdc: &str, at: i64) -> Row {
