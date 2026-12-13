@@ -938,6 +938,39 @@ async fn store(markets: &Shared, name: &str, record: Option<&Record>) -> Result<
     Ok(())
 }
 
+/// **One change as it is kept**: what changed, by whom and when, with
+/// `extra` beside it. A change `desk` made names the admitted login it was
+/// made under (`algo-registry`), read from the request being served.
+pub fn change_body(
+    name: &str,
+    action: &str,
+    before: Option<&Record>,
+    after: Option<&Record>,
+    by: &str,
+    at: i64,
+    extra: &Value,
+) -> Value {
+    let mut change = json!({
+        "name": name,
+        "action": action,
+        "before": before.map(|r| r.view(name)),
+        "after": after.map(|r| r.view(name)),
+        "by": by,
+        "at": at,
+    });
+    if by == crate::access::DESK
+        && let Some(login) = crate::admit::current_login()
+    {
+        change["login"] = json!(login);
+    }
+    if let (Some(change), Some(extra)) = (change.as_object_mut(), extra.as_object()) {
+        for (k, v) in extra {
+            change.insert(k.clone(), v.clone());
+        }
+    }
+    change
+}
+
 /// **Keep one change** on `algos.changes.<name>`, acknowledged by the broker.
 #[allow(clippy::too_many_arguments)]
 async fn keep_change(
@@ -956,19 +989,7 @@ async fn keep_change(
             "galata-markets is not connected to the bus",
         )
     })?;
-    let mut change = json!({
-        "name": name,
-        "action": action,
-        "before": before.map(|r| r.view(name)),
-        "after": after.map(|r| r.view(name)),
-        "by": by,
-        "at": at,
-    });
-    if let (Some(change), Some(extra)) = (change.as_object_mut(), extra.as_object()) {
-        for (k, v) in extra {
-            change.insert(k.clone(), v.clone());
-        }
-    }
+    let change = change_body(name, action, before, after, by, at, &extra);
     let payload = serde_json::to_vec(&change).expect("serialises");
     let stored = async {
         jetstream::new(bus)
