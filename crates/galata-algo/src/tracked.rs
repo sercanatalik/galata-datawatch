@@ -93,6 +93,23 @@ pub enum Stuck {
     Crossed,
 }
 
+/// **The algo's own check of one order it tracks**, as its runner reports it
+/// (`algo-runner`, "The runner reports its tracked orders' checks"): the
+/// order's client id, where it stands and since when. Never its size or
+/// price.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Check {
+    /// The order's client id, as the algo placed it.
+    pub client_order_id: String,
+    /// `resting` (acknowledged and resting), `not_acknowledged`,
+    /// `cancel_unconfirmed` (a cancel sent and not confirmed) or
+    /// `crossed_not_filled` (the opposite touch reached its price and it did
+    /// not fill).
+    pub check: &'static str,
+    /// When that check began.
+    pub since_micros: i64,
+}
+
 /// What a step did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stepped {
@@ -480,6 +497,25 @@ impl Tracked {
         Some(Refusal::Order)
     }
 
+    /// **Where it stands, as its runner reports it**: `None` once it has
+    /// ended, which leaves the report.
+    pub fn check(&self) -> Option<Check> {
+        let (check, since_micros) = match self.state {
+            State::Ended(_) => return None,
+            State::Sent => ("not_acknowledged", self.since),
+            State::Cancelling => ("cancel_unconfirmed", self.since),
+            State::Open => match self.crossed_since {
+                Some(at) => ("crossed_not_filled", at),
+                None => ("resting", self.since),
+            },
+        };
+        Some(Check {
+            client_order_id: self.id.clone(),
+            check,
+            since_micros,
+        })
+    }
+
     /// **Send a cancel for it.** Nothing where it has ended or a cancel is
     /// already out; whether one was sent.
     pub fn cancel(&mut self, ctx: &mut Ctx) -> bool {
@@ -632,6 +668,33 @@ mod tests {
         let touch = touch.map(|(bid, ask)| Touch::new(n(bid), n(ask)));
         let (stepped, sent) = rig.run(|ctx| order.step(ctx, &Settings::default(), touch));
         (stepped, cancelled(&sent).len())
+    }
+
+    #[test]
+    fn its_check_follows_it_and_leaves_once_it_ends() {
+        let mut rig = Rig::new();
+        let mut order = buy(&mut rig, "3", "100");
+        let sent_at = rig.now;
+        let id = order.id().to_string();
+        assert_eq!(
+            order.check(),
+            Some(Check {
+                client_order_id: id.clone(),
+                check: "not_acknowledged",
+                since_micros: sent_at,
+            })
+        );
+        order.on_account(&update(&id, "open"), rig.now);
+        assert_eq!(order.check().unwrap().check, "resting");
+        // A cancel sent and not confirmed: stuck, since the cancel.
+        rig.now += 40_000_000;
+        let cancel_at = rig.now;
+        rig.run(|ctx| order.cancel(ctx));
+        let stuck = order.check().unwrap();
+        assert_eq!((stuck.check, stuck.since_micros), ("cancel_unconfirmed", cancel_at));
+        // Ended: it leaves the report.
+        order.on_account(&update(&id, "cancelled"), rig.now);
+        assert_eq!(order.check(), None);
     }
 
     #[test]
