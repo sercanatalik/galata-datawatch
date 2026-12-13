@@ -8,3 +8,6 @@ target/
 **/.venv/
 **/__pycache__/
 **/.pytest_cache/
+# Where a saved image is written (Containerfile.backup): never an input to a
+# build, and a leftover tarball there was sent with every build's context.
+build/

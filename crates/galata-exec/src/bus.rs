@@ -65,6 +65,23 @@ pub const DEADLINE_RENEW: Duration = Duration::from_secs(20);
 /// How often a refused venue deadline, the wallet and the margins are asked again.
 pub const DAILY: Duration = Duration::from_secs(86_400);
 
+/// How soon the daily check is made again when the venue did not answer the
+/// wallet's question. Its first ask comes at start, when the venue budget is
+/// often spent, and a refused ask used to leave the wallet unread for a day
+/// (`bound-exec-venue-waits`).
+pub const WALLET_RETRY: Duration = Duration::from_secs(300);
+
+/// When the daily check is next made after asking the wallet: `None` keeps
+/// the day's period; a question the venue did not answer is asked again
+/// after [`WALLET_RETRY`]. An expired or unapproved wallet is not retried:
+/// it ends galata-exec.
+fn wallet_retry<T>(read: &Result<T, StartRefusal>) -> Option<Duration> {
+    match read {
+        Ok(_) | Err(StartRefusal::Expired(_)) | Err(StartRefusal::NotApproved) => None,
+        Err(_) => Some(WALLET_RETRY),
+    }
+}
+
 /// How far before the rebuild the account window is replayed from.
 pub const REPLAY_BEFORE_MS: u64 = 5 * 60_000;
 
@@ -1690,13 +1707,22 @@ pub async fn serve<V: Venue>(
                     if !exec.deadline_set() {
                         exec.deadline().await;
                     }
-                    match accounts::wallet(venue, wallet.master, wallet.agent, now_ms(), wallet.warn_days).await {
+                    let read = accounts::wallet(venue, wallet.master, wallet.agent, now_ms(), wallet.warn_days).await;
+                    let retry = wallet_retry(&read);
+                    match read {
                         Ok(w) => exec.set_wallet(&w),
                         Err(e @ StartRefusal::Expired(_)) | Err(e @ StartRefusal::NotApproved) => {
                             write(&exec);
                             return Err(e.to_string());
                         }
-                        Err(e) => tracing::warn!(error = %e, "the wallet could not be checked today"),
+                        Err(e) => tracing::warn!(
+                            error = %e,
+                            retry_in_s = WALLET_RETRY.as_secs(),
+                            "the wallet could not be checked: asked again shortly"
+                        ),
+                    }
+                    if let Some(after) = retry {
+                        daily.reset_after(after);
                     }
                     write(&exec);
                 }
@@ -1706,6 +1732,47 @@ pub async fn serve<V: Venue>(
 
 #[cfg(test)]
 mod tests {
+    // --- The wallet asked again soon when the venue did not answer.
+
+    #[test]
+    fn a_wallet_question_the_venue_did_not_answer_is_asked_again_soon_and_no_other() {
+        use super::{StartRefusal, WALLET_RETRY, wallet_retry};
+        use crate::venue::VenueError;
+        let unanswered: Result<(), StartRefusal> = Err(StartRefusal::Unasked(VenueError {
+            what: "extraAgents".into(),
+            why: "the venue budget is spent".into(),
+        }));
+        assert_eq!(wallet_retry(&unanswered), Some(WALLET_RETRY));
+        assert_eq!(
+            wallet_retry(&Ok::<(), StartRefusal>(())),
+            None,
+            "an answer keeps the day"
+        );
+        // These end galata-exec; nothing is asked again.
+        assert_eq!(wallet_retry(&Err::<(), _>(StartRefusal::NotApproved)), None);
+        assert_eq!(
+            wallet_retry(&Err::<(), _>(StartRefusal::Expired("then".into()))),
+            None
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_an_unanswered_ask_the_daily_check_comes_back_in_minutes_then_keeps_the_day() {
+        use super::{DAILY, WALLET_RETRY};
+        let mut daily = tokio::time::interval(DAILY);
+        let start = tokio::time::Instant::now();
+        daily.tick().await; // the ask at start, refused
+        daily.reset_after(WALLET_RETRY);
+        daily.tick().await; // asked again, answered
+        assert_eq!(start.elapsed(), WALLET_RETRY);
+        daily.tick().await;
+        assert_eq!(
+            start.elapsed(),
+            WALLET_RETRY + DAILY,
+            "the day runs from the answer"
+        );
+    }
+
     // --- A turn that held the loop does not end it (`keep-exec-up`).
 
     #[test]
