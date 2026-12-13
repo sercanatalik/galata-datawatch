@@ -7974,3 +7974,33 @@ fits, and production's 5m sample is longer than this copy's (1m bars since
 of a run may be about a minute and a half. A fitted horizon is computed only
 when its bar has closed since the stored one: 5m at every run, 1h at the
 :15 run, 4h every fourth hour. Under the ten minutes design D9 stops at.
+
+## The fitted horizons' first run on production — 2026-12-13
+
+`port-fitted-covariance-to-rust` task 6.3. `galata-flows:3e1f0ec` went live
+on the production Mac at 15:53 UTC. The 16:15 `derive-the-covariance` run
+(`varcov-1797178500018600`) wrote, read back through galata-markets'
+signals route:
+
+```text
+horizon   asof            what
+1h        2026-12-13 15:00   present: garch-t/ccc, deseasonalised, n_eff 5,640
+4h        2026-12-13 12:00   present: garch-t/ccc (GARCH since the verdict), n_eff 2,045
+5m        2026-12-13 15:35   absent: "no joint return at 2026-12-13 15:35: CL has none"
+                             (Sunday: CL does not trade; the rule the EWMA horizons share)
+```
+
+With them: `correlation_target`, beta, absorption, surprise, turbulence,
+`constancy`, `monitor` and each instrument's `tail`. 1h's constancy test
+rejects a constant correlation over the last 30 days strongly (Engle and
+Sheppard p 2.3e-26, statistic 133.5); 4h's monitor raised no alarm in its
+epoch from 2026-12-03 (k 63 against a baseline of 540, critical 2.88). BTC
+1h: σ next bar 0.90%, VaR 99% 2.67%, ES 97.5% 2.73%.
+
+**galata-watch does not read them on production.** Its three checks on
+these rows (`max_correlation_target_gap`, `max_constancy_p`,
+`monitor_alarms`) are switched off there: the `[watch]` block of
+`config/datawatch.toml` is a commented example. The owner chose on
+2026-12-13 to leave them off and close the slice; switching them on is a
+decision of its own. On today's figures 1h constancy would raise a
+correlation regime flag once two consecutive runs are below 0.001.
