@@ -55,6 +55,11 @@ pub struct ClientTable {
     /// the client places nothing.
     #[serde(default)]
     pub instrument_usd: Option<String>,
+    /// **The most one TWAP order may be worth** at the newest mid, in US
+    /// dollars, as decimal text (`twap-orders`). Left out, the client places
+    /// no TWAP; its other orders are taken as before.
+    #[serde(default)]
+    pub twap_usd: Option<String>,
     /// How far through the mid a price may be, in percent.
     pub price_band_pct: Written,
     /// The placements and amendments taken in a rolling minute.
@@ -248,6 +253,7 @@ impl Shared {
                     limits: ClientLimits {
                         order_usd: usd("order_usd", &table.order_usd)?,
                         instrument_usd: usd("instrument_usd", &table.instrument_usd)?,
+                        twap_usd: usd("twap_usd", &table.twap_usd)?,
                     },
                     price_band_pct,
                     orders_per_minute: table.orders_per_minute,
@@ -289,6 +295,7 @@ mod tests {
             accounts: accounts.iter().map(|a| a.to_string()).collect(),
             order_usd: Some("1000".into()),
             instrument_usd: Some("5000".into()),
+            twap_usd: None,
             price_band_pct: Written::Whole(5),
             orders_per_minute: 10,
         }
@@ -412,6 +419,34 @@ mod tests {
         let s = Shared::resolve("hyperliquid", &[], &names(&["acct"]), &mcp(t)).unwrap();
         let limits = s.rules("mcp", "acct").unwrap().limits;
         assert!(limits.order_usd.is_some() && limits.instrument_usd.is_none());
+    }
+
+    #[test]
+    fn the_twap_limit_is_optional_and_checked_when_stated() {
+        // Left out: loads, and no TWAP is taken (the checks say so).
+        let s = Shared::resolve(
+            "hyperliquid",
+            &[],
+            &names(&["acct"]),
+            &mcp(table(&["acct"])),
+        )
+        .unwrap();
+        assert_eq!(s.rules("mcp", "acct").unwrap().limits.twap_usd, None);
+        // Stated: read as a positive decimal.
+        let mut t = table(&["acct"]);
+        t.twap_usd = Some("50000".into());
+        let s = Shared::resolve("hyperliquid", &[], &names(&["acct"]), &mcp(t)).unwrap();
+        assert_eq!(
+            s.rules("mcp", "acct").unwrap().limits.twap_usd,
+            Some(Num::from_str("50000").unwrap())
+        );
+        // Not one: refused, naming it.
+        for bad in ["abc", "-5", "0"] {
+            let mut t = table(&["acct"]);
+            t.twap_usd = Some(bad.into());
+            let e = Shared::resolve("hyperliquid", &[], &names(&["acct"]), &mcp(t)).unwrap_err();
+            assert!(e.to_string().contains("twap_usd"), "{bad}: {e}");
+        }
     }
 
     #[test]

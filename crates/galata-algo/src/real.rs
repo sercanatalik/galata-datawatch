@@ -362,6 +362,7 @@ mod tests {
                 remaining: Some(n("1")),
                 price: Some(n("95000")),
                 trigger: None,
+                twap: false,
             }],
         };
         let Event::StateSet(set) = open_orders("hyperliquid", "acct_s1", "a1", &o)
@@ -422,6 +423,7 @@ mod tests {
                     remaining: Some(n(left)),
                     price: Some(n("1000")),
                     trigger: None,
+                    twap: false,
                 })
                 .collect(),
         };

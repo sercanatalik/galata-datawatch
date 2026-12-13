@@ -505,6 +505,10 @@ pub struct PlaceBody {
     /// A stop-loss this limit order carries: its trigger price.
     #[serde(default)]
     pub stop_loss: Option<String>,
+    /// **How long a `twap` is sliced over**, in whole minutes
+    /// (`twap-orders`). Stated by a TWAP alone.
+    #[serde(default)]
+    pub minutes: Option<u32>,
 }
 
 /// `POST /v1/exec/{venue}/{alias}/orders`.

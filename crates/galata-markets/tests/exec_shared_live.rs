@@ -145,6 +145,7 @@ fn table(instrument_usd: Option<&str>, per_minute: u32) -> ClientTable {
         accounts: vec!["acct".into()],
         order_usd: Some("1000".into()),
         instrument_usd: instrument_usd.map(str::to_string),
+        twap_usd: None,
         price_band_pct: Written::Whole(5),
         orders_per_minute: per_minute,
     }
@@ -2190,5 +2191,226 @@ async fn an_algo_is_refused_a_trigger_as_unsupported_and_nothing_is_published() 
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
         assert!(error(&answer).contains("unsupported"), "{answer}");
     }
+    assert!(rig.commands().await.is_empty());
+}
+
+// ---- add-exec-twap-orders: a TWAP from a granted client ------------------------------
+
+/// `mcp`'s table with a TWAP limit, or none.
+fn twap_table(twap_usd: Option<&str>) -> ClientTable {
+    ClientTable {
+        twap_usd: twap_usd.map(str::to_string),
+        ..table(Some("5000"), 60)
+    }
+}
+
+/// A TWAP on BTC: `size` over `minutes`, worth `size * 100` USD at the mid.
+fn twap(id: &str, side: &str, size: &str, minutes: u32) -> Value {
+    json!({"client_order_id": id, "ticker": "BTC", "type": "twap",
+           "side": side, "size": size, "minutes": minutes})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_granted_client_places_a_twap_and_nothing_of_a_limit_order() {
+    let rig = rig_with(shared(twap_table(Some("10000")))).await;
+    // 50 BTC at a mid of 100 is 5,000 USD: far above the order limit of
+    // 1,000, which a TWAP is not held to, and at the instrument limit.
+    let (status, body) = rig.place(twap("tw-1", "buy", "50", 60)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let stored = rig.commands().await;
+    assert_eq!(stored.len(), 1);
+    let t = &stored[0];
+    // Under the schema a reader from before TWAPs refuses.
+    assert_eq!(t["schema"], 3);
+    assert_eq!(t["command"], "place_twap");
+    assert_eq!(t["client"], "mcp");
+    assert_eq!(t["cloid"], mine("tw-1"));
+    assert_eq!(t["side"], "bid");
+    assert_eq!(t["size"], "50");
+    assert_eq!(t["minutes"], 60);
+    // Valued at the mid, for galata-exec to check again by the same figure.
+    assert_eq!(t["mid"], "100");
+    assert!(t.get("price").is_none(), "{t}");
+    // Its strategy is stored by its id first, as any client order's.
+    assert_eq!(t["strategy"], "hyperliquid");
+
+    // It states nothing of a limit order, and states its minutes.
+    for (field, value) in [
+        ("price", json!("100")),
+        ("time_in_force", json!("gtc")),
+        ("trigger_price", json!("90")),
+        ("take_profit", json!("110")),
+        ("stop_loss", json!("90")),
+    ] {
+        let mut body = twap("tw-2", "buy", "1", 60);
+        body[field] = value;
+        let (status, answer) = rig.place(body).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{field}: {answer}"
+        );
+        assert!(error(&answer).contains(field), "{answer}");
+    }
+    let mut no_minutes = twap("tw-3", "buy", "1", 60);
+    no_minutes.as_object_mut().unwrap().remove("minutes");
+    let (status, body) = rig.place(no_minutes).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(error(&body).contains("minutes"), "{body}");
+    // And a limit order states no minutes.
+    let (status, body) = rig
+        .place(order("o-1", "buy", "1", "100", json!({"minutes": 60})))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+    // Nothing refused was published.
+    assert_eq!(rig.commands().await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_twap_is_held_to_the_venues_bounds_its_own_limit_and_a_current_mid() {
+    let rig = rig_with(shared(twap_table(Some("1000")))).await;
+    // Outside the venue's bounds.
+    for minutes in [2, 1441] {
+        let (status, body) = rig.place(twap("tw-1", "buy", "1", minutes)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{minutes}: {body}");
+        assert!(error(&body).contains("bounds of 5 to 1440"), "{body}");
+    }
+    // 11 BTC at 100 is 1,100: above the TWAP limit of 1,000.
+    let (status, body) = rig.place(twap("tw-2", "buy", "11", 60)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(error(&body).contains("twap_usd limit of 1000"), "{body}");
+    // ETH's newest quote is two minutes old.
+    let mut eth = twap("tw-3", "buy", "1", 60);
+    eth["ticker"] = json!("ETH");
+    let (status, body) = rig.place(eth).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(error(&body).contains("no_mid"), "{body}");
+    assert!(rig.commands().await.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_twap_limit_the_client_places_no_twap_and_its_other_orders_still() {
+    let rig = rig_with(shared(twap_table(None))).await;
+    let (status, body) = rig.place(twap("tw-1", "buy", "1", 60)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(error(&body).contains("no twap_usd limit"), "{body}");
+    let (status, body) = rig.place(buy("o-1")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(rig.commands().await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reduce_only_twap_is_held_to_the_position_and_to_no_limit() {
+    let rig = rig_with(shared(twap_table(Some("1000")))).await;
+    // 80 BTC at 100 is 8,000: above every limit.
+    rig.positions(&[("BTC", "80")]).await;
+    let mut close = twap("tw-1", "sell", "60", 60);
+    close["reduce_only"] = json!(true);
+    let (status, body) = rig.place(close).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(rig.commands().await[0]["venue_reduce_only"], true);
+    let mut too_much = twap("tw-2", "sell", "90", 60);
+    too_much["reduce_only"] = json!(true);
+    let (status, body) = rig.place(too_much).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        error(&body).contains("exceeds the account's position"),
+        "{body}"
+    );
+    let mut wrong_side = twap("tw-3", "buy", "1", 60);
+    wrong_side["reduce_only"] = json!(true);
+    let (status, body) = rig.place(wrong_side).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(error(&body).contains("would not reduce"), "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_instrument_limit_counts_a_running_twap_and_holds_a_twap_whole() {
+    let rig = rig_with(shared(twap_table(Some("10000")))).await;
+    // 60 BTC at 100 is 6,000: within the TWAP limit, above the instrument
+    // limit of 5,000 whole.
+    let (status, body) = rig.place(twap("tw-1", "buy", "60", 60)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        error(&body).contains("instrument_usd limit of 5000"),
+        "{body}"
+    );
+
+    // A running buy TWAP of mcp's with 45 BTC (4,500) still to fill.
+    rig.window(
+        "open_orders",
+        json!({"as_of_ms": now_ms(), "orders": [
+            {"coin": "BTC", "side": "bid", "cloid": mine("tw-0"), "order_id": "4321",
+             "remaining": "45", "twap": true}]}),
+    )
+    .await;
+    // A buy of 9 (900) would leave 5,400 possible.
+    let (status, body) = rig.place(order("o-1", "buy", "9", "100", json!({}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        error(&body).contains("instrument_usd limit of 5000"),
+        "{body}"
+    );
+    // And so would another TWAP of 9.
+    let (status, body) = rig.place(twap("tw-2", "buy", "9", 60)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        error(&body).contains("instrument_usd limit of 5000"),
+        "{body}"
+    );
+    // A sell is not counted with it.
+    let (status, body) = rig.place(order("o-2", "sell", "9", "100", json!({}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_twap_counts_once_against_the_rate_and_is_refused_while_halted() {
+    let rig = rig_with(shared(ClientTable {
+        orders_per_minute: 2,
+        ..twap_table(Some("10000"))
+    }))
+    .await;
+    let (status, body) = rig.place(twap("tw-1", "buy", "1", 60)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let (status, body) = rig.place(buy("o-1")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let (status, body) = rig.place(twap("tw-2", "buy", "1", 60)).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+
+    rig.reports(Report {
+        halted: true,
+        ..Report::default()
+    });
+    let (status, body) = rig.place(twap("tw-3", "buy", "1", 60)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(error(&body).contains("halted"), "{body}");
+    assert_eq!(rig.commands().await.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_algo_and_a_venue_that_runs_no_twap_are_refused_one_as_unsupported() {
+    let rig = rig_with(shared(twap_table(Some("10000")))).await;
+    rig.algo().await;
+    let (status, answer) = rig
+        .ask(
+            "POST",
+            "/v1/exec/hyperliquid/acct_s2/orders",
+            Who::Token(A1),
+            Some(twap("a1-1-1", "buy", "1", 60)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    assert!(error(&answer).contains("unsupported"), "{answer}");
+    let (status, answer) = rig
+        .ask(
+            "POST",
+            "/v1/exec/derive-xyz/acct/orders",
+            MCP,
+            Some(twap("tw-1", "buy", "1", 60)),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+    assert!(error(&answer).contains("derive-xyz runs none"), "{answer}");
     assert!(rig.commands().await.is_empty());
 }

@@ -441,6 +441,10 @@ impl<V: DeriveVenue> DeriveExec<V> {
             Command::CancelStrategyProtective => {
                 Outcome::Refused("protective orders are not taken on Derive".into())
             }
+            // No TWAP is taken on Derive (`twap-orders`): the venue runs none.
+            Command::PlaceTwap(_) | Command::CancelTwap { .. } => {
+                Outcome::Refused("TWAP orders are not taken on Derive".into())
+            }
             Command::CancelStrategy => {
                 let Some(number) = self.numbers.get(&m.strategy).copied() else {
                     return Outcome::Refused(format!(

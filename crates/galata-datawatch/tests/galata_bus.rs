@@ -178,6 +178,7 @@ fn it_applies_the_streams_and_then_is_the_server() {
             "EXEC_ORDERS",
             "KV_ALGOS",
             "KV_EXEC",
+            "KV_EXEC_TWAPS",
             "KV_STRATEGIES",
             "KV_WATCHLIST",
             "LISTINGS",

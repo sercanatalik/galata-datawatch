@@ -243,6 +243,7 @@ pub fn open_by_strategy(
             remaining: num("amount").map(|a: Decimal| a - num("filled_amount").unwrap_or_default()),
             price: num("limit_price"),
             trigger: None,
+            twap: false,
         });
     }
     by
@@ -319,6 +320,8 @@ fn paced(command: &Command) -> (Paced, String) {
         Command::CancelStrategy | Command::CancelStrategyProtective => {
             (Paced::Cancel, String::new())
         }
+        Command::PlaceTwap(t) => (Paced::New, t.ticker.as_str().to_string()),
+        Command::CancelTwap { ticker, .. } => (Paced::Cancel, ticker.as_str().to_string()),
     }
 }
 

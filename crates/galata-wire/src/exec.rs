@@ -27,6 +27,12 @@ pub const SCHEMA: u32 = 1;
 /// command stays [`SCHEMA`], byte for byte.
 pub const SCHEMA_TRIGGER: u32 = 2;
 
+/// **The schema of a TWAP order's commands** (`twap-orders`, design D8): its
+/// placement and its cancel. A number of its own, so that a reader from before
+/// TWAPs refuses one by its schema as well as by its unknown tag, and never
+/// reads it as anything else. Every other command keeps its schema.
+pub const SCHEMA_TWAP: u32 = 3;
+
 /// Which way a trigger closes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -134,6 +140,36 @@ fn is_false(flag: &bool) -> bool {
     !*flag
 }
 
+/// **A TWAP order** (`twap-orders`): the venue's own time-weighted order,
+/// sliced by the venue over `minutes`. It has no price: the venue's slippage
+/// cap is the only price guard on its slices. Randomised slicing is always
+/// off, so it is not a field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaceTwap {
+    /// galata's client id for it. The venue's TWAP action carries none: the
+    /// TWAP is joined to this id through galata's record of its TWAP id.
+    pub cloid: String,
+    /// The instrument, as the bus names it.
+    pub ticker: Ticker,
+    /// The dex, where the venue has more than one and it is not the main.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dex: Option<String>,
+    /// `Bid` buys, `Ask` sells.
+    pub side: Side,
+    /// The total size, in the instrument's unit.
+    pub size: Num,
+    /// How long the venue slices it over, in whole minutes.
+    pub minutes: u32,
+    /// **The newest mid galata-markets valued it at**: it has no price, and
+    /// galata-exec, which holds no market data, checks its limits again at
+    /// this figure.
+    pub mid: Num,
+    /// Whether the venue's reduce-only flag is sent with it, measured against
+    /// the account's position. Absent is `false`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub venue_reduce_only: bool,
+}
+
 /// What galata-exec is asked to do.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
@@ -187,13 +223,30 @@ pub enum Command {
     /// **A client's cancel-all that asks for its protective orders too.**
     /// Written under [`SCHEMA_TRIGGER`].
     CancelStrategyProtective,
+    /// **Start a TWAP order** (`twap-orders`). Written under [`SCHEMA_TWAP`].
+    PlaceTwap(PlaceTwap),
+    /// **Stop a running TWAP order**, named by galata's client id for it:
+    /// galata-exec finds its venue TWAP id in galata's record. Written under
+    /// [`SCHEMA_TWAP`].
+    CancelTwap {
+        /// galata's client id for the TWAP.
+        cloid: String,
+        /// The instrument, as placed.
+        ticker: Ticker,
+        /// The dex, as placed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dex: Option<String>,
+    },
 }
 
 impl Command {
     /// Whether it adds risk: a placement or an amendment. A cancel never
     /// does, and is never refused for a halt, a cap or a stale view.
     pub fn adds(&self) -> bool {
-        matches!(self, Command::Place(_) | Command::Amend { .. })
+        matches!(
+            self,
+            Command::Place(_) | Command::Amend { .. } | Command::PlaceTwap(_)
+        )
     }
 
     /// The schema a message carrying it states: [`SCHEMA_TRIGGER`] for a
@@ -205,6 +258,7 @@ impl Command {
                 trigger: Some(_), ..
             }
             | Command::CancelStrategyProtective => SCHEMA_TRIGGER,
+            Command::PlaceTwap(_) | Command::CancelTwap { .. } => SCHEMA_TWAP,
             _ => SCHEMA,
         }
     }
@@ -213,10 +267,53 @@ impl Command {
     pub fn cloid(&self) -> Option<&str> {
         match self {
             Command::Place(p) => Some(&p.cloid),
-            Command::Amend { cloid, .. } | Command::Cancel { cloid, .. } => Some(cloid),
+            Command::Amend { cloid, .. }
+            | Command::Cancel { cloid, .. }
+            | Command::CancelTwap { cloid, .. } => Some(cloid),
+            Command::PlaceTwap(t) => Some(&t.cloid),
             Command::CancelStrategy | Command::CancelStrategyProtective => None,
         }
     }
+}
+
+/// **galata's record of a TWAP it started** (`twap-orders`, design D2): the
+/// venue's TWAP id joined to the client, the client id and the strategy, so
+/// that a halt and the guard can tell galata's running TWAPs from hand ones,
+/// and a slice's fill, which bears no client id, is attributed. It holds no
+/// size or price: its figures are the venue's to state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TwapRecord {
+    /// The account's venue.
+    pub venue: Venue,
+    /// The shared account, by alias.
+    pub alias: Account,
+    /// The venue's id for the TWAP: what its slices' fills carry.
+    pub twap_id: u64,
+    /// The client that placed it.
+    pub client: String,
+    /// galata's client id for it, as the client names it.
+    pub cloid: String,
+    /// The strategy its fills belong to.
+    pub strategy: String,
+    /// The instrument, as the bus names it.
+    pub ticker: Ticker,
+    /// The dex, where it is not the main.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dex: Option<String>,
+    /// When galata-exec recorded it.
+    pub recorded_micros: i64,
+}
+
+impl TwapRecord {
+    /// Its key in the record's bucket: `<venue>.<alias>.<twap id>`.
+    pub fn key(&self) -> String {
+        twap_key(self.venue.as_str(), self.alias.as_str(), self.twap_id)
+    }
+}
+
+/// The key of one TWAP's record: `<venue>.<alias>.<twap id>`.
+pub fn twap_key(venue: &str, alias: &str, twap_id: u64) -> String {
+    format!("{venue}.{alias}.{twap_id}")
 }
 
 /// A command as the stream carries it.
@@ -254,12 +351,12 @@ impl Message {
         let calls_for = self.command.schema();
         match self.schema {
             stated if stated == calls_for => Ok(()),
-            SCHEMA | SCHEMA_TRIGGER => Err(format!(
+            SCHEMA | SCHEMA_TRIGGER | SCHEMA_TWAP => Err(format!(
                 "schema {} does not match its command, which is written under {calls_for}",
                 self.schema
             )),
             other => Err(format!(
-                "schema {other} is not one this reader knows ({SCHEMA}, {SCHEMA_TRIGGER})"
+                "schema {other} is not one this reader knows ({SCHEMA}, {SCHEMA_TRIGGER}, {SCHEMA_TWAP})"
             )),
         }
     }
@@ -273,6 +370,8 @@ impl Message {
             Command::Cancel { .. } => "cancel",
             Command::CancelStrategy => "cancel-strategy",
             Command::CancelStrategyProtective => "cancel-strategy-protective",
+            Command::PlaceTwap(_) => "place-twap",
+            Command::CancelTwap { .. } => "cancel-twap",
         };
         match self.command.cloid() {
             Some(cloid) => format!("{}:{verb}:{cloid}", self.alias),
@@ -351,6 +450,17 @@ pub mod window {
         /// written before triggers.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub trigger: Option<crate::exec::TriggerKind>,
+        /// **A running TWAP order** (`twap-orders`): `cloid` is galata's
+        /// client id for it, `order_id` the venue's TWAP id, `remaining`
+        /// what its slices have yet to fill. Absent is `false`, as on every
+        /// set written before TWAPs. Listed here so that a client's limits
+        /// count it as they count a resting order.
+        #[serde(default, skip_serializing_if = "is_false")]
+        pub twap: bool,
+    }
+
+    fn is_false(flag: &bool) -> bool {
+        !*flag
     }
 
     /// `positions`: the strategy's complete set.
@@ -867,7 +977,9 @@ pub mod checks {
     /// The coin a placement or amendment is for; `None` for a cancel.
     pub fn command_coin(command: &Command) -> Option<String> {
         match command {
-            Command::Place(Place { ticker, dex, .. }) | Command::Amend { ticker, dex, .. } => {
+            Command::Place(Place { ticker, dex, .. })
+            | Command::Amend { ticker, dex, .. }
+            | Command::PlaceTwap(crate::exec::PlaceTwap { ticker, dex, .. }) => {
                 Some(coin(ticker.as_str(), dex.as_deref()))
             }
             _ => None,
@@ -1112,6 +1224,10 @@ pub mod checks {
         /// The most the account's position in one instrument may be worth
         /// after an order of the client's.
         pub instrument_usd: Option<Num>,
+        /// **The most one TWAP may be worth** at the mid it was valued at
+        /// (`twap-orders`). Missing, the client places no TWAP, and its other
+        /// orders are taken as before.
+        pub twap_usd: Option<Num>,
     }
 
     /// **What a shared account looks like to a client's command.** The
@@ -1283,6 +1399,91 @@ pub mod checks {
         Ok(())
     }
 
+    /// **The venue's bounds on a TWAP's length**, in minutes (`twap-orders`, "A
+    /// TWAP's length is within the venue's bounds"): Hyperliquid's, to be
+    /// confirmed on testnet (task 1.1).
+    pub const TWAP_MINUTES: std::ops::RangeInclusive<u32> = 5..=1440;
+
+    /// **What a TWAP must pass besides the gates** (`twap-orders`): its length
+    /// within the venue's bounds; reduce-only against the account's position;
+    /// otherwise its whole size at its mid within `twap_usd`, and the account's
+    /// position, with the client's resting orders and running TWAPs on its
+    /// side, within `instrument_usd`. The order limit does not apply.
+    fn check_twap(
+        t: &crate::exec::PlaceTwap,
+        limits: &ClientLimits,
+        view: &ClientView,
+    ) -> Result<(), String> {
+        if !TWAP_MINUTES.contains(&t.minutes) {
+            return Err(format!(
+                "twap: {} minutes is outside the venue's bounds of {} to {} minutes",
+                t.minutes,
+                TWAP_MINUTES.start(),
+                TWAP_MINUTES.end()
+            ));
+        }
+        if t.size <= Num::ZERO {
+            return Err("twap: its size is above zero".into());
+        }
+        if t.mid <= Num::ZERO {
+            return Err("twap: no mid was stated for it".into());
+        }
+        let c = coin(t.ticker.as_str(), t.dex.as_deref());
+        let held = view.positions.get(&c).copied().unwrap_or_default();
+        let instrument_usd = limits
+            .instrument_usd
+            .ok_or("the client states no instrument_usd limit: it places no order")?;
+        limits
+            .order_usd
+            .ok_or("the client states no order_usd limit: it places no order")?;
+        if t.venue_reduce_only {
+            if held.is_zero() {
+                return Err(format!(
+                    "reduce-only: the account holds no {c}: there is no position to reduce"
+                ));
+            }
+            if held.is_sign_positive() == (t.side == Side::Bid) {
+                return Err(format!(
+                    "reduce-only: the account holds {held} {c}, and this TWAP would not reduce it"
+                ));
+            }
+            if t.size > held.abs() {
+                return Err(format!(
+                    "reduce-only: {} {c} exceeds the account's position of {}",
+                    t.size,
+                    held.abs()
+                ));
+            }
+            return Ok(());
+        }
+        let twap_usd = limits
+            .twap_usd
+            .ok_or("the client states no twap_usd limit: it places no TWAP")?;
+        let worth = t.size * t.mid;
+        if worth > twap_usd {
+            return Err(format!(
+                "the TWAP is worth {} USD at the mid, above the twap_usd limit of {twap_usd}",
+                worth.round_dp(2)
+            ));
+        }
+        let resting: Num = view
+            .open_orders
+            .iter()
+            .filter(|o| o.coin == c && o.side == t.side)
+            .map(|o| o.remaining.unwrap_or_default())
+            .sum();
+        let worst = (held + signed(t.side, resting + t.size)).abs();
+        let exposure = worst * t.mid;
+        if exposure > instrument_usd && worst > held.abs() {
+            return Err(format!(
+                "the account's {c} could reach {} USD, above the instrument_usd limit of \
+                 {instrument_usd}",
+                exposure.round_dp(2)
+            ));
+        }
+        Ok(())
+    }
+
     /// **Everything a client's command on a shared account must pass**
     /// (`shared-account-orders`): the gates, its limits each stated, and
     /// either reduce-only against the account's position or the order and
@@ -1295,6 +1496,9 @@ pub mod checks {
         view: &ClientView,
     ) -> Result<(), String> {
         client_gates(command, view)?;
+        if let Command::PlaceTwap(t) = command {
+            return check_twap(t, limits, view);
+        }
         // A trigger can only make the position smaller, so it is held to its
         // own shape and to there being a position to close, and to no limit
         // (`protective-orders`).
@@ -1638,8 +1842,138 @@ mod tests {
         assert!(plain.schema_read().unwrap_err().contains("written under 1"));
         // And a number nobody knows.
         let mut unknown = place();
-        unknown.schema = 3;
-        assert!(unknown.schema_read().unwrap_err().contains("schema 3"));
+        unknown.schema = 4;
+        assert!(unknown.schema_read().unwrap_err().contains("schema 4"));
+    }
+
+    fn twap() -> Message {
+        Message {
+            schema: SCHEMA_TWAP,
+            venue: Venue::new("hyperliquid").unwrap(),
+            alias: Account::new("acct").unwrap(),
+            algo: String::new(),
+            client: Some("mcp".into()),
+            strategy: "s1".into(),
+            received_micros: 7,
+            command: Command::PlaceTwap(PlaceTwap {
+                cloid: "0x67610007000000010000000000000031".into(),
+                ticker: Ticker::new("BTC").unwrap(),
+                dex: None,
+                side: Side::Bid,
+                size: Num::from_str("2").unwrap(),
+                minutes: 60,
+                mid: Num::from_str("100000").unwrap(),
+                venue_reduce_only: false,
+            }),
+        }
+    }
+
+    fn twap_cancel() -> Message {
+        Message {
+            command: Command::CancelTwap {
+                cloid: "0x67610007000000010000000000000031".into(),
+                ticker: Ticker::new("BTC").unwrap(),
+                dex: None,
+            },
+            ..twap()
+        }
+    }
+
+    #[test]
+    fn a_twap_and_its_cancel_round_trip_under_their_own_schema() {
+        for (m, tag, verb) in [
+            (twap(), "place_twap", "place-twap"),
+            (twap_cancel(), "cancel_twap", "cancel-twap"),
+        ] {
+            assert_eq!(m.command.schema(), SCHEMA_TWAP);
+            let text = serde_json::to_string(&m).unwrap();
+            assert!(text.contains(&format!(r#""command":"{tag}""#)), "{text}");
+            assert!(text.contains(r#""schema":3"#), "{text}");
+            assert!(!text.contains("price"), "a TWAP states no price: {text}");
+            let read: Message = serde_json::from_str(&text).unwrap();
+            assert_eq!(read, m);
+            assert_eq!(read.schema_read(), Ok(()));
+            assert_eq!(
+                m.message_id(),
+                format!("acct:{verb}:0x67610007000000010000000000000031")
+            );
+        }
+        let text = serde_json::to_string(&twap()).unwrap();
+        assert!(text.contains(r#""minutes":60"#), "{text}");
+        assert!(!text.contains("venue_reduce_only"), "{text}");
+        assert!(twap().command.adds());
+        assert!(!twap_cancel().command.adds());
+    }
+
+    fn record() -> TwapRecord {
+        TwapRecord {
+            venue: Venue::new("hyperliquid").unwrap(),
+            alias: Account::new("acct").unwrap(),
+            twap_id: 4321,
+            client: "mcp".into(),
+            cloid: "0x67610007000000010000000000000031".into(),
+            strategy: "basis-carry".into(),
+            ticker: Ticker::new("BTC").unwrap(),
+            dex: None,
+            recorded_micros: 9,
+        }
+    }
+
+    #[test]
+    fn a_twap_record_round_trips_under_its_key() {
+        let r = record();
+        assert_eq!(r.key(), "hyperliquid.acct.4321");
+        let text = serde_json::to_string(&r).unwrap();
+        let back: TwapRecord = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, r);
+        assert!(!text.contains("dex"), "{text}");
+    }
+
+    #[test]
+    fn a_twap_record_holds_no_size_or_price() {
+        let mut r = record();
+        r.dex = Some("xyz".into());
+        let fields: Vec<String> = serde_json::to_value(&r)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        for word in ["size", "price", "px", "sz", "usd", "minutes"] {
+            assert!(
+                fields.iter().all(|f| !f.contains(word)),
+                "{word} in {fields:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reader_from_before_twaps_refuses_one() {
+        for m in [twap(), twap_cancel()] {
+            let text = serde_json::to_string(&m).unwrap();
+            // Refused by its unknown tag or its unknown schema, whichever the
+            // reader meets first.
+            let refusal = before_triggers::admit(&text).unwrap_err();
+            assert!(
+                refusal.contains("schema 3") || refusal.contains("unknown variant"),
+                "{refusal}"
+            );
+            // Even under the old schema its tag is one the old reader does
+            // not know: it is never read as a limit order.
+            let mislabelled = text.replace(r#""schema":3"#, r#""schema":1"#);
+            assert!(before_triggers::admit(&mislabelled).is_err());
+        }
+    }
+
+    #[test]
+    fn a_twap_under_another_schema_is_refused() {
+        let mut m = twap();
+        m.schema = SCHEMA;
+        assert!(m.schema_read().unwrap_err().contains("written under 3"));
+        let mut plain = place();
+        plain.schema = SCHEMA_TWAP;
+        assert!(plain.schema_read().unwrap_err().contains("written under 1"));
     }
 
     #[test]
@@ -2124,6 +2458,7 @@ mod tests {
                     remaining: Some(n("1")),
                     price: Some(n("100")),
                     trigger: None,
+                    twap: false,
                 }],
             )]);
             let e = check(
@@ -2267,6 +2602,7 @@ mod tests {
             ClientLimits {
                 order_usd: Some(n("1000")),
                 instrument_usd: Some(n("5000")),
+                twap_usd: None,
             }
         }
 
@@ -2319,6 +2655,155 @@ mod tests {
             Command::Place(p)
         }
 
+        /// A TWAP of `size` BTC on `side` over `minutes`, valued at `mid`.
+        fn twap(side: Side, size: &str, minutes: u32, mid: &str, reduce: bool) -> Command {
+            Command::PlaceTwap(crate::exec::PlaceTwap {
+                cloid: "0x67630001d08b5822836dbc79c3582dbc".into(),
+                ticker: Ticker::new("BTC").unwrap(),
+                dex: None,
+                side,
+                size: n(size),
+                minutes,
+                mid: n(mid),
+                venue_reduce_only: reduce,
+            })
+        }
+
+        fn twap_limits(twap: &str, instrument: &str) -> ClientLimits {
+            ClientLimits {
+                order_usd: Some(n("1000")),
+                instrument_usd: Some(n(instrument)),
+                twap_usd: Some(n(twap)),
+            }
+        }
+
+        #[test]
+        fn a_twap_is_held_to_the_venues_bounds_on_its_length() {
+            let l = twap_limits("50000", "100000");
+            for minutes in [2, 4, 1441] {
+                let why = check_client(
+                    &twap(Side::Bid, "0.1", minutes, "100000", false),
+                    &l,
+                    &view("0"),
+                )
+                .unwrap_err();
+                assert!(
+                    why.contains("outside the venue's bounds of 5 to 1440"),
+                    "{why}"
+                );
+            }
+            for minutes in [5, 60, 1440] {
+                check_client(
+                    &twap(Side::Bid, "0.1", minutes, "100000", false),
+                    &l,
+                    &view("0"),
+                )
+                .unwrap();
+            }
+        }
+
+        #[test]
+        fn a_twap_is_held_to_its_own_limit_at_the_mid_and_not_to_the_order_limit() {
+            // 0.4 BTC at 100,000 is 40,000: far above order_usd, within twap_usd.
+            let l = twap_limits("50000", "100000");
+            check_client(&twap(Side::Bid, "0.4", 60, "100000", false), &l, &view("0")).unwrap();
+            // 0.6 BTC is 60,000: above twap_usd.
+            let why = check_client(&twap(Side::Bid, "0.6", 60, "100000", false), &l, &view("0"))
+                .unwrap_err();
+            assert!(why.contains("twap_usd limit of 50000"), "{why}");
+        }
+
+        #[test]
+        fn without_a_twap_limit_a_twap_is_refused_and_a_limit_order_is_not() {
+            let why = check_client(
+                &twap(Side::Bid, "0.001", 60, "100000", false),
+                &limits(),
+                &view("0"),
+            )
+            .unwrap_err();
+            assert!(why.contains("no twap_usd limit"), "{why}");
+            check_client(
+                &order(Side::Bid, "0.001", "100000", false),
+                &limits(),
+                &view("0"),
+            )
+            .unwrap();
+        }
+
+        #[test]
+        fn a_reduce_only_twap_is_held_to_no_limit_and_to_the_position() {
+            // Long 3 BTC at 100,000: a 2 BTC sell is 200,000, above every limit.
+            let l = twap_limits("50000", "5000");
+            check_client(&twap(Side::Ask, "2", 60, "100000", true), &l, &view("3")).unwrap();
+            let why = check_client(&twap(Side::Ask, "4", 60, "100000", true), &l, &view("3"))
+                .unwrap_err();
+            assert!(why.contains("exceeds the account's position"), "{why}");
+            let why = check_client(&twap(Side::Bid, "1", 60, "100000", true), &l, &view("3"))
+                .unwrap_err();
+            assert!(why.contains("would not reduce"), "{why}");
+            let why = check_client(&twap(Side::Ask, "1", 60, "100000", true), &l, &view("0"))
+                .unwrap_err();
+            assert!(why.contains("no position to reduce"), "{why}");
+        }
+
+        #[test]
+        fn a_twap_is_held_to_the_instrument_limit_whole() {
+            // 0.06 BTC at 100,000 is 6,000: within twap_usd, above instrument_usd.
+            let l = twap_limits("10000", "5000");
+            let why = check_client(
+                &twap(Side::Bid, "0.06", 60, "100000", false),
+                &l,
+                &view("0"),
+            )
+            .unwrap_err();
+            assert!(why.contains("instrument_usd limit of 5000"), "{why}");
+        }
+
+        #[test]
+        fn the_instrument_limit_counts_a_running_twap() {
+            // A buy TWAP with 0.04 BTC (4,000) still to fill, listed as the
+            // client's own.
+            let running = OpenOrder {
+                coin: "BTC".into(),
+                side: Side::Bid,
+                cloid: "0x67630001d08b5822836dbc79c3582dbd".into(),
+                order_id: "4321".into(),
+                remaining: Some(n("0.04")),
+                price: None,
+                trigger: None,
+                twap: true,
+            };
+            let mut v = view("0");
+            v.open_orders = vec![running];
+            let mut l = twap_limits("10000", "5000");
+            l.order_usd = Some(n("2000"));
+            // A limit buy of 0.015 BTC (1,500) would reach 5,500.
+            let why =
+                check_client(&order(Side::Bid, "0.015", "100000", false), &l, &v).unwrap_err();
+            assert!(why.contains("instrument_usd limit of 5000"), "{why}");
+            // And so would another TWAP of 0.015.
+            let why =
+                check_client(&twap(Side::Bid, "0.015", 60, "100000", false), &l, &v).unwrap_err();
+            assert!(why.contains("instrument_usd limit of 5000"), "{why}");
+            // A sell is on the other side, and is not counted with it.
+            check_client(&order(Side::Ask, "0.005", "100000", false), &l, &v).unwrap();
+        }
+
+        #[test]
+        fn a_twap_passes_the_gates_first() {
+            let mut v = view("0");
+            v.halted = true;
+            let l = twap_limits("50000", "100000");
+            let why =
+                check_client(&twap(Side::Bid, "0.1", 60, "100000", false), &l, &v).unwrap_err();
+            assert!(why.contains("halted"), "{why}");
+            let mut v = view("0");
+            v.mismatched = vec!["BTC".into()];
+            let why =
+                check_client(&twap(Side::Bid, "0.1", 60, "100000", false), &l, &v).unwrap_err();
+            assert!(why.contains("mismatched"), "{why}");
+        }
+
         #[test]
         fn a_trigger_needs_a_position_to_close_on_the_closing_side() {
             // Long 1 BTC: a sell trigger closes it.
@@ -2344,6 +2829,7 @@ mod tests {
             let none = ClientLimits {
                 order_usd: None,
                 instrument_usd: None,
+                twap_usd: None,
             };
             assert_eq!(check_client(&stop, &none, &view("8")), Ok(()));
         }
@@ -2497,6 +2983,7 @@ mod tests {
                 remaining: Some(n(size)),
                 price: Some(n("100")),
                 trigger: None,
+                twap: false,
             }
         }
 
@@ -2619,6 +3106,7 @@ mod tests {
             let no_instrument = ClientLimits {
                 order_usd: Some(n("1000")),
                 instrument_usd: None,
+                twap_usd: None,
             };
             let e = check_client(
                 &order(Side::Bid, "1", "100", false),
@@ -2630,6 +3118,7 @@ mod tests {
             let no_order = ClientLimits {
                 order_usd: None,
                 instrument_usd: Some(n("5000")),
+                twap_usd: None,
             };
             let e = check_client(&amend(Side::Bid, "1", "100", false), &no_order, &view("0"))
                 .unwrap_err();

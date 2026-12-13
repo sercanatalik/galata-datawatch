@@ -1236,6 +1236,12 @@ impl<V: Venue> Exec<V> {
                 };
                 self.answered(alias, &action).await
             }
+            // Signed once task 4.1 of `add-exec-twap-orders` lands; until
+            // then galata-markets publishes none, and one stored on the
+            // stream is refused rather than read as anything else.
+            Command::PlaceTwap(_) | Command::CancelTwap { .. } => {
+                Outcome::Refused("TWAP orders are not taken yet".into())
+            }
             Command::CancelStrategy | Command::CancelStrategyProtective => {
                 // A client's cancel-all: its own client orders, and no order
                 // placed by hand or by another client.
@@ -1842,6 +1848,7 @@ mod tests {
             remaining: None,
             price: None,
             trigger: None,
+            twap: false,
         };
         e.book_mut("acct_s1")
             .open_orders
@@ -2782,6 +2789,7 @@ mod tests {
                 accounts: accounts.iter().map(|a| a.to_string()).collect(),
                 order_usd: Some("1000".into()),
                 instrument_usd: Some("5000".into()),
+                twap_usd: None,
                 price_band_pct: Written::Whole(5),
                 orders_per_minute: 10,
             };
@@ -3119,6 +3127,7 @@ mod tests {
                 accounts: vec!["acct".into()],
                 order_usd: Some("1000".into()),
                 instrument_usd: None,
+                twap_usd: None,
                 price_band_pct: Written::Whole(5),
                 orders_per_minute: 10,
             };

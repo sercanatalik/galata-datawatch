@@ -446,6 +446,7 @@ async fn record_shared<V: Venue>(
             remaining: o["sz"].as_str().and_then(|s| s.parse().ok()),
             price: price.as_str().and_then(|s| s.parse().ok()),
             trigger,
+            twap: false,
         });
     }
     Ok((held, at_ms, by))
@@ -504,6 +505,9 @@ fn exec_update(command: &Command, outcome: &Outcome) -> Option<OrderUpdate> {
             None,
         ),
         Command::CancelStrategy | Command::CancelStrategyProtective => return None,
+        // A TWAP's life is told by galata's record of it, not as an order
+        // update (`twap-orders`).
+        Command::PlaceTwap(_) | Command::CancelTwap { .. } => return None,
     };
     Some(OrderUpdate {
         cloid,
@@ -588,6 +592,7 @@ pub fn open_order_of(o: &galata_wire::Order, cloid: &str) -> OpenOrder {
         remaining: o.remaining,
         price: stated_price(o),
         trigger: trigger_of(o),
+        twap: false,
     }
 }
 
@@ -1155,6 +1160,7 @@ pub async fn serve<V: Venue>(
                                         remaining: o.remaining,
                                         price: o.limit_price,
                                         trigger: None,
+                                        twap: false,
                                     });
                                 }
                             }
