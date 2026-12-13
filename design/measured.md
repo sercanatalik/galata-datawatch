@@ -7889,3 +7889,71 @@ nine crypto perps           10    5,039    4,427
 **The owner chose 30m's seven for 5m, 1h and 4h** (BTC, ETH, HYPE, CL,
 XYZ100, GOLD, NVDA), on 2026-12-13. Every horizon then clears 500 several
 times over. 4h's sample starts at CL's first 4h bar, 2026-01-06.
+
+## The fitted horizons in Rust, against `py/signals` — 2026-12-13
+
+`port-fitted-covariance-to-rust` task 5.1. Three copies of the development
+Mac's candles, each cut at the end of a weekday (2026-12-08, -09, -10:
+every bar to 24:00 UTC), and `galata-signals-compare varcov --reported`
+at 23:59 that day, both writers declaring the fitted horizons as the switch
+commits them (GARCH-t, CCC, the seven instruments; 5m and 1h
+deseasonalised). On 2026-12-08 5m is left out: CL had no 5m bar at the
+newest close, so the Rust writer states it absent there and `py/signals`
+writes the close before (the rule the EWMA horizons share). A fourth run
+on the 2026-12-10 copy declared `min_obs = 100000`, so every fitted horizon
+is refused.
+
+**Held exactly, and so held.**
+
+```text
+cut          horizons     rows (each side)   keys, reasons, spans, model, params' words   turbulence
+2026-12-10   5m, 1h, 4h   450                identical                                    1.1e-15
+2026-12-09   5m, 1h, 4h   429                identical                                    8.6e-16
+2026-12-08   1h, 4h       300                identical                                    1.1e-15
+2026-12-10   refused      387                identical (each absent reason word for word) 1.1e-15
+```
+
+**The fitted figures, reported.** Each instrument's next-bar variance,
+relative difference between the two writers:
+
+```text
+                 2026-12-10              2026-12-09              2026-12-08
+                 5m      1h      4h      5m      1h      4h      1h      4h
+BTC              5e-6    2e-6    1e-6    2.5e-5  1e-6    1e-6    2e-6    8e-6
+CL               0.089   3e-6    1.2e-5  0.25    2e-6    1e-6    1e-6    1.1e-5
+ETH              0       0       1e-5    5e-5    9e-6    3e-6    1.2e-5  1.3e-5
+GOLD             0.13    5e-6    4e-6    0.54    0.042   0       1.3e-5  1.1e-5
+HYPE             2.2e-5  3e-6    0       3e-6    0       1.1e-5  3e-6    2e-6
+NVDA             2e-6    2e-6    5e-6    2e-6    9e-6    3e-6    3e-6    1.4e-5
+XYZ100           0.027   0.088   2.2e-5  0.25    0       3.8e-5  3e-6    3e-5
+```
+
+(4h under GJR-t, before the switch made it GARCH-t; under GARCH-t and
+galata-quant 0.8.1 the largest 4h difference over the three days is
+3.6e-5.) Where they differ by more than 1e-4, galata-quant's fit is the
+higher likelihood, by 52 to 202: arch stopped short of the optimum (5m CL, GOLD and XYZ100; 1h XYZ100 on
+2026-12-10 and GOLD on 2026-12-09).
+
+**Where each fit stands against arch's likelihood** (design D2, as amended
+with the owner's approval): every margin each horizon fits at the instant,
+the walk's and the surprise's, refitted with arch and with galata-quant on
+the same returns × 100.
+
+- **galata-quant 0.8.0** fell short once where the check holds: ETH 4h,
+  the surprise's walk on 2026-12-09, 0.18 below arch (−8.9e-5 a return).
+  The likelihood has two optima on the persistence-one boundary; from its
+  one start galata-quant reached α 0.16, β 0.84, and arch α 0.066,
+  β 0.934. **galata-quant 0.8.1** searches from six of arch's grid points
+  and reaches arch's (5e-7 higher).
+- **Under 0.8.1**, 112 margins over the three instants: 72 held, none
+  below arch by more than 1e-6 × n, the smallest +3.8e-13 a return. 40
+  reported, because arch's own fit left its constraint, persistence above
+  1. The largest shortfalls among them are GOLD at 1h: arch did not
+  converge, at α + β = 1.00089 (galata-quant on the boundary, 1.17 lower),
+  and 1.00002 (0.026 lower).
+
+**What it took.** The fitted horizons add to a run what a GARCH fit per
+instrument and horizon costs, twice (each walk and the surprise's), from
+six starts: a 4h series of 2,000 returns fits in 66 ms, a 1h series of
+5,600 in 141 ms. The monitor's critical value is simulated once a run
+(about 1.2 s). Cost on Linux in the flows image follows (task 4.5).
