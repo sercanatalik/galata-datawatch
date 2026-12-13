@@ -277,6 +277,7 @@ async fn a_stream_after_a_tape_bound_holds_every_envelope_once_with_the_history(
             from: 0,
             to: 1_000_000,
             format: None,
+            every: None,
         },
         Limits::default(),
     )
