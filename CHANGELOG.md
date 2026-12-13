@@ -1138,6 +1138,18 @@ take tens of seconds.
 
 ### Fixed
 
+**The admitted listener's check asks who a container is, not only whether it
+connects** (`scripts/admitted-listener-check.sh`). On a host running Homebrew's
+`tailscaled`, a container reaches Tailscale Serve by the tailnet name, and the
+check failed there as if the container would be served as the owner. Measured
+on 2026-12-13, Serve passes such a request on with the container's own address
+and no login, and the listener refuses it (`no_login`). The check now sends a
+container that connects through Serve to `/v1/health`, with the image's own
+`openssl s_client`. It passes only when the listener refuses the container for
+who it is ("no login was stated" or "this login is not admitted"). An answer
+that admits it, or one that cannot be read, fails as before. On a host whose
+containers cannot connect through Serve, nothing changes.
+
 **A report missing for a moment refuses no order and makes no finding**
 (`galata-markets`, `keep-last-status-read`)
 

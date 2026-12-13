@@ -19,10 +19,15 @@
 #      the tailnet alone. A Serve entry opened to the internet (Funnel) would
 #      hand the listener requests with no login, which it refuses; the entry
 #      is still wrong, and this says so.
-#   2. A container on this Mac cannot reach the listener: not through Serve,
-#      not by the container network's gateway, not by loopback (measured
-#      2026-11-24 and again 2026-12-11). An algo runs in a container, and is
-#      the code here least trusted with the desk's rights.
+#   2. A container on this Mac is never admitted by the listener. Round Serve
+#      (the container network's gateway, its own loopback) it cannot connect
+#      at all (measured 2026-11-24 and again 2026-12-11). Through Serve it
+#      either cannot connect, as with Tailscale's Mac app, or it connects and
+#      Serve states no login for it, so the listener refuses it, as with
+#      Homebrew's `tailscaled` (measured 2026-12-13: Serve passed the request
+#      on with the container's own address and no login; refused `no_login`).
+#      An algo runs in a container, and is the code here least trusted with
+#      the desk's rights.
 #
 # So after a deploy, and after any update of Tailscale or of `container`, this
 # proves both again, and **exits non-zero when either no longer holds**. A
@@ -37,13 +42,19 @@
 #      nothing below would mean anything: a listener that is down refuses
 #      a container too.
 #   c. From a throwaway container of the markets image, on the default
-#      network, none of these connects:
-#        the host's tailnet name, <serve port>      (through Serve)
+#      network, neither of these connects:
 #        the network's gateway, the loopback port   (round Serve)
 #        127.0.0.1, the loopback port               (the container's own)
 #      and, so that "does not connect" is known to mean something, the same
 #      container DOES connect to galata-markets' token port by the tailnet
 #      name.
+#   d. Through Serve (the host's tailnet name, <serve port>), the same
+#      container either does not connect, or asks /v1/health (behind the
+#      login on this listener) and is refused for who it is: "no login was
+#      stated" or "this login is not admitted". Any other answer fails: an
+#      answer that admits it, and one that cannot be read, since then nobody
+#      knows what Serve stated for it. The request is made with the image's
+#      own `openssl s_client`, which needs no other tool in the image.
 #
 # It reads no secret and changes nothing: the container is removed when it
 # exits. Bash 3.2, as macOS ships.
@@ -129,8 +140,19 @@ while read -r _ destination hex _; do
         break
     fi
 done < /proc/net/route
+# Through Serve, a connection is asked who it is: the status line, then the
+# first line of the answer that holds the refusal, on one line.
+ask() {
+    printf "GET /v1/health HTTP/1.1\r\nHost: %s:%s\r\nUser-Agent: galata-admitted-check\r\nConnection: close\r\n\r\n" "$1" "$2" \
+        | timeout "$3" openssl s_client -quiet -connect "$1:$2" -servername "$1" 2>/dev/null \
+        | tr -d "\r" \
+        | awk "NR == 1 { printf \"serve-answer %s\", \$2 } /\"error\"/ { printf \" %s\", substr(\$0, 1, 200) } END { print \"\" }"
+}
 try token "$1" "$2" "$5"
 try serve "$1" "$3" "$5"
+case "$(try serve "$1" "$3" "$5")" in
+    "serve open") ask "$1" "$3" "$5" ;;
+esac
 try loopback 127.0.0.1 "$4" "$5"
 if [ -n "$gateway" ]; then try gateway "$gateway" "$4" "$5"; else echo "gateway unknown"; fi
 '
@@ -144,11 +166,23 @@ fi
 say_tried() { printf '%s' "$seen" | tr '\n' ';'; }
 [[ "$seen" == *"token open"* ]] \
     || unable "the container did not reach galata-markets' token port by the tailnet name either, so its failing to reach the listener proves nothing: $(say_tried)"
-[[ "$seen" == *"serve closed"* ]] \
-    || fail "a container on this Mac reached the listener THROUGH TAILSCALE SERVE: it would be served as the owner. Remove the entry now: tailscale serve --https=$SERVE_PORT off"
+through=""
+if [[ "$seen" == *"serve closed"* ]]; then
+    through="does not connect through Serve"
+else
+    answer="$(printf '%s\n' "$seen" | grep '^serve-answer' | head -1)"
+    case "$answer" in
+        "serve-answer 403 "*"no login was stated"* | "serve-answer 403 "*"this login is not admitted"*)
+            through="connects through Serve and is refused for who it is (${answer#serve-answer })" ;;
+        "serve-answer 2"* | "serve-answer 3"*)
+            fail "a container on this Mac was ADMITTED by the listener through Tailscale Serve (${answer#serve-answer }): it would be served as the owner. Remove the entry now: tailscale serve --https=$SERVE_PORT off" ;;
+        *)
+            fail "a container on this Mac reached the listener through Tailscale Serve, and its answer does not say it was refused for who it is (${answer:-no answer read}): nobody knows what Serve stated for it. Remove the entry now: tailscale serve --https=$SERVE_PORT off" ;;
+    esac
+fi
 [[ "$seen" == *"gateway closed"* ]] \
     || fail "a container on this Mac reached the listener's loopback port by its network's gateway: it could state any login. Stop galata-markets' admitted listener"
 [[ "$seen" == *"loopback closed"* ]] \
     || fail "a container on this Mac reached the listener's port on its own loopback"
 
-printf 'admitted-listener-check: ok — Serve fronts the listener on port %s, tailnet-only; it answers as galata-markets; and a container reaches the token port and none of: the listener through Serve, its loopback port by the gateway, its own loopback\n' "$SERVE_PORT"
+printf 'admitted-listener-check: ok — Serve fronts the listener on port %s, tailnet-only; it answers as galata-markets; a container reaches the token port and neither the listener'"'"'s loopback port by the gateway nor its own loopback; and it %s\n' "$SERVE_PORT" "$through"
