@@ -520,6 +520,12 @@ fn batch_for(kind: Kind, rows: &[Row]) -> Result<RecordBatch, TapeError> {
             columns.push(maybe_flag(rows, |e| {
                 instrument(e).and_then(|i| i.isolated_only)
             }));
+            columns.push(text(rows, |e| {
+                instrument(e).and_then(|i| i.asset_class.as_deref())
+            }));
+            columns.push(text(rows, |e| {
+                instrument(e).and_then(|i| i.asset_class_source.as_deref())
+            }));
         }
         Kind::OptionPricing => {
             columns.push(dec(rows, |e| pricing(e).and_then(|p| p.iv))?);
@@ -1053,10 +1059,15 @@ mod tests {
             min_notional: None,
             max_leverage: None,
             isolated_only: None,
+            asset_class: None,
+            asset_class_source: None,
         })
     }
 
-    /// The columns `normalise-instrument-reference` appended, last of all.
+    /// The asset class's two columns, appended after the one format.
+    const ASSET_CLASS: usize = 2;
+
+    /// The columns `normalise-instrument-reference` appended, before the class.
     const ONE_FORMAT: [&str; 6] = [
         "venue_symbol",
         "dex",
@@ -1079,6 +1090,10 @@ mod tests {
         let schema = batch.schema();
         let names: Vec<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
         // Appended: every column an older reader knows keeps its place.
+        // The asset class, appended after the one format.
+        let classes = ["asset_class", "asset_class_source"];
+        assert_eq!(&names[names.len() - 2..], classes);
+        let names = &names[..names.len() - 2];
         let options = names.len() - ONE_FORMAT.len() - 4;
         assert_eq!(
             &names[options..options + 4],
@@ -1109,7 +1124,7 @@ mod tests {
         tape.take(an_option("BTC", an_instrument(None, None)));
         let written = tape.commit().unwrap();
         let new = read(&written[0]);
-        let old_width = new.num_columns() - 3 - ONE_FORMAT.len();
+        let old_width = new.num_columns() - 3 - ONE_FORMAT.len() - ASSET_CLASS;
         let old = new.project(&(0..old_width).collect::<Vec<_>>()).unwrap();
         std::fs::remove_file(&written[0]).unwrap();
         galata_segments::write_segment_labelled(
@@ -1149,7 +1164,7 @@ mod tests {
         tape.take(an_option("BTC-PERP", an_instrument(None, None)));
         let written = tape.commit().unwrap();
         let new = read(&written[0]);
-        let old_width = new.num_columns() - ONE_FORMAT.len();
+        let old_width = new.num_columns() - ONE_FORMAT.len() - ASSET_CLASS;
         let old = new.project(&(0..old_width).collect::<Vec<_>>()).unwrap();
         std::fs::remove_file(&written[0]).unwrap();
         galata_segments::write_segment_labelled(
@@ -1176,7 +1191,10 @@ mod tests {
             .unwrap();
         assert_eq!(rows.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
         assert!(rows[0].column_by_name("right").is_some());
-        for column in ONE_FORMAT {
+        for column in ONE_FORMAT
+            .iter()
+            .chain(["asset_class", "asset_class_source"].iter())
+        {
             assert!(rows[0].column_by_name(column).is_none(), "{column}");
         }
     }

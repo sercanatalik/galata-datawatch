@@ -1216,6 +1216,44 @@ mod tests {
     }
 
     #[test]
+    fn a_builder_dex_coin_states_the_class_its_category_gives_and_one_without_states_none() {
+        // instrument-reference: "The venue states a category", "Neither states
+        // it". The recorded xyz universe, with the venue's own categories
+        // composed in as capture records them.
+        let categories: Vec<(String, String)> =
+            serde_json::from_slice(&fixture("perp_categories.json")).unwrap();
+        let composed =
+            super::client::compose_categories(&fixture("meta_xyz.json"), "xyz", categories)
+                .unwrap();
+        let xyz = reference(&deployed(), composed);
+        let class = |coin: &str| {
+            let i = &xyz[coin];
+            (i.asset_class.as_deref(), i.asset_class_source.as_deref())
+        };
+        assert_eq!(class("NVDA"), (Some("equity"), Some("venue")));
+        assert_eq!(class("GOLD"), (Some("commodity"), Some("venue")));
+        assert_eq!(class("XYZ100"), (Some("index"), Some("venue")));
+        // A coin the venue states no category for: no class, never a guess.
+        assert_eq!(class("ANT"), (None, None));
+        // Another dex's entry is not this dex's.
+        let text = String::from_utf8(
+            super::client::compose_categories(
+                &fixture("meta_xyz.json"),
+                "xyz",
+                serde_json::from_slice(&fixture("perp_categories.json")).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(!text.contains("flx:GOLD"), "only this dex's coins");
+        // The main dex, and an answer recorded before the categories: none.
+        let main = reference(&deployed(), fixture("meta_main.json"));
+        assert_eq!(main["BTC"].asset_class, None);
+        let before = reference(&deployed(), fixture("meta_xyz.json"));
+        assert_eq!(before["NVDA"].asset_class, None);
+    }
+
+    #[test]
     fn a_main_dex_perp_states_the_venues_rules_in_the_one_format() {
         let btc = reference(&deployed(), fixture("meta_main.json"))
             .remove("BTC")

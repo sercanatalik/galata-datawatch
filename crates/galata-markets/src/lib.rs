@@ -20,6 +20,7 @@ pub mod algo_params;
 pub mod algo_status;
 pub mod algos;
 pub mod allocator;
+pub mod asset_class;
 pub mod backup;
 pub mod exec;
 pub mod exec_client;
@@ -132,6 +133,9 @@ pub struct Markets {
     /// `[exec.<venue>.clients.<name>]` (`shared-account-orders`): read by the
     /// parser galata-exec reads them with, so the two hold the same limits.
     pub exec_shared: BTreeMap<String, galata_wire::shared::Shared>,
+    /// The asset classes the deployment declares (`[markets.asset_classes]`),
+    /// applied where the venue states none.
+    pub asset_classes: asset_class::Declared,
     /// Where each galata-exec account's books begin, micros, by venue and
     /// alias, from `[exec.<venue>] books_from_ms`: a real account's strategy
     /// drill-down folds its fills from there, as galata-exec counts them
@@ -189,6 +193,7 @@ impl Markets {
             signals: signals::Signals::default(),
             exec_accounts: BTreeMap::new(),
             exec_shared: BTreeMap::new(),
+            asset_classes: asset_class::Declared::default(),
             books_from: BTreeMap::new(),
             routed: exec::Routed::default(),
             client_rates: exec_client::Rates::default(),
@@ -428,13 +433,14 @@ pub fn settings_of(table: Option<&toml::Table>) -> Result<Settings, String> {
             // ([`admit::Admitted::from_config`], [`admit::Environment::from_config`]),
             // and where the desk's watcher and voice requests are forwarded
             // ([`forward::Forwarding::from_config`]).
-            "admitted" | "environment" | "forward" => {}
+            // The declared asset classes, read by [`asset_class::Declared::from_config`].
+            "admitted" | "environment" | "forward" | "asset_classes" => {}
             other => {
                 return Err(format!(
                     "[markets] {other} is not a setting galata-markets reads; it reads \
                      algo_orders_per_minute, algo_report_allowance_secs, \
                      signals_lookback_days, signals_refresh_secs, state, and the tables \
-                     admitted and environment"
+                     admitted, environment, forward and asset_classes"
                 ));
             }
         }

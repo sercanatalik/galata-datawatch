@@ -581,6 +581,15 @@ aliases = { UBTC = "BTC", UETH = "ETH", USOL = "SOL" }
 #   # reads from the vault for each (GALATA_MARKETS_UPSTREAM_WATCHER,
 #   # GALATA_MARKETS_UPSTREAM_VOICE). Plain http://<host>:<port>, no path.
 #   # One not declared is not forwarded to, and the desk is told which.
+#   # The asset class of each market where the venue states none
+#   # (Hyperliquid's main dex states no category; its builder dexes do, and
+#   # the venue's wins). Per dex, the main one as `main`, and per instrument,
+#   # which wins over its dex. One of crypto, equity, commodity, index, fx,
+#   # other; any other word refuses the configuration, naming the entry.
+#   [markets.asset_classes]
+#   dexes = { "hyperliquid/main" = "crypto" }
+#   instruments = { "hyperliquid/<ticker>" = "commodity" }
+#
 #   [markets.forward]
 #   watcher = "http://<host's tailnet name>:<port>"
 #   voice = "http://<host's tailnet name>:<port>"

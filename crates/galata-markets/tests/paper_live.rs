@@ -84,6 +84,8 @@ fn instrument() -> Event {
         min_notional: Some(n("10")),
         max_leverage: Some(40),
         isolated_only: None,
+        asset_class: None,
+        asset_class_source: None,
     })
 }
 

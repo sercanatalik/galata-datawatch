@@ -126,6 +126,9 @@ pub struct InstrumentQuery {
     pub contract_type: Option<String>,
     /// Active or not.
     pub active: Option<bool>,
+    /// One asset class (`market-metadata`): `crypto`, `equity`, `commodity`,
+    /// `index`, `fx` or `other`. An instrument with no class is not in it.
+    pub asset_class: Option<String>,
     /// As of this moment, micros; now where absent.
     pub at: Option<i64>,
 }
@@ -221,6 +224,13 @@ pub fn instruments(
             (_, None) => true,
             (Some(r), Some(active)) => r.active == active,
             (None, Some(_)) => false,
+        })
+        .filter(|view| match &query.asset_class {
+            None => true,
+            Some(class) => view
+                .reference
+                .as_ref()
+                .is_some_and(|r| r.asset_class.as_deref() == Some(class.as_str())),
         })
         .collect()
 }
@@ -319,6 +329,8 @@ fn reference_rows(batch: &RecordBatch) -> Result<Vec<(String, String, Instrument
         u32s("max_leverage"),
         flag("isolated_only"),
     );
+    // A row written before the asset class has no such columns: none stated.
+    let (class, class_source) = (text("asset_class"), text("asset_class_source"));
     fn num(v: i128) -> Num {
         Num::from_i128_with_scale(v, 18).normalize()
     }
@@ -352,6 +364,8 @@ fn reference_rows(batch: &RecordBatch) -> Result<Vec<(String, String, Instrument
                 min_notional: opt(&notional, i, |a, i| num(a.value(i))),
                 max_leverage: opt(&leverage, i, |a, i| a.value(i)),
                 isolated_only: opt(&isolated, i, |a, i| a.value(i)),
+                asset_class: opt(&class, i, |a, i| a.value(i).to_string()),
+                asset_class_source: opt(&class_source, i, |a, i| a.value(i).to_string()),
             },
         ));
     }
@@ -553,7 +567,10 @@ pub async fn instruments_route(
     let at = query.at.unwrap_or_else(crate::now_micros);
     let root = markets.tape.clone();
     match blocking(move || references(&root, at)).await {
-        Ok(refs) => Json(instruments(&markets.statuses.latest(), &refs, &query)).into_response(),
+        Ok(mut refs) => {
+            crate::asset_class::apply(&mut refs, &markets.asset_classes);
+            Json(instruments(&markets.statuses.latest(), &refs, &query)).into_response()
+        }
         Err(refusal) => refusal.into_response(),
     }
 }
@@ -565,10 +582,11 @@ pub async fn instrument_route(
 ) -> Response {
     let now = crate::now_micros();
     let root = markets.tape.clone();
-    let refs = match blocking(move || references(&root, now)).await {
+    let mut refs = match blocking(move || references(&root, now)).await {
         Ok(refs) => refs,
         Err(refusal) => return refusal.into_response(),
     };
+    crate::asset_class::apply(&mut refs, &markets.asset_classes);
     let query = InstrumentQuery {
         venue: Some(venue.clone()),
         ..InstrumentQuery::default()
@@ -641,6 +659,8 @@ mod tests {
             min_notional: Some(Num::from(10)),
             max_leverage: Some(leverage),
             isolated_only: Some(false),
+            asset_class: None,
+            asset_class_source: None,
         }
     }
 
@@ -784,6 +804,70 @@ mod tests {
             .find(|(v, t, _)| v == "hyperliquid" && t == "BTC")
             .unwrap();
         assert_eq!(btc.2.max_leverage, Some(50));
+    }
+
+    #[test]
+    fn instruments_are_listed_with_their_class_filtered_by_it_and_one_without_is_in_none() {
+        // market-metadata: listed with its class, filtered by class, no class known.
+        let mut nvda = reference("NVDA", Some("xyz"), "xyz:NVDA", 10, T0);
+        nvda.asset_class = Some("equity".into());
+        nvda.asset_class_source = Some("venue".into());
+        let mut refs = vec![
+            ("hyperliquid".to_string(), "NVDA".to_string(), nvda),
+            (
+                "hyperliquid".to_string(),
+                "ANT".to_string(),
+                reference("ANT", Some("xyz"), "xyz:ANT", 10, T0),
+            ),
+            (
+                "hyperliquid".to_string(),
+                "BTC".to_string(),
+                reference("BTC", None, "BTC", 40, T0),
+            ),
+        ];
+        // The deployment declares the main dex crypto: BTC is declared so.
+        let declared = crate::asset_class::Declared::from_config(Some(
+            &toml::from_str::<toml::Table>(
+                "[asset_classes]\ndexes = { \"hyperliquid/main\" = \"crypto\" }\n",
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+        crate::asset_class::apply(&mut refs, &declared);
+        let all = instruments(&[], &refs, &InstrumentQuery::default());
+        let class = |t: &str| {
+            let r = all
+                .iter()
+                .find(|v| v.ticker == t)
+                .unwrap()
+                .reference
+                .clone()
+                .unwrap();
+            (r.asset_class, r.asset_class_source)
+        };
+        assert_eq!(class("NVDA"), (Some("equity".into()), Some("venue".into())));
+        assert_eq!(
+            class("BTC"),
+            (Some("crypto".into()), Some("declared".into()))
+        );
+        assert_eq!(class("ANT"), (None, None), "no class known");
+        let equities = instruments(
+            &[],
+            &refs,
+            &InstrumentQuery {
+                asset_class: Some("equity".into()),
+                ..InstrumentQuery::default()
+            },
+        );
+        assert_eq!(
+            equities
+                .iter()
+                .map(|v| v.ticker.as_str())
+                .collect::<Vec<_>>(),
+            ["NVDA"]
+        );
+        let json = serde_json::to_value(&all).unwrap().to_string();
+        assert!(json.contains("\"asset_class\":\"equity\""), "{json}");
     }
 
     #[test]

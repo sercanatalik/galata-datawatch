@@ -47,6 +47,7 @@ pub mod token;
 pub mod watchlist;
 
 pub use dataset::{Addressing, Kind, Series};
+pub use event::{ASSET_CLASSES, asset_class_of_category};
 pub use event::{
     AccountMode, AccountSeen, Address, Balance, Book, BookLevel, BorrowLend, Candle, Clipped,
     Collateral, Counterparty, DexEffect, Direction, Effect, Envelope, Event, EventsReach, Fill,

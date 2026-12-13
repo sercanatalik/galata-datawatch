@@ -99,6 +99,8 @@ fn instrument_of(row: &Value) -> Instrument {
         min_notional: on(row.get("min_notional")),
         max_leverage: row["max_leverage"].as_u64().map(|l| l as u32),
         isolated_only: None,
+        asset_class: None,
+        asset_class_source: None,
     }
 }
 
@@ -238,6 +240,8 @@ fn synthetic(at: i64) -> Vec<(&'static str, Envelope)> {
                     min_notional: None,
                     max_leverage: None,
                     isolated_only: None,
+                    asset_class: None,
+                    asset_class_source: None,
                 }),
             ),
         ),

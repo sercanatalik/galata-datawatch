@@ -127,6 +127,13 @@ pub fn normalise(
 /// no time for it.
 fn instruments(venue: &Venue, symbols: &Symbols, raw: &Payload, meta: &Meta) -> Vec<Envelope> {
     let quote = collateral_name(meta.collateral_token).unwrap_or_default();
+    // Each coin's category where the recorded answer carries one
+    // (`redesign-desk-markets`, design D1): its asset class, from the venue.
+    let categories: std::collections::BTreeMap<&str, &str> = meta
+        .categories
+        .iter()
+        .map(|(coin, category)| (coin.as_str(), category.as_str()))
+        .collect();
     meta.universe
         .iter()
         .enumerate()
@@ -168,6 +175,12 @@ fn instruments(venue: &Venue, symbols: &Symbols, raw: &Payload, meta: &Meta) -> 
                     // The venue answers this for every coin, by omitting it
                     // where it is false.
                     isolated_only: Some(asset.only_isolated.unwrap_or(false)),
+                    asset_class: categories
+                        .get(asset.name.as_str())
+                        .map(|c| galata_wire::asset_class_of_category(c).to_string()),
+                    asset_class_source: categories
+                        .contains_key(asset.name.as_str())
+                        .then(|| "venue".to_string()),
                 }),
             ))
         })
