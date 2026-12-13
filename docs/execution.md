@@ -349,6 +349,7 @@ order_usd = "<USD>"            # the most one order may be worth
 instrument_usd = "<USD>"       # the most the position in one instrument may be worth
 price_band_pct = 5             # how far past the mid a price may be, in percent
 orders_per_minute = 10         # placements and amendments; a cancel is never counted
+twap_usd = "<USD>"             # the most one TWAP may be worth at the mid; left out, no TWAP
 ```
 
 No new key or wallet is needed: the API wallets the master approved sign for

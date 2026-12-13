@@ -2414,3 +2414,171 @@ async fn an_algo_and_a_venue_that_runs_no_twap_are_refused_one_as_unsupported() 
     assert!(error(&answer).contains("derive-xyz runs none"), "{answer}");
     assert!(rig.commands().await.is_empty());
 }
+
+/// As galata-exec: `mcp`'s TWAP `id` running on BTC, `left` of `size` to fill.
+async fn running_twap(rig: &Rig, id: &str, size: &str, left: &str) {
+    rig.window(
+        "order_updates",
+        json!({"cloid": mine(id), "order_id": "4321", "by": "exec", "status": "running",
+               "coin": "BTC", "side": "bid", "size": size, "twap": true, "minutes": 60,
+               "at_ms": 10}),
+    )
+    .await;
+    rig.window(
+        "open_orders",
+        json!({"as_of_ms": now_ms(), "orders": [
+            {"coin": "BTC", "side": "bid", "cloid": mine(id), "order_id": "4321",
+             "remaining": left, "twap": true}]}),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_twap_is_cancelled_by_its_id_and_never_amended() {
+    let rig = rig_with(shared(twap_table(Some("10000")))).await;
+    running_twap(&rig, "tw-1", "2", "1.5").await;
+
+    // An amendment is refused as unsupported.
+    let (status, body) = rig
+        .ask(
+            "PATCH",
+            &format!("{PATH}/tw-1"),
+            MCP,
+            Some(json!({"size": "3"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(error(&body).contains("not amended"), "{body}");
+    assert!(rig.commands().await.is_empty());
+
+    // A cancel is the venue's TWAP cancel, named by its client id.
+    let (status, body) = rig.ask("DELETE", &format!("{PATH}/tw-1"), MCP, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let stored = rig.commands().await;
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0]["command"], "cancel_twap");
+    assert_eq!(stored[0]["schema"], 3);
+    assert_eq!(stored[0]["cloid"], mine("tw-1"));
+    assert_eq!(stored[0]["ticker"], "BTC");
+
+    // A TWAP placed a moment ago, before the window lists it, is cancelled as
+    // one too.
+    let (status, body) = rig.place(twap("tw-2", "buy", "1", 60)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let (status, body) = rig.ask("DELETE", &format!("{PATH}/tw-2"), MCP, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(rig.commands().await[2]["command"], "cancel_twap");
+
+    // A TWAP galata never recorded, as one started on the venue's site, is
+    // not found, and nothing is published for it.
+    let (status, body) = rig
+        .ask("DELETE", &format!("{PATH}/by-hand"), MCP, None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(rig.commands().await.len(), 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_all_stops_the_clients_running_twaps_and_says_how_many() {
+    let rig = rig_with(shared(twap_table(Some("10000")))).await;
+    running_twap(&rig, "tw-1", "2", "1.5").await;
+    let (status, body) = rig.ask("DELETE", PATH, MCP, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["twaps_cancelled"], 1, "{body}");
+    assert_eq!(rig.commands().await[0]["command"], "cancel_strategy");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_twaps_outcome_and_the_running_list_say_what_it_is() {
+    let rig = rig_with(shared(twap_table(Some("10000")))).await;
+    running_twap(&rig, "tw-1", "2", "1.5").await;
+    rig.window(
+        "fills",
+        json!({"cloid": mine("tw-1"), "order_id": "9001", "coin": "BTC", "side": "bid",
+               "size": "0.5", "price": "100", "fee": "0", "time_ms": 20, "trade_id": "1"}),
+    )
+    .await;
+
+    let (status, body) = rig.ask("GET", &format!("{PATH}/tw-1"), MCP, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["type"], "twap", "{body}");
+    assert_eq!(body["status"], "running", "{body}");
+    assert_eq!(body["size"], "2", "{body}");
+    assert_eq!(body["minutes"], 60, "{body}");
+    assert_eq!(body["filled"], "0.5", "{body}");
+    assert_eq!(body["average_price"], "100", "{body}");
+
+    let (status, body) = rig.ask("GET", PATH, MCP, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let listed = &body["orders"][0];
+    assert_eq!(listed["type"], "twap", "{body}");
+    assert_eq!(listed["remaining"], "1.5", "{body}");
+
+    // Finished by the venue: no longer open, and not cancelled again.
+    rig.window(
+        "order_updates",
+        json!({"cloid": mine("tw-1"), "order_id": "4321", "by": "exec", "status": "finished",
+               "coin": "BTC", "side": "bid", "size": "2", "twap": true, "minutes": 60,
+               "at_ms": 30}),
+    )
+    .await;
+    rig.window("open_orders", json!({"as_of_ms": now_ms(), "orders": []}))
+        .await;
+    let (status, body) = rig.ask("GET", &format!("{PATH}/tw-1"), MCP, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "finished", "{body}");
+    let (status, body) = rig.ask("DELETE", &format!("{PATH}/tw-1"), MCP, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(error(&body).contains("finished"), "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_twap_cancel_is_taken_while_halted() {
+    let rig = rig_with(shared(twap_table(Some("10000")))).await;
+    running_twap(&rig, "tw-1", "2", "1.5").await;
+    rig.reports(Report {
+        halted: true,
+        ..Report::default()
+    });
+    let (status, body) = rig.ask("DELETE", &format!("{PATH}/tw-1"), MCP, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(rig.commands().await[0]["command"], "cancel_twap");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_twap_refused_or_cancelled_says_who_and_another_client_reads_none() {
+    let rig = rig_with(shared(twap_table(Some("10000")))).await;
+    // Refused by galata-exec before it was signed.
+    rig.window(
+        "refusals",
+        json!({"cloid": mine("tw-1"), "by": "exec",
+               "reason": "the TWAP is worth 20000 USD at the mid, above the twap_usd limit",
+               "at_ms": 10}),
+    )
+    .await;
+    let (status, body) = rig.ask("GET", &format!("{PATH}/tw-1"), MCP, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "refused", "{body}");
+    assert_eq!(body["refused_by"], "exec", "{body}");
+
+    // Cancelled by the client.
+    running_twap(&rig, "tw-2", "2", "2").await;
+    rig.window(
+        "order_updates",
+        json!({"cloid": mine("tw-2"), "order_id": "4321", "by": "exec", "status": "cancelled",
+               "reason": "client", "coin": "BTC", "side": "bid", "size": "2", "twap": true,
+               "minutes": 60, "at_ms": 40}),
+    )
+    .await;
+    let (status, body) = rig.ask("GET", &format!("{PATH}/tw-2"), MCP, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "cancelled", "{body}");
+    assert_eq!(body["type"], "twap", "{body}");
+    assert_eq!(body["cancelled_by"], "client", "{body}");
+
+    // The watcher reads no client's order.
+    let (status, body) = rig
+        .ask("GET", &format!("{PATH}/tw-2"), Who::Client("watcher"), None)
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}

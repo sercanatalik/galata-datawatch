@@ -520,6 +520,8 @@ fn exec_update(command: &Command, outcome: &Outcome) -> Option<OrderUpdate> {
         remaining: None,
         price,
         reduce_only,
+        twap: false,
+        minutes: None,
         at_ms: now_ms(),
         trigger,
         reason: None,
@@ -575,6 +577,8 @@ pub fn venue_update(o: &galata_wire::Order, cloid: &str, happened_ms: u64) -> Op
         // What the venue's update states of it; its reduce-only flag is on
         // galata-exec's own update of the placement.
         reduce_only: false,
+        twap: false,
+        minutes: None,
         at_ms: happened_ms,
         trigger,
         reason: o.reason.clone(),

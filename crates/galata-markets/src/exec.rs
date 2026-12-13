@@ -605,8 +605,8 @@ const ROUTED_KEPT: usize = 4_096;
 #[derive(Debug, Clone, Default)]
 pub struct Routed(std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<RoutedOrder>>>);
 
-/// One routed order: its client id, ticker and dex.
-type RoutedOrder = (String, Ticker, Option<String>);
+/// One routed order: its client id, ticker and dex, and whether it is a TWAP.
+type RoutedOrder = (String, Ticker, Option<String>, bool);
 
 impl Routed {
     /// An order routed: its client id, ticker and dex.
@@ -615,7 +615,33 @@ impl Routed {
         if kept.len() >= ROUTED_KEPT {
             kept.pop_front();
         }
-        kept.push_back((cloid.to_string(), ticker.clone(), dex.map(str::to_string)));
+        kept.push_back((
+            cloid.to_string(),
+            ticker.clone(),
+            dex.map(str::to_string),
+            false,
+        ));
+    }
+
+    /// A TWAP routed (`twap-orders`): its client id, ticker and dex, so that
+    /// a cancel of one placed a moment ago is sent as a TWAP's.
+    pub fn routed_twap(&self, cloid: &str, ticker: &Ticker, dex: Option<&str>) {
+        let mut kept = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if kept.len() >= ROUTED_KEPT {
+            kept.pop_front();
+        }
+        kept.push_back((
+            cloid.to_string(),
+            ticker.clone(),
+            dex.map(str::to_string),
+            true,
+        ));
+    }
+
+    /// Whether the order `cloid` was lately routed as a TWAP.
+    pub fn is_twap(&self, cloid: &str) -> bool {
+        let kept = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        kept.iter().rev().any(|(c, .., twap)| c == cloid && *twap)
     }
 
     /// The ticker and dex an order was routed with, where it was lately.
@@ -624,7 +650,7 @@ impl Routed {
         kept.iter()
             .rev()
             .find(|(c, ..)| c == cloid)
-            .map(|(_, t, d)| (t.clone(), d.clone()))
+            .map(|(_, t, d, _)| (t.clone(), d.clone()))
     }
 }
 

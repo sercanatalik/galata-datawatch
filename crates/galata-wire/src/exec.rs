@@ -553,6 +553,14 @@ pub mod window {
         /// or the venue's own reason for one it made. Absent where none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub reason: Option<String>,
+        /// **A TWAP order's update** (`twap-orders`): `status` is then
+        /// `running`, `finished`, `cancelled` or `refused`, and `size` its
+        /// total. Absent is `false`, as on every update written before TWAPs.
+        #[serde(default, skip_serializing_if = "super::is_false")]
+        pub twap: bool,
+        /// A TWAP's length, in minutes. Absent for every other order.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub minutes: Option<u32>,
         /// When, in ms.
         pub at_ms: u64,
     }

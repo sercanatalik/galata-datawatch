@@ -293,6 +293,12 @@ pub(crate) fn off_the_size_step(instrument: &galata_wire::Instrument, size: Num)
     ))
 }
 
+/// How many of a client's open orders are running TWAPs, as its window lists
+/// them: what its cancel-all stops besides its resting orders.
+pub(crate) fn twaps_in(open: Option<&OpenOrders>) -> usize {
+    open.map_or(0, |set| set.orders.iter().filter(|o| o.twap).count())
+}
+
 /// How many of a client's open orders are protective, as its window lists
 /// them: what a cancel-all that did not ask for them leaves resting.
 pub(crate) fn protective_in(open: Option<&OpenOrders>) -> usize {
@@ -535,6 +541,11 @@ pub(crate) struct Outcome {
     /// The kind of trigger it is, where it is one: `price` is then its
     /// trigger price.
     pub trigger: Option<TriggerKind>,
+    /// **Whether it is a TWAP order** (`twap-orders`): `size` is then its
+    /// total and `order_id` the venue's TWAP id.
+    pub twap: bool,
+    /// A TWAP's length, in minutes.
+    pub minutes: Option<u32>,
     /// Who cancelled it, where it is cancelled and the window says: `venue`,
     /// or whoever galata-exec says it cancelled it for.
     pub cancelled_by: Option<String>,
@@ -559,7 +570,7 @@ impl Outcome {
     pub fn closed(&self) -> bool {
         matches!(
             self.status.as_str(),
-            "filled" | "cancelled" | "rejected" | "refused"
+            "filled" | "cancelled" | "rejected" | "refused" | "finished"
         )
     }
 
@@ -572,11 +583,18 @@ impl Outcome {
             "cloid": cloid,
             // A trigger that rests is waiting for its price, not open to a
             // fill as a limit order is.
-            "status": match (self.trigger, self.status.as_str()) {
-                (Some(_), "open") => "waiting",
-                (_, other) => other,
+            "status": match (self.trigger, self.twap, self.status.as_str()) {
+                (Some(_), _, "open") => "waiting",
+                // A TWAP being sliced is running, not resting.
+                (_, true, "open") => "running",
+                (.., other) => other,
             },
-            "type": self.trigger.map_or("limit", TriggerKind::word),
+            "type": if self.twap {
+                "twap"
+            } else {
+                self.trigger.map_or("limit", TriggerKind::word)
+            },
+            "minutes": self.minutes,
             "trigger_price": self.trigger.and(self.price).map(|n| n.to_string()),
             "cancelled_by": self.cancelled_by,
             "cancel_reason": self.cancel_reason,
@@ -608,7 +626,7 @@ fn status_of(update: &OrderUpdate) -> String {
     let lower = word.to_ascii_lowercase();
     if update.by == "exec" {
         return match word {
-            "resting" | "amended" | "accepted" => "open".into(),
+            "resting" | "amended" | "accepted" | "running" => "open".into(),
             other => other.to_string(),
         };
     }
@@ -649,6 +667,8 @@ impl Window {
                 remaining: None,
                 reduce_only: false,
                 trigger: None,
+                twap: false,
+                minutes: None,
                 cancelled_by: None,
                 cancel_reason: None,
                 filled: Num::ZERO,
@@ -735,6 +755,8 @@ impl Window {
             trigger: open
                 .and_then(|o| o.trigger)
                 .or_else(|| stated.and_then(|u| u.trigger)),
+            twap: open.is_some_and(|o| o.twap) || updates.iter().any(|u| u.twap),
+            minutes: updates.iter().rev().find_map(|u| u.minutes),
             cancelled_by,
             cancel_reason,
             filled,
@@ -1065,7 +1087,7 @@ async fn place_twap(
     .await?;
     let m = message(venue, alias, a.client, &strategy, command)?;
     let answer = publish_as(markets, &m, &m.message_id()).await?;
-    markets.routed.routed(&cloid, &ticker, dex.as_deref());
+    markets.routed.routed_twap(&cloid, &ticker, dex.as_deref());
     Ok(answer)
 }
 
@@ -1112,6 +1134,12 @@ pub(crate) async fn amend(
     let a = admitted(markets, who, venue, alias)?;
     let cloid = cloid_of(a.number, client_order_id)?;
     let order = known(markets, &a, venue, alias, client_order_id, &cloid).await?;
+    // The venue amends no TWAP (`twap-orders`): cancel it and place another.
+    if order.twap || markets.routed.is_twap(&cloid) {
+        return Err(invalid(
+            "unsupported: a TWAP is not amended: cancel it and place another",
+        ));
+    }
     if order.closed() {
         return Err(no_longer_open(client_order_id, &order.status, "amended"));
     }
@@ -1226,7 +1254,14 @@ pub(crate) async fn cancel(
             ))
         })?,
     };
-    let command = Command::Cancel { cloid, ticker, dex };
+    // A TWAP is stopped by the venue's TWAP cancel, which galata-exec finds
+    // by its record of the TWAP's id (`twap-orders`).
+    let twap = order.as_ref().is_some_and(|o| o.twap) || markets.routed.is_twap(&cloid);
+    let command = if twap {
+        Command::CancelTwap { cloid, ticker, dex }
+    } else {
+        Command::Cancel { cloid, ticker, dex }
+    };
     let m = message(venue, alias, a.client, venue, command)?;
     publish_as(markets, &m, &m.message_id()).await
 }
@@ -1254,17 +1289,20 @@ pub(crate) async fn cancel_all(
     };
     let m = message(venue, alias, a.client, venue, command)?;
     let stored = publish_as(markets, &m, &m.message_id()).await?;
+    let subject = strategy_subject(
+        venue,
+        alias,
+        &client_id::window_name(a.client),
+        "open_orders",
+    );
+    let open = newest::<OpenOrders>(markets, &subject).await;
     let left = if protective {
         0
     } else {
-        let subject = strategy_subject(
-            venue,
-            alias,
-            &client_id::window_name(a.client),
-            "open_orders",
-        );
-        protective_in(newest::<OpenOrders>(markets, &subject).await.as_ref())
+        protective_in(open.as_ref())
     };
+    // Its running TWAPs are stopped with the rest (`shared-account-orders`).
+    let twaps = twaps_in(open.as_ref());
     let repeat = stored.extensions().get::<crate::algos::Repeat>().is_some();
     let mut answer = (
         StatusCode::ACCEPTED,
@@ -1274,6 +1312,7 @@ pub(crate) async fn cancel_all(
             "repeat": repeat,
             "protective_included": protective,
             "protective_left": left,
+            "twaps_cancelled": twaps,
         })),
     )
         .into_response();
@@ -1388,6 +1427,9 @@ pub(crate) fn accounts(markets: &Shared, who: &Client) -> Result<Response, Respo
                 account["limits"] = json!({
                     "order_usd": order_usd,
                     "instrument_usd": instrument_usd,
+                    // Optional: left out, the client places no TWAP, and it
+                    // is not missing (`twap-orders`).
+                    "twap_usd": rules.limits.twap_usd.map(|n| n.to_string()),
                     "price_band_pct": rules.price_band_pct.to_string(),
                     "orders_per_minute": rules.orders_per_minute,
                     "missing": missing,
@@ -1456,7 +1498,13 @@ pub(crate) async fn open(
                 "price": o.price.map(|n| n.to_string()),
                 // A waiting take-profit or stop-loss is marked as one, and
                 // its price is its trigger price.
-                "type": o.trigger.map_or("limit", TriggerKind::word),
+                // A running TWAP is listed as one, with what its slices have
+                // yet to fill (`twap-orders`).
+                "type": if o.twap {
+                    "twap"
+                } else {
+                    o.trigger.map_or("limit", TriggerKind::word)
+                },
                 "trigger_price": o.trigger.and(o.price).map(|n| n.to_string()),
             }));
         }
@@ -1495,6 +1543,8 @@ mod tests {
             reduce_only: false,
             trigger: None,
             reason: None,
+            twap: false,
+            minutes: None,
             at_ms,
         }
     }
