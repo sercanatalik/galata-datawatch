@@ -26,6 +26,18 @@ break. `galata_broker::grants::Grant` gains `leaf_only`, the same again.
 
 ### Added
 
+**A granted client's TWAP order on a shared account** (`add-exec-twap-orders`).
+A client places the venue's own time-weighted order on a Hyperliquid shared
+account (`type: twap`, `minutes`), held to a new optional limit, `twap_usd`,
+at the newest mid; the venue slices it, within its own slippage cap.
+`galata_wire::exec` gains `Command::PlaceTwap` and `Command::CancelTwap`
+(schema 3), `TwapRecord`, `ClientLimits::twap_usd`, and `twap`/`minutes` on
+an open order and an order update, which breaks a struct literal written
+against them. `galata_broker` gains the `EXEC_TWAPS` bucket and an identity,
+`exec-guard`, that reads it alone: its password must be in the vault before
+the new authorization table is deployed. A restart leaves a running TWAP
+running; a halt and the guard stop galata's, and leave one started by hand.
+
 **Capture: a walked bar width resumes from the record, and the status states
 the request weight spent** (`resume-walk-and-report-capture-weight`). On boot
 each `walk_candles` width is asked, per instrument, from the newest closed bar
