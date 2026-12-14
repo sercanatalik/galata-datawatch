@@ -962,9 +962,11 @@ impl Engine {
                         return Err(format!("insufficient_cash: {free} USDC free"));
                     }
                 }
-                let before = self.initial_margin(account, None) + self.commitments(account);
-                let after = self.initial_margin(account, Some((key, net + side * size, price)))
-                    + self.commitments(account);
+                // The order counts as one more resting order on its side: a
+                // bid beside a resting ask adds no margin the ask had not.
+                let positions = self.initial_margin(account, None);
+                let before = positions + self.commitments(account, None);
+                let after = positions + self.commitments(account, Some((key, open, price)));
                 let equity = self.equity(account);
                 if after > equity && after > before {
                     return Err(format!(
@@ -1212,19 +1214,43 @@ impl Engine {
     }
 
     /// What resting orders that open or add would take in margin when filled.
-    fn commitments(&self, account: &Account) -> Num {
-        account
-            .open
-            .values()
-            .filter(|open| !open.place.reduce_only)
-            .map(|open| {
-                let key: Key = (open.place.venue.clone(), open.place.ticker.clone());
-                let price = open.place.limit_price.unwrap_or(Num::ZERO);
+    ///
+    /// Per instrument, the bids and the asks are each taken as filling
+    /// together, and only the side that would take more is counted: once one
+    /// side fills, the other reduces what it made, so both cannot add at once.
+    /// The venues hold margin for one side, so a grid that rests a bid and an
+    /// ask in each instrument fits the same account here as there.
+    ///
+    /// `candidate` is an order being admitted, with its price, counted as if
+    /// it rested too.
+    fn commitments(&self, account: &Account, candidate: Option<(&Key, &Open, Num)>) -> Num {
+        // Per instrument: the bid size and the ask size, each with the highest
+        // price on its side, used only when the instrument has no mark.
+        let mut sides: BTreeMap<Key, [(Num, Num); 2]> = BTreeMap::new();
+        let resting = account.open.values().map(|open| {
+            let key: Key = (open.place.venue.clone(), open.place.ticker.clone());
+            (key, open, open.place.limit_price.unwrap_or(Num::ZERO))
+        });
+        let candidate = candidate.map(|(key, open, price)| (key.clone(), open, price));
+        for (key, open, price) in resting.chain(candidate) {
+            if open.place.reduce_only {
+                continue;
+            }
+            let side = usize::from(open.place.side == Side::Ask);
+            let entry = &mut sides.entry(key).or_default()[side];
+            entry.0 += open.remaining();
+            entry.1 = entry.1.max(price);
+        }
+        sides
+            .into_iter()
+            .map(|(key, [(bids, bid_price), (asks, ask_price)])| {
                 let net = self.net(account, &key.0, &key.1);
-                let signed = open.sign() * open.remaining();
-                let after = net + signed;
-                (self.position_margin(&key, after, price) - self.position_margin(&key, net, price))
+                let adds = |size: Num, price: Num| {
+                    (self.position_margin(&key, net + size, price)
+                        - self.position_margin(&key, net, price))
                     .max(Num::ZERO)
+                };
+                adds(bids, bid_price).max(adds(-asks, ask_price))
             })
             .sum()
     }
@@ -1387,7 +1413,7 @@ impl Engine {
         let equity = self.equity(account);
         let initial = self.initial_margin(account, None);
         let maintenance = initial / Num::TWO;
-        let commitments = self.commitments(account);
+        let commitments = self.commitments(account, None);
         let below = equity < maintenance;
         let notional: Num = account
             .positions

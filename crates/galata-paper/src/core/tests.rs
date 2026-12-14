@@ -512,6 +512,47 @@ fn an_order_beyond_the_account_is_rejected_for_margin() {
 }
 
 #[test]
+fn a_bid_and_an_ask_resting_in_one_instrument_hold_one_side_of_margin() {
+    let mut rig = Rig::new();
+    rig.command(Command::Reset { cash: n("10000") });
+    rig.btc();
+    // Each side alone takes 4 × 90,005 / 40 = 9,000.5: both fit, as one.
+    let bid = rig.place("bid", "hyperliquid", "BTC", Side::Bid, "4", Some("89000"));
+    assert_eq!(updates(&bid).pop().unwrap().status.as_deref(), Some("open"));
+    let ask = rig.place("ask", "hyperliquid", "BTC", Side::Ask, "4", Some("91000"));
+    let ask = updates(&ask).pop().unwrap();
+    assert_eq!(ask.status.as_deref(), Some("open"), "{:?}", ask.reason);
+    assert_eq!(state(&rig).open.len(), 2);
+}
+
+#[test]
+fn orders_on_one_side_of_an_instrument_add_up() {
+    let mut rig = Rig::new();
+    rig.command(Command::Reset { cash: n("10000") });
+    rig.btc();
+    rig.place("one", "hyperliquid", "BTC", Side::Bid, "4", Some("89000"));
+    rig.place("ask", "hyperliquid", "BTC", Side::Ask, "4", Some("91000"));
+    // Five bid: 11,250.6 of margin, over the 10,000 of equity.
+    let step = rig.place("two", "hyperliquid", "BTC", Side::Bid, "1", Some("88000"));
+    let rejected = updates(&step).pop().unwrap();
+    assert_eq!(rejected.status.as_deref(), Some("rejected"));
+    let reason = rejected.reason.unwrap();
+    assert!(reason.starts_with("insufficient_margin"), "{reason}");
+    assert!(reason.contains("11250.6"), "{reason}");
+}
+
+#[test]
+fn margin_held_for_resting_orders_is_the_larger_side() {
+    let mut rig = Rig::new();
+    rig.command(Command::Reset { cash: n("10000") });
+    rig.btc();
+    rig.place("bid", "hyperliquid", "BTC", Side::Bid, "2", Some("89000"));
+    let step = rig.place("ask", "hyperliquid", "BTC", Side::Ask, "3", Some("91000"));
+    // Three ask: 6,750.375 held, so 3,249.625 can be withdrawn.
+    assert_eq!(margin(&step).withdrawable, Some(n("3249.625")));
+}
+
+#[test]
 fn a_loss_below_maintenance_is_flagged_and_nothing_is_closed() {
     let mut rig = Rig::new();
     rig.command(Command::Reset { cash: n("3000") });
