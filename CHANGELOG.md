@@ -1183,6 +1183,16 @@ take tens of seconds.
 
 ### Fixed
 
+**A paper account holds margin for one side of an instrument's resting
+orders** (`galata-paper`). A resting bid and a resting ask in one instrument
+were each held as if both would fill, though once one fills the other only
+reduces what it made. A grid that rests a bid and an ask in each of its
+instruments was refused for `insufficient_margin` on a paper account the same
+grid fits on the venue, and the algo tried again every few seconds. Per
+instrument, the margin held is now the larger of what its bids and what its
+asks would add; orders on one side still add up, and a new order is counted
+on its side the same way.
+
 **A staged segment that does not read no longer holds every promotion back**
 (`galata-datawatch`, GAL-38). A capture segment torn by a reboot of the host
 ended every merge of its staging partition, so the capture's promotions to
