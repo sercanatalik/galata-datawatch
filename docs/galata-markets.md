@@ -24,7 +24,7 @@ granted (`crates/galata-markets/src/access.rs`):
 | `watcher` | galata-watcher | reads | reads | none | none | none |
 | `operator` | the owner's scripts | reads | reads, writes | both | records, switches | halts and resumes; reads client orders |
 | `risk` | galata-risk | reads | reads | adds to the watchlist | none | none |
-| `mcp` | galata-mcp (`add-exec-shared-accounts`) | reads | reads, writes | none | none | places on the shared accounts named for it, and reads its own ([below](#real-orders-by-hand-a-client-on-a-shared-account)) |
+| `mcp` | galata-mcp (`add-exec-shared-accounts`) | reads | reads, writes | a strategy's PnL start only | none | places on the shared accounts named for it, and reads its own ([below](#real-orders-by-hand-a-client-on-a-shared-account)) |
 | `desk` | the desk app, by tailnet login and no token ([below](#the-listener-admitted-by-tailnet-login)) | reads | reads, writes | both | switches | places on the shared accounts named for it, and reads its own; halts, and does not resume |
 
 | Route | Answers | As |
@@ -588,7 +588,9 @@ GET    /v1/strategies/{venue}/{alias}/{strategy}/pnl-from/history        each st
   - It is kept in the `STRATEGIES` bucket under
     `<venue>.<alias>.pnl-from.<strategy>`: `at`, `marks`, `sources`, the
     `before` it replaced, `by` and `set_at`. `DELETE` leaves a marker with no
-    `at`; `/history` lists each, oldest first. It needs the strategy grant.
+    `at`; `/history` lists each, oldest first. It needs the PnL start
+    grant (`PNL_START_CLIENTS`): every client granted strategy writes, and
+    `mcp`, since a start changes what is reported and nothing that trades.
 - **Every answer** states `computed_at` and the account stream `position` it
   reflects. It is cached per account until that account's own fills, funding,
   orders or holdings, or the overrides, change.

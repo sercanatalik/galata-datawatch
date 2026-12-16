@@ -114,6 +114,12 @@ pub const WATCHLIST_CLIENTS: [&str; 4] = ["controlboard", "operator", "risk", "d
 /// Reading the drill-down needs only the account (and paper) grant.
 pub const STRATEGY_CLIENTS: [&str; 3] = ["controlboard", "operator", "desk"];
 
+/// **The clients granted a strategy's PnL start** (`add-strategy-pnl-start`):
+/// setting and clearing where a strategy's PnL counts from. It changes what
+/// is reported and nothing that trades, so `mcp` is granted it for the
+/// owner, beside every client granted strategy writes.
+pub const PNL_START_CLIENTS: [&str; 4] = ["controlboard", "operator", "desk", "mcp"];
+
 /// **The clients granted paper reads** (`add-paper-trading`, design D10;
 /// `add-strategy-risk`, design D3): they see paper accounts. galata-risk reads
 /// them to measure each as a book of its own, and keeps every one out of the
@@ -417,6 +423,12 @@ pub(crate) mod tests {
             &crate::exec::HALT_CLIENTS[..],
         ] {
             assert!(!list.contains(&"mcp"), "{list:?}");
+        }
+        // It sets and clears a strategy's PnL start, which trades nothing,
+        // beside every client granted strategy writes.
+        assert!(PNL_START_CLIENTS.contains(&"mcp"));
+        for client in STRATEGY_CLIENTS {
+            assert!(PNL_START_CLIENTS.contains(&client), "{client}");
         }
         // It stops an algo, and never enables one (add-mcp-algo-switches):
         // stopping is its own list, beside every client that switches.
