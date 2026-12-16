@@ -483,8 +483,8 @@ moving an order changes no fill, position or cash, only how the account's
 executions are grouped here.
 
 ```text
-GET    /v1/strategies/{venue}/{alias}[?epoch=n&period=p]                 every strategy, totals
-GET    /v1/strategies/{venue}/{alias}/{strategy}[?epoch=n&period=p]      its instruments
+GET    /v1/strategies/{venue}/{alias}[?epoch=n&period=p&lifetime=true]   every strategy, totals
+GET    /v1/strategies/{venue}/{alias}/{strategy}[?epoch=n&period=p&lifetime=true]  its instruments
 GET    /v1/strategies/{venue}/{alias}/{strategy}/fills[?ticker&from&to&epoch]   newest first
 GET    /v1/strategies/{venue}/{alias}/orders/{order_id}/history          each move: strategy, from, by, at
 PUT    /v1/strategies/{venue}/{alias}/orders/{order_id}  {strategy}      move one order
@@ -496,6 +496,9 @@ DELETE /v1/strategies/{venue}/{alias}/openings/{ticker}                  back un
 GET    /v1/strategies/{venue}/{alias}/openings/{ticker}/history
 POST   /v1/strategies/{venue}/{alias}/move    {order_ids, strategy}      move several, all or none checked
 POST   /v1/strategies/{venue}/{alias}/rename  {from, to}                 move everything under `from`
+PUT    /v1/strategies/{venue}/{alias}/{strategy}/pnl-from {at?, marks?}  its PnL from then on
+DELETE /v1/strategies/{venue}/{alias}/{strategy}/pnl-from                its whole history again
+GET    /v1/strategies/{venue}/{alias}/{strategy}/pnl-from/history        each start set or cleared
 ```
 
 - **An order's strategy** is its override by its venue order id, else its
@@ -532,7 +535,7 @@ POST   /v1/strategies/{venue}/{alias}/rename  {from, to}                 move ev
   perpetual. Hyperliquid names a spot pair `@107`: it is resolved to the token
   a buy of it paid its fee in. While a pair has no buy to resolve it by, no
   spot opening is stated (`openings_unknown`, `unresolved_pairs`).
-- **Periods**: `?period=24h|7d|30d|all`, `all` by default. Realised PnL, fees
+- **Periods**: `?period=3h|6h|24h|7d|30d|all`, `all` by default. Realised PnL, fees
   and funding are the period's, by the whole history's average cost;
   positions, entries, unrealised PnL and exposure are now's. Over a period the
   `total` is realised less fees plus funding, and
@@ -565,16 +568,37 @@ POST   /v1/strategies/{venue}/{alias}/rename  {from, to}                 move ev
   `true` when only its factor's price is missing, so its units are still
   stated (`fix-strategy-risk-reasons`); a mark older than a minute is
   `stale`, with no unrealised PnL or total stated.
+- **A strategy's PnL start** (`strategy-pnl-start`): from it on, the
+  strategy's PnL is what it made after it. What it realised, paid in fees and
+  received in funding before is dropped, and each position it held then is
+  entered at its price then, so its PnL is zero at the start: a position held
+  through it realises only the move since. A period that began before the
+  start begins at it. Positions, fills and execution are untouched: it changes
+  only how PnL is stated here, and only for that strategy. `?lifetime=true`
+  reads the whole history as before. Each strategy states its `pnl_from`
+  (micros, `null` with none), and every answer whether it is the `lifetime`.
+  - `PUT … /{strategy}/pnl-from {"at": micros, "marks": {"BTC": "100000"}}`
+    sets it; `at` is now where not given, never in the future (422). Each
+    instrument held at `at` is priced from `marks` where given, else the live
+    mark where `at` is within two minutes of now, else the tape: the close of
+    the minute that ended by `at`, else the open of the one holding it. Where
+    any has no price it is refused (422), naming them, and nothing is
+    stored. A strategy the account has never held is 404. The answer states
+    each price and where it came from (`given`, `live`, `tape`).
+  - It is kept in the `STRATEGIES` bucket under
+    `<venue>.<alias>.pnl-from.<strategy>`: `at`, `marks`, `sources`, the
+    `before` it replaced, `by` and `set_at`. `DELETE` leaves a marker with no
+    `at`; `/history` lists each, oldest first. It needs the strategy grant.
 - **Every answer** states `computed_at` and the account stream `position` it
   reflects. It is cached per account until that account's own fills, funding,
   orders or holdings, or the overrides, change.
 
 ```json
-{"venue": "paper", "alias": "alpha", "epoch": 1, "history_from": null,
+{"venue": "paper", "alias": "alpha", "epoch": 1, "history_from": null, "lifetime": false,
  "period": "all", "total_includes_unrealised": true, "computed_at": 1795981706120555,
  "position": 9, "openings_unknown": [], "unresolved_pairs": [], "strategies": [
   {"strategy": "trend", "realised": "0", "unrealised": "-0.025", "fees": "0",
-   "funding": "0", "total": "-0.025", "stale": false, "unvalued": [],
+   "funding": "0", "total": "-0.025", "stale": false, "unvalued": [], "pnl_from": null,
    "exposure": {"BTC": {"spot": "0", "perp": "50.03", "options": "0", "net": "50.03", "units": 0.05}}}]}
 ```
 

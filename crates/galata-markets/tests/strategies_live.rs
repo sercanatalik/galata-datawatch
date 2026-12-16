@@ -412,6 +412,7 @@ async fn orders_are_grouped_by_strategy_moved_renamed_and_drilled_into_fills() {
             "computed_at",
             "epoch",
             "history_from",
+            "lifetime",
             "openings_unknown",
             "period",
             "position",
@@ -985,6 +986,192 @@ async fn a_real_account_is_attributed_from_its_opening_holding_by_client_id_and_
     // A client with no token issued is refused, as on every account route.
     let (status, _) = rig.ask("GET", path, "nobody", None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+// ---- strategy-pnl-start -----------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_strategys_pnl_counts_from_its_start_and_its_history_stays_readable() {
+    const DAY: i64 = 86_400_000_000;
+    let rig = rig().await;
+    let cid = "0x00000000000000000000000000000def";
+    let (status, _) = rig
+        .ask(
+            "PUT",
+            &format!("/v1/strategies/hyperliquid/acct/client-ids/{cid}"),
+            "operator",
+            Some(json!({"strategy": "trend"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    // `trend` buys 1 at 90,000 twenty days ago and sells half at 95,000
+    // (2,500 realised); it is reset ten days ago at 100,000; it sells 0.25 at
+    // 98,000 two days ago: -500 from the start, 2,000 by its first entry.
+    let broker = &rig._broker;
+    let t = now();
+    for (at, order, side, size, price) in [
+        (t - 20 * DAY, "601", "bid", "1", "90000"),
+        (t - 20 * DAY + 1, "602", "ask", "0.5", "95000"),
+        (t - 2 * DAY, "603", "ask", "0.25", "98000"),
+    ] {
+        ledger(broker, at, real_order(order, Some(cid))).await;
+        ledger(broker, at, real_fill(order, side, size, price)).await;
+    }
+    ledger(broker, t, btc_held("0.25")).await;
+    let path = "/v1/strategies/hyperliquid/acct";
+    let all = rig
+        .until(path, "watcher", |s, b| {
+            s == StatusCode::OK && strategy(b, "trend").is_some()
+        })
+        .await;
+    assert_eq!(
+        strategy(&all, "trend").unwrap()["realised"],
+        "4500",
+        "{all}"
+    );
+    assert_eq!(strategy(&all, "trend").unwrap()["pnl_from"], Value::Null);
+
+    let start = t - 10 * DAY;
+    let put = |body: Value, client: &'static str| {
+        let rig = &rig;
+        async move {
+            rig.ask(
+                "PUT",
+                "/v1/strategies/hyperliquid/acct/trend/pnl-from",
+                client,
+                Some(body),
+            )
+            .await
+        }
+    };
+    // The watcher reads, and is refused the write.
+    assert_eq!(
+        put(json!({"at": start}), "watcher").await.0,
+        StatusCode::FORBIDDEN
+    );
+    // With no tape here, no price ten days ago: refused, naming BTC.
+    let (status, body) = put(json!({"at": start}), "operator").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("BTC"), "{body}");
+    let (status, _) = put(json!({"at": t + DAY}), "operator").await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "a start in the future"
+    );
+    let (status, _) = rig
+        .ask(
+            "PUT",
+            "/v1/strategies/hyperliquid/acct/nobody-here/pnl-from",
+            "operator",
+            Some(json!({"at": start})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, body) = put(json!({"at": start, "marks": {"BTC": "100000"}}), "operator").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (
+            &body["pnl_from"],
+            &body["marks"]["BTC"],
+            &body["sources"]["BTC"]
+        ),
+        (&json!(start), &json!("100000"), &json!("given")),
+        "{body}"
+    );
+    let reset = rig
+        .until(path, "watcher", |_, b| {
+            strategy(b, "trend").is_some_and(|s| s["pnl_from"] == json!(start))
+        })
+        .await;
+    assert_eq!(
+        strategy(&reset, "trend").unwrap()["realised"],
+        "-500",
+        "{reset}"
+    );
+    let week = rig
+        .ask("GET", &format!("{path}?period=7d"), "watcher", None)
+        .await
+        .1;
+    assert_eq!(
+        strategy(&week, "trend").unwrap()["realised"],
+        "-500",
+        "{week}"
+    );
+    let month = rig
+        .ask("GET", &format!("{path}?period=30d"), "watcher", None)
+        .await
+        .1;
+    assert_eq!(
+        strategy(&month, "trend").unwrap()["realised"],
+        "-500",
+        "a period that began before the start begins at it: {month}"
+    );
+    let drill = rig
+        .ask("GET", &format!("{path}/trend"), "watcher", None)
+        .await
+        .1;
+    assert_eq!(drill["pnl_from"], json!(start), "{drill}");
+    assert_eq!(drill["instruments"][0]["entry"], "100000", "{drill}");
+    let lifetime = rig
+        .ask("GET", &format!("{path}?lifetime=true"), "watcher", None)
+        .await
+        .1;
+    assert_eq!(lifetime["lifetime"], true);
+    assert_eq!(
+        strategy(&lifetime, "trend").unwrap()["realised"],
+        "4500",
+        "{lifetime}"
+    );
+    assert_eq!(
+        strategy(&lifetime, "trend").unwrap()["pnl_from"],
+        Value::Null
+    );
+    for period in ["3h", "6h"] {
+        let (status, _) = rig
+            .ask("GET", &format!("{path}?period={period}"), "watcher", None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{period}");
+    }
+
+    // Cleared, kept with its history: the whole history again.
+    let (status, body) = rig
+        .ask(
+            "DELETE",
+            "/v1/strategies/hyperliquid/acct/trend/pnl-from",
+            "operator",
+            None,
+        )
+        .await;
+    assert_eq!(
+        (status, &body["cleared"]),
+        (StatusCode::OK, &json!(true)),
+        "{body}"
+    );
+    rig.until(path, "watcher", |_, b| {
+        strategy(b, "trend").is_some_and(|s| s["realised"] == "4500")
+    })
+    .await;
+    let history = rig
+        .ask(
+            "GET",
+            &format!("{path}/trend/pnl-from/history"),
+            "watcher",
+            None,
+        )
+        .await
+        .1;
+    let changes = history["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 2, "{history}");
+    assert_eq!(
+        (&changes[0]["at"], &changes[0]["by"]),
+        (&json!(start), &json!("operator"))
+    );
+    assert_eq!(
+        (&changes[1]["at"], &changes[1]["before"]),
+        (&Value::Null, &json!(start))
+    );
 }
 
 // ---- consolidate-valuation --------------------------------------------------------

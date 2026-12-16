@@ -15,7 +15,16 @@
 //!   GET    /v1/strategies/{venue}/{alias}/openings/{ticker}/history
 //!   POST   /v1/strategies/{venue}/{alias}/move    {order_ids, strategy}    move several
 //!   POST   /v1/strategies/{venue}/{alias}/rename  {from, to}               rename
+//!   PUT    /v1/strategies/{venue}/{alias}/{strategy}/pnl-from {at?, marks?} PnL from then
+//!   DELETE /v1/strategies/{venue}/{alias}/{strategy}/pnl-from              back to its history
+//!   GET    /v1/strategies/{venue}/{alias}/{strategy}/pnl-from/history
 //! ```
+//!
+//! **A strategy's PnL start** (`strategy-pnl-start`): from it on, a strategy's
+//! PnL is what it made after it. What it realised, paid and received before
+//! is dropped, and each position it held then is entered at its price then,
+//! so its PnL is zero at the start. Positions, fills and execution are
+//! untouched; `?lifetime=true` reads the whole history as before.
 //!
 //! **A strategy is a label, never part of execution**: an order's strategy is
 //! its override in the `STRATEGIES` bucket, by its venue order id, else by the
@@ -136,6 +145,10 @@ pub fn routes(markets: Shared, grant: AccountGrant) -> Router {
             "/v1/strategies/{venue}/{alias}/openings/{ticker}",
             axum::routing::put(move_opening_route).delete(clear_opening_route),
         )
+        .route(
+            "/v1/strategies/{venue}/{alias}/{strategy}/pnl-from",
+            axum::routing::put(set_start_route).delete(clear_start_route),
+        )
         .route("/v1/strategies/{venue}/{alias}/move", post(move_many_route))
         .route("/v1/strategies/{venue}/{alias}/rename", post(rename_route))
         .layer(axum::middleware::from_fn(require_strategy_grant));
@@ -156,6 +169,10 @@ pub fn routes(markets: Shared, grant: AccountGrant) -> Router {
         .route(
             "/v1/strategies/{venue}/{alias}/{strategy}/fills",
             get(fills_route),
+        )
+        .route(
+            "/v1/strategies/{venue}/{alias}/{strategy}/pnl-from/history",
+            get(start_history_route),
         )
         .merge(writes)
         .layer(axum::middleware::from_fn_with_state(
@@ -360,6 +377,56 @@ pub fn opening_key(venue: &str, alias: &str, ticker: &str) -> String {
     format!("{venue}.{alias}.opening.{}", escape(ticker))
 }
 
+/// The key of a strategy's PnL start (`strategy-pnl-start`).
+pub fn pnl_from_key(venue: &str, alias: &str, strategy: &str) -> String {
+    format!("{venue}.{alias}.pnl-from.{strategy}")
+}
+
+/// **A strategy's PnL start, as the bucket keeps it** (`strategy-pnl-start`):
+/// from `at` on, its PnL is what it made after `at`, each instrument it held
+/// then entered at its price then. A clear leaves the marker with no `at`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, Deserialize)]
+pub struct PnlStart {
+    /// From when, in micros; `None` on the marker a clear leaves.
+    pub at: Option<i64>,
+    /// Each instrument the strategy held at `at`, and its price then, a
+    /// decimal string.
+    #[serde(default)]
+    pub marks: BTreeMap<String, String>,
+    /// Where each price came from: `live`, `tape` or `given`.
+    #[serde(default)]
+    pub sources: BTreeMap<String, String>,
+    /// The start before this one, where there was one.
+    pub before: Option<i64>,
+    /// The client that set it.
+    pub by: String,
+    /// When it was set.
+    pub set_at: i64,
+}
+
+/// A strategy's PnL start as the fold applies it: when, and the price each
+/// instrument held then is entered at.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Start {
+    /// In micros: events at or after it count.
+    pub at: i64,
+    /// By instrument.
+    pub marks: BTreeMap<String, Num>,
+}
+
+impl Start {
+    fn of(held: &PnlStart) -> Option<Start> {
+        Some(Start {
+            at: held.at?,
+            marks: held
+                .marks
+                .iter()
+                .filter_map(|(t, m)| Num::from_str(m).ok().map(|m| (t.clone(), m)))
+                .collect(),
+        })
+    }
+}
+
 /// **A ticker as a key's last token**: the bucket's keys hold only
 /// `[-/_=.A-Za-z0-9]`, and tickers hold `:` (`xyz:TSLA`) and `@` (`@107`).
 /// Every byte outside `[A-Za-z0-9_-]` is written `=XX`, so it reads back.
@@ -402,6 +469,8 @@ pub struct Labels {
     pub client_ids: BTreeMap<String, String>,
     /// By the instrument of an opening holding.
     pub openings: BTreeMap<String, String>,
+    /// Each strategy's PnL start, where one is set (`strategy-pnl-start`).
+    pub starts: BTreeMap<String, Start>,
 }
 
 impl Labels {
@@ -534,6 +603,16 @@ async fn overrides(store: &kv::Store, venue: &str, alias: &str) -> Result<Labels
         else {
             continue;
         };
+        if let Some(strategy) = rest.strip_prefix("pnl-from.") {
+            if let Some(start) = serde_json::from_slice::<PnlStart>(&value)
+                .ok()
+                .as_ref()
+                .and_then(Start::of)
+            {
+                held.starts.insert(strategy.to_string(), start);
+            }
+            continue;
+        }
         let Some(strategy) = serde_json::from_slice::<Override>(&value)
             .ok()
             .and_then(|o| o.strategy)
@@ -817,8 +896,30 @@ pub fn fold(
     funding: &[Row],
     strategy_of: impl Fn(&str) -> String,
 ) -> (Books, Vec<Attributed>) {
-    let (books, _, attributed) = fold_until(fills, funding, strategy_of, None);
+    let (books, _, attributed) = fold_until(fills, funding, strategy_of, None, &BTreeMap::new());
     (books, attributed)
+}
+
+/// **A strategy's books from its PnL start on** (`strategy-pnl-start`): what
+/// it realised, paid and received before is dropped, and each position it
+/// holds is entered at its price then. Sizes are untouched. A position with
+/// no price stated has an unknown entry, so no unrealised PnL is stated.
+fn rebase(instruments: &mut BTreeMap<String, Book>, marks: &BTreeMap<String, Num>) {
+    for (ticker, book) in instruments.iter_mut() {
+        book.realised = Num::ZERO;
+        book.unknown_closes = 0;
+        book.fees = Num::ZERO;
+        book.funding = Num::ZERO;
+        if !book.size.is_zero() {
+            match marks.get(ticker) {
+                Some(mark) => {
+                    book.entry = *mark;
+                    book.entry_unknown = false;
+                }
+                None => book.entry_unknown = true,
+            }
+        }
+    }
 }
 
 /// A fill's effect on its instrument's holding, signed, and its fee in USD.
@@ -844,12 +945,35 @@ fn effect(row: &Row) -> (Num, Num) {
 
 /// The fold of [`fold`], and the books as they stood when it reached
 /// `snapshot_at`: a period's start (design D4). With no time, no copy.
+///
+/// Each strategy in `starts` is rebased when the fold reaches its start
+/// (`strategy-pnl-start`): a period that begins before it begins at it.
 pub fn fold_until(
     fills: &[Row],
     funding: &[Row],
     strategy_of: impl Fn(&str) -> String,
     snapshot_at: Option<i64>,
+    starts: &BTreeMap<String, Start>,
 ) -> (Books, Option<Books>, Vec<Attributed>) {
+    let mut pending: Vec<(&String, &Start)> = starts.iter().collect();
+    pending.sort_by_key(|(_, s)| std::cmp::Reverse(s.at));
+    // Rebase every strategy whose start is at or before `t`, in time order.
+    let mut rebase_until = |t: i64, books: &mut Books, snapshot: &mut Option<Books>| {
+        while let Some((strategy, start)) = pending.last().copied() {
+            if start.at > t {
+                break;
+            }
+            pending.pop();
+            let Some(instruments) = books.get_mut(strategy) else {
+                continue;
+            };
+            rebase(instruments, &start.marks);
+            // A period that began before the start begins at it.
+            if let Some(copy) = snapshot.as_mut() {
+                copy.insert(strategy.clone(), instruments.clone());
+            }
+        }
+    };
     // Fills before funding at one time: a payment settles on the position
     // as it stands after that moment's fills.
     let mut events: Vec<(i64, u8, &Row)> = fills
@@ -862,12 +986,13 @@ pub fn fold_until(
     let mut snapshot = None;
     let mut attributed = Vec::new();
     for (t, kind, row) in events {
-        if snapshot.is_none()
-            && let Some(at) = snapshot_at
-            && t >= at
-        {
+        // The snapshot and the starts, in time order: a start at the
+        // snapshot's moment comes after it, and replaces its strategy there.
+        if let Some(at) = snapshot_at.filter(|at| *at <= t && snapshot.is_none()) {
+            rebase_until(at - 1, &mut books, &mut snapshot);
             snapshot = Some(books.clone());
         }
+        rebase_until(t, &mut books, &mut snapshot);
         let ticker = ticker_of(row);
         if kind == 1 {
             split_funding(&mut books, &ticker, num(row, "usdc"));
@@ -913,9 +1038,11 @@ pub fn fold_until(
             row: row.clone(),
         });
     }
-    if snapshot.is_none() && snapshot_at.is_some() {
+    if let Some(at) = snapshot_at.filter(|_| snapshot.is_none()) {
+        rebase_until(at - 1, &mut books, &mut snapshot);
         snapshot = Some(books.clone());
     }
+    rebase_until(i64::MAX, &mut books, &mut snapshot);
     (books, snapshot, attributed)
 }
 
@@ -1531,9 +1658,45 @@ impl Folded {
         self.owned.get(galata_wire::ownership::ticker_of(ticker))
     }
 
-    /// The fold, with the books copied at `since`, a period's start.
+    /// The fold, with the books copied at `since`, a period's start; each
+    /// strategy from its PnL start (`strategy-pnl-start`).
     fn run(&self, since: Option<i64>) -> (Books, Option<Books>, Vec<Attributed>) {
-        fold_until(&self.fills, &self.funding, |id| self.strategy_of(id), since)
+        self.run_with(since, &self.labels.starts)
+    }
+
+    /// The fold over the whole history, every PnL start ignored.
+    fn run_lifetime(&self, since: Option<i64>) -> (Books, Option<Books>, Vec<Attributed>) {
+        self.run_with(since, &BTreeMap::new())
+    }
+
+    fn run_with(
+        &self,
+        since: Option<i64>,
+        starts: &BTreeMap<String, Start>,
+    ) -> (Books, Option<Books>, Vec<Attributed>) {
+        fold_until(
+            &self.fills,
+            &self.funding,
+            |id| self.strategy_of(id),
+            since,
+            starts,
+        )
+    }
+
+    /// The fold as `lifetime` asks.
+    fn read(&self, since: Option<i64>, lifetime: bool) -> (Books, Option<Books>, Vec<Attributed>) {
+        if lifetime {
+            self.run_lifetime(since)
+        } else {
+            self.run(since)
+        }
+    }
+
+    /// Each strategy's PnL start, unless the whole history is asked for.
+    fn start_of(&self, strategy: &str, lifetime: bool) -> Option<i64> {
+        (!lifetime)
+            .then(|| self.labels.starts.get(strategy).map(|s| s.at))
+            .flatten()
     }
 }
 
@@ -1827,8 +1990,12 @@ pub struct ReadQuery {
     /// The paper epoch; the newest when not given. Refused for a real
     /// account.
     pub epoch: Option<u32>,
-    /// `24h`, `7d`, `30d` or `all`, the default (design D4).
+    /// `3h`, `6h`, `24h`, `7d`, `30d` or `all`, the default (design D4).
     pub period: Option<String>,
+    /// `true` for the whole history, every PnL start ignored
+    /// (`strategy-pnl-start`).
+    #[serde(default)]
+    pub lifetime: bool,
 }
 
 /// A period's length, or `None` for all of it.
@@ -1836,24 +2003,27 @@ fn period(asked: Option<&str>) -> Result<Option<i64>, Response> {
     const HOUR: i64 = 3_600_000_000;
     match asked.unwrap_or("all") {
         "all" => Ok(None),
+        "3h" => Ok(Some(3 * HOUR)),
+        "6h" => Ok(Some(6 * HOUR)),
         "24h" => Ok(Some(24 * HOUR)),
         "7d" => Ok(Some(7 * 24 * HOUR)),
         "30d" => Ok(Some(30 * 24 * HOUR)),
         other => Err(refuse(
             StatusCode::BAD_REQUEST,
-            format!("{other:?} is not a period: 24h, 7d, 30d or all"),
+            format!("{other:?} is not a period: 3h, 6h, 24h, 7d, 30d or all"),
         )),
     }
 }
 
 /// What every read answers beside its own: the account, its span, and what
 /// it reflects.
-fn heading(f: &Folded, alias: &str, period: Option<&str>) -> Value {
+fn heading(f: &Folded, alias: &str, period: Option<&str>, lifetime: bool) -> Value {
     json!({
         "venue": f.venue,
         "alias": alias,
         "epoch": f.epoch,
         "history_from": (f.epoch.is_none()).then_some(f.from),
+        "lifetime": lifetime,
         "period": period.unwrap_or("all"),
         "total_includes_unrealised": period.unwrap_or("all") == "all",
         "computed_at": crate::now_micros(),
@@ -1882,7 +2052,8 @@ pub async fn list_route(
         let length = period(q.period.as_deref())?;
         let all = length.is_none();
         let f = folded(&markets, &venue, &alias, q.epoch).await?;
-        let (books, earlier, attributed) = f.run(length.map(|l| crate::now_micros() - l));
+        let (books, earlier, attributed) =
+            f.read(length.map(|l| crate::now_micros() - l), q.lifetime);
         let prices = prices(&markets, &venue, &alias, &books).await;
         let mut strategies = Vec::new();
         for (strategy, instruments) in &books {
@@ -1916,6 +2087,7 @@ pub async fn list_route(
                 "exposure": legs,
                 "unvalued": unvalued,
                 "stale": sum.unrealised.is_none(),
+                "pnl_from": f.start_of(strategy, q.lifetime),
             }));
         }
         // Most recent first: the strategy whose newest fill is latest.
@@ -1935,7 +2107,7 @@ pub async fn list_route(
         });
         Ok::<_, Response>(
             Json(merge(
-                heading(&f, &alias, q.period.as_deref()),
+                heading(&f, &alias, q.period.as_deref(), q.lifetime),
                 json!({ "strategies": strategies }),
             ))
             .into_response(),
@@ -1958,7 +2130,7 @@ pub async fn strategy_route(
         let length = period(q.period.as_deref())?;
         let all = length.is_none();
         let f = folded(&markets, &venue, &alias, q.epoch).await?;
-        let (books, earlier, _) = f.run(length.map(|l| crate::now_micros() - l));
+        let (books, earlier, _) = f.read(length.map(|l| crate::now_micros() - l), q.lifetime);
         let Some(instruments) = books.get(&strategy) else {
             let within = f
                 .epoch
@@ -1999,8 +2171,12 @@ pub async fn strategy_route(
             rows.push(row);
         }
         Ok(Json(merge(
-            heading(&f, &alias, q.period.as_deref()),
-            json!({ "strategy": strategy, "instruments": rows }),
+            heading(&f, &alias, q.period.as_deref(), q.lifetime),
+            json!({
+                "strategy": strategy,
+                "pnl_from": f.start_of(&strategy, q.lifetime),
+                "instruments": rows,
+            }),
         ))
         .into_response())
     };
@@ -2047,7 +2223,7 @@ pub async fn fills_route(
         rows.sort_by_key(|r| std::cmp::Reverse(time_of(r)));
         Ok::<_, Response>(
             Json(merge(
-                heading(&f, &alias, None),
+                heading(&f, &alias, None, false),
                 json!({ "strategy": strategy, "rows": rows }),
             ))
             .into_response(),
@@ -2591,6 +2767,241 @@ pub async fn opening_history_route(
         let store = bucket(&markets).await?;
         let changes = changes(&store, opening_key(&venue, &alias, &ticker)).await;
         Ok::<_, Response>(Json(json!({"ticker": ticker, "changes": changes})).into_response())
+    };
+    match answer.await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+// ---- a strategy's PnL start --------------------------------------------------------
+
+/// How near now a start is for the live marks to be its prices.
+const LIVE_WITHIN_MICROS: i64 = 120_000_000;
+
+/// A start set: when, and prices the client gives for what was held then.
+#[derive(Debug, Default, Deserialize)]
+pub struct StartBody {
+    /// In micros; now where not given.
+    pub at: Option<i64>,
+    /// By instrument, decimal strings: used before the live marks or tape.
+    #[serde(default)]
+    pub marks: BTreeMap<String, String>,
+}
+
+/// **The price of `ticker` at `at` from the tape**: the close of the minute
+/// that ended at or before it, else the open of the minute holding it.
+fn tape_price(root: &std::path::Path, venue: &str, ticker: &str, at: i64) -> Option<Num> {
+    use galata_datawatch::tape::bars::{self, Period, SCALE};
+    let minute = Period::parse("1m").ok()?;
+    // The minute holding `at`, and the one before it, which ended by then.
+    let holding = minute.start_of(at);
+    let ended = holding - minute.micros();
+    let (_, sources) =
+        crate::periods::sources(root, venue, ticker, ended, holding + minute.micros()).ok()?;
+    let raw = match bars::bar_at(&sources, minute, ended, &[]) {
+        Some(bar) => bar.close,
+        None => bars::bar_at(&sources, minute, holding, &[])?.open,
+    };
+    Num::try_from_i128_with_scale(raw, u32::from(SCALE.unsigned_abs()))
+        .ok()
+        .map(|n| n.normalize())
+}
+
+/// One strategy's PnL start key's stored value.
+async fn stored_start(store: &kv::Store, key: &str) -> Option<PnlStart> {
+    let bytes = store.get(key).await.ok()??;
+    serde_json::from_slice(&bytes).ok()
+}
+
+async fn store_start(
+    markets: &Shared,
+    store: &kv::Store,
+    key: &str,
+    value: &PnlStart,
+) -> Result<(), String> {
+    let bytes = axum::body::Bytes::from(serde_json::to_vec(value).expect("serialises"));
+    let kept = value.at.is_some();
+    let seq = crate::state::before(
+        markets,
+        STRATEGIES_BUCKET,
+        key,
+        kept.then_some(&bytes[..]),
+        &value.by,
+    )?;
+    let written = write_override(store, key, kept.then_some("pnl-from"), bytes).await;
+    if written.is_err() {
+        crate::state::failed(markets, STRATEGIES_BUCKET, key, seq, &value.by);
+    }
+    written
+}
+
+/// `PUT /v1/strategies/{venue}/{alias}/{strategy}/pnl-from`: the strategy's
+/// PnL counts from `at` (now where not given). Each instrument it held then
+/// is entered at a price: the client's, else the live mark where `at` is
+/// within two minutes of now, else the tape's. Refused, naming them, where
+/// any has none, and nothing is stored.
+pub async fn set_start_route(
+    State(markets): State<Shared>,
+    Extension(Client(ref client)): Extension<Client>,
+    Path((venue, alias, strategy)): Path<(String, String, String)>,
+    Json(body): Json<StartBody>,
+) -> Response {
+    let answer = async {
+        attributed(&markets, client, &venue, &alias)?;
+        strategy_name(&strategy)?;
+        let now = crate::now_micros();
+        let at = body.at.unwrap_or(now);
+        if at > now {
+            return Err(invalid(format!(
+                "{at} is in the future: a start is now or before"
+            )));
+        }
+        let mut given = BTreeMap::new();
+        for (ticker, mark) in &body.marks {
+            match Num::from_str(mark) {
+                Ok(m) if m.is_sign_positive() && !m.is_zero() => {
+                    given.insert(ticker.clone(), m);
+                }
+                _ => return Err(invalid(format!("{ticker}'s mark {mark:?} is not a price"))),
+            }
+        }
+        let f = folded(&markets, &venue, &alias, None).await?;
+        let (books, held_then, _) = f.run_with(Some(at), &BTreeMap::new());
+        if !books.contains_key(&strategy) {
+            return Err(refuse(
+                StatusCode::NOT_FOUND,
+                format!("no strategy {strategy} on {venue}/{alias}"),
+            ));
+        }
+        let held: Vec<(String, Option<String>)> = held_then
+            .unwrap_or_default()
+            .remove(&strategy)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(_, b)| !b.size.is_zero())
+            .map(|(t, b)| (t, b.venue))
+            .collect();
+        let live = if now - at <= LIVE_WITHIN_MICROS {
+            prices(&markets, &venue, &alias, &books).await.marks
+        } else {
+            BTreeMap::new()
+        };
+        let (mut marks, mut sources, mut missing) = (BTreeMap::new(), BTreeMap::new(), Vec::new());
+        for (ticker, stated_venue) in held {
+            let found = if let Some(m) = given.get(&ticker) {
+                Some((*m, "given"))
+            } else if let Some(m) = live.get(&ticker) {
+                Some((*m, "live"))
+            } else {
+                let (root, tape_venue, t) = (
+                    markets.tape.clone(),
+                    stated_venue.unwrap_or_else(|| venue.clone()),
+                    ticker.clone(),
+                );
+                tokio::task::spawn_blocking(move || tape_price(&root, &tape_venue, &t, at))
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|m| (m, "tape"))
+            };
+            match found {
+                Some((m, source)) => {
+                    marks.insert(ticker.clone(), m.normalize().to_string());
+                    sources.insert(ticker, source.to_string());
+                }
+                None => missing.push(ticker),
+            }
+        }
+        if !missing.is_empty() {
+            return Err(invalid(format!(
+                "no price at {at} for {}: give `marks`, or ask again once the tape holds that minute",
+                missing.join(", ")
+            )));
+        }
+        let store = bucket(&markets).await?;
+        let key = pnl_from_key(&venue, &alias, &strategy);
+        let before = stored_start(&store, &key).await.and_then(|s| s.at);
+        let value = PnlStart {
+            at: Some(at),
+            marks,
+            sources,
+            before,
+            by: client.to_string(),
+            set_at: now,
+        };
+        store_start(&markets, &store, &key, &value)
+            .await
+            .map_err(conflict)?;
+        Ok(Json(json!({
+            "strategy": strategy,
+            "pnl_from": at,
+            "marks": value.marks,
+            "sources": value.sources,
+            "before": before,
+        }))
+        .into_response())
+    };
+    match answer.await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+/// `DELETE /v1/strategies/{venue}/{alias}/{strategy}/pnl-from`: its PnL is
+/// its whole history again.
+pub async fn clear_start_route(
+    State(markets): State<Shared>,
+    Extension(Client(ref client)): Extension<Client>,
+    Path((venue, alias, strategy)): Path<(String, String, String)>,
+) -> Response {
+    let answer = async {
+        attributed(&markets, client, &venue, &alias)?;
+        strategy_name(&strategy)?;
+        let store = bucket(&markets).await?;
+        let key = pnl_from_key(&venue, &alias, &strategy);
+        let Some(before) = stored_start(&store, &key).await.and_then(|s| s.at) else {
+            return Ok(Json(json!({"strategy": strategy, "cleared": false})).into_response());
+        };
+        let value = PnlStart {
+            at: None,
+            marks: BTreeMap::new(),
+            sources: BTreeMap::new(),
+            before: Some(before),
+            by: client.to_string(),
+            set_at: crate::now_micros(),
+        };
+        store_start(&markets, &store, &key, &value)
+            .await
+            .map_err(conflict)?;
+        Ok(Json(json!({"strategy": strategy, "cleared": true, "before": before})).into_response())
+    };
+    match answer.await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+/// `GET /v1/strategies/{venue}/{alias}/{strategy}/pnl-from/history`: each
+/// start set or cleared, in order.
+pub async fn start_history_route(
+    State(markets): State<Shared>,
+    Extension(Client(ref client)): Extension<Client>,
+    Path((venue, alias, strategy)): Path<(String, String, String)>,
+) -> Response {
+    let answer = async {
+        attributed(&markets, client, &venue, &alias)?;
+        token("the strategy", &strategy)?;
+        let store = bucket(&markets).await?;
+        let mut changes = Vec::new();
+        if let Ok(mut history) = store.history(pnl_from_key(&venue, &alias, &strategy)).await {
+            while let Some(Ok(entry)) = history.next().await {
+                if let Ok(s) = serde_json::from_slice::<PnlStart>(&entry.value) {
+                    changes.push(serde_json::to_value(s).unwrap_or(Value::Null));
+                }
+                if entry.delta == 0 {
+                    break;
+                }
+            }
+        }
+        Ok::<_, Response>(Json(json!({"strategy": strategy, "changes": changes})).into_response())
     };
     match answer.await {
         Ok(r) | Err(r) => r,
@@ -3178,7 +3589,13 @@ mod tests {
             "size": "1", "price": "1500", "fee": "0", "at_micros": now - 20 * DAY + 1,
             "direction": "Close Long"}),
         ));
-        let (books, earlier, _) = fold_until(&fills, &[], |_| "trend".into(), Some(now - 7 * DAY));
+        let (books, earlier, _) = fold_until(
+            &fills,
+            &[],
+            |_| "trend".into(),
+            Some(now - 7 * DAY),
+            &BTreeMap::new(),
+        );
         let earlier = earlier.unwrap();
         let btc = books["trend"]["BTC"].since(earlier.get("trend").and_then(|i| i.get("BTC")));
         let eth = books["trend"]["ETH"].since(earlier.get("trend").and_then(|i| i.get("ETH")));
@@ -3189,6 +3606,165 @@ mod tests {
             "500 realised twenty days ago is outside 7D"
         );
         assert_eq!(books["trend"]["ETH"].realised, n("500"));
+    }
+
+    // ---- strategy-pnl-start -------------------------------------------------------
+
+    /// Momentum buys 1 at 100, sells half at 110 (5 realised), pays a fee and
+    /// funding, is reset at 30 with the mark at 120, then sells the rest at
+    /// 130. Trend trades beside it, never reset.
+    fn started() -> (Vec<Row>, Vec<Row>) {
+        let mut fills = vec![
+            fill("p1", "bid", "1", "100", 10),
+            fill("p2", "ask", "0.5", "110", 20),
+            fill("p3", "ask", "0.5", "130", 40),
+            fill("t1", "bid", "1", "100", 10),
+            fill("t2", "ask", "1", "90", 40),
+        ];
+        fills[0].insert("fee".into(), json!("1"));
+        (fills, vec![funding("2", 25)])
+    }
+
+    fn of(id: &str) -> String {
+        if id.starts_with('p') {
+            "momentum"
+        } else {
+            "trend"
+        }
+        .into()
+    }
+
+    fn starts(at: i64, marks: &[(&str, &str)]) -> BTreeMap<String, Start> {
+        BTreeMap::from([(
+            "momentum".to_string(),
+            Start {
+                at,
+                marks: marks.iter().map(|(t, m)| (t.to_string(), n(m))).collect(),
+            },
+        )])
+    }
+
+    #[test]
+    fn a_strategy_counts_from_its_start_with_what_it_held_entered_at_the_price_then() {
+        let (fills, funding) = started();
+        let (books, _, _) = fold_until(&fills, &funding, of, None, &starts(30, &[("BTC", "120")]));
+        let momentum = &books["momentum"]["BTC"];
+        assert_eq!(momentum.size, Num::ZERO, "sizes are untouched");
+        assert_eq!(momentum.realised, n("5"), "only the move from 120 to 130");
+        assert_eq!((momentum.fees, momentum.funding), (Num::ZERO, Num::ZERO));
+        assert_eq!(
+            books["trend"]["BTC"].realised,
+            n("-10"),
+            "trend is not reset"
+        );
+        let (lifetime, _, _) = fold_until(&fills, &funding, of, None, &BTreeMap::new());
+        assert_eq!(lifetime["momentum"]["BTC"].realised, n("20"));
+        assert_eq!(lifetime["momentum"]["BTC"].fees, n("1"));
+    }
+
+    #[test]
+    fn a_strategys_pnl_is_zero_at_its_start() {
+        let (fills, funding) = started();
+        let (books, _, _) = fold_until(
+            &fills[..2],
+            &funding,
+            of,
+            None,
+            &starts(30, &[("BTC", "120")]),
+        );
+        let momentum = &books["momentum"]["BTC"];
+        assert_eq!((momentum.size, momentum.entry), (n("0.5"), n("120")));
+        let prices = Prices {
+            marks: BTreeMap::from([("BTC".to_string(), n("120"))]),
+            ..Prices::default()
+        };
+        let (_, figures, _) = instrument_json(MAIN, "BTC", momentum, None, true, &prices);
+        assert_eq!(figures.total(true), Some(Num::ZERO));
+    }
+
+    #[test]
+    fn a_period_that_began_before_the_start_begins_at_it() {
+        let (fills, funding) = started();
+        let start = starts(30, &[("BTC", "120")]);
+        for since in [0, 15, 30] {
+            let (books, earlier, _) = fold_until(&fills, &funding, of, Some(since), &start);
+            let before = earlier
+                .as_ref()
+                .and_then(|e| e.get("momentum"))
+                .and_then(|i| i.get("BTC"));
+            let (realised, fees, paid) = books["momentum"]["BTC"].since(before);
+            assert_eq!(realised, Some(n("5")), "a period from {since}");
+            assert_eq!(
+                (fees, paid),
+                (Num::ZERO, Num::ZERO),
+                "a period from {since}"
+            );
+        }
+        // A period that begins after the start and after the last close.
+        let (books, earlier, _) = fold_until(&fills, &funding, of, Some(45), &start);
+        let before = earlier
+            .as_ref()
+            .and_then(|e| e.get("momentum"))
+            .and_then(|i| i.get("BTC"));
+        assert_eq!(books["momentum"]["BTC"].since(before).0, Some(Num::ZERO));
+    }
+
+    #[test]
+    fn a_position_held_at_the_start_with_no_price_has_no_known_entry() {
+        let (fills, funding) = started();
+        let (books, _, _) = fold_until(&fills[..2], &funding, of, None, &starts(30, &[]));
+        assert!(books["momentum"]["BTC"].entry_unknown);
+        let (_, figures, _) = instrument_json(
+            MAIN,
+            "BTC",
+            &books["momentum"]["BTC"],
+            None,
+            true,
+            &Prices::default(),
+        );
+        assert_eq!(figures.total(true), None, "no total over an unknown entry");
+    }
+
+    #[test]
+    fn a_start_after_every_event_still_applies() {
+        let (fills, funding) = started();
+        let (books, _, _) = fold_until(
+            &fills[..2],
+            &funding,
+            of,
+            None,
+            &starts(99, &[("BTC", "150")]),
+        );
+        let momentum = &books["momentum"]["BTC"];
+        assert_eq!((momentum.realised, momentum.entry), (Num::ZERO, n("150")));
+    }
+
+    #[test]
+    fn a_start_is_read_from_the_bucket_by_its_strategy() {
+        let held = PnlStart {
+            at: Some(30),
+            marks: BTreeMap::from([("xyz:NVDA".to_string(), "120.5".to_string())]),
+            sources: BTreeMap::new(),
+            before: None,
+            by: "desk".into(),
+            set_at: 31,
+        };
+        let start = Start::of(&held).unwrap();
+        assert_eq!((start.at, start.marks["xyz:NVDA"]), (30, n("120.5")));
+        let cleared = PnlStart { at: None, ..held };
+        assert_eq!(Start::of(&cleared), None, "a cleared start applies none");
+        assert_eq!(
+            pnl_from_key("hyperliquid", "acct", "momentum"),
+            "hyperliquid.acct.pnl-from.momentum"
+        );
+    }
+
+    #[test]
+    fn the_short_periods_are_offered() {
+        const HOUR: i64 = 3_600_000_000;
+        assert_eq!(period(Some("3h")).unwrap(), Some(3 * HOUR));
+        assert_eq!(period(Some("6h")).unwrap(), Some(6 * HOUR));
+        assert!(period(Some("2h")).is_err());
     }
 
     // ---- consolidate-valuation --------------------------------------------------
@@ -3300,7 +3876,7 @@ mod tests {
         ] {
             fill.insert(k.into(), v);
         }
-        let (books, _, _) = fold_until(&[fill], &[], |_| "s1".into(), None);
+        let (books, _, _) = fold_until(&[fill], &[], |_| "s1".into(), None, &BTreeMap::new());
         assert_eq!(books["s1"]["BTC"].venue.as_deref(), Some("derive-xyz"));
     }
 
