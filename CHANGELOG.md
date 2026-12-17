@@ -1197,6 +1197,15 @@ take tens of seconds.
 
 ### Fixed
 
+**An exec guard no longer cancels on one failed read of galata-exec's
+report** (`galata-exec`, `guard-keeps-last-heartbeat`). The report is
+replaced by a rename every 5 s, and from the guard's container the file can be
+missing for about 200 ms. The guard took such a read for a stale heartbeat and
+cancelled every algo order, though galata-exec was healthy and the declared
+limit is 20 s. It now judges the last heartbeat it read, which still goes
+stale on its own if galata-exec stops. Both guards' reports gain
+`heartbeat_reads_failed`, the count of such reads since the guard started.
+
 **A paper account holds margin for one side of an instrument's resting
 orders** (`galata-paper`). A resting bid and a resting ask in one instrument
 were each held as if both would fill, though once one fills the other only

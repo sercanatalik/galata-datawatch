@@ -68,6 +68,9 @@ pub struct GuardReport {
     pub exec_heartbeat_ms: Option<u64>,
     /// Whether that heartbeat was stale.
     pub stale: bool,
+    /// The reads of galata-exec's report that failed since the guard
+    /// started; each left the heartbeat as last read.
+    pub heartbeat_reads_failed: u64,
     /// When it last cancelled because galata-exec had stopped, and how many.
     pub last_cancelled: Option<(u64, usize)>,
     /// Its last failure, with its time.
@@ -746,6 +749,81 @@ mod tests {
         v.rest(SUB, None);
         let mut g = guard(&v).await;
         assert_eq!(g.check(None, 1).await, 1);
+    }
+
+    // --- A read of galata-exec's report that fails is not a stale
+    //     heartbeat (`guard-keeps-last-heartbeat`).
+
+    fn beat_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("guard-beat-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::run::write_status(
+            &dir,
+            &crate::run::exec_status("hyperliquid"),
+            &serde_json::json!({"heartbeat_ms": 100_000}),
+        )
+        .unwrap();
+        dir
+    }
+
+    fn report_gone(dir: &std::path::Path) {
+        std::fs::remove_file(dir.join(crate::run::exec_status("hyperliquid"))).unwrap();
+    }
+
+    #[tokio::test]
+    async fn one_failed_read_of_the_report_cancels_nothing() {
+        let v = Standin::default();
+        v.rest(SUB, None);
+        let mut g = guard(&v).await;
+        let dir = beat_dir("one");
+        let mut beats = crate::run::HeartbeatReader::default();
+        let beat = beats.read(&dir, "hyperliquid");
+        assert_eq!(g.check(beat, 105_000).await, 0);
+        // The file missing, as it is to another container mid-replacement.
+        report_gone(&dir);
+        let beat = beats.read(&dir, "hyperliquid");
+        assert_eq!(
+            g.check(beat, 110_000).await,
+            0,
+            "the kept heartbeat is ten seconds old"
+        );
+        assert!(!g.report.stale);
+        assert_eq!(v.open_on(SUB).len(), 1);
+        assert_eq!(beats.failed(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_report_that_stays_unreadable_cancels_once_the_kept_heartbeat_is_stale() {
+        let v = Standin::default();
+        v.rest(SUB, None);
+        let mut g = guard(&v).await;
+        let dir = beat_dir("stays");
+        let mut beats = crate::run::HeartbeatReader::default();
+        beats.read(&dir, "hyperliquid");
+        report_gone(&dir);
+        let beat = beats.read(&dir, "hyperliquid");
+        assert_eq!(g.check(beat, 119_000).await, 0, "nineteen seconds old");
+        let beat = beats.read(&dir, "hyperliquid");
+        assert_eq!(g.check(beat, 121_000).await, 1, "twenty-one seconds old");
+        assert!(g.report.stale);
+        assert!(v.open_on(SUB).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_guard_that_never_read_a_heartbeat_judges_it_stale() {
+        let v = Standin::default();
+        v.rest(SUB, None);
+        let mut g = guard(&v).await;
+        let dir = beat_dir("never");
+        report_gone(&dir);
+        let mut beats = crate::run::HeartbeatReader::default();
+        let beat = beats.read(&dir, "hyperliquid");
+        assert_eq!(beat, None);
+        assert_eq!(g.check(beat, 1).await, 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     // --- A client's take-profit or stop-loss outlives galata-exec
