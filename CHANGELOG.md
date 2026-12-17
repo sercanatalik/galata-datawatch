@@ -1140,6 +1140,20 @@ take tens of seconds.
 
 ### Removed
 
+- **Off-site backup is retired** (`retire-offsite-backup`). **Breaking for
+  operations**: nothing copies this machine's record off it any more. The
+  `galata-backup` crate is gone with its three binaries (`galata-backup`,
+  `galata-backup-run`, `galata-restore-test`), and so are the `backup` and
+  `backup-job` images, `deploy/nas/`, `var/backup.toml` and the
+  `GALATA_BACKUP_*` secrets. `galata_broker` no longer has the `backup`
+  identity (`GALATA_BACKUP`, `GALATA_BACKUP_INBOX`) or the `backup` consumers
+  (`BACKUP_CONSUMER`, `BACKED_UP`, `backup_consumer`, `apply_consumers`), and
+  the generated authorization file no longer names `backup` or
+  `GALATA_BROKER_PASSWORD_BACKUP`. `galata_datawatch::health` loses
+  `Reports::backups`, `backup_copy` and `restore_test`, `CopyLag` and their
+  findings. `install-services.sh` refuses to install a `backup:*` service
+  and still removes one with `--uninstall`. `var/state` and galata-markets'
+  rebuild from it are unchanged. See [The state folder](docs/state-folder.md).
 - **No Python signals calculator and no research library in production**
   (`retire-galata-research-from-production`). Every signal is computed and
   committed by `galata-quant-signals`, so `derive-the-signals` loses its

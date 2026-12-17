@@ -313,7 +313,6 @@ pub(crate) mod tests {
             algo_records: None,
             execs: Vec::new(),
             state_sync: None,
-            ..Default::default()
         };
         serde_json::to_string(&galata_datawatch::health::judge(
             &reports,

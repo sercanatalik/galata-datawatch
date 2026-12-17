@@ -73,7 +73,7 @@ problems=()
 fresh
 plist com.galata.nats true; job com.galata.nats 101 0
 plist com.galata.watcher.lane true; job com.galata.watcher.lane 102 0
-plist com.galata.backup.records false; job com.galata.backup.records - 0
+plist com.galata.tape-copy false; job com.galata.tape-copy - 0
 plist com.galata.old true
 report || problems+=("a report with every job running failed: $(cat "$T/out")")
 [[ "$(field 'v["schema"]')" == 1 ]] || problems+=("the report is not schema 1")
