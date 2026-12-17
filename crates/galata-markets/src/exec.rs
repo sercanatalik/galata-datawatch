@@ -342,6 +342,25 @@ async fn priced(markets: &Shared, venue: &str, coins: &[String], view: &mut View
     }
 }
 
+/// A placement's or amendment's coin, side and size; nothing for a cancel.
+fn order_terms(command: &Command) -> Option<(String, Side, Num)> {
+    match command {
+        Command::Place(p) => Some((
+            checks::coin(p.ticker.as_str(), p.dex.as_deref()),
+            p.side,
+            p.size,
+        )),
+        Command::Amend {
+            ticker,
+            dex,
+            side,
+            size,
+            ..
+        } => Some((checks::coin(ticker.as_str(), dex.as_deref()), *side, *size)),
+        _ => None,
+    }
+}
+
 /// **A paused algo's placement or amendment** (`add-controlroom-algos`):
 /// admitted only where it reduces the strategy's own position in the coin, as
 /// the strategy window states it. A cancel is never refused.
@@ -349,22 +368,36 @@ fn paused(name: &str, record: &Record, command: &Command, view: &View) -> Result
     if !record.paused {
         return Ok(());
     }
-    let (coin, side, size) = match command {
-        Command::Place(p) => (
-            checks::coin(p.ticker.as_str(), p.dex.as_deref()),
-            p.side,
-            p.size,
-        ),
-        Command::Amend {
-            ticker,
-            dex,
-            side,
-            size,
-            ..
-        } => (checks::coin(ticker.as_str(), dex.as_deref()), *side, *size),
-        _ => return Ok(()),
+    let Some((coin, side, size)) = order_terms(command) else {
+        return Ok(());
     };
     algos::while_paused(name, held(view, &coin), side, size)
+}
+
+/// **An algo's VaR budget** (`add-algo-var-budget`): where its record states
+/// `var_99_usd`, a placement or amendment that opens or adds to a position is
+/// admitted only while its strategy's own VaR, as galata-risk last measured
+/// it, is within the budget; without a fresh measurement it is refused. One
+/// that reduces is always admitted, and a cancel is never refused.
+async fn var_budget(
+    markets: &Shared,
+    name: &str,
+    record: &Record,
+    command: &Command,
+    view: &View,
+) -> Result<(), Response> {
+    let Some(budget) = record.limits.as_ref().and_then(|l| l.var_budget()) else {
+        return Ok(());
+    };
+    let Some((coin, side, size)) = order_terms(command) else {
+        return Ok(());
+    };
+    if algos::reducing(held(view, &coin), side, size) {
+        return Ok(());
+    }
+    let account = format!("{}/{}", record.venue, record.alias);
+    let var = crate::risk::strategy_var(markets, &account, &record.strategy).await;
+    algos::within_var_budget(name, budget, var)
 }
 
 /// The strategy's own position in a coin, signed; nothing where it holds none.
@@ -578,6 +611,7 @@ pub async fn place_route(
         let coin = checks::command_coin(&command);
         let v = view(&markets, &venue, &alias, &strategy, coin.as_deref()).await;
         paused(&name, &record, &command, &v)?;
+        var_budget(&markets, &name, &record, &command, &v).await?;
         checks::check_algo(&command, &strategy, limits(&record).as_ref(), &v).map_err(refused)?;
         if let Command::Place(p) = &command {
             markets.routed.routed(&p.cloid, &p.ticker, p.dex.as_deref());
@@ -745,6 +779,7 @@ pub async fn amend_route(
         let coin = checks::command_coin(&command);
         let v = view(&markets, &venue, &alias, &record.strategy, coin.as_deref()).await;
         paused(&name, &record, &command, &v)?;
+        var_budget(&markets, &name, &record, &command, &v).await?;
         checks::check_algo(&command, &record.strategy, limits(&record).as_ref(), &v)
             .map_err(refused)?;
         publish(

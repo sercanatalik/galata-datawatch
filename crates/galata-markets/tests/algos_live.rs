@@ -23,7 +23,8 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use galata_broker::{
-    BUS_ADMIN, BUS_ADMIN_INBOX, GALATA_MARKETS, GALATA_MARKETS_INBOX, Subject, streams,
+    BUS_ADMIN, BUS_ADMIN_INBOX, GALATA_MARKETS, GALATA_MARKETS_INBOX, GALATA_RISK,
+    GALATA_RISK_INBOX, Subject, streams,
 };
 use galata_datawatch::config::{ConfigError, Secret, SecretSource};
 use galata_markets::access::{Tokens, token_var};
@@ -2138,6 +2139,124 @@ async fn a_paused_algo_on_a_real_account_may_only_reduce_its_position() {
         )
         .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+}
+
+/// `add-algo-var-budget`: an algo whose record states a VaR budget places an
+/// order that opens or adds to a position only while its strategy's own VaR,
+/// as galata-risk last measured it, is within the budget and fresh; one that
+/// reduces is placed whatever its VaR.
+#[tokio::test(flavor = "multi_thread")]
+async fn over_its_var_budget_or_unmeasured_an_algo_may_only_reduce() {
+    let rig = rig().await;
+    reports(&rig, &[], now_ms());
+    let (status, body) = rig
+        .op(
+            "PUT",
+            "/v1/algos/a1",
+            Some(json!({
+                "strategy": "s1", "venue": "hyperliquid", "alias": "acct_s2",
+                "token_sha256": digest(A1.as_bytes()),
+                "scope": [{"venue": "hyperliquid", "ticker": "BTC"}],
+                "limits": {"order_usd": "1000", "instrument_usd": "5000", "gross_usd": "8000",
+                           "var_99_usd": "1300"},
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(body["limits"]["var_99_usd"], "1300", "{body}");
+    rig.switch("a1", true, Who::Client("controlboard")).await;
+    window(
+        &rig,
+        "s1",
+        "positions",
+        json!({"as_of_ms": 1, "positions": [
+            {"coin": "BTC", "size": "2", "entry_price": "100"}]}),
+    )
+    .await;
+    window(
+        &rig,
+        "s1",
+        "open_orders",
+        json!({"as_of_ms": 1, "orders": []}),
+    )
+    .await;
+    let risk = async_nats::jetstream::new(
+        connect_with(
+            &rig._broker,
+            GALATA_RISK,
+            async_nats::ConnectOptions::new().custom_inbox_prefix(GALATA_RISK_INBOX),
+        )
+        .await,
+    );
+    let measure = |var: f64, age_micros: i64| {
+        let at = i64::try_from(now_ms()).unwrap() * 1_000 - age_micros;
+        let m = json!({"measured_at": at, "unmeasured": [], "books_unmeasured": [],
+            "strategies_unmeasured": [], "books": [{"name": "Algo", "parts": [
+                {"account": "hyperliquid/acct_s2", "strategy": "s1", "var_alone_usd": var}]}]});
+        let risk = risk.clone();
+        async move {
+            risk.publish("risk.book.figures", m.to_string().into())
+                .await
+                .unwrap()
+                .await
+                .expect("stored");
+        }
+    };
+    let path = "/v1/exec/hyperliquid/acct_s2/orders";
+    let send = |id: &'static str, side: &'static str, size: &'static str| {
+        rig.ask(
+            "POST",
+            path,
+            Who::Token(A1),
+            Some(real_order(id, side, size, "100", json!({}))),
+        )
+    };
+
+    // Within its budget, an add is placed.
+    measure(1_200.0, 60_000_000).await;
+    let (status, body) = send("a1-r1-1", "buy", "1").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    // Over it: an add is refused, a reduction placed.
+    measure(1_400.0, 0).await;
+    let before = commands(&rig).await.len();
+    for (id, side, size) in [("a1-r1-2", "buy", "1"), ("a1-r1-3", "sell", "3")] {
+        let (status, body) = send(id, side, size).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let why = body["error"].as_str().unwrap();
+        assert!(why.contains("over its VaR budget"), "{body}");
+        assert!(why.contains("$1400") && why.contains("$1300"), "{body}");
+    }
+    assert_eq!(
+        commands(&rig).await.len(),
+        before,
+        "nothing refused is published"
+    );
+    let (status, body) = send("a1-r1-4", "sell", "1").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+    // A measurement too old to judge by refuses an add too.
+    measure(100.0, 20 * 60 * 1_000_000).await;
+    let (status, body) = send("a1-r1-5", "buy", "1").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("cannot be read"),
+        "{body}"
+    );
+
+    // Raising the budget while enabled is refused; lowering it is not.
+    let limits = |var: &str| {
+        json!({"order_usd": "1000", "instrument_usd": "5000", "gross_usd": "8000",
+               "var_99_usd": var})
+    };
+    let (status, body) = rig
+        .op("PUT", "/v1/algos/a1/limits", Some(limits("2000")))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, body) = rig
+        .op("PUT", "/v1/algos/a1/limits", Some(limits("1000")))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 }
 
 /// `add-controlroom-algos`, `algo-status`: the reads give each algo's status
