@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  One periodic galata job, for launchd (add-state-backup): a backup, or the
-  restore test.
+  One periodic galata job, for launchd: development's hourly tape copy
+  (tape-copy).
 
   A TEMPLATE, never loaded as it stands: @LABEL@, @REPO@, @SERVICE@, @ARG@,
   @LOG@ and @SCHEDULE@ are rendered by scripts/install-services.sh into

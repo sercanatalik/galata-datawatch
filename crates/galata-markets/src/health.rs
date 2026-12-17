@@ -122,15 +122,6 @@ pub fn reports(markets: &crate::Markets) -> Reports {
             .state_sync
             .as_ref()
             .and_then(|s| serde_json::to_value(s).ok()),
-        // Each backup job's report, the live copy's lag and the restore
-        // test's report (add-state-backup).
-        backups: kept
-            .names(folder, "backup-", now)
-            .iter()
-            .filter_map(|name| document(name))
-            .collect(),
-        backup_copy: markets.backup_copy.lags(),
-        restore_test: document(galata_datawatch::health::RESTORE_TEST_REPORT),
     }
 }
 
@@ -326,29 +317,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stale_backup_and_a_failed_restore_test_in_the_folder_are_judged() {
+    async fn a_backup_report_left_in_the_folder_is_not_judged() {
+        // Off-site backup is retired (`retire-offsite-backup`): a report an
+        // old backup job left behind states nothing, however old.
         let (dir, markets) = deployment();
         let status = dir.path().join("status");
         let now = crate::now_micros();
         std::fs::write(
             status.join("backup-records.json"),
             serde_json::json!({"repo": "records", "repository": "galata-records",
-                "last_success_micros": now - 4 * 3_600_000_000_i64,
-                "last_failure": [now - 60_000_000, "restic exited 1: the backup host did not answer"],
-                "written_micros": now - 60_000_000})
+                "last_success_micros": now - 30 * 86_400_000_000_i64,
+                "written_micros": now - 30 * 86_400_000_000_i64})
             .to_string(),
         )
         .unwrap();
         std::fs::write(
             status.join("restore-test.json"),
-            serde_json::json!({"ran_micros": now - 3_600_000_000_i64, "ok": false,
-                "failed_step": "read the ledger record", "why": "no record"})
-            .to_string(),
+            serde_json::json!({"ran_micros": now - 30 * 86_400_000_000_i64, "ok": false})
+                .to_string(),
         )
         .unwrap();
         let (_, body) = ask(markets, "/v1/health", None).await;
-        assert!(body.contains("backup:records/stale"), "{body}");
-        assert!(body.contains("backup:restore-test/failed"), "{body}");
+        assert!(!body.contains("backup:"), "{body}");
     }
 
     #[tokio::test]

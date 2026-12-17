@@ -206,17 +206,6 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
             admin.push(format!("$JS.API.STREAM.{verb}.{}", stream.name));
         }
     }
-    // And the backup host's durable consumers (`add-state-backup`, design
-    // D3): created and read by name, on the streams they follow alone.
-    let consumer = crate::streams::BACKUP_CONSUMER;
-    for stream in crate::streams::BACKED_UP {
-        admin.push(format!("$JS.API.CONSUMER.CREATE.{stream}.{consumer}"));
-        admin.push(format!("$JS.API.CONSUMER.CREATE.{stream}.{consumer}.>"));
-        admin.push(format!(
-            "$JS.API.CONSUMER.DURABLE.CREATE.{stream}.{consumer}"
-        ));
-        admin.push(format!("$JS.API.CONSUMER.INFO.{stream}.{consumer}"));
-    }
     grants.push(Grant {
         identity: BUS_ADMIN.into(),
         publish: admin,
@@ -330,12 +319,6 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
         "$JS.API.STREAM.MSG.GET.{}",
         crate::streams::STRATEGY_WINDOW_STREAM
     ));
-    // Each backed-up stream's oldest change the live copy has not
-    // acknowledged, read by sequence for when it was written
-    // (`add-state-backup`): streams galata-markets already writes.
-    for stream in crate::streams::BACKED_UP {
-        markets.push(format!("$JS.API.STREAM.MSG.GET.{stream}"));
-    }
     grants.push(Grant {
         identity: GALATA_MARKETS.into(),
         publish: markets,
@@ -405,28 +388,10 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
         subscribe: vec![format!("{GALATA_EXEC_INBOX}.>")],
         leaf_only: false,
     });
-    // **The backup host** (`add-state-backup`, design D3): it fetches from
-    // and acknowledges the durable consumers the broker's start made for it,
-    // and nothing else — no data subject, no key, no consumer of its own, no
-    // other stream. It hears only its own inbox.
-    let mut backup = Vec::new();
-    let consumer = crate::streams::BACKUP_CONSUMER;
-    for stream in crate::streams::BACKED_UP {
-        backup.push(format!("$JS.API.STREAM.INFO.{stream}"));
-        backup.push(format!("$JS.API.CONSUMER.INFO.{stream}.{consumer}"));
-        backup.push(format!("$JS.API.CONSUMER.MSG.NEXT.{stream}.{consumer}"));
-        backup.push(format!("$JS.ACK.{stream}.{consumer}.>"));
-    }
     // **The development feed** (`feed-dev-from-production-markets`): a
     // development broker's leaf connection, admitted on the leaf port alone.
     // On a broker with no leaf listener it admits nothing.
     grants.push(dev_feed(venues));
-    grants.push(Grant {
-        identity: GALATA_BACKUP.into(),
-        publish: backup,
-        subscribe: vec![format!("{GALATA_BACKUP_INBOX}.>")],
-        leaf_only: false,
-    });
     // **galata-exec's guard, which only reads the TWAP records**
     // (`add-exec-twap-orders`, design D2): the bucket's stream described, its
     // keys listed through a consumer of its own, a key read directly. No
@@ -555,13 +520,6 @@ pub const GALATA_EXEC_GUARD: &str = "exec-guard";
 
 /// The inbox prefix [`GALATA_EXEC_GUARD`] connects with.
 pub const GALATA_EXEC_GUARD_INBOX: &str = "_INBOX_EXEC_GUARD";
-/// The backup host's identity (`add-state-backup`): it may only fetch from and
-/// acknowledge its own consumers.
-pub const GALATA_BACKUP: &str = "backup";
-
-/// The inbox prefix [`GALATA_BACKUP`] connects with, and the only one it may
-/// hear on.
-pub const GALATA_BACKUP_INBOX: &str = "_INBOX_BACKUP";
 
 /// galata-risk's identity (`add-risk-controls`): the one publisher of `risk.>`.
 pub const GALATA_RISK: &str = "risk";
@@ -870,9 +828,8 @@ mod tests {
             admin
                 .publish
                 .iter()
-                .all(|s| s.starts_with("$JS.API.STREAM.")
-                    || s.starts_with("$JS.API.CONSUMER.") && s.contains(".backup")),
-            "it publishes no data, and makes the backup consumers alone: {:?}",
+                .all(|s| s.starts_with("$JS.API.STREAM.")),
+            "it publishes no data, and makes no consumer: {:?}",
             admin.publish
         );
         assert!(
@@ -1062,7 +1019,6 @@ mod tests {
                 || grant.identity == GALATA_ALGOS
                 || grant.identity == GALATA_EXEC
                 || grant.identity == GALATA_EXEC_GUARD
-                || grant.identity == GALATA_BACKUP
                 || grant.identity.starts_with("datawatch-")
             {
                 continue;
@@ -1250,22 +1206,20 @@ mod tests {
     }
 
     #[test]
-    fn the_backup_host_fetches_and_acknowledges_its_own_consumers_alone() {
+    fn no_backup_identity_is_granted() {
+        // Off-site backup is retired (`retire-offsite-backup`): no identity
+        // named `backup`, and no grant names a `backup` consumer.
         let grants = table(&["hyperliquid"], &["hyperliquid"]);
-        let backup = grants.iter().find(|g| g.identity == GALATA_BACKUP).unwrap();
-        for subject in &backup.publish {
-            assert!(subject.starts_with('$'), "no data subject: {subject}");
-            assert!(
-                subject.ends_with(".backup")
-                    || subject.contains(".backup.")
-                    || subject.starts_with("$JS.API.STREAM.INFO."),
-                "its own consumer, or a stream's info: {subject}"
-            );
-            for forbidden in ["CREATE", "DELETE", "UPDATE", "PURGE", "$KV.", "DIRECT"] {
-                assert!(!subject.contains(forbidden), "{subject}");
+        assert!(grants.iter().all(|g| g.identity != "backup"));
+        for grant in grants.iter() {
+            for subject in grant.publish.iter().chain(&grant.subscribe) {
+                assert!(
+                    !subject.contains(".backup") && !subject.contains("_BACKUP"),
+                    "{}: {subject}",
+                    grant.identity
+                );
             }
         }
-        assert_eq!(backup.subscribe, vec![format!("{GALATA_BACKUP_INBOX}.>")]);
     }
 
     #[test]

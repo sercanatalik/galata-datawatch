@@ -1,7 +1,7 @@
 # Crates and binaries
 
 The README's [This repository](../README.md#this-repository) maps all
-fourteen crates by layer. This page holds the detail on the four published
+thirteen crates by layer. This page holds the detail on the four published
 crates, and every binary the workspace builds.
 
 ## The published crates
@@ -34,7 +34,7 @@ See [The account ledger](account-ledger.md).
 are right for files that are small by construction. The streamed reads
 (`stream_segment`, `stream_segment_range`, `Segment::pieces`) return the same
 rows in the same order a piece of at most `BATCH_BYTES` (8 MiB decoded) at a
-time, and are what the record's replay, compaction and the restore test use.
+time, and are what the record's replay and compaction use.
 Its writer closes a row group at `MAX_ROW_GROUP_ROWS` (16,384) rows or
 `ROW_GROUP_BYTES` (32 MiB decoded), whichever comes first. See
 [Storage and the tape](storage-and-tape.md#what-a-write-and-a-read-hold).
@@ -101,9 +101,6 @@ value (`consolidate-valuation`).
 | `galata-markets` | the one HTTP door: tape, candles, prices, instruments, accounts, risk, signals, the watchlist, strategies, paper orders and the algos' records ([galata-markets](galata-markets.md)) |
 | `galata-exec` | the one process that holds a venue trading key: signs algos' orders for sub-accounts only ([Real orders](execution.md)) |
 | `galata-exec-guard` | cancels every open order on the accounts galata-exec trades while its heartbeat is stale; signs with an API wallet of its own, and only cancels |
-| `galata-backup` | the backup host's live copy of the broker's authoritative state ([The state folder and backups](state-and-backups.md)) |
-| `galata-backup-run` | one backup (`records`, `market` or `reference`) to the backup host's append-only rest-server |
-| `galata-restore-test` | the weekly restore test: restores into a scratch folder, reads the ledger record, rebuilds the buckets and one day's tape |
 
 `galata-algo` builds no binary. It is the runner as a library: a private
 repository registers its algos by name and hands them to it, and runs one

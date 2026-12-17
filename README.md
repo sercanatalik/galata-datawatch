@@ -198,7 +198,7 @@ Those stay in the private repositories and in the vault.
 
 ## This repository
 
-Fourteen crates. Four are published to crates.io; the rest are the services
+Thirteen crates. Four are published to crates.io; the rest are the services
 and the rules they share.
 
 | Layer | Crate | Holds | Published |
@@ -208,7 +208,6 @@ and the rules they share.
 | **The record** | [`galata-segments`](crates/galata-segments) | durable Parquet segments: write, sync, rename, compact | yes |
 | | [`galata-datawatch`](crates/galata-datawatch) | the venue seam, the capture loop, the archive, the tape, the ledger, and the operator binaries | yes |
 | | [`galata-datawatch-vault`](crates/galata-datawatch-vault) | capture and the ledger configured from galata-vault, kept apart so the published crates link none of it | no |
-| | [`galata-backup`](crates/galata-backup) | the backup host's live copy of the broker's authoritative state, and the restore test | no |
 | **Serving** | [`galata-markets`](crates/galata-markets) | the one HTTP door: tape, candles, prices, instruments, accounts, risk, signals, the watchlist, strategies, paper orders, the algos' records | no |
 | **Book and risk** | [`galata-book`](crates/galata-book) | what a holding is a holding of, and how fills become positions, in exact decimals | no |
 | | [`galata-risk`](crates/galata-risk) | the whole book's VaR, gross, factors and limits, each strategy's share, each paper account as a book of its own | no |
@@ -291,7 +290,6 @@ CPUs and memory are stated and never defaulted.
 | `paper` | galata-paper |
 | `exec:<venue>`, `exec-guard:<venue>` | galata-exec and its guard, on Hyperliquid and Derive, each with a key of its own |
 | `algo:<name>` | one algo, from an image built in its own repository |
-| `backup:<part>` | the off-site copy, and a restore test |
 
 galata-markets and galata-exec are built into one image, and they are
 deployed together.
@@ -321,7 +319,7 @@ service's start, see [`docs/operations.md`](docs/operations.md).
 | [Paper trading](docs/paper-trading.md) | galata-paper's fills, fees and accounts |
 | [Margin advice](docs/margin-advice.md) | placing an option's hedge, costed against the book |
 | [Signals](docs/signals.md) | reading the newest computed signals |
-| [The state folder and backups](docs/state-and-backups.md) | what is authoritative, and how it is copied off-site and restored |
+| [The state folder](docs/state-folder.md) | what is authoritative, and that nothing is copied off this machine |
 | [Operations](docs/operations.md) | configuration and secrets, scheduled maintenance, launchd services, containers |
 | [Crates and binaries](docs/crates.md) | every binary and what it does |
 | [Development and publishing](docs/development.md) | the gate, the structural guards, the crates.io order |

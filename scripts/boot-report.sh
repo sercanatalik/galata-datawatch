@@ -123,7 +123,7 @@ reason() {
     local label="$1" name record exit_status
     name="${label#com.galata.}"
     case "$name" in
-        capture.*|ledger.*|algo.*|exec.*|exec-guard.*|backup.*) name="${name/./-}" ;;
+        capture.*|ledger.*|algo.*|exec.*|exec-guard.*) name="${name/./-}" ;;
     esac
     record="$STATUS/service-$name.json"
     if [[ -f "$record" ]] && said="$(python3 - "$record" <<'PY' 2>/dev/null

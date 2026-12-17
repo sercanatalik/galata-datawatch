@@ -21,7 +21,6 @@ pub mod algo_status;
 pub mod algos;
 pub mod allocator;
 pub mod asset_class;
-pub mod backup;
 pub mod exec;
 pub mod exec_client;
 pub mod fill;
@@ -153,8 +152,6 @@ pub struct Markets {
     pub state: Option<state::StateLog>,
     /// What the start made of it: seeded, rebuilt, differing.
     pub state_sync: Option<state::Sync>,
-    /// How far the backup host's live copy is behind, as last read.
-    pub backup_copy: backup::CopyWatch,
     /// Each status document as last read from the status folder, kept a
     /// moment for a read that fails (`keep-last-status-read`).
     pub status_files: status_file::Kept,
@@ -199,7 +196,6 @@ impl Markets {
             client_rates: exec_client::Rates::default(),
             state: None,
             state_sync: None,
-            backup_copy: backup::CopyWatch::default(),
             status_files: status_file::Kept::default(),
         }
     }

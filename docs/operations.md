@@ -630,8 +630,8 @@ scripts/install-services.sh --status                     # CONTAINER: state, ima
     holds (VOLUME). Stop the capture cleanly first, which empties it; removing
     it otherwise loses up to `promote_secs` and whatever a failing promotion
     kept, which the next start reports as `crash_unflushed`.
-  - **The archive lags by up to `promote_secs`.** The tape rebuild, backups
-    and compaction are hourly or daily and do not notice. Markets' fills read
+  - **The archive lags by up to `promote_secs`.** The tape rebuild and
+    compaction are hourly or daily and do not notice. Markets' fills read
     the archive within 10 seconds of a declared hole, which the promotion at
     every flush covers. If `galata-watch` is given `max_record_age_secs`, it
     must exceed `promote_secs + flush_secs`.
