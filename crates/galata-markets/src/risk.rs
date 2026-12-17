@@ -135,6 +135,80 @@ async fn newest(markets: &Shared, subject: &str, unmeasured: &str) -> Response {
     }
 }
 
+/// **How old a measurement may be** for an algo's VaR budget
+/// (`add-algo-var-budget`): galata-risk measures at least every five minutes,
+/// so one older than this is a galata-risk that has stopped.
+pub const BUDGET_FRESH_MICROS: i64 = 15 * 60 * 1_000_000;
+
+/// **A strategy's own VaR in the newest measurement** (`add-algo-var-budget`):
+/// its 1-day 99% VaR measured alone, in US dollars; 0 where the measurement
+/// holds no part of it (it holds nothing). The reason it cannot be read
+/// otherwise: no measurement, one older than [`BUDGET_FRESH_MICROS`], or its
+/// account or a book unmeasured.
+pub async fn strategy_var(markets: &Shared, account: &str, strategy: &str) -> Result<f64, String> {
+    let client = markets
+        .bus
+        .clone()
+        .ok_or("galata-markets is not connected to the bus")?;
+    let stream = jetstream::new(client)
+        .get_stream(RISK_STREAM)
+        .await
+        .map_err(|e| format!("the risk stream cannot be read: {e}"))?;
+    let message = stream
+        .get_last_raw_message_by_subject(FIGURES)
+        .await
+        .map_err(|e| format!("the book's measurement cannot be read: {e}"))?;
+    let measurement = serde_json::from_slice::<serde_json::Value>(&message.payload)
+        .map_err(|_| "the book's measurement is not JSON".to_string())?;
+    var_of(&measurement, account, strategy, crate::now_micros())
+}
+
+/// [`strategy_var`]'s reading of one measurement, at `now` (micros).
+pub fn var_of(
+    measurement: &serde_json::Value,
+    account: &str,
+    strategy: &str,
+    now: i64,
+) -> Result<f64, String> {
+    let at = measurement["measured_at"]
+        .as_i64()
+        .ok_or("the book's measurement states no time")?;
+    if now - at > BUDGET_FRESH_MICROS {
+        return Err(format!(
+            "the book was last measured {} minutes ago",
+            (now - at) / 60_000_000
+        ));
+    }
+    let mentions = |list: &serde_json::Value| {
+        list.as_array().is_some_and(|items| {
+            // The account whole: `"<account>"` or `"<account> <instrument>"`,
+            // never another account it is the start of.
+            let (whole, first) = (format!("\"{account}\""), format!("\"{account} "));
+            items.iter().any(|i| {
+                let text = i.to_string();
+                text.contains(&whole) || text.contains(&first)
+            })
+        })
+    };
+    for list in ["unmeasured", "books_unmeasured", "strategies_unmeasured"] {
+        if mentions(&measurement[list]) {
+            return Err(format!("{account} is not fully measured ({list})"));
+        }
+    }
+    let books = measurement["books"].as_array().cloned().unwrap_or_default();
+    for part in books
+        .iter()
+        .flat_map(|b| b["parts"].as_array().cloned().unwrap_or_default())
+    {
+        if part["account"] == account && part["strategy"] == strategy {
+            return part["var_alone_usd"]
+                .as_f64()
+                .ok_or_else(|| format!("{strategy}'s VaR on {account} is not measured"));
+        }
+    }
+    Ok(0.0)
+}
+
 /// `GET /v1/risk/live`'s query.
 #[derive(Debug, Deserialize, Default)]
 pub struct LiveQuery {
@@ -267,4 +341,58 @@ pub async fn live_route(
     Sse::new(crate::live::events(receiver, behind))
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const NOW: i64 = 1_800_000_000_000_000;
+
+    fn measured(age_micros: i64, unmeasured: serde_json::Value) -> serde_json::Value {
+        json!({
+            "measured_at": NOW - age_micros,
+            "unmeasured": [],
+            "books_unmeasured": [],
+            "strategies_unmeasured": unmeasured,
+            "books": [
+                {"name": "Main", "parts": [
+                    {"account": "venue/acct", "strategy": "manual", "var_alone_usd": 20.5}
+                ]},
+                {"name": "Algo", "parts": [
+                    {"account": "venue/acct_s1", "strategy": "algo1", "var_alone_usd": 1194.7}
+                ]}
+            ]
+        })
+    }
+
+    #[test]
+    fn a_strategys_var_is_its_part_measured_alone() {
+        let m = measured(60_000_000, json!([]));
+        assert_eq!(var_of(&m, "venue/acct_s1", "algo1", NOW), Ok(1194.7));
+        assert_eq!(var_of(&m, "venue/acct", "manual", NOW), Ok(20.5));
+    }
+
+    #[test]
+    fn a_strategy_holding_nothing_has_none() {
+        let m = measured(0, json!([]));
+        assert_eq!(var_of(&m, "venue/acct_s1", "algo2", NOW), Ok(0.0));
+    }
+
+    #[test]
+    fn a_stale_measurement_is_no_reading() {
+        let m = measured(BUDGET_FRESH_MICROS + 1, json!([]));
+        let why = var_of(&m, "venue/acct_s1", "algo1", NOW).unwrap_err();
+        assert!(why.contains("minutes ago"), "{why}");
+    }
+
+    #[test]
+    fn an_unmeasured_position_of_its_account_is_no_reading_and_anothers_is() {
+        let other = measured(0, json!([{"what": "venue/acct_s1 XYZ", "why": "no price"}]));
+        // acct is the start of acct_s1's name, and not the same account.
+        assert_eq!(var_of(&other, "venue/acct", "manual", NOW), Ok(20.5));
+        let why = var_of(&other, "venue/acct_s1", "algo1", NOW).unwrap_err();
+        assert!(why.contains("not fully measured"), "{why}");
+    }
 }

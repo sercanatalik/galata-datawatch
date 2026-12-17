@@ -288,6 +288,13 @@ pub struct Limits {
     /// The most its positions together may be worth.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gross_usd: Option<String>,
+    /// **Its VaR budget** (`add-algo-var-budget`): the most its strategy's own
+    /// 1-day 99% VaR, as galata-risk last measured it alone, may be for an
+    /// order that opens or adds to a position to be placed. Over it, or
+    /// without a fresh measurement, only an order that reduces is placed, as
+    /// for a paused algo. Optional: none states no budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub var_99_usd: Option<String>,
     /// **Each asset class's own figures** (`add-algo-params`): where stated,
     /// they take the place of `order_usd` and `instrument_usd` for the
     /// instruments whose scope entry states that class. Gross has none.
@@ -422,7 +429,7 @@ pub struct ClassLimits {
 }
 
 impl Limits {
-    /// Each limit by its name, as a refusal names it.
+    /// Each required limit by its name, as a refusal names it.
     fn named(&self) -> [(&'static str, &Option<String>); 3] {
         [
             ("order_usd", &self.order_usd),
@@ -431,12 +438,20 @@ impl Limits {
         ]
     }
 
-    /// The first limit not stated, by name.
+    /// The first required limit not stated, by name. The VaR budget is
+    /// optional.
     pub fn missing(&self) -> Option<&'static str> {
         self.named()
             .into_iter()
             .find(|(_, v)| v.is_none())
             .map(|(n, _)| n)
+    }
+
+    /// **Its VaR budget**, in US dollars, where it states one.
+    pub fn var_budget(&self) -> Option<Num> {
+        self.var_99_usd
+            .as_deref()
+            .and_then(|s| s.parse::<Num>().ok())
     }
 
     /// Each stated limit a positive decimal written as text, or the refusal
@@ -446,7 +461,11 @@ impl Limits {
             rust_decimal::Decimal::from_str_exact(value)
                 .is_ok_and(|d| d > rust_decimal::Decimal::ZERO)
         };
-        for (name, value) in self.named() {
+        for (name, value) in self
+            .named()
+            .into_iter()
+            .chain([("var_99_usd", &self.var_99_usd)])
+        {
             let Some(value) = value else { continue };
             if !positive(value) {
                 return Err(invalid(format!(
@@ -497,7 +516,10 @@ impl Limits {
     /// where stated, else the default. What a change of limits is judged by.
     pub fn in_force(&self, scope: &[ScopeEntry]) -> Vec<(String, &'static str, Option<Num>)> {
         let n = |v: &Option<String>| v.as_deref().and_then(|s| s.parse::<Num>().ok());
-        let mut out = vec![("gross".to_string(), "gross_usd", n(&self.gross_usd))];
+        let mut out = vec![
+            ("gross".to_string(), "gross_usd", n(&self.gross_usd)),
+            ("its VaR".to_string(), "var_99_usd", n(&self.var_99_usd)),
+        ];
         for entry in scope {
             let own = entry.class.as_ref().and_then(|c| self.classes.get(c));
             for (name, default, class) in [
@@ -2080,7 +2102,7 @@ pub fn limits_raised(
             _ => false,
         };
         if raised {
-            return Some(if what == "gross" {
+            return Some(if what == "gross" || what == "its VaR" {
                 format!("{name} to {}", now.map_or("none".into(), |n| n.to_string()))
             } else {
                 format!(
@@ -2435,6 +2457,36 @@ pub fn paused_refusal(name: &str) -> Response {
              this one would open or add to one"
         ),
     )
+}
+
+/// **An order that would open or add to a position, admitted or refused by
+/// the algo's VaR budget** (`add-algo-var-budget`): `var` is its strategy's
+/// own VaR as last measured, or why it cannot be read.
+pub fn within_var_budget(
+    name: &str,
+    budget: Num,
+    var: Result<f64, String>,
+) -> Result<(), Response> {
+    let budget_f = budget.to_string().parse::<f64>().unwrap_or(0.0);
+    match var {
+        Ok(var) if var <= budget_f => Ok(()),
+        Ok(var) => Err(refuse(
+            StatusCode::FORBIDDEN,
+            format!(
+                "algo {name} is over its VaR budget: its VaR is ${var:.0}, its budget ${budget}; \
+                 only an order that reduces its position is placed, and this one would open or \
+                 add to one"
+            ),
+        )),
+        Err(why) => Err(refuse(
+            StatusCode::FORBIDDEN,
+            format!(
+                "algo {name} has a VaR budget of ${budget} and its VaR cannot be read ({why}): \
+                 only an order that reduces its position is placed, and this one would open or \
+                 add to one"
+            ),
+        )),
+    }
 }
 
 /// **A paused algo's order or amendment, admitted or refused**: `held` is its
@@ -3203,6 +3255,60 @@ mod tests {
     }
 
     #[test]
+    fn a_var_budget_is_optional_a_positive_decimal_and_raised_only_up_or_away() {
+        let full = Limits {
+            order_usd: Some("10".into()),
+            instrument_usd: Some("50".into()),
+            gross_usd: Some("300".into()),
+            ..Limits::default()
+        };
+        assert_eq!(full.missing(), None);
+        assert_eq!(full.var_budget(), None);
+        let budget = |figure: &str| Limits {
+            var_99_usd: Some(figure.into()),
+            ..full.clone()
+        };
+        assert_eq!(budget("1300").var_budget(), Some(Num::from(1_300)));
+        assert!(budget("1300").check().is_ok());
+        assert!(budget("0").check().is_err());
+        assert!(budget("lots").check().is_err());
+        let scope = [entry("hyperliquid", "BTC")];
+        // Stating one, or lowering it, raises nothing.
+        assert_eq!(limits_raised(Some(&full), &budget("1300"), &scope), None);
+        assert_eq!(
+            limits_raised(Some(&budget("1300")), &budget("1000"), &scope),
+            None
+        );
+        // Raising it, or taking it away, does.
+        assert_eq!(
+            limits_raised(Some(&budget("1300")), &budget("2000"), &scope).as_deref(),
+            Some("var_99_usd to 2000")
+        );
+        assert_eq!(
+            limits_raised(Some(&budget("1300")), &full, &scope).as_deref(),
+            Some("var_99_usd to none")
+        );
+        // It is kept and read back as written.
+        let text = serde_json::to_string(&budget("1300")).unwrap();
+        assert!(text.contains(r#""var_99_usd":"1300""#), "{text}");
+        assert_eq!(
+            serde_json::from_str::<Limits>(&text).unwrap(),
+            budget("1300")
+        );
+    }
+
+    #[test]
+    fn over_its_var_budget_or_unread_an_order_that_adds_is_refused() {
+        let budget = Num::from(1_300);
+        assert!(within_var_budget("a1", budget, Ok(1_194.7)).is_ok());
+        assert!(within_var_budget("a1", budget, Ok(1_300.0)).is_ok());
+        let over = within_var_budget("a1", budget, Ok(1_300.4)).unwrap_err();
+        assert_eq!(over.status(), StatusCode::FORBIDDEN);
+        let unread = within_var_budget("a1", budget, Err("stale".into())).unwrap_err();
+        assert_eq!(unread.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
     fn limits_name_the_first_missing_and_refuse_what_is_not_a_positive_decimal() {
         let none = Limits::default();
         assert_eq!(none.missing(), Some("order_usd"));
@@ -3210,6 +3316,7 @@ mod tests {
             order_usd: Some("100".into()),
             instrument_usd: None,
             gross_usd: Some("1000.50".into()),
+            var_99_usd: None,
             classes: BTreeMap::new(),
             greeks: BTreeMap::new(),
         };
@@ -3276,6 +3383,7 @@ mod tests {
             order_usd: Some("10".into()),
             instrument_usd: Some("50".into()),
             gross_usd: Some("300".into()),
+            var_99_usd: None,
             classes: BTreeMap::new(),
             greeks: BTreeMap::new(),
         };

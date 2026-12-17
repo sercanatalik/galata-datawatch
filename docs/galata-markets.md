@@ -1009,7 +1009,7 @@ POST   /v1/algos/{name}/pause     -> {changed, cancelled, unacknowledged}     co
 POST   /v1/algos/{name}/resume    -> {changed}                                controlboard, operator, desk;
                                                                               mcp, a paper algo only
 PUT    /v1/algos/{name}/params  {set?, clear?} -> {params, changed}           controlboard, operator
-PUT    /v1/algos/{name}/limits  {order_usd, instrument_usd, gross_usd, classes?, greeks?}
+PUT    /v1/algos/{name}/limits  {order_usd, instrument_usd, gross_usd, var_99_usd?, classes?, greeks?}
                                   -> {limits, changed, cancelled}             controlboard, operator
 POST   /v1/algos/{name}/follow  {venue, ticker} -> {followed, added}          the algo itself
 GET    /v1/algos/{name}/chains  -> {chains: [{venue, underlying, max_days, read_at_micros, options}]}
@@ -1064,6 +1064,28 @@ GET    /v1/algos/{name}/chains  -> {chains: [{venue, underlying, max_days, read_
   would refuse, as admission would judge it, and answers how many
   (`cancelled`); no position is closed, and an order that reduces one is
   still placed. Each change is kept on `ALGO_CHANGES` as `limits`.
+- **An algo may have a VaR budget** (`add-algo-var-budget`): `limits.var_99_usd`,
+  optional, a positive decimal string of US dollars. galata-markets reads its
+  strategy's own 1-day 99% VaR from galata-risk's newest measurement (the
+  part of its account and strategy, measured alone) at each placement and
+  amendment. **While that VaR is over the budget, an order that would open or
+  add to a position is refused (403, naming the VaR and the budget), as for a
+  paused algo**; one that reduces the strategy's position is placed whatever
+  its VaR, and a cancel is never refused. A measurement older than 15 minutes,
+  or one that leaves the account unmeasured, refuses an add too ("its VaR
+  cannot be read"); a strategy the measurement holds no part of has none.
+  The budget is judged against the VaR before the order, so one order may
+  take it past the budget; the next add is refused. Its resting orders are
+  not cancelled when the VaR crosses the budget. Like the other figures, it
+  is only lowered (or first stated) while the algo is enabled; raising or
+  removing it needs the algo disabled.
+
+  ```sh
+  # A1 adds nothing while its own VaR is over $1,300 (the other figures as they are).
+  curl -X PUT -H "$T" -H 'Content-Type: application/json' "$M/v1/algos/a1/limits" \
+    -d '{"order_usd": "1000", "instrument_usd": "5000", "gross_usd": "8000",
+         "var_99_usd": "1300"}'
+  ```
 - **An option is limited by its greeks** (`add-derive-algo-execution`). For
   the dollar limits, an option's worth is its delta-notional, |size × delta ×
   S|, at the venue's own delta and the underlying's index `S`, not its
