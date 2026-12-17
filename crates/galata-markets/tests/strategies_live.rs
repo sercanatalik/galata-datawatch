@@ -1135,12 +1135,22 @@ async fn a_strategys_pnl_counts_from_its_start_and_its_history_stays_readable() 
         assert_eq!(status, StatusCode::OK, "{period}");
     }
 
-    // Cleared, kept with its history: the whole history again.
+    // mcp is granted a PnL start, and no other strategy write.
+    let (status, _) = rig
+        .ask(
+            "POST",
+            "/v1/strategies/hyperliquid/acct/rename",
+            "mcp",
+            Some(json!({"from": "trend", "to": "other"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // Cleared by mcp, kept with its history: the whole history again.
     let (status, body) = rig
         .ask(
             "DELETE",
             "/v1/strategies/hyperliquid/acct/trend/pnl-from",
-            "operator",
+            "mcp",
             None,
         )
         .await;
@@ -1169,8 +1179,8 @@ async fn a_strategys_pnl_counts_from_its_start_and_its_history_stays_readable() 
         (&json!(start), &json!("operator"))
     );
     assert_eq!(
-        (&changes[1]["at"], &changes[1]["before"]),
-        (&Value::Null, &json!(start))
+        (&changes[1]["at"], &changes[1]["before"], &changes[1]["by"]),
+        (&Value::Null, &json!(start), &json!("mcp"))
     );
 }
 

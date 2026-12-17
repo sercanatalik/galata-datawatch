@@ -56,7 +56,8 @@
 //! held from that start under `opening` until it is moved, as a whole.
 //!
 //! Reads need the account grant, and the paper grant for a paper account;
-//! writes need [`STRATEGY_CLIENTS`].
+//! writes need [`STRATEGY_CLIENTS`]; a PnL start needs [`PNL_START_CLIENTS`],
+//! which `mcp` is granted as well.
 
 // A refusal is the answer here, as in `paper`: built once, returned once.
 #![allow(clippy::result_large_err)]
@@ -79,7 +80,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::Shared;
-use crate::access::{AccountGrant, Client, STRATEGY_CLIENTS, require_account_grant};
+use crate::access::{
+    AccountGrant, Client, PNL_START_CLIENTS, STRATEGY_CLIENTS, require_account_grant,
+};
 use crate::accounts::{self, PAPER, Refused, Row};
 use galata_book::accounting::{Ledger, Split, money, split_by_signed_share};
 use galata_book::assets::{Assets, Kind as AssetKind};
@@ -145,13 +148,15 @@ pub fn routes(markets: Shared, grant: AccountGrant) -> Router {
             "/v1/strategies/{venue}/{alias}/openings/{ticker}",
             axum::routing::put(move_opening_route).delete(clear_opening_route),
         )
+        .route("/v1/strategies/{venue}/{alias}/move", post(move_many_route))
+        .route("/v1/strategies/{venue}/{alias}/rename", post(rename_route))
+        .layer(axum::middleware::from_fn(require_strategy_grant));
+    let starts = Router::new()
         .route(
             "/v1/strategies/{venue}/{alias}/{strategy}/pnl-from",
             axum::routing::put(set_start_route).delete(clear_start_route),
         )
-        .route("/v1/strategies/{venue}/{alias}/move", post(move_many_route))
-        .route("/v1/strategies/{venue}/{alias}/rename", post(rename_route))
-        .layer(axum::middleware::from_fn(require_strategy_grant));
+        .layer(axum::middleware::from_fn(require_start_grant));
     Router::new()
         .route("/v1/strategies/{venue}/{alias}", get(list_route))
         .route(
@@ -175,6 +180,7 @@ pub fn routes(markets: Shared, grant: AccountGrant) -> Router {
             get(start_history_route),
         )
         .merge(writes)
+        .merge(starts)
         .layer(axum::middleware::from_fn_with_state(
             grant,
             require_account_grant,
@@ -192,6 +198,20 @@ pub async fn require_strategy_grant(request: Request, next: Next) -> Response {
         _ => refuse(
             StatusCode::FORBIDDEN,
             "this client is not granted strategy writes".into(),
+        ),
+    }
+}
+
+/// The layer on a PnL start's writes: a client not granted them is refused,
+/// and nothing is stored.
+pub async fn require_start_grant(request: Request, next: Next) -> Response {
+    match request.extensions().get::<Client>() {
+        Some(client) if crate::access::granted(&PNL_START_CLIENTS, client) => {
+            next.run(request).await
+        }
+        _ => refuse(
+            StatusCode::FORBIDDEN,
+            "this client is not granted a strategy's PnL start".into(),
         ),
     }
 }
