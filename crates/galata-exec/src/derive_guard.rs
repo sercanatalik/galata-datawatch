@@ -42,6 +42,9 @@ pub struct DeriveGuardReport {
     pub exec_heartbeat_ms: Option<u64>,
     /// Whether that heartbeat was stale.
     pub stale: bool,
+    /// The reads of galata-exec's report that failed since the guard
+    /// started; each left the heartbeat as last read.
+    pub heartbeat_reads_failed: u64,
     /// When it last cancelled because galata-exec had stopped, and how many
     /// orders were open then.
     pub last_cancelled: Option<(u64, usize)>,
@@ -160,7 +163,7 @@ pub async fn start(
     secrets: &dyn galata_datawatch::config::SecretSource,
     stop: impl std::future::Future<Output = ()>,
 ) -> Result<(), String> {
-    use crate::run::{guard_status, heartbeat, write_status};
+    use crate::run::{HeartbeatReader, guard_status, write_status};
     const VENUE: &str = crate::config::DERIVE;
     let folder = config.paths.status.clone();
     let write = |report: &DeriveGuardReport| {
@@ -182,6 +185,7 @@ pub async fn start(
     };
     tracing::info!("guarding");
     let mut tick = tokio::time::interval(EVERY);
+    let mut beats = HeartbeatReader::default();
     let mut keys = tokio::time::interval(every_key);
     keys.tick().await;
     tokio::pin!(stop);
@@ -193,8 +197,9 @@ pub async fn start(
                 write(&guard.report);
             }
             _ = tick.tick() => {
-                let beat = heartbeat(&folder, VENUE);
+                let beat = beats.read(&folder, VENUE);
                 let n = guard.check(beat, crate::venue::now_ms()).await;
+                guard.report.heartbeat_reads_failed = beats.failed();
                 if guard.report.stale {
                     tracing::warn!(open = n, "galata-exec's heartbeat is stale: cancel_all sent");
                 }

@@ -45,6 +45,16 @@ Its guard, `galata-exec-guard`, signs with an API wallet of its own and only
 cancels: while galata-exec's heartbeat is more than `heartbeat_stale_secs`
 old, it cancels every open order on the algo accounts.
 
+**A read of galata-exec's report that fails is not a stale heartbeat**
+(`guard-keeps-last-heartbeat`). galata-exec replaces its report by a rename
+every 5 s, and read from the guard's container the file is missing for about
+200 ms at each replacement. The guard keeps the last heartbeat it read and
+judges that one when a read fails: it is a time, so it still goes stale
+exactly when galata-exec's own last write does. Until 2026-12-17 one such read
+cancelled every algo order at once, four times in 16 hours with galata-exec
+healthy. The guard's report counts these reads in `heartbeat_reads_failed`,
+since its start. Both guards, Hyperliquid and Derive, read the same way.
+
 ```text
 algo runners --> galata-markets (checks) --exec.orders--> galata-exec (checks again, signs)
                                                               |  vaultAddress = the sub-account

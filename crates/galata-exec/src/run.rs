@@ -246,6 +246,49 @@ pub fn heartbeat(folder: &Path, venue: &str) -> Option<u64> {
     serde_json::from_slice::<Value>(&bytes).ok()?["heartbeat_ms"].as_u64()
 }
 
+/// **galata-exec's heartbeat as a guard last read it** (`execution-gateway`,
+/// "A guard cancels the account's orders when galata-exec stops").
+///
+/// galata-exec replaces its report by a rename every 5 s, and read from
+/// another container the name is missing for about 200 ms at each
+/// replacement. Until 2026-12-17 the guard took such a read for a stale
+/// heartbeat and cancelled every order at once. A failed read now leaves the
+/// last heartbeat as it was: it is a time, so it still goes stale by itself
+/// exactly when galata-exec's own last write does. No window is kept, since a
+/// window could only call it stale earlier than the declared limit.
+///
+/// ```text
+///   read ok, not older --> that heartbeat, and it is kept
+///   read ok, older ------> the kept one (a newer one always wins)
+///   read fails ----------> the kept one, one failed read counted
+///   never read ----------> nothing: stale, as before
+/// ```
+#[derive(Debug, Default, Clone)]
+pub struct HeartbeatReader {
+    last: Option<u64>,
+    failed: u64,
+}
+
+impl HeartbeatReader {
+    /// The heartbeat to judge now: as read, or as last read.
+    pub fn read(&mut self, folder: &Path, venue: &str) -> Option<u64> {
+        match heartbeat(folder, venue) {
+            Some(beat) => {
+                if self.last.is_none_or(|last| beat >= last) {
+                    self.last = Some(beat);
+                }
+            }
+            None => self.failed += 1,
+        }
+        self.last
+    }
+
+    /// The reads that failed since the guard started.
+    pub fn failed(&self) -> u64 {
+        self.failed
+    }
+}
+
 /// **Everything a start needs, read and checked**: the settings, the status
 /// folder, the master's address, the fingerprint key and the ledger's
 /// bindings. A refusal names the setting or the secret, never a value.
@@ -610,6 +653,80 @@ mod tests {
         .unwrap();
         assert_eq!(heartbeat(&dir, "hyperliquid"), Some(42));
         assert_eq!(heartbeat(&dir, "nowhere"), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn reader_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("exec-beat-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn beat(dir: &Path, ms: u64) {
+        write_status(
+            dir,
+            &exec_status("hyperliquid"),
+            &json!({"heartbeat_ms": ms}),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_reader_returns_the_heartbeat_it_reads() {
+        let dir = reader_dir("fresh");
+        beat(&dir, 1_000);
+        let mut r = HeartbeatReader::default();
+        assert_eq!(r.read(&dir, "hyperliquid"), Some(1_000));
+        assert_eq!(r.failed(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_missing_report_keeps_the_last_heartbeat_and_counts_one() {
+        let dir = reader_dir("missing");
+        beat(&dir, 1_000);
+        let mut r = HeartbeatReader::default();
+        r.read(&dir, "hyperliquid");
+        // As a reader in another container sees it mid-replacement.
+        std::fs::remove_file(dir.join(exec_status("hyperliquid"))).unwrap();
+        assert_eq!(r.read(&dir, "hyperliquid"), Some(1_000));
+        assert_eq!(r.failed(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_reader_that_never_read_returns_nothing() {
+        let dir = reader_dir("never");
+        let mut r = HeartbeatReader::default();
+        assert_eq!(r.read(&dir, "hyperliquid"), None);
+        assert_eq!(r.failed(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_report_that_is_not_json_keeps_the_last_heartbeat() {
+        let dir = reader_dir("torn");
+        beat(&dir, 1_000);
+        let mut r = HeartbeatReader::default();
+        r.read(&dir, "hyperliquid");
+        std::fs::write(dir.join(exec_status("hyperliquid")), b"{\"heartbeat_").unwrap();
+        assert_eq!(r.read(&dir, "hyperliquid"), Some(1_000));
+        assert_eq!(r.failed(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_newer_heartbeat_replaces_the_kept_one_and_an_older_does_not() {
+        let dir = reader_dir("newer");
+        beat(&dir, 1_000);
+        let mut r = HeartbeatReader::default();
+        r.read(&dir, "hyperliquid");
+        beat(&dir, 6_000);
+        assert_eq!(r.read(&dir, "hyperliquid"), Some(6_000));
+        beat(&dir, 2_000);
+        assert_eq!(r.read(&dir, "hyperliquid"), Some(6_000));
+        assert_eq!(r.failed(), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

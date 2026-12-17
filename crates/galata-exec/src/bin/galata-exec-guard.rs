@@ -11,7 +11,7 @@ use galata_datawatch::adapters;
 use galata_datawatch::config::{Adapters, Config, EnvSecrets, FileSource, SecretSource};
 use galata_exec::config::Network;
 use galata_exec::guard::{Canceller, Guard};
-use galata_exec::run::{Metered, Started, guard_status, heartbeat, key, write_status};
+use galata_exec::run::{HeartbeatReader, Metered, Started, guard_status, key, write_status};
 use galata_exec::sign;
 use galata_exec::venue::{Http, Signer, now_ms};
 
@@ -143,11 +143,12 @@ async fn start(venue: &str) -> Result<(), String> {
     let mut bus: Option<async_nats::Client> = None;
     let stale_ms = started.exec.heartbeat_stale_secs * 1_000;
     let mut tick = tokio::time::interval(EVERY);
+    let mut beats = HeartbeatReader::default();
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => return Ok(()),
             _ = tick.tick() => {
-                let beat = heartbeat(&started.status, venue);
+                let beat = beats.read(&started.status, venue);
                 guard.set_known(galata_exec::run::open_dexes(&started.status, venue));
                 let stale = beat.is_none_or(|h| now_ms().saturating_sub(h) > stale_ms);
                 if stale && let Some(password) = &bus_password {
@@ -172,6 +173,7 @@ async fn start(venue: &str) -> Result<(), String> {
                 if n > 0 {
                     tracing::warn!(cancelled = n, "galata-exec's heartbeat is stale: its orders were cancelled");
                 }
+                guard.report.heartbeat_reads_failed = beats.failed();
                 if let Err(e) = write_status(&started.status, &guard_status(venue), &guard.report) {
                     tracing::warn!(error = %e, "the guard's status could not be written");
                 }
