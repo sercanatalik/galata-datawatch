@@ -445,6 +445,13 @@ impl<V: DeriveVenue> DeriveExec<V> {
             Command::PlaceTwap(_) | Command::CancelTwap { .. } => {
                 Outcome::Refused("TWAP orders are not taken on Derive".into())
             }
+            // An owner's action is a shared account's, and a Derive
+            // subaccount is never shared (`add-telegram-app`, design D7).
+            Command::AmendOid { .. } | Command::CancelOid { .. } => Outcome::Refused(
+                "an order named by the venue's id is acted on on a shared account alone, \
+                 and no Derive subaccount is shared"
+                    .into(),
+            ),
             Command::CancelStrategy => {
                 let Some(number) = self.numbers.get(&m.strategy).copied() else {
                     return Outcome::Refused(format!(

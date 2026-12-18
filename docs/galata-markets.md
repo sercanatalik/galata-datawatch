@@ -923,6 +923,43 @@ other client is `403`.
   `trigger_price`.
 - No answer holds an address.
 
+### The owner's clients act on any order no algo placed
+
+The desk and the Telegram app (`desk`, `telegram`; `OWNER_CLIENTS` in
+`galata_wire::exec`) amend and cancel **any** open order on a shared account
+named for them, by the venue's id for it (`add-telegram-app`, design D7):
+another client's, or one placed on the venue directly and synced by the
+ledger. Every other client is refused (`403`): `mcp` acts on its own orders
+alone, by its own ids.
+
+```text
+PATCH  /v1/exec/{venue}/{alias}/venue-orders/{oid}    amend    {price?, size?}
+DELETE /v1/exec/{venue}/{alias}/venue-orders/{oid}    cancel
+```
+
+- **The order is found in the account's newest open-orders set**, as
+  `/v1/accounts/{venue}/{alias}/now` lists it: its instrument, side, price,
+  what is left of it, whether it is reduce-only, and whose it is. One the set
+  does not list is `404`; a set that cannot be read is `503`.
+- **An order bearing an algo's mark is never acted on** (`403`), whichever
+  client asks: the answer names the algo, whose orders are stopped by pausing
+  or disabling it, or by a halt.
+- **An amendment is checked as the client's own would be**: the gates, the
+  halt, the order and instrument limits, the price band, and the rate. A
+  take-profit or stop-loss moves its trigger price alone, held to the mid's
+  side and the instrument's tick. **A cancel is never refused by them**, a
+  halt included.
+- **An amended order keeps its own client id**: another client's stays that
+  client's; one placed on the venue stays without one.
+- **Each action is recorded**: the command on `exec.orders.<venue>.<alias>`
+  names the acting client, the login the Telegram app acted for (`login`),
+  and whose the order was (`of`: a client's name, or `venue`); galata-markets
+  logs it. It is answered `202` with `{"oid", "of", "stored", "repeat"}`.
+- galata-exec reads the order from the venue again before it signs, and
+  refuses one that is gone or bears an algo's mark
+  ([execution.md](execution.md#the-owners-clients-act-on-any-order-no-algo-placed)).
+- `/v1/grants` states it as `execution.owner_orders`.
+
 ### Where and within what a client may trade
 
 `GET /v1/exec/accounts` answers a client granted real orders with every

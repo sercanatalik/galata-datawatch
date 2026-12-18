@@ -827,6 +827,10 @@ fn exec_update(command: &Command, outcome: &Outcome) -> Option<OrderUpdate> {
         // A TWAP's life is told by galata's record of it, not as an order
         // update (`twap-orders`).
         Command::PlaceTwap(_) | Command::CancelTwap { .. } => return None,
+        // An owner's action names its order by the venue's id, and the order
+        // may be another client's or the venue's: the account's own order
+        // updates tell what became of it (`add-telegram-app`, design D7).
+        Command::AmendOid { .. } | Command::CancelOid { .. } => return None,
     };
     Some(OrderUpdate {
         cloid,

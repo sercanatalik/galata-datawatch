@@ -170,6 +170,9 @@ enum Who<'a> {
 }
 
 const MCP: Who<'static> = Who::Client("mcp");
+const TELEGRAM: Who<'static> = Who::Client("telegram");
+/// The login the Telegram app acts for: a placeholder.
+const OWNER: &str = "owner@example.com";
 
 struct Rig {
     broker: Broker,
@@ -247,7 +250,10 @@ async fn rig_with(rules: Shared) -> Rig {
     markets.algo_activity =
         galata_markets::algo_activity::Activity::in_memory(galata_markets::now_micros());
     let markets = Arc::new(markets);
-    let app = service(Tokens::from_source(&Stand).unwrap(), markets.clone());
+    let tokens = Tokens::from_source(&Stand)
+        .unwrap()
+        .with_logins([OWNER.to_string()].into());
+    let app = service(tokens, markets.clone());
     let rig = Rig {
         broker,
         writer,
@@ -306,6 +312,10 @@ impl Rig {
             .method(method)
             .uri(path)
             .header("Authorization", format!("Bearer {bearer}"));
+        // The Telegram app acts for the login it states.
+        if matches!(who, Who::Client("telegram")) {
+            request = request.header(galata_markets::access::ACTING_FOR, OWNER);
+        }
         let body = match body {
             Some(b) => {
                 request = request.header("Content-Type", "application/json");
@@ -2581,4 +2591,246 @@ async fn a_twap_refused_or_cancelled_says_who_and_another_client_reads_none() {
         .ask("GET", &format!("{PATH}/tw-2"), Who::Client("watcher"), None)
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+// ---- add-telegram-app: the owner's order actions, by the venue's id (task 4.1)
+
+/// `mcp`, the desk and the Telegram app each named for the shared master.
+fn owners_rules() -> Shared {
+    Shared::resolve(
+        "hyperliquid",
+        &["acct_s2".to_string()],
+        &["acct".to_string(), "acct_s3".to_string()],
+        &BTreeMap::from([
+            ("mcp".to_string(), table(Some("5000"), 60)),
+            ("desk".to_string(), table(Some("5000"), 60)),
+            ("telegram".to_string(), table(Some("5000"), 60)),
+        ]),
+    )
+    .unwrap()
+}
+
+/// The venue's id of the order placed on the venue by hand.
+const HAND: &str = "9100";
+/// The venue's id of `mcp`'s order.
+const MCPS: &str = "9101";
+/// The venue's id of an algo's order, as if one had reached the master.
+const ALGOS: &str = "9102";
+
+impl Rig {
+    /// As the ledger: the master's open orders. A buy placed on the venue,
+    /// a sell of `mcp`'s, both resting at 100.5 and 101, and a buy bearing an
+    /// algo's mark.
+    async fn listed(&self) {
+        use galata_wire::{Kind, Order, Side, StateSet};
+        let algo = galata_wire::algo_id::AlgoId {
+            number: 7,
+            run: 1,
+            seq: 1,
+        }
+        .to_cloid();
+        let order = |oid: &str, cloid: Option<String>, side: Side, price: &str| {
+            Event::Order(Order {
+                instrument_venue: None,
+                dex: None,
+                market: "BTC".into(),
+                side,
+                order_id: oid.into(),
+                client_id: cloid,
+                order_type: "Limit".into(),
+                trigger_type: None,
+                is_trigger: Some(false),
+                position_tpsl: Some(false),
+                size: Some(n("1")),
+                remaining: Some(n("1")),
+                limit_price: Some(n(price)),
+                trigger_price: None,
+                trigger_condition: None,
+                reduce_only: Some(false),
+                time_in_force: Some("Gtc".into()),
+                status: None,
+                placed_micros: Some(galata_markets::now_micros()),
+                strategy: None,
+                reason: None,
+            })
+        };
+        let rows = vec![
+            order(HAND, None, Side::Bid, "99"),
+            order(MCPS, Some(mine("o-9")), Side::Ask, "101"),
+            order(ALGOS, Some(algo), Side::Bid, "98"),
+        ];
+        let at = galata_markets::now_micros();
+        let envelope = Envelope::for_account(
+            Venue::new("hyperliquid").unwrap(),
+            Account::new("acct").unwrap(),
+            Some(at),
+            at,
+            Event::StateSet(StateSet::of(Kind::Orders, rows).unwrap()),
+        );
+        let js =
+            async_nats::jetstream::new(support::connect(&self.broker, support::TEST_LEDGER).await);
+        js.publish(
+            "accounts.hyperliquid.acct.orders",
+            galata_broker::encode(&envelope).unwrap().into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .expect("stored");
+    }
+}
+
+fn venue_order(oid: &str) -> String {
+    format!("/v1/exec/hyperliquid/acct/venue-orders/{oid}")
+}
+
+/// `shared-account-orders`, "The owner's clients act on any non-algo order of
+/// a shared account": an order placed on the venue is cancelled, and another
+/// client's amended under its own client id.
+#[tokio::test]
+async fn the_owners_clients_act_on_any_non_algo_order_by_the_venues_id() {
+    let rig = rig_with(owners_rules()).await;
+    rig.positions(&[("BTC", "3")]).await;
+    rig.listed().await;
+
+    // Cancelling an order placed on the venue.
+    let (status, body) = rig.ask("DELETE", &venue_order(HAND), TELEGRAM, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["of"], "venue");
+    let stored = rig.commands().await;
+    assert_eq!(stored.len(), 1);
+    let c = &stored[0];
+    assert_eq!(c["command"], "cancel_oid");
+    assert_eq!(c["schema"], galata_wire::exec::SCHEMA_OWNER);
+    assert_eq!(c["oid"], HAND);
+    assert_eq!(c["client"], "telegram");
+    assert_eq!(c["login"], OWNER, "the login it acted for is recorded");
+    assert_eq!(c["of"], "venue");
+    assert_eq!(c["ticker"], "BTC");
+    assert!(c.get("cloid").is_none(), "{c}");
+
+    // Amending another client's order: it stays mcp's. (The desk is served on
+    // the admitted listener alone, and holds the same grant: `OWNER_CLIENTS`.)
+    let (status, body) = rig
+        .ask(
+            "PATCH",
+            &venue_order(MCPS),
+            TELEGRAM,
+            Some(json!({"price": "100.8"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["of"], "mcp");
+    let stored = rig.commands().await;
+    assert_eq!(stored.len(), 2);
+    let a = &stored[1];
+    assert_eq!(a["command"], "amend_oid");
+    assert_eq!(a["oid"], MCPS);
+    assert_eq!(a["cloid"], mine("o-9"));
+    assert_eq!(a["of"], "mcp");
+    assert_eq!(a["client"], "telegram");
+    assert_eq!(a["price"], "100.8");
+    assert_eq!(a["size"], "1", "what is left of it, where no size is named");
+    assert_eq!(a["side"], "ask");
+
+    // mcp on a venue order: forbidden, and nothing more stored.
+    for (method, body) in [("DELETE", None), ("PATCH", Some(json!({"price": "99.5"})))] {
+        let (status, answer) = rig.ask(method, &venue_order(HAND), MCP, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+        assert!(
+            error(&answer).contains("desk and telegram alone"),
+            "{answer}"
+        );
+    }
+    // An algo has none of it either.
+    let (status, _) = rig
+        .ask("DELETE", &venue_order(HAND), Who::Token(A1), None)
+        .await;
+    assert!(matches!(
+        status,
+        StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED
+    ));
+    // Nor an order the set does not list.
+    let (status, body) = rig
+        .ask("DELETE", &venue_order("424242"), TELEGRAM, None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    // Nor an account not named for the client.
+    let (status, body) = rig
+        .ask(
+            "DELETE",
+            "/v1/exec/hyperliquid/acct_s3/venue-orders/9100",
+            TELEGRAM,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(rig.commands().await.len(), 2);
+}
+
+/// `shared-account-orders`, "An algo's order is never an owner action's".
+#[tokio::test]
+async fn an_algos_order_is_never_an_owner_actions() {
+    let rig = rig_with(owners_rules()).await;
+    rig.listed().await;
+    for (method, body) in [("DELETE", None), ("PATCH", Some(json!({"price": "97"})))] {
+        let (status, answer) = rig.ask(method, &venue_order(ALGOS), TELEGRAM, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+        assert!(error(&answer).contains("pausing"), "{answer}");
+        assert!(error(&answer).contains("disabl"), "{answer}");
+    }
+    assert!(rig.commands().await.is_empty());
+}
+
+/// `shared-account-orders`, "Owner order actions keep the client checks": an
+/// amendment through the band is refused, and while halted a cancel is taken
+/// and an amendment is not.
+#[tokio::test]
+async fn an_owners_amendment_keeps_the_client_checks_and_a_cancel_passes_them_all() {
+    let rig = rig_with(owners_rules()).await;
+    rig.positions(&[("BTC", "3")]).await;
+    rig.listed().await;
+
+    // A sell through the 5% band of the mid at 100.
+    let (status, body) = rig
+        .ask(
+            "PATCH",
+            &venue_order(MCPS),
+            TELEGRAM,
+            Some(json!({"price": "94"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(error(&body).contains("price_band"), "{body}");
+    // Above the order limit: 20 at 100 is 2,000, past 1,000.
+    let (status, body) = rig
+        .ask(
+            "PATCH",
+            &venue_order(MCPS),
+            TELEGRAM,
+            Some(json!({"size": "20"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(error(&body).contains("order_usd"), "{body}");
+    assert!(rig.commands().await.is_empty());
+
+    // Halted: the cancel is taken, the amendment is not.
+    rig.reports(Report {
+        halted: true,
+        ..Report::default()
+    });
+    let (status, body) = rig
+        .ask(
+            "PATCH",
+            &venue_order(HAND),
+            TELEGRAM,
+            Some(json!({"price": "99.5"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(error(&body).contains("halted"), "{body}");
+    let (status, body) = rig.ask("DELETE", &venue_order(HAND), TELEGRAM, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(rig.commands().await.len(), 1);
 }

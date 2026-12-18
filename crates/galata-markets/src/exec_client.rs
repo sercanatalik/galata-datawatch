@@ -53,11 +53,13 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
 use galata_broker::streams::{STRATEGY_WINDOW_STREAM, strategy_subject};
+use galata_wire::client_id::Placed;
 use galata_wire::client_id::{self, ClientId};
 use galata_wire::exec::checks::{self, ClientView};
 use galata_wire::exec::window::{OpenOrder, OpenOrders, OrderUpdate, Refusal, StrategyFill};
 use galata_wire::exec::{
-    Attached, Command, Message, Place, PlaceTwap, TimeInForce, Trigger, TriggerKind,
+    Attached, Command, Message, OWNER_CLIENTS, PLACED_ON_THE_VENUE, Place, PlaceTwap, TimeInForce,
+    Trigger, TriggerKind,
 };
 use galata_wire::shared::ClientRules;
 use galata_wire::{Account, Num, Side, Ticker, Venue};
@@ -1322,6 +1324,317 @@ pub(crate) async fn cancel_all(
     Ok(answer)
 }
 
+// ---- the owner's order actions, by the venue's id -------------------------------------
+
+/// **An open order of a shared account, as the account's newest set lists
+/// it** (`add-telegram-app`, design D7): what an owner's action on it is
+/// built from and checked against.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Listed {
+    /// The instrument.
+    pub ticker: Ticker,
+    /// The dex, where not the main one.
+    pub dex: Option<String>,
+    /// Its side.
+    pub side: Side,
+    /// Its own client id, where it has one.
+    pub cloid: Option<String>,
+    /// Whose it is: a client's name, or [`PLACED_ON_THE_VENUE`].
+    pub of: String,
+    /// Its limit price; a trigger's trigger price.
+    pub price: Option<Num>,
+    /// What is left of it.
+    pub remaining: Option<Num>,
+    /// Whether the venue lists it reduce-only.
+    pub reduce_only: bool,
+    /// The kind of trigger it is, where it is one.
+    pub trigger: Option<TriggerKind>,
+}
+
+/// **The order `oid` in an account's newest open-orders rows**, or the
+/// refusal: not found where the set does not list it, forbidden where it
+/// bears an algo's mark (`shared-account-orders`, "An algo's order is never
+/// an owner action's"), unsupported for an order the venue's listing does
+/// not let galata name.
+pub(crate) fn listed_in(rows: &[Value], oid: &str) -> Result<Listed, Response> {
+    let Some(row) = rows.iter().find(|r| r["order_id"].as_str() == Some(oid)) else {
+        return Err(refuse(
+            StatusCode::NOT_FOUND,
+            format!("no open order {oid}: it has filled or been cancelled, or is not listed yet"),
+        ));
+    };
+    let cloid = row["client_id"].as_str().map(str::to_string);
+    let of = match Placed::of(cloid.as_deref()) {
+        Placed::Algo(id) => {
+            let algo = row["placed_by"]["name"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("algo number {}", id.number));
+            return Err(refuse(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "order {oid} is {algo}'s: an algo's orders are stopped by pausing or \
+                     disabling {algo}, or by a halt"
+                ),
+            ));
+        }
+        Placed::Client(id) => client_id::name_of(id.number)
+            .unwrap_or(PLACED_ON_THE_VENUE)
+            .to_string(),
+        Placed::Neither => PLACED_ON_THE_VENUE.to_string(),
+    };
+    let text = |column: &str| row[column].as_str();
+    let num = |column: &str| text(column).and_then(|t| t.parse::<Num>().ok());
+    let ticker = text("ticker")
+        .and_then(|t| Ticker::new(t).ok())
+        .ok_or_else(|| {
+            invalid(format!(
+                "unsupported: order {oid} is on {}, which is not acted on by its id",
+                text("ticker").unwrap_or("no market")
+            ))
+        })?;
+    let side = serde_json::from_value::<Side>(row["side"].clone())
+        .map_err(|_| invalid(format!("order {oid} states no side")))?;
+    let trigger = if row["is_trigger"] == true {
+        let kind = text("order_type").unwrap_or_default().to_ascii_lowercase();
+        Some(if kind.contains("take profit") {
+            TriggerKind::TakeProfit
+        } else if kind.contains("stop") {
+            TriggerKind::StopLoss
+        } else {
+            return Err(invalid(format!(
+                "unsupported: order {oid} is a trigger of a kind galata does not amend: {kind}"
+            )));
+        })
+    } else {
+        None
+    };
+    Ok(Listed {
+        ticker,
+        dex: text("dex").map(str::to_string),
+        side,
+        cloid,
+        of,
+        price: if trigger.is_some() {
+            num("trigger_price")
+        } else {
+            num("limit_price")
+        },
+        remaining: num("remaining").or_else(|| num("size")),
+        reduce_only: row["reduce_only"] == true,
+        trigger,
+    })
+}
+
+/// **One of the owner's clients, on a shared account named for it**, or the
+/// refusal: every other client acts on its own orders alone.
+fn owner(
+    markets: &crate::Markets,
+    who: &Client,
+    venue: &str,
+    alias: &str,
+) -> Result<Admitted, Response> {
+    if !access::granted(&OWNER_CLIENTS, who) {
+        return Err(refuse(
+            StatusCode::FORBIDDEN,
+            format!(
+                "an order is acted on by the venue's id by {} alone: every other client acts \
+                 on its own orders, by its own ids",
+                OWNER_CLIENTS.join(" and ")
+            ),
+        ));
+    }
+    admitted(markets, who, venue, alias)
+}
+
+/// The order `oid` as the account's newest open-orders set lists it.
+async fn listed(markets: &Shared, venue: &str, alias: &str, oid: &str) -> Result<Listed, Response> {
+    if oid.is_empty()
+        || oid.len() > 64
+        || !oid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return Err(invalid(format!(
+            "{oid:?} is not one of the venue's order ids"
+        )));
+    }
+    let now = crate::accounts::now(markets, venue, alias)
+        .await
+        .map_err(|e| {
+            refuse(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("the open orders of {venue}/{alias} could not be read: {e}"),
+            )
+        })?;
+    let rows = now["kinds"]["orders"]["rows"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    listed_in(&rows, oid)
+}
+
+/// The record of an owner's action: who acted, for whom, on whose order.
+fn record(
+    a: &Admitted,
+    verb: &str,
+    venue: &str,
+    alias: &str,
+    oid: &str,
+    of: &str,
+    login: Option<&str>,
+) {
+    tracing::info!(
+        client = a.client,
+        login = login.unwrap_or("none"),
+        of,
+        venue,
+        alias,
+        oid,
+        "an owner's {verb} of an order by the venue's id"
+    );
+}
+
+/// The answer to an owner's action: the stored command's, with the order
+/// and whose it is.
+fn owned(stored: Response, oid: &str, of: &str) -> Response {
+    let repeat = stored.extensions().get::<crate::algos::Repeat>().is_some();
+    let mut answer = (
+        StatusCode::ACCEPTED,
+        Json(json!({"oid": oid, "of": of, "stored": true, "repeat": repeat})),
+    )
+        .into_response();
+    if repeat {
+        answer.extensions_mut().insert(crate::algos::Repeat);
+    }
+    answer
+}
+
+/// `PATCH /v1/exec/{venue}/{alias}/venue-orders/{oid}`: the owner's client
+/// amends any open order on the account that no algo placed, held to the
+/// checks its own amendment would be (`shared-account-orders`, "Owner order
+/// actions keep the client checks").
+pub(crate) async fn owner_amend(
+    markets: &Shared,
+    who: &Client,
+    venue: &str,
+    alias: &str,
+    oid: &str,
+    body: AmendBody,
+) -> Result<Response, Response> {
+    let a = owner(markets, who, venue, alias)?;
+    let order = listed(markets, venue, alias, oid).await?;
+    let login = crate::admit::current_login();
+    let (price, size) = match order.trigger {
+        Some(kind) => {
+            if body.size.is_some() {
+                return Err(invalid(format!(
+                    "a {} covers the whole position: it has no `size` to change",
+                    kind.word()
+                )));
+            }
+            let Some(stated) = &body.price else {
+                return Err(invalid(format!(
+                    "name the {}'s new trigger price as `price`",
+                    kind.word()
+                )));
+            };
+            (money("price", stated)?, Num::ZERO)
+        }
+        None => (
+            match &body.price {
+                Some(p) => money("price", p)?,
+                None => order
+                    .price
+                    .ok_or_else(|| invalid("the order states no price: name one"))?,
+            },
+            match &body.size {
+                Some(s) => money("size", s)?,
+                None => order
+                    .remaining
+                    .filter(|left| *left > Num::ZERO)
+                    .ok_or_else(|| invalid("the order states no size left: name one"))?,
+            },
+        ),
+    };
+    let command = Command::AmendOid {
+        oid: oid.to_string(),
+        cloid: order.cloid.clone(),
+        of: order.of.clone(),
+        login: login.clone(),
+        ticker: order.ticker.clone(),
+        dex: order.dex.clone(),
+        side: order.side,
+        price,
+        size,
+        // The venue replaces the order: what it was listed with is kept, and
+        // a trigger stays reduce-only.
+        venue_reduce_only: order.reduce_only || order.trigger.is_some(),
+        trigger: order.trigger,
+    };
+    let v = view(markets, venue, alias, a.client).await?;
+    checks::check_client(&command, &a.rules.limits, &v).map_err(refused)?;
+    match order.trigger {
+        Some(kind) => {
+            let mid = mid_of(markets, venue, &order.ticker).await?;
+            checks::trigger_side(kind, order.side == Side::Ask, price, mid, "the mid")
+                .map_err(refused)?;
+            on_the_grid(markets, venue, &order.ticker, "trigger price", price).await?;
+        }
+        None => {
+            within_band(
+                markets,
+                venue,
+                &order.ticker,
+                order.side,
+                price,
+                a.rules.price_band_pct,
+            )
+            .await?;
+        }
+    }
+    within_rate(markets, &a)?;
+    let m = message(venue, alias, a.client, venue, command)?;
+    // Each amendment is a command of its own, as a client's is.
+    let id = format!("{}:{}", m.message_id(), m.received_micros);
+    let stored = publish_as(markets, &m, &id).await?;
+    record(
+        &a,
+        "amendment",
+        venue,
+        alias,
+        oid,
+        &order.of,
+        login.as_deref(),
+    );
+    Ok(owned(stored, oid, &order.of))
+}
+
+/// `DELETE /v1/exec/{venue}/{alias}/venue-orders/{oid}`: the owner's client
+/// cancels any open order on the account that no algo placed; never refused
+/// for a halt, a stale heartbeat, a limit or the rate.
+pub(crate) async fn owner_cancel(
+    markets: &Shared,
+    who: &Client,
+    venue: &str,
+    alias: &str,
+    oid: &str,
+) -> Result<Response, Response> {
+    let a = owner(markets, who, venue, alias)?;
+    let order = listed(markets, venue, alias, oid).await?;
+    let login = crate::admit::current_login();
+    let command = Command::CancelOid {
+        oid: oid.to_string(),
+        cloid: order.cloid.clone(),
+        of: order.of.clone(),
+        login: login.clone(),
+        ticker: order.ticker.clone(),
+        dex: order.dex.clone(),
+    };
+    let m = message(venue, alias, a.client, venue, command)?;
+    let stored = publish_as(markets, &m, &m.message_id()).await?;
+    record(&a, "cancel", venue, alias, oid, &order.of, login.as_deref());
+    Ok(owned(stored, oid, &order.of))
+}
+
 /// **The clients whose orders on `venue`/`alias` this request may read**
 /// (`shared-account-orders`, "A client order's outcome is read by its id"):
 /// the granted client its own, `operator` every client's the configuration
@@ -1547,6 +1860,98 @@ mod tests {
     }
 
     const C: &str = "0x67630001d08b5822836dbc79c3582dbb";
+
+    // ---- add-telegram-app: an order named by the venue's id
+
+    fn row(oid: &str, cloid: Option<&str>, extra: Value) -> Value {
+        let mut r = json!({
+            "order_id": oid, "client_id": cloid, "ticker": "BTC", "dex": null,
+            "side": "ask", "order_type": "Limit", "is_trigger": false,
+            "limit_price": "101.5", "remaining": "0.25", "size": "0.5", "reduce_only": false,
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            r[k] = v.clone();
+        }
+        r
+    }
+
+    #[test]
+    fn a_venue_order_is_listed_as_the_venues_and_a_clients_as_that_clients() {
+        let mcps = ClientId::derive(1, "o-1").unwrap().to_cloid();
+        let rows = vec![
+            row("11", None, json!({})),
+            row("12", Some(&mcps), json!({})),
+        ];
+        let hand = listed_in(&rows, "11").unwrap();
+        assert_eq!(hand.of, PLACED_ON_THE_VENUE);
+        assert_eq!(hand.side, Side::Ask);
+        assert_eq!(hand.price, Some(n("101.5")));
+        assert_eq!(hand.remaining, Some(n("0.25")));
+        assert_eq!(hand.trigger, None);
+        let theirs = listed_in(&rows, "12").unwrap();
+        assert_eq!(theirs.of, "mcp");
+        assert_eq!(theirs.cloid.as_deref(), Some(mcps.as_str()));
+        // A mark with a number galata never gave is an order placed by hand.
+        let stray = ClientId::derive(999, "x").unwrap().to_cloid();
+        let rows = vec![row("13", Some(&stray), json!({}))];
+        assert_eq!(listed_in(&rows, "13").unwrap().of, PLACED_ON_THE_VENUE);
+    }
+
+    #[test]
+    fn an_algos_order_and_one_not_listed_are_refused() {
+        let algo = galata_wire::algo_id::AlgoId {
+            number: 7,
+            run: 1,
+            seq: 3,
+        }
+        .to_cloid();
+        let rows = vec![row(
+            "21",
+            Some(&algo),
+            json!({"placed_by": {"by": "algo", "name": "example-algo-1", "number": 7}}),
+        )];
+        let refusal = listed_in(&rows, "21").unwrap_err();
+        assert_eq!(refusal.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            listed_in(&rows, "22").unwrap_err().status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn a_trigger_is_listed_at_its_trigger_price_with_its_kind() {
+        let rows = vec![
+            row(
+                "31",
+                None,
+                json!({"is_trigger": true, "order_type": "Stop Market",
+                       "trigger_price": "90", "limit_price": "85", "reduce_only": true}),
+            ),
+            row(
+                "32",
+                None,
+                json!({"is_trigger": true, "order_type": "Take Profit Limit",
+                       "trigger_price": "120"}),
+            ),
+            row(
+                "33",
+                None,
+                json!({"is_trigger": true, "order_type": "Scale"}),
+            ),
+        ];
+        let stop = listed_in(&rows, "31").unwrap();
+        assert_eq!(stop.trigger, Some(TriggerKind::StopLoss));
+        assert_eq!(stop.price, Some(n("90")));
+        assert!(stop.reduce_only);
+        assert_eq!(
+            listed_in(&rows, "32").unwrap().trigger,
+            Some(TriggerKind::TakeProfit)
+        );
+        assert_eq!(
+            listed_in(&rows, "33").unwrap_err().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
 
     fn update(by: &str, status: &str, at_ms: u64) -> OrderUpdate {
         OrderUpdate {

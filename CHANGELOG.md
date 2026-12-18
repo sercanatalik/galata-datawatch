@@ -26,6 +26,17 @@ break. `galata_broker::grants::Grant` gains `leaf_only`, the same again.
 
 ### Added
 
+**The owner's clients act on any order no algo placed** (`add-telegram-app`).
+`PATCH` and `DELETE /v1/exec/{venue}/{alias}/venue-orders/{oid}` let `desk`
+and `telegram` amend and cancel, by the venue's id, any open order on a
+shared account named for them: another client's, or one placed on the venue.
+An order bearing an algo's mark is refused, an amendment keeps the client
+checks, and a cancel is never refused by them. `galata_wire::exec::Command`
+gains `AmendOid` and `CancelOid`, written under the new `SCHEMA_OWNER` (4),
+which galata-exec signs by the venue's id after reading the order from the
+venue again; `OWNER_CLIENTS` and `PLACED_ON_THE_VENUE` are new. Adding
+variants breaks an exhaustive `match` on `Command`, which 0.2.0 allows.
+
 **Rolling PnL over 3h, 6h and 1d** (`add-telegram-app`). `GET
 /v1/pnl/rolling` answers it for the book, each real account, each algo and each
 position, marked to market:

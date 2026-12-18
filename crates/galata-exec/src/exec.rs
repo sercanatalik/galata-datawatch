@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use galata_wire::Side;
 use galata_wire::algo_id::AlgoId;
 use galata_wire::client_id::{self, Placed};
-use galata_wire::exec::{Command, Message, Place, TimeInForce, TriggerKind, checks};
+use galata_wire::exec::{Command, Message, OWNER_CLIENTS, Place, TimeInForce, TriggerKind, checks};
 use galata_wire::shared::Shared;
 use rust_decimal::{Decimal, RoundingStrategy};
 use serde::Serialize;
@@ -561,6 +561,33 @@ pub fn orders_of(
     Ok((orders, Grouping::NormalTpsl))
 }
 
+/// **The client id of the open order `id` on `coin`**, where it has one, or
+/// the refusal: no such open order, one on another coin, or one bearing an
+/// algo's mark, which is stopped by pausing or disabling its algo, or by a
+/// halt (`shared-account-orders`, "An algo's order is never an owner
+/// action's").
+pub fn owner_order_of(open: &[Value], id: u64, coin: &str) -> Result<Option<String>, Outcome> {
+    let Some(o) = open.iter().find(|o| o["oid"].as_u64() == Some(id)) else {
+        return Err(Outcome::Refused(format!(
+            "no open order {id}: it has filled or been cancelled"
+        )));
+    };
+    if o["coin"].as_str() != Some(coin) {
+        return Err(Outcome::Refused(format!(
+            "order {id} is on {}, not {coin}",
+            o["coin"].as_str().unwrap_or("no coin")
+        )));
+    }
+    let cloid = o["cloid"].as_str();
+    if let Placed::Algo(algo) = Placed::of(cloid) {
+        return Err(Outcome::Refused(format!(
+            "order {id} is algo number {}'s: pause or disable the algo to stop its orders",
+            algo.number
+        )));
+    }
+    Ok(cloid.map(str::to_string))
+}
+
 /// **Whether galata-exec owns every order on an account.**
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -889,6 +916,21 @@ pub fn admit(a: &impl Admits, m: &Message) -> Result<ClientOf, Outcome> {
         return Err(Outcome::Refused(format!(
             "`{alias}` is not a shared account: a take-profit or stop-loss is taken on a \
              shared account alone"
+        )));
+    }
+    // An order named by the venue's id is the owner's clients' to act on,
+    // and no other's (`shared-account-orders`, "The owner's clients act on
+    // any non-algo order of a shared account"): not an algo's, and not
+    // another client's, whatever reached the stream.
+    if m.command.oid().is_some()
+        && !m
+            .client
+            .as_deref()
+            .is_some_and(|c| OWNER_CLIENTS.contains(&c))
+    {
+        return Err(Outcome::Refused(format!(
+            "an order named by the venue's id is acted on by {} alone",
+            OWNER_CLIENTS.join(" and ")
         )));
     }
     // An account takes an algo's orders or a client's, by its kind
@@ -1603,6 +1645,75 @@ impl<V: Venue> Exec<V> {
                 };
                 self.cancel_twap(&twap, "client").await
             }
+            // **An owner's action on any non-algo order of a shared account**
+            // (`add-telegram-app`, design D7): the order as the venue lists
+            // it now, refused where it bears an algo's mark, and signed by
+            // the venue's id. An amended order keeps its own client id, so it
+            // stays the original client's.
+            Command::AmendOid {
+                oid,
+                ticker,
+                dex,
+                side,
+                price,
+                size,
+                venue_reduce_only,
+                trigger,
+                ..
+            } => {
+                let coin = Assets::coin(ticker.as_str(), dex.as_deref());
+                let Some((asset, size_decimals)) = self.assets.of(&coin) else {
+                    return Outcome::Refused(format!("the venue lists no {coin}"));
+                };
+                let (id, cloid) = match self.owner_order(sub, alias, oid, &coin).await {
+                    Ok(found) => found,
+                    Err(outcome) => return outcome,
+                };
+                let mut order = match trigger {
+                    Some(kind) => trigger_wire(
+                        asset,
+                        size_decimals,
+                        *side == Side::Bid,
+                        *kind,
+                        *price,
+                        wire(*size),
+                        String::new(),
+                    ),
+                    None => OrderWire {
+                        a: asset,
+                        b: *side == Side::Bid,
+                        p: wire(*price),
+                        s: wire(*size),
+                        r: *venue_reduce_only,
+                        t: OrderKind::limit("Gtc"),
+                        c: None,
+                    },
+                };
+                order.c = cloid;
+                let action = Action::BatchModify {
+                    modifies: vec![Modify {
+                        oid: Oid::Id(id),
+                        order,
+                    }],
+                };
+                self.answered(alias, &action).await
+            }
+            Command::CancelOid {
+                oid, ticker, dex, ..
+            } => {
+                let coin = Assets::coin(ticker.as_str(), dex.as_deref());
+                let Some((asset, _)) = self.assets.of(&coin) else {
+                    return Outcome::Refused(format!("the venue lists no {coin}"));
+                };
+                let (id, _) = match self.owner_order(sub, alias, oid, &coin).await {
+                    Ok(found) => found,
+                    Err(outcome) => return outcome,
+                };
+                let action = Action::Cancel {
+                    cancels: vec![CancelOne { a: asset, o: id }],
+                };
+                self.answered(alias, &action).await
+            }
             Command::CancelStrategy | Command::CancelStrategyProtective => {
                 // A client's cancel-all: its own client orders, and no order
                 // placed by hand or by another client.
@@ -1663,6 +1774,27 @@ impl<V: Venue> Exec<V> {
                 outcome
             }
         }
+    }
+
+    /// **The order an owner's action names, as the venue lists it now**:
+    /// its id and its own client id, or the refusal (`shared-account-orders`,
+    /// "An algo's order is never an owner action's"). What galata-markets
+    /// checked is asked again of the venue, so an order that bears an algo's
+    /// mark is never signed for whatever reached the stream.
+    async fn owner_order(
+        &mut self,
+        sub: Address,
+        alias: &str,
+        oid: &str,
+        coin: &str,
+    ) -> Result<(u64, Option<String>), Outcome> {
+        let id: u64 = oid.parse().map_err(|_| {
+            Outcome::Refused(format!("{oid:?} is not one of the venue's order ids"))
+        })?;
+        let open = self.open_on(sub).await.map_err(Outcome::Failed)?;
+        self.note_protective(alias, &open);
+        let order = owner_order_of(&open, id, coin)?;
+        Ok((id, order))
     }
 
     /// Whether the venue knows an order by its client id.
@@ -4125,6 +4257,171 @@ mod tests {
                 Outcome::Sent("resting".into())
             );
             assert_eq!(v.open_on(MASTER).len(), 2);
+        }
+
+        // --- add-telegram-app: the owner's order actions, by the venue's id
+
+        /// `mcp` and `telegram` both named for the master.
+        fn owner_rules() -> Shared {
+            let table = |n: &str| ClientTable {
+                accounts: vec!["acct".into()],
+                order_usd: Some(n.into()),
+                instrument_usd: Some("5000".into()),
+                twap_usd: None,
+                price_band_pct: Written::Whole(5),
+                orders_per_minute: 10,
+            };
+            Shared::resolve(
+                "hyperliquid",
+                &["acct_s1".to_string()],
+                &["acct".to_string()],
+                &BTreeMap::from([
+                    ("mcp".to_string(), table("1000")),
+                    ("telegram".to_string(), table("1000")),
+                ]),
+            )
+            .unwrap()
+        }
+
+        fn by(client: &str, command: Command) -> Message {
+            Message {
+                schema: command.schema(),
+                client: Some(client.into()),
+                ..from_client("acct", command)
+            }
+        }
+
+        fn cancel_oid(oid: u64) -> Command {
+            Command::CancelOid {
+                oid: oid.to_string(),
+                cloid: None,
+                of: "venue".into(),
+                login: Some("owner@example.com".into()),
+                ticker: Ticker::new("BTC").unwrap(),
+                dex: None,
+            }
+        }
+
+        fn amend_oid(oid: u64, cloid: Option<&str>, price: &str) -> Command {
+            Command::AmendOid {
+                oid: oid.to_string(),
+                cloid: cloid.map(str::to_string),
+                of: "mcp".into(),
+                login: Some("owner@example.com".into()),
+                ticker: Ticker::new("BTC").unwrap(),
+                dex: None,
+                side: Side::Bid,
+                price: Decimal::from_str(price).unwrap(),
+                size: Decimal::ONE,
+                venue_reduce_only: false,
+                trigger: None,
+            }
+        }
+
+        #[tokio::test]
+        async fn telegram_cancels_an_order_placed_on_the_venue_by_its_id() {
+            let v = Standin::default();
+            let hand = v.rest(MASTER, None);
+            let kept = v.rest(MASTER, Some(&mine("o-1")));
+            let mut e = exec_with(&v, owner_rules()).await;
+            let m = by("telegram", cancel_oid(hand));
+            assert_eq!(m.schema, galata_wire::exec::SCHEMA_OWNER);
+            assert_eq!(m.message_id(), format!("acct:cancel-oid:{hand}"));
+            assert!(matches!(e.handle(&m, false).await, Outcome::Sent(_)));
+            let left: Vec<u64> = v.open_on(MASTER).iter().map(|o| o.oid).collect();
+            assert_eq!(left, vec![kept], "that order alone is cancelled");
+            let last = sent(&v).last().cloned().unwrap();
+            assert_eq!(last["action"]["type"], "cancel");
+            assert_eq!(last["action"]["cancels"][0]["o"], hand);
+        }
+
+        #[tokio::test]
+        async fn an_amended_order_keeps_its_own_client_id() {
+            let v = Standin::default();
+            let mcps = v.rest(MASTER, Some(&mine("o-1")));
+            let mut e = exec_with(&v, owner_rules()).await;
+            let m = by("telegram", amend_oid(mcps, Some(&mine("o-1")), "99"));
+            assert!(matches!(e.handle(&m, false).await, Outcome::Sent(_)));
+            let last = sent(&v).last().cloned().unwrap();
+            assert_eq!(last["action"]["type"], "batchModify");
+            let modify = &last["action"]["modifies"][0];
+            assert_eq!(modify["oid"], mcps);
+            assert_eq!(modify["order"]["c"], mine("o-1"), "still mcp's order");
+            assert_eq!(modify["order"]["p"], "99");
+            // One placed on the venue stays without a client id.
+            let hand = v.rest(MASTER, None);
+            let m = by("telegram", amend_oid(hand, None, "98"));
+            assert!(matches!(e.handle(&m, false).await, Outcome::Sent(_)));
+            let last = sent(&v).last().cloned().unwrap();
+            assert!(last["action"]["modifies"][0]["order"].get("c").is_none());
+        }
+
+        #[tokio::test]
+        async fn an_order_bearing_an_algos_mark_is_never_an_owner_actions() {
+            let v = Standin::default();
+            // An algo's id on the master: what reached the stream however it
+            // did, it is not signed.
+            let algos = v.rest(MASTER, Some(&cloid(7, 1)));
+            let mut e = exec_with(&v, owner_rules()).await;
+            let before = sent(&v).len();
+            for command in [
+                cancel_oid(algos),
+                amend_oid(algos, Some(&cloid(7, 1)), "99"),
+            ] {
+                let why = refused(e.handle(&by("telegram", command), false).await);
+                assert!(why.contains("pause or disable"), "{why}");
+            }
+            assert_eq!(sent(&v).len(), before, "nothing signed");
+            assert_eq!(v.open_on(MASTER).len(), 1);
+            // Nor an order the venue no longer lists.
+            let why = refused(e.handle(&by("telegram", cancel_oid(424_242)), false).await);
+            assert!(why.contains("no open order 424242"), "{why}");
+        }
+
+        #[tokio::test]
+        async fn only_the_owners_clients_act_by_the_venues_id() {
+            let v = Standin::default();
+            let hand = v.rest(MASTER, None);
+            let mut e = exec_with(&v, owner_rules()).await;
+            let why = refused(e.handle(&by("mcp", cancel_oid(hand)), false).await);
+            assert!(why.contains("desk and telegram alone"), "{why}");
+            // Nor any algo, on its own account or another.
+            let algo = Message {
+                schema: galata_wire::exec::SCHEMA_OWNER,
+                ..message("acct_s1", "s1", cancel_oid(hand))
+            };
+            let why = refused(e.handle(&algo, false).await);
+            assert!(why.contains("desk and telegram alone"), "{why}");
+            assert_eq!(v.open_on(MASTER).len(), 1);
+        }
+
+        #[tokio::test]
+        async fn a_halted_account_takes_an_owners_cancel_and_no_amendment() {
+            let v = Standin::default();
+            let stop = v.rest_stop(MASTER);
+            let hand = v.rest(MASTER, None);
+            let mut e = exec_with(&v, owner_rules()).await;
+            e.set_halt("acct", true).await;
+            // The halt left both: neither bears a galata mark.
+            assert_eq!(v.open_on(MASTER).len(), 2);
+            let why = refused(
+                e.handle(&by("telegram", amend_oid(hand, None, "99")), false)
+                    .await,
+            );
+            assert!(why.contains("acct is halted"), "{why}");
+            assert!(matches!(
+                e.handle(&by("telegram", cancel_oid(hand)), false).await,
+                Outcome::Sent(_)
+            ));
+            let left: Vec<u64> = v.open_on(MASTER).iter().map(|o| o.oid).collect();
+            assert_eq!(left, vec![stop]);
+        }
+
+        #[test]
+        fn an_owner_action_under_another_schema_is_refused() {
+            let mut m = by("telegram", cancel_oid(1));
+            m.schema = galata_wire::exec::SCHEMA;
+            assert!(m.schema_read().unwrap_err().contains("written under 4"));
         }
 
         // --- 3.7: the report

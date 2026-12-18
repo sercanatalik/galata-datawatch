@@ -322,6 +322,8 @@ fn paced(command: &Command) -> (Paced, String) {
         }
         Command::PlaceTwap(t) => (Paced::New, t.ticker.as_str().to_string()),
         Command::CancelTwap { ticker, .. } => (Paced::Cancel, ticker.as_str().to_string()),
+        Command::AmendOid { ticker, .. } => (Paced::Renewal, ticker.as_str().to_string()),
+        Command::CancelOid { ticker, .. } => (Paced::Cancel, ticker.as_str().to_string()),
     }
 }
 

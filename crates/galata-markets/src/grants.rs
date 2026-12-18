@@ -57,6 +57,10 @@ pub fn of(markets: &Shared, who: &Client) -> Value {
         "execution": {
             "halt": crate::exec::may_halt(who, true),
             "resume": crate::exec::may_halt(who, false),
+            // Any non-algo order of the shared accounts in `real_orders`,
+            // by the venue's id (`add-telegram-app`, design D7).
+            "owner_orders": granted(&galata_wire::exec::OWNER_CLIENTS, who)
+                && !real_orders.is_empty(),
         },
         "real_orders": real_orders,
     })
