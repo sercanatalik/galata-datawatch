@@ -104,6 +104,43 @@ pub fn read_segment_range(
     collect(path, reader)
 }
 
+/// **The largest value of one Int64 column**, decoding that column alone.
+///
+/// Exact, not read off statistics: a footer statistic may only ever answer
+/// "no" here (the module's rule), and a maximum is a "yes". What this saves
+/// is decoding every other column. `Ok(None)` where the segment has no row,
+/// no such column, or the column is not Int64 or holds only nulls.
+pub fn max_i64(path: &Path, column: &str) -> Result<Option<i64>, SegmentError> {
+    let builder = builder(path)?;
+    let Some(index) = builder
+        .parquet_schema()
+        .columns()
+        .iter()
+        .position(|c| c.path().string() == column)
+    else {
+        return Ok(None);
+    };
+    let mask = ProjectionMask::leaves(builder.parquet_schema(), [index]);
+    let reader = builder
+        .with_projection(mask)
+        .build()
+        .map_err(|source| SegmentError::Parquet {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let mut max = None;
+    for batch in collect(path, reader)? {
+        let values = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::Int64Array>();
+        if let Some(m) = values.and_then(arrow::compute::max) {
+            max = max.max(Some(m));
+        }
+    }
+    Ok(max)
+}
+
 /// How many row groups a range would decode, without decoding them.
 ///
 /// Exists so a test can assert that pruning *happened* rather than only that
@@ -861,6 +898,17 @@ mod tests {
             first += call.len();
         }
         writer.finish().unwrap()
+    }
+
+    #[test]
+    fn a_columns_maximum_is_read_exactly_and_is_none_where_there_is_no_such_column() {
+        let dir = tempfile::tempdir().unwrap();
+        // Three write calls, so more than one batch is read back.
+        let rows = |n: usize| (0..n).map(|r| payload(r, 40)).collect::<Vec<_>>();
+        let path = segment(dir.path(), &[rows(5), rows(3), rows(4)]);
+        assert_eq!(max_i64(&path, "recv_micros").unwrap(), Some(11));
+        assert_eq!(max_i64(&path, "no_such_column").unwrap(), None);
+        assert_eq!(max_i64(&path, "seq").unwrap(), None, "not Int64");
     }
 
     fn payloads(batch: &RecordBatch) -> &BinaryArray {

@@ -1357,28 +1357,43 @@ async fn prices(markets: &Shared, venue: &str, alias: &str, books: &Books) -> Pr
         .values()
         .flat_map(|i| i.iter().filter_map(|(t, b)| b.leg.map(|l| (t.clone(), l))))
         .collect();
-    for (ticker, leg) in &held {
-        if !p.marks.contains_key(ticker) {
-            let found = match leg {
-                Leg::Spot => newest_event(markets, "rh-crypto", ticker, Kind::Quotes).await,
-                Leg::Options => newest_event(markets, "derive-xyz", ticker, Kind::Marks).await,
-                Leg::Perp => {
-                    match newest_event(markets, "hyperliquid", ticker, Kind::Marks).await {
-                        Some(e) => Some(e),
-                        None => newest_event(markets, "derive-xyz", ticker, Kind::Marks).await,
+    // Each instrument's lookups are independent: asked all at once, as the
+    // book's instruments are dozens and each is a round trip to the bus.
+    let lookups = held.iter().map(|(ticker, leg)| {
+        let need_mark = !p.marks.contains_key(ticker);
+        let need_delta = *leg == Leg::Options && !p.deltas.contains_key(ticker);
+        async move {
+            let mark = if need_mark {
+                let found = match leg {
+                    Leg::Spot => newest_event(markets, "rh-crypto", ticker, Kind::Quotes).await,
+                    Leg::Options => newest_event(markets, "derive-xyz", ticker, Kind::Marks).await,
+                    Leg::Perp => {
+                        match newest_event(markets, "hyperliquid", ticker, Kind::Marks).await {
+                            Some(e) => Some(e),
+                            None => newest_event(markets, "derive-xyz", ticker, Kind::Marks).await,
+                        }
                     }
-                }
+                };
+                found.and_then(mark_of)
+            } else {
+                None
             };
-            if let Some(m) = found.and_then(mark_of) {
-                p.marks.insert(ticker.clone(), m);
-            }
+            let delta = if need_delta {
+                match newest_event(markets, "derive-xyz", ticker, Kind::OptionPricing).await {
+                    Some(Event::OptionPricing(op)) => op.delta,
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            (ticker, mark, delta)
         }
-        if *leg == Leg::Options
-            && !p.deltas.contains_key(ticker)
-            && let Some(Event::OptionPricing(op)) =
-                newest_event(markets, "derive-xyz", ticker, Kind::OptionPricing).await
-            && let Some(d) = op.delta
-        {
+    });
+    for (ticker, mark, delta) in futures_util::future::join_all(lookups).await {
+        if let Some(m) = mark {
+            p.marks.insert(ticker.clone(), m);
+        }
+        if let Some(d) = delta {
             p.deltas.insert(ticker.clone(), d);
         }
     }
@@ -1388,16 +1403,24 @@ async fn prices(markets: &Shared, venue: &str, alias: &str, books: &Books) -> Pr
         .iter()
         .filter_map(|(t, l)| factor_of(venue, t, *l, &markets.assets))
         .collect();
-    for factor in factors {
-        let mark = match p.marks.get(&factor) {
-            Some(m) => Some(*m),
-            None => match newest_event(markets, "hyperliquid", &factor, Kind::Marks).await {
-                Some(e) => mark_of(e),
-                None => newest_event(markets, "derive-xyz", &format!("{factor}-USD"), Kind::Marks)
-                    .await
-                    .and_then(mark_of),
-            },
-        };
+    let lookups = factors.into_iter().map(|factor| {
+        let known = p.marks.get(&factor).copied();
+        async move {
+            let mark = match known {
+                Some(m) => Some(m),
+                None => match newest_event(markets, "hyperliquid", &factor, Kind::Marks).await {
+                    Some(e) => mark_of(e),
+                    None => {
+                        newest_event(markets, "derive-xyz", &format!("{factor}-USD"), Kind::Marks)
+                            .await
+                            .and_then(mark_of)
+                    }
+                },
+            };
+            (factor, mark)
+        }
+    });
+    for (factor, mark) in futures_util::future::join_all(lookups).await {
         if let Some(m) = mark {
             p.factors.insert(factor, m);
         }
@@ -3033,6 +3056,9 @@ pub async fn start_history_route(
 
 // ---- rolling PnL (add-telegram-app, rolling-pnl) ---------------------------
 
+/// How many closes at a window's start are read from the tape at once.
+const CLOSES_AT_ONCE: usize = 8;
+
 /// The windows rolling PnL is stated over, each ending at the request.
 pub const ROLLING: [(&str, i64); 3] = [
     ("3h", 3 * 3_600_000_000),
@@ -3119,12 +3145,46 @@ pub async fn rolling_account(
     let f = folded(markets, venue, alias, None).await?;
     let (books, _, _) = f.read(None, true);
     let prices = prices(markets, venue, alias, &books).await;
+    // Each window's books at its start, then every close at a start a
+    // position held then needs, read together (at most CLOSES_AT_ONCE at a
+    // time) before any figure is computed.
+    let starts: Vec<(&str, i64, Books)> = ROLLING
+        .iter()
+        .map(|(name, length)| {
+            let start = now - length;
+            let (_, earlier, _) = f.read(Some(start), true);
+            (*name, start, earlier.unwrap_or_default())
+        })
+        .collect();
+    let mut wanted: BTreeSet<(String, String, i64)> = BTreeSet::new();
+    for (_, start, earlier) in &starts {
+        for (strategy, instruments) in earlier {
+            for (ticker, then) in instruments {
+                if then.ledger.size.is_zero() {
+                    continue;
+                }
+                let mark_venue = books
+                    .get(strategy)
+                    .and_then(|i| i.get(ticker))
+                    .unwrap_or(then)
+                    .venue
+                    .clone()
+                    .unwrap_or_else(|| venue.to_string());
+                wanted.insert((mark_venue, ticker.clone(), *start));
+            }
+        }
+    }
+    let closes: BTreeMap<(String, String, i64), Option<Num>> = futures_util::stream::iter(wanted)
+        .map(|(v, t, at)| async move {
+            let close = close_at(markets, &v, &t, at).await;
+            ((v, t, at), close)
+        })
+        .buffer_unordered(CLOSES_AT_ONCE)
+        .collect()
+        .await;
     let mut positions: BTreeMap<(String, String), Value> = BTreeMap::new();
     let mut windows = serde_json::Map::new();
-    for (name, length) in ROLLING {
-        let start = now - length;
-        let (_, earlier, _) = f.read(Some(start), true);
-        let earlier = earlier.unwrap_or_default();
+    for (name, start, earlier) in starts {
         let mut keys: BTreeSet<(String, String)> = BTreeSet::new();
         for b in [&books, &earlier] {
             for (strategy, instruments) in b {
@@ -3145,9 +3205,10 @@ pub async fn rolling_account(
                 .and_then(|b| b.venue.clone())
                 .unwrap_or_else(|| venue.to_string());
             let mark_start = match then {
-                Some(l) if !l.size.is_zero() => {
-                    close_at(markets, &mark_venue, &ticker, start).await
-                }
+                Some(l) if !l.size.is_zero() => closes
+                    .get(&(mark_venue, ticker.clone(), start))
+                    .copied()
+                    .flatten(),
                 _ => None,
             };
             let figure = position_pnl(
@@ -3280,9 +3341,15 @@ pub async fn rolling_route(State(markets): State<Shared>) -> Response {
         Ok(held) => held,
         Err(refused) => return refused.into_response(),
     };
+    // Accounts are independent: computed together, answered in their order.
+    let computed = futures_util::future::join_all(
+        held.iter()
+            .map(|(venue, alias)| rolling_account(&markets, venue, alias, now)),
+    )
+    .await;
     let mut accounts = Vec::new();
-    for (venue, alias) in held {
-        match rolling_account(&markets, &venue, &alias, now).await {
+    for account in computed {
+        match account {
             Ok(account) => accounts.push(account),
             Err(refused) => return refused,
         }

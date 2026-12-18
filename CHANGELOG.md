@@ -883,6 +883,19 @@ trades by hand** (`galata-wire`, `galata-exec`, `galata-markets`,
 
 ### Changed
 
+**`galata-markets`: `/v1/accounts` and `/v1/pnl/rolling` answer faster,
+the same answers.** The listing took each kind's newest receipt by reading
+every row of every kind of every account; it now reads a state kind's newest
+off its segments' names and a whole file's off its `recv_micros` column alone
+(`ledger::project::newest_receipt`, which the ledger's start `mark` uses too),
+and asks the account stream's subjects for their newest messages sixteen at a
+time instead of one after another, through one stream handle. Rolling PnL
+computes its accounts together, reads every close at a window's start it
+needs at most eight at a time before computing, and the books' prices look
+up each instrument's mark and delta, and each factor's mark, at once.
+`galata-segments` gains `max_i64`, an exact maximum of one Int64 column that
+decodes that column alone.
+
 **`galata-markets`: the tape reduced to the newest row of each span**
 (`serve-tape-newest-each`). `/v1/tape/{kind}` takes `every=<microseconds>`
 and answers, for each ticker and each span of that length, the newest row in
