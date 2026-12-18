@@ -33,6 +33,22 @@ pub const SCHEMA_TRIGGER: u32 = 2;
 /// reads it as anything else. Every other command keeps its schema.
 pub const SCHEMA_TWAP: u32 = 3;
 
+/// **The schema of an owner's order action** (`add-telegram-app`, design
+/// D7): an amend or cancel of a shared account's order named by the venue's
+/// id. A number of its own, so a reader from before them refuses one rather
+/// than reading it as anything else.
+pub const SCHEMA_OWNER: u32 = 4;
+
+/// **The clients that act on any order of a shared account that no algo
+/// placed**, by the venue's id for it (`shared-account-orders`, "The owner's
+/// clients act on any non-algo order of a shared account"): the desk and the
+/// Telegram app, which the owner works. Every other client acts on its own
+/// orders alone.
+pub const OWNER_CLIENTS: [&str; 2] = ["desk", "telegram"];
+
+/// The word for an order no galata client placed: one placed on the venue.
+pub const PLACED_ON_THE_VENUE: &str = "venue";
+
 /// Which way a trigger closes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -237,6 +253,58 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dex: Option<String>,
     },
+    /// **An owner's amendment of any non-algo order on a shared account**,
+    /// named by the venue's id (`add-telegram-app`, design D7): another
+    /// client's, or one placed on the venue. Written under [`SCHEMA_OWNER`].
+    AmendOid {
+        /// The venue's id for the order.
+        oid: String,
+        /// The order's own client id, where it has one, which the amended
+        /// order keeps: it stays the original client's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cloid: Option<String>,
+        /// Whose the order is: a client's name, or [`PLACED_ON_THE_VENUE`].
+        of: String,
+        /// The login the acting client acts for, where it states one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        login: Option<String>,
+        /// The instrument, as the venue lists the order.
+        ticker: Ticker,
+        /// The dex, as the venue lists the order.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dex: Option<String>,
+        /// Its side, as listed.
+        side: Side,
+        /// The new price; a trigger's new trigger price.
+        price: Num,
+        /// The new total size; zero for a trigger on the whole position.
+        size: Num,
+        /// Whether the venue lists it reduce-only, which it then stays.
+        #[serde(default, skip_serializing_if = "is_false")]
+        venue_reduce_only: bool,
+        /// The order is a trigger of this kind.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trigger: Option<TriggerKind>,
+    },
+    /// **An owner's cancel of any non-algo order on a shared account**, named
+    /// by the venue's id. Written under [`SCHEMA_OWNER`].
+    CancelOid {
+        /// The venue's id for the order.
+        oid: String,
+        /// The order's own client id, where it has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cloid: Option<String>,
+        /// Whose the order is: a client's name, or [`PLACED_ON_THE_VENUE`].
+        of: String,
+        /// The login the acting client acts for, where it states one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        login: Option<String>,
+        /// The instrument, as the venue lists the order.
+        ticker: Ticker,
+        /// The dex, as the venue lists the order.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dex: Option<String>,
+    },
 }
 
 impl Command {
@@ -245,7 +313,10 @@ impl Command {
     pub fn adds(&self) -> bool {
         matches!(
             self,
-            Command::Place(_) | Command::Amend { .. } | Command::PlaceTwap(_)
+            Command::Place(_)
+                | Command::Amend { .. }
+                | Command::PlaceTwap(_)
+                | Command::AmendOid { .. }
         )
     }
 
@@ -259,11 +330,14 @@ impl Command {
             }
             | Command::CancelStrategyProtective => SCHEMA_TRIGGER,
             Command::PlaceTwap(_) | Command::CancelTwap { .. } => SCHEMA_TWAP,
+            Command::AmendOid { .. } | Command::CancelOid { .. } => SCHEMA_OWNER,
             _ => SCHEMA,
         }
     }
 
-    /// The order it names, where it names one.
+    /// The order it names by galata's client id, where it names one. An
+    /// owner's action names its order by the venue's id instead
+    /// ([`Command::oid`]).
     pub fn cloid(&self) -> Option<&str> {
         match self {
             Command::Place(p) => Some(&p.cloid),
@@ -271,8 +345,52 @@ impl Command {
             | Command::Cancel { cloid, .. }
             | Command::CancelTwap { cloid, .. } => Some(cloid),
             Command::PlaceTwap(t) => Some(&t.cloid),
-            Command::CancelStrategy | Command::CancelStrategyProtective => None,
+            Command::CancelStrategy
+            | Command::CancelStrategyProtective
+            | Command::AmendOid { .. }
+            | Command::CancelOid { .. } => None,
         }
+    }
+
+    /// The venue's id of the order an owner's action names.
+    pub fn oid(&self) -> Option<&str> {
+        match self {
+            Command::AmendOid { oid, .. } | Command::CancelOid { oid, .. } => Some(oid),
+            _ => None,
+        }
+    }
+
+    /// **An owner's amendment as the amendment it is checked as**: the same
+    /// order, price, size and kind under [`Command::Amend`], so the checks a
+    /// client's own amendment passes are the ones it passes
+    /// (`shared-account-orders`, "Owner order actions keep the client
+    /// checks"). Nothing for every other command.
+    pub fn as_amend(&self) -> Option<Command> {
+        let Command::AmendOid {
+            oid,
+            cloid,
+            ticker,
+            dex,
+            side,
+            price,
+            size,
+            venue_reduce_only,
+            trigger,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        Some(Command::Amend {
+            cloid: cloid.clone().unwrap_or_else(|| format!("oid:{oid}")),
+            ticker: ticker.clone(),
+            dex: dex.clone(),
+            side: *side,
+            price: *price,
+            size: *size,
+            venue_reduce_only: *venue_reduce_only,
+            trigger: *trigger,
+        })
     }
 }
 
@@ -351,12 +469,13 @@ impl Message {
         let calls_for = self.command.schema();
         match self.schema {
             stated if stated == calls_for => Ok(()),
-            SCHEMA | SCHEMA_TRIGGER | SCHEMA_TWAP => Err(format!(
+            SCHEMA | SCHEMA_TRIGGER | SCHEMA_TWAP | SCHEMA_OWNER => Err(format!(
                 "schema {} does not match its command, which is written under {calls_for}",
                 self.schema
             )),
             other => Err(format!(
-                "schema {other} is not one this reader knows ({SCHEMA}, {SCHEMA_TRIGGER}, {SCHEMA_TWAP})"
+                "schema {other} is not one this reader knows ({SCHEMA}, {SCHEMA_TRIGGER}, \
+                 {SCHEMA_TWAP}, {SCHEMA_OWNER})"
             )),
         }
     }
@@ -372,7 +491,12 @@ impl Message {
             Command::CancelStrategyProtective => "cancel-strategy-protective",
             Command::PlaceTwap(_) => "place-twap",
             Command::CancelTwap { .. } => "cancel-twap",
+            Command::AmendOid { .. } => "amend-oid",
+            Command::CancelOid { .. } => "cancel-oid",
         };
+        if let Some(oid) = self.command.oid() {
+            return format!("{}:{verb}:{oid}", self.alias);
+        }
         match self.command.cloid() {
             Some(cloid) => format!("{}:{verb}:{cloid}", self.alias),
             None => format!(
@@ -1503,6 +1627,9 @@ pub mod checks {
         limits: &ClientLimits,
         view: &ClientView,
     ) -> Result<(), String> {
+        if let Some(amend) = command.as_amend() {
+            return check_client(&amend, limits, view);
+        }
         client_gates(command, view)?;
         if let Command::PlaceTwap(t) = command {
             return check_twap(t, limits, view);
@@ -1885,6 +2012,93 @@ mod tests {
             },
             ..twap()
         }
+    }
+
+    fn owner_cancel() -> Message {
+        Message {
+            schema: SCHEMA_OWNER,
+            algo: String::new(),
+            client: Some("telegram".into()),
+            command: Command::CancelOid {
+                oid: "9100".into(),
+                cloid: None,
+                of: PLACED_ON_THE_VENUE.into(),
+                login: Some("owner@example.com".into()),
+                ticker: Ticker::new("BTC").unwrap(),
+                dex: None,
+            },
+            ..twap()
+        }
+    }
+
+    fn owner_amend() -> Message {
+        Message {
+            schema: SCHEMA_OWNER,
+            command: Command::AmendOid {
+                oid: "9101".into(),
+                cloid: Some("0x67630001000000000000000000000009".into()),
+                of: "mcp".into(),
+                login: None,
+                ticker: Ticker::new("BTC").unwrap(),
+                dex: Some("xyz".into()),
+                side: Side::Ask,
+                price: Num::from_str("101").unwrap(),
+                size: Num::from_str("1").unwrap(),
+                venue_reduce_only: false,
+                trigger: None,
+            },
+            ..owner_cancel()
+        }
+    }
+
+    #[test]
+    fn an_owners_action_round_trips_under_its_own_schema_named_by_the_venues_id() {
+        for (m, tag, verb, oid) in [
+            (owner_cancel(), "cancel_oid", "cancel-oid", "9100"),
+            (owner_amend(), "amend_oid", "amend-oid", "9101"),
+        ] {
+            assert_eq!(m.command.schema(), SCHEMA_OWNER);
+            let text = serde_json::to_string(&m).unwrap();
+            assert!(text.contains(&format!(r#""command":"{tag}""#)), "{text}");
+            let read: Message = serde_json::from_str(&text).unwrap();
+            assert_eq!(read, m);
+            assert_eq!(read.schema_read(), Ok(()));
+            assert_eq!(m.message_id(), format!("acct:{verb}:{oid}"));
+            // It names no order by galata's client id: a client's own-order
+            // check never reads one.
+            assert_eq!(m.command.cloid(), None);
+            assert_eq!(m.command.oid(), Some(oid));
+        }
+        assert!(!owner_cancel().command.adds());
+        assert!(owner_amend().command.adds());
+        // Under any other schema, refused.
+        let mut wrong = owner_cancel();
+        wrong.schema = SCHEMA;
+        assert!(wrong.schema_read().unwrap_err().contains("written under 4"));
+    }
+
+    #[test]
+    fn an_owners_amendment_is_checked_as_the_amendment_it_is() {
+        let m = owner_amend();
+        let Some(Command::Amend {
+            cloid, price, dex, ..
+        }) = m.command.as_amend()
+        else {
+            panic!("an amendment");
+        };
+        assert_eq!(cloid, "0x67630001000000000000000000000009");
+        assert_eq!(price, Num::from_str("101").unwrap());
+        assert_eq!(dex.as_deref(), Some("xyz"));
+        assert_eq!(owner_cancel().command.as_amend(), None);
+        // A halted account refuses it, as it does any amendment.
+        let view = checks::ClientView {
+            halted: true,
+            ..Default::default()
+        };
+        let limits = checks::ClientLimits::default();
+        let why = checks::check_client(&m.command, &limits, &view).unwrap_err();
+        assert!(why.contains("halted"), "{why}");
+        assert!(checks::check_client(&owner_cancel().command, &limits, &view).is_ok());
     }
 
     #[test]

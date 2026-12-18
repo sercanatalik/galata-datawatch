@@ -330,7 +330,8 @@ order on it, and cancels them all. An account under `shared`
 (`add-exec-shared-accounts`) is one the owner also trades by hand, from the
 venue's interface or the desk: the master, or one of its sub-accounts.
 galata-exec places there only what a **client** galata-markets grants real
-orders asks for, and touches no order it did not place.
+orders asks for, and touches no order it did not place, unless the owner's
+client names it by the venue's id ([below](#the-owners-clients-act-on-any-order-no-algo-placed)).
 
 ```text
 client (mcp) --> galata-markets (checks) --exec.orders--> galata-exec (checks again, signs)
@@ -538,6 +539,26 @@ name a limit, is on the refusals subject and in the log.
 **Rolling back**: halt the shared account, which cancels galata's orders
 there; remove `shared` and the client's table; restart the three. galata-exec
 and its guard then resolve no address for the master and send nothing for it.
+
+### The owner's clients act on any order no algo placed
+
+`amend_oid` and `cancel_oid` (`add-telegram-app`, design D7) name an order on
+a shared account by **the venue's id** rather than galata's client id, so the
+desk and the Telegram app can move or cancel an order placed by another
+client or on the venue directly. They are written under schema `4`
+(`SCHEMA_OWNER`), which a galata-exec from before them refuses: deploy
+galata-markets and galata-exec together.
+
+- **Only from `desk` or `telegram`**, on a shared account the configuration
+  names for it. From any other client, or an algo, it is refused unsigned.
+- **The order is read from the venue again** (`frontendOpenOrders`, every
+  dex) before it is signed: one no longer open, on another coin, or bearing
+  an algo's mark is refused unsigned.
+- **An amendment** is signed as `batchModify` by the venue's id, keeping the
+  order's own client id; it is refused while the account is halted and holds
+  to the client's limits, as a client's own amendment does. **A cancel** is
+  signed as `cancel` by the venue's id, and is taken while halted.
+- Derive has no shared account, and refuses both.
 
 ## galata-exec on Derive
 

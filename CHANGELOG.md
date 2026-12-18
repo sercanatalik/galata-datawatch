@@ -26,6 +26,60 @@ break. `galata_broker::grants::Grant` gains `leaf_only`, the same again.
 
 ### Added
 
+**The owner's clients act on any order no algo placed** (`add-telegram-app`).
+`PATCH` and `DELETE /v1/exec/{venue}/{alias}/venue-orders/{oid}` let `desk`
+and `telegram` amend and cancel, by the venue's id, any open order on a
+shared account named for them: another client's, or one placed on the venue.
+An order bearing an algo's mark is refused, an amendment keeps the client
+checks, and a cancel is never refused by them. `galata_wire::exec::Command`
+gains `AmendOid` and `CancelOid`, written under the new `SCHEMA_OWNER` (4),
+which galata-exec signs by the venue's id after reading the order from the
+venue again; `OWNER_CLIENTS` and `PLACED_ON_THE_VENUE` are new. Adding
+variants breaks an exhaustive `match` on `Command`, which 0.2.0 allows.
+
+**Rolling PnL over 3h, 6h and 1d** (`add-telegram-app`). `GET
+/v1/pnl/rolling` answers it for the book, each real account, each algo and each
+position, marked to market:
+
+- **A position's PnL:** realised PnL, fees and funding in the window, plus the
+  change in its unrealised PnL from the window's start, marked by the
+  one-minute candle then.
+- **Sums:** accounts, the book and algos are the sums of their positions.
+- **No mark:** a position with no mark is left out of every total and named.
+
+**Conviction, a signal set by hand** (`add-telegram-app`). The desk and the
+Telegram app set a value from −1 to +1, in steps of 0.1, on a watched
+instrument. It lasts 1, 7 or 30 days, 7 by default, and every change is kept.
+Any client reads it as `/v1/signals/latest?signal=conviction&horizon=static`.
+
+- **galata-broker:** a `CONVICTION` key-value bucket (`KV_CONVICTION`,
+  history 64), which galata-markets alone writes. It is applied at the
+  broker's start.
+- **galata-markets:** backs the bucket up in its state folder, and serves the
+  `/v1/conviction` routes.
+
+**A watched market the book holds stays on the watchlist**
+(`add-telegram-app`). A remove is refused (`409`) when a real account holds a
+position in the market, by the newest book-risk measurement, or rests an order
+in it. A book that cannot be told, for example a measurement older than 15
+minutes, refuses the remove as `503`.
+
+**The Telegram app's client, `telegram`** (`add-telegram-app`). It is a new
+galata-markets client with a token of its own. galata-markets refuses to start
+without `GALATA_MARKETS_TOKEN_TELEGRAM`, so mint it before deploying.
+
+- **Reads:** what the desk reads.
+- **Algos:** it disables and pauses any algo and resumes a paper one. It never
+  enables, and never resumes a real-account algo.
+- **Accounts:** it halts an execution account and does not resume one.
+- **Orders:** it places on the shared accounts named for it, under order-client
+  number 3 in `galata_wire::client_id::ORDER_CLIENTS`.
+- **Watchlist:** it writes it.
+- **The acting-for login:** each `telegram` write names an admitted login in
+  `Galata-Acting-For`, or is refused (403). The header is read from no other
+  client. An algo's change history and a halt keep that login beside
+  `telegram`.
+
 **galata-mcp may stop an algo** (`add-mcp-algo-switches`). galata-markets
 lets the `mcp` client disable and pause any algo and resume one on a paper
 account (`STOP_CLIENTS`). Enabling stays with controlboard, operator and desk,

@@ -49,6 +49,7 @@ pub fn of(markets: &Shared, who: &Client) -> Value {
             "watchlist": granted(&access::WATCHLIST_CLIENTS, who),
             "strategies": granted(&access::STRATEGY_CLIENTS, who),
             "paper": granted(&access::PAPER_WRITE_CLIENTS, who),
+            "conviction": granted(&crate::conviction::CONVICTION_CLIENTS, who),
         },
         "algos": {
             "switch": granted(&crate::algos::SWITCH_CLIENTS, who),
@@ -56,6 +57,10 @@ pub fn of(markets: &Shared, who: &Client) -> Value {
         "execution": {
             "halt": crate::exec::may_halt(who, true),
             "resume": crate::exec::may_halt(who, false),
+            // Any non-algo order of the shared accounts in `real_orders`,
+            // by the venue's id (`add-telegram-app`, design D7).
+            "owner_orders": granted(&galata_wire::exec::OWNER_CLIENTS, who)
+                && !real_orders.is_empty(),
         },
         "real_orders": real_orders,
     })

@@ -22,6 +22,7 @@
 //!   EXEC_ORDERS   exec.orders.>      seven days, duplicates refused  real algo orders; acknowledged
 //!   STRATEGY_WINDOW strategies.>     seven days                      each strategy's own book
 //!   KV_EXEC       $KV.EXEC.>         a key-value bucket, history 64  each execution account's halt
+//!   KV_CONVICTION $KV.CONVICTION.>   a key-value bucket, history 64  each instrument's conviction
 //! ```
 //!
 //! **Real algo orders are a log of commands** (`add-hyperliquid-algo-execution`),
@@ -114,7 +115,7 @@ pub const FILE_STORE_BYTES: i64 = 4096 * MIB;
 /// **What each stream with no byte cap is allowed in the budget**: bounded by
 /// message count or small by nature, each named so that a new uncapped stream
 /// must be sized before it is deployed.
-pub const UNCAPPED_ALLOWANCE: [(&str, i64); 11] = [
+pub const UNCAPPED_ALLOWANCE: [(&str, i64); 12] = [
     (STATUS_STREAM, MIB),
     (LISTINGS_STREAM, 16 * MIB),
     (WATCHLIST_STREAM, MIB),
@@ -127,6 +128,8 @@ pub const UNCAPPED_ALLOWANCE: [(&str, i64); 11] = [
     (EXEC_STREAM, MIB),
     // A few hundred bytes a TWAP, one key each, history one.
     (EXEC_TWAPS_STREAM, 4 * MIB),
+    // A few hundred bytes a change, 64 kept per watched instrument.
+    (CONVICTION_STREAM, 4 * MIB),
 ];
 
 /// The bytes the table may come to: each cap, and each uncapped stream's
@@ -396,6 +399,18 @@ pub const EXEC_TWAPS_BUCKET: &str = "EXEC_TWAPS";
 /// The stream behind [`EXEC_TWAPS_BUCKET`].
 pub const EXEC_TWAPS_STREAM: &str = "KV_EXEC_TWAPS";
 
+/// **Each instrument's conviction** (`add-telegram-app`, `conviction-signal`):
+/// one key per watched instrument, its watchlist key, written by
+/// galata-markets alone. A removal is a value too, so the history says who
+/// removed it.
+pub const CONVICTION_BUCKET: &str = "CONVICTION";
+
+/// The stream behind [`CONVICTION_BUCKET`].
+pub const CONVICTION_STREAM: &str = "KV_CONVICTION";
+
+/// How many changes each instrument's conviction keeps.
+pub const CONVICTION_HISTORY: i64 = 64;
+
 /// The subject one algo's changes are published under.
 pub fn algo_changes_subject(name: &str) -> String {
     format!("algos.changes.{name}")
@@ -528,6 +543,15 @@ pub fn table() -> Vec<Stream> {
             max_age: Duration::ZERO,
             max_bytes: -1,
             max_messages_per_subject: 1,
+            duplicate_window: Duration::ZERO,
+        },
+        Stream {
+            kind: Kind::KeyValue,
+            name: CONVICTION_STREAM,
+            subjects: vec![format!("$KV.{CONVICTION_BUCKET}.>")],
+            max_age: Duration::ZERO,
+            max_bytes: -1,
+            max_messages_per_subject: CONVICTION_HISTORY,
             duplicate_window: Duration::ZERO,
         },
     ]

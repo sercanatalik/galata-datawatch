@@ -29,8 +29,9 @@ pub const MARK: [u8; 2] = *b"gc";
 /// the one crate galata-markets and galata-exec both link. A number is never
 /// reused: an order at the venue names its client by it for good.
 /// `desk` is the owner's desk app, admitted by tailnet login
-/// (`admit-desk-by-tailnet-login`).
-pub const ORDER_CLIENTS: [(&str, u16); 2] = [("mcp", 1), ("desk", 2)];
+/// (`admit-desk-by-tailnet-login`). `telegram` is the backend of the owner's
+/// Telegram app (`add-telegram-app`).
+pub const ORDER_CLIENTS: [(&str, u16); 3] = [("mcp", 1), ("desk", 2), ("telegram", 3)];
 
 /// The number of the client `name`, where it is granted real orders.
 pub fn number_of(name: &str) -> Option<u16> {
@@ -278,8 +279,11 @@ mod tests {
         // And `desk` by 2 (admit-desk-by-tailnet-login).
         assert_eq!(number_of("desk"), Some(2));
         assert_eq!(name_of(2), Some("desk"));
+        // And `telegram` by 3 (add-telegram-app).
+        assert_eq!(number_of("telegram"), Some(3));
+        assert_eq!(name_of(3), Some("telegram"));
         assert_eq!(number_of("operator"), None);
-        assert_eq!(name_of(3), None);
+        assert_eq!(name_of(4), None);
     }
 
     #[test]

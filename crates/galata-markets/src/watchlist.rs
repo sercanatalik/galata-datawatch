@@ -818,6 +818,9 @@ pub async fn remove_route(
                 .into_response();
         }
     };
+    if held && let Err(refusal) = held_by_the_book(&markets, &key).await {
+        return refusal.into_response();
+    }
     if held {
         let bucket = galata_broker::streams::WATCHLIST_BUCKET;
         let seq = match crate::state::before(&markets, bucket, &key, None, client) {
@@ -834,6 +837,96 @@ pub async fn remove_route(
     Json(serde_json::json!({ "removed": held, "key": key })).into_response()
 }
 
+/// **The watchlist key of an instrument an account holds or rests an order
+/// in**: its dex where a row states one, else a Hyperliquid builder dex's
+/// `dex:` prefix, else the main dex.
+pub(crate) fn key_of(venue: &str, dex: Option<&str>, instrument: &str) -> String {
+    let dex = dex.filter(|d| !d.is_empty() && *d != MAIN_DEX);
+    let (dex, name) = match (dex, instrument.split_once(':')) {
+        (Some(dex), Some((_, name))) => (Some(dex), name),
+        (Some(dex), None) => (Some(dex), instrument),
+        (None, Some((dex, name))) if venue == "hyperliquid" => (Some(dex), name),
+        (None, _) => (None, instrument),
+    };
+    galata_wire::watchlist::key(venue, dex, name)
+}
+
+/// The keys the book holds a position in, from a book-risk measurement: its
+/// perpetual and option legs with a non-zero amount. A spot balance is no
+/// position in a perpetual of the same name.
+pub(crate) fn positions_in(measurement: &serde_json::Value) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    for factor in measurement["breakdown"].as_array().into_iter().flatten() {
+        for leg in factor["legs"].as_array().into_iter().flatten() {
+            let held = matches!(leg["leg"].as_str(), Some("perp" | "option"))
+                && leg["units"].as_f64().is_some_and(|u| u != 0.0);
+            if let (true, Some(venue), Some(instrument)) =
+                (held, leg["venue"].as_str(), leg["instrument"].as_str())
+            {
+                keys.insert(key_of(venue, None, instrument));
+            }
+        }
+    }
+    keys
+}
+
+/// The keys an account rests orders in, from its newest state
+/// ([`crate::accounts`]' `now`): its `orders` set's rows.
+pub(crate) fn orders_in(venue: &str, now: &serde_json::Value) -> BTreeSet<String> {
+    now["kinds"]["orders"]["rows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let ticker = row["ticker"].as_str()?;
+            Some(key_of(venue, row["dex"].as_str(), ticker))
+        })
+        .collect()
+}
+
+/// **Whether the book holds what a remove would drop** (`watchlist-api`,
+/// "Entries can be removed except pinned ones"): a live position in it on
+/// any real account, by the newest book-risk measurement, or an order
+/// resting in it, by each account's newest open orders. Either refuses as a
+/// conflict, saying which; a book that cannot be read refuses as
+/// unavailable, rather than a remove taken blind. Paper accounts are not
+/// read (`add-telegram-app`, design D8).
+async fn held_by_the_book(markets: &Shared, key: &str) -> Result<(), Refusal> {
+    let measurement = crate::risk::newest_fresh(markets).await.map_err(|why| {
+        Refusal::Unavailable(format!(
+            "whether {key} is held cannot be told, so it is not removed: {why}"
+        ))
+    })?;
+    if measurement.is_some_and(|m| positions_in(&m).contains(key)) {
+        return Err(Refusal::Conflict(format!(
+            "{key} has a live position: it is removed once the position is closed"
+        )));
+    }
+    let accounts = crate::accounts::real_accounts(markets)
+        .await
+        .map_err(|why| {
+            Refusal::Unavailable(format!(
+                "whether orders rest in {key} cannot be told, so it is not removed: {why}"
+            ))
+        })?;
+    for (venue, alias) in accounts {
+        match crate::accounts::now(markets, &venue, &alias).await {
+            Ok(now) if orders_in(&venue, &now).contains(key) => {
+                return Err(Refusal::Conflict(format!(
+                    "{key} has resting orders: it is removed once they are cancelled or filled"
+                )));
+            }
+            Ok(_) | Err(crate::accounts::Refused::NotHeld { .. }) => {}
+            Err(why) => {
+                return Err(Refusal::Unavailable(format!(
+                    "{venue}/{alias}'s open orders cannot be read, so {key} is not removed: {why}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The `q` a candidates list is searched by.
 #[derive(Debug, Deserialize)]
 pub struct Search {
@@ -842,7 +935,7 @@ pub struct Search {
     pub q: Option<String>,
 }
 
-async fn watched_keys(markets: &Shared) -> BTreeSet<String> {
+pub(crate) async fn watched_keys(markets: &Shared) -> BTreeSet<String> {
     let mut keys: BTreeSet<String> = markets.pinned.iter().map(Pinned::key).collect();
     if let Ok(store) = bucket(markets).await
         && let Ok(held) = entries(&store).await

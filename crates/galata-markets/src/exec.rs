@@ -9,6 +9,9 @@
 //!   PATCH  /v1/exec/{venue}/{alias}/orders/{client_order_id}    amend   {price, size}
 //!   DELETE /v1/exec/{venue}/{alias}/orders/{client_order_id}    cancel
 //!   DELETE /v1/exec/{venue}/{alias}/orders                      cancel every open order of its strategy
+//!   PATCH  /v1/exec/{venue}/{alias}/venue-orders/{oid}           the owner's client: amend any non-algo
+//!                                                                        order of a shared account {price?, size?}
+//!   DELETE /v1/exec/{venue}/{alias}/venue-orders/{oid}           the owner's client: cancel one
 //!   POST   /v1/exec/{venue}/{alias}/halt                        operator: cancel all, take nothing new
 //!   POST   /v1/exec/{venue}/{alias}/resume                      operator
 //! ```
@@ -67,7 +70,7 @@ pub const HALT_CLIENTS: [&str; 1] = ["operator"];
 /// The clients that halt an execution account and do not resume one
 /// (`tailnet-admission`): the desk stops trading from wherever the owner is,
 /// and starting it again stays the operator's, at the host.
-pub const HALT_ONLY_CLIENTS: [&str; 1] = ["desk"];
+pub const HALT_ONLY_CLIENTS: [&str; 2] = ["desk", "telegram"];
 
 /// The routes.
 pub fn routes(markets: Shared) -> Router {
@@ -82,6 +85,10 @@ pub fn routes(markets: Shared) -> Router {
         .route(
             "/v1/exec/{venue}/{alias}/orders/{client_order_id}",
             patch(amend_route).delete(cancel_route).get(order_route),
+        )
+        .route(
+            "/v1/exec/{venue}/{alias}/venue-orders/{oid}",
+            patch(owner_amend_route).delete(owner_cancel_route),
         )
         .route("/v1/exec/{venue}/{alias}/halt", post(halt_route))
         .route("/v1/exec/{venue}/{alias}/resume", post(resume_route))
@@ -836,6 +843,32 @@ pub async fn cancel_route(
     }
 }
 
+/// `PATCH /v1/exec/{venue}/{alias}/venue-orders/{oid}`: the owner's client
+/// amends any open order of a shared account that no algo placed
+/// (`add-telegram-app`, design D7).
+pub async fn owner_amend_route(
+    State(markets): State<Shared>,
+    Extension(who): Extension<Client>,
+    Path((venue, alias, oid)): Path<(String, String, String)>,
+    Json(body): Json<AmendBody>,
+) -> Response {
+    match crate::exec_client::owner_amend(&markets, &who, &venue, &alias, &oid, body).await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+/// `DELETE /v1/exec/{venue}/{alias}/venue-orders/{oid}`: the owner's client
+/// cancels any open order of a shared account that no algo placed.
+pub async fn owner_cancel_route(
+    State(markets): State<Shared>,
+    Extension(who): Extension<Client>,
+    Path((venue, alias, oid)): Path<(String, String, String)>,
+) -> Response {
+    match crate::exec_client::owner_cancel(&markets, &who, &venue, &alias, &oid).await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
 /// What a cancel-all may ask for beside the orders it always cancels.
 #[derive(Debug, Default, Deserialize)]
 pub struct CancelAll {
@@ -1120,7 +1153,11 @@ async fn set_halt(
             "galata-markets is not connected to the bus",
         )
     })?;
-    let value = json!({"halted": halted, "by": who.name(), "at": crate::now_micros()});
+    let mut value = json!({"halted": halted, "by": who.name(), "at": crate::now_micros()});
+    // A login a halt was asked for, by the desk or the Telegram app.
+    if let Some(login) = crate::admit::current_login() {
+        value["login"] = json!(login);
+    }
     let bytes = serde_json::to_vec(&value).expect("serialises");
     let key = format!("{venue}.{alias}");
     // Kept on the host first: a halt not recorded is not made

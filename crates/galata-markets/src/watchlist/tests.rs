@@ -301,3 +301,63 @@ fn strikes_are_ordered_as_decimals_without_a_float() {
     strikes.sort_by_key(|s| StrikeOrder::of(s));
     assert_eq!(strikes, ["0.15", "0.2", "1.7", "9500", "60000", "100000"]);
 }
+
+#[test]
+fn a_held_instrument_finds_its_watchlist_key() {
+    // A builder dex by its prefix, or by the row's dex; the main one bare.
+    assert_eq!(
+        key_of("hyperliquid", None, "xyz:NVDA"),
+        "hyperliquid.xyz.NVDA"
+    );
+    assert_eq!(
+        key_of("hyperliquid", Some("xyz"), "NVDA"),
+        "hyperliquid.xyz.NVDA"
+    );
+    assert_eq!(
+        key_of("hyperliquid", Some("xyz"), "xyz:NVDA"),
+        "hyperliquid.xyz.NVDA"
+    );
+    assert_eq!(key_of("hyperliquid", None, "BTC"), "hyperliquid.main.BTC");
+    assert_eq!(
+        key_of("hyperliquid", Some(""), "BTC"),
+        "hyperliquid.main.BTC"
+    );
+    // A Derive name is taken whole.
+    assert_eq!(
+        key_of("derive-xyz", None, "ETH-20270326-4000-C"),
+        "derive-xyz.main.ETH-20270326-4000-C"
+    );
+}
+
+#[test]
+fn only_perpetual_and_option_legs_held_are_positions() {
+    let measurement = serde_json::json!({"breakdown": [
+        {"factor": "HYPE", "legs": [
+            {"venue": "hyperliquid", "account": "a", "instrument": "HYPE", "leg": "spot", "units": 100.0},
+            {"venue": "hyperliquid", "account": "a", "instrument": "xyz:HYPE", "leg": "perp", "units": 0.0},
+        ]},
+        {"factor": "ETH", "legs": [
+            {"venue": "hyperliquid", "account": "a", "instrument": "ETH", "leg": "perp", "units": -2.0},
+            {"venue": "derive-xyz", "account": "b", "instrument": "ETH-20270326-4000-C", "leg": "option", "units": 3.0},
+        ]},
+    ]});
+    let held: Vec<String> = positions_in(&measurement).into_iter().collect();
+    assert_eq!(
+        held,
+        [
+            "derive-xyz.main.ETH-20270326-4000-C",
+            "hyperliquid.main.ETH"
+        ]
+    );
+}
+
+#[test]
+fn an_accounts_open_orders_name_their_keys() {
+    let now = serde_json::json!({"kinds": {"orders": {"rows": [
+        {"dex": "xyz", "ticker": "GOLD"},
+        {"dex": null, "ticker": "SOL"},
+    ]}}});
+    let keys: Vec<String> = orders_in("hyperliquid", &now).into_iter().collect();
+    assert_eq!(keys, ["hyperliquid.main.SOL", "hyperliquid.xyz.GOLD"]);
+    assert!(orders_in("hyperliquid", &serde_json::json!({"kinds": {}})).is_empty());
+}

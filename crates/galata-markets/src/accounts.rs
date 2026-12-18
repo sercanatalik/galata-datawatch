@@ -1002,6 +1002,27 @@ pub(crate) async fn now(markets: &Shared, venue: &str, alias: &str) -> Result<Va
     }))
 }
 
+/// **The real accounts held** (`add-telegram-app`, the watchlist's removal
+/// check): every account the ledger's projection or the account stream
+/// holds, paper accounts left out.
+pub(crate) async fn real_accounts(markets: &Shared) -> Result<Vec<(String, String)>, Refused> {
+    let mut held = Held::new();
+    if let Some(root) = markets.ledger_tape.clone() {
+        held.extend(
+            tokio::task::spawn_blocking(move || projected(&root))
+                .await
+                .map_err(unreadable)??,
+        );
+    }
+    if let Some(client) = markets.bus.clone() {
+        held.extend(streamed(&jetstream::new(client)).await?);
+    }
+    Ok(held
+        .into_keys()
+        .filter(|(venue, _)| venue != PAPER)
+        .collect())
+}
+
 /// `GET /v1/accounts/{venue}/{alias}/now`.
 pub async fn now_route(
     State(markets): State<Shared>,
