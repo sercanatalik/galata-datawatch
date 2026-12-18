@@ -261,6 +261,34 @@ pub fn read_window(
         })
 }
 
+/// **The newest receipt one account's kind holds**, without decoding its
+/// rows: what a listing of accounts states for each kind. A state kind's
+/// segments are named by the receipts they hold, so their newest is read off
+/// the names; a whole file, by decoding its `recv_micros` column alone. Equal
+/// to the largest `recv_micros` [`read`] returns. `Ok(None)` where nothing
+/// was written, as [`read`]; `Ok(Some(None))` where what was written holds no
+/// row.
+pub fn newest_receipt(
+    root: &Path,
+    venue: &str,
+    account: &str,
+    kind: Kind,
+) -> Result<Option<Option<i64>>, ProjectError> {
+    let path = path_of(root, venue, account, kind);
+    let whole = path.is_file();
+    let parts = segments(root, venue, account, kind);
+    if !whole && parts.is_empty() {
+        return Ok(None);
+    }
+    let from_names = parts.iter().map(|s| s.last_micros).max();
+    let from_whole = if whole {
+        galata_segments::max_i64(&path, "recv_micros")?
+    } else {
+        None
+    };
+    Ok(Some(from_names.max(from_whole)))
+}
+
 /// **The kinds whose rows are an account's state, read again and again**
 /// (`bound-ledger-memory`, D1): a statement per read, not an event. Their
 /// history is projected as segments, appended, and never held whole by the
@@ -355,23 +383,7 @@ pub fn mark(
     account: &str,
     kind: Kind,
 ) -> Result<Option<i64>, ProjectError> {
-    let mut newest = segments(root, venue, account, kind)
-        .iter()
-        .map(|s| s.last_micros)
-        .max();
-    let path = path_of(root, venue, account, kind);
-    if path.is_file() {
-        for batch in galata_segments::read_segment(&path)? {
-            if let Some(recv) = batch
-                .column_by_name("recv_micros")
-                .and_then(|c| c.as_any().downcast_ref::<arrow::array::Int64Array>())
-                .and_then(arrow::compute::max)
-            {
-                newest = Some(newest.map_or(recv, |n: i64| n.max(recv)));
-            }
-        }
-    }
-    Ok(newest)
+    Ok(newest_receipt(root, venue, account, kind)?.flatten())
 }
 
 /// **A state kind with nothing projected is still a statement** (`bound-
@@ -2625,11 +2637,15 @@ mod tests {
         fn writer(root: &Path) -> StateWriter {
             StateWriter::new(root, "hyperliquid", "acct", false)
         }
+        fn receipt(root: &Path) -> Option<Option<i64>> {
+            newest_receipt(root, "hyperliquid", "acct", Kind::Balances).unwrap()
+        }
 
         #[test]
         fn a_kind_never_projected_reads_as_none() {
             let root = owner_only();
             assert_eq!(read_all(root.path()), None);
+            assert_eq!(receipt(root.path()), None);
             assert!(!matches!(
                 newest(root.path(), "hyperliquid", "acct", Kind::Balances),
                 Ok(Some(_))
@@ -2651,6 +2667,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(read_all(root.path()), Some(vec![10, 20]));
+            assert_eq!(receipt(root.path()), Some(Some(20)));
             let (at, rows) = newest(root.path(), "hyperliquid", "acct", Kind::Balances)
                 .unwrap()
                 .unwrap();
@@ -2671,6 +2688,7 @@ mod tests {
             let mut rows = vec![balance("USDC", "3", 30), balance("ETH", "2", 30)];
             w.write(&mut rows).unwrap();
             assert_eq!(read_all(root.path()), Some(vec![10, 10, 30, 30]));
+            assert_eq!(receipt(root.path()), Some(Some(30)), "off the names");
             let (at, newest_rows) = newest(root.path(), "hyperliquid", "acct", Kind::Balances)
                 .unwrap()
                 .unwrap();
@@ -2706,6 +2724,7 @@ mod tests {
             ];
             assert_eq!(w.write(&mut rows).unwrap(), 1);
             assert_eq!(read_all(root.path()), Some(vec![10, 20, 30]));
+            assert_eq!(receipt(root.path()), Some(Some(30)));
             assert_eq!(
                 mark(root.path(), "hyperliquid", "acct", Kind::Balances).unwrap(),
                 Some(30)
@@ -2870,6 +2889,7 @@ mod tests {
             let root = owner_only();
             assert!(ensure_kind(root.path(), "hyperliquid", "acct", Kind::Balances).unwrap());
             assert_eq!(read_all(root.path()), Some(vec![]), "read, and none");
+            assert_eq!(receipt(root.path()), Some(None), "written, and no row");
             assert!(
                 !ensure_kind(root.path(), "hyperliquid", "acct", Kind::Balances).unwrap(),
                 "once"

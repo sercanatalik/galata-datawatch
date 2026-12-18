@@ -1091,7 +1091,9 @@ fn said_once(path: &Path) {
     }
 }
 
-/// **The accounts the projection holds**, and each kind's newest receipt.
+/// **The accounts the projection holds**, and each kind's newest receipt,
+/// read off segment names and one decoded column (`project::newest_receipt`),
+/// never every row of every kind.
 pub fn projected(root: &Path) -> Result<Held, Refused> {
     let offered = every_kind();
     let mut held = Held::new();
@@ -1103,14 +1105,11 @@ pub fn projected(root: &Path) -> Result<Held, Refused> {
                 let Some(kind) = Kind::from_str(&kind).ok().filter(|k| offered.contains(k)) else {
                     continue;
                 };
-                let Some(batch) = project::read(root, &venue, &alias, kind).map_err(unreadable)?
+                let Some(newest) =
+                    project::newest_receipt(root, &venue, &alias, kind).map_err(unreadable)?
                 else {
                     continue;
                 };
-                let newest = batch
-                    .column_by_name("recv_micros")
-                    .and_then(|c| c.as_any().downcast_ref::<Int64Array>())
-                    .and_then(arrow::compute::max);
                 held.entry((venue.clone(), alias.clone()))
                     .or_default()
                     .insert(kind.as_str().to_string(), newest);
@@ -1120,7 +1119,12 @@ pub fn projected(root: &Path) -> Result<Held, Refused> {
     Ok(held)
 }
 
-/// **The accounts the stream holds**, and each kind's newest receipt.
+/// How many subjects' newest messages are asked for at once.
+const NEWEST_AT_ONCE: usize = 16;
+
+/// **The accounts the stream holds**, and each kind's newest receipt: one
+/// stream handle, and the subjects' newest messages asked for
+/// [`NEWEST_AT_ONCE`] at a time, not one after another.
 async fn streamed(js: &jetstream::Context) -> Result<Held, Refused> {
     let stream = js.get_stream(ACCOUNT_STREAM).await.map_err(bus)?;
     let mut subjects = stream.info_with_subjects("accounts.>").await.map_err(bus)?;
@@ -1128,14 +1132,34 @@ async fn streamed(js: &jetstream::Context) -> Result<Held, Refused> {
     while let Some(entry) = subjects.next().await {
         names.push(entry.map_err(bus)?.0);
     }
+    let stream = &stream;
+    let newest: Vec<Result<(String, Option<i64>), Refused>> = futures_util::stream::iter(names)
+        .map(|subject| async move {
+            let newest = match stream.get_last_raw_message_by_subject(&subject).await {
+                Ok(message) => Some(
+                    galata_broker::decode(&message.payload)
+                        .map_err(bus)?
+                        .recv_micros,
+                ),
+                Err(error)
+                    if error.kind()
+                        == async_nats::jetstream::stream::LastRawMessageErrorKind::NoMessageFound =>
+                {
+                    None
+                }
+                Err(error) => return Err(bus(error)),
+            };
+            Ok((subject, newest))
+        })
+        .buffer_unordered(NEWEST_AT_ONCE)
+        .collect()
+        .await;
     let mut held = Held::new();
-    for subject in names {
+    for found in newest {
+        let (subject, newest) = found?;
         let [_, venue, alias, kind] = subject.split('.').collect::<Vec<_>>()[..] else {
             continue;
         };
-        let newest = newest_on(js, &subject)
-            .await?
-            .map(|(_, envelope)| envelope.recv_micros);
         held.entry((venue.to_string(), alias.to_string()))
             .or_default()
             .insert(kind.to_string(), newest);

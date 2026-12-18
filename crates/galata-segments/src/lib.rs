@@ -36,7 +36,7 @@ pub use listing::{
     overlapping_ranges_by_label, partitions, partitions_listed, partitions_listed_where, scannable,
 };
 pub use reader::{
-    BATCH_BYTES, Pieces, Prune, Segment, label, labels, read_segment, read_segment_range,
+    BATCH_BYTES, Pieces, Prune, Segment, label, labels, max_i64, read_segment, read_segment_range,
     row_groups_for_range, stream_segment, stream_segment_range,
 };
 pub use relabel::relabel;
