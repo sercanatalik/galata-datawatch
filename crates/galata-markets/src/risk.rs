@@ -163,6 +163,41 @@ pub async fn strategy_var(markets: &Shared, account: &str, strategy: &str) -> Re
     var_of(&measurement, account, strategy, crate::now_micros())
 }
 
+/// **The book's newest measurement, fresh** (`add-telegram-app`, the
+/// watchlist's removal check): `Ok(None)` where none was ever published,
+/// and the reason where it cannot be read or is older than
+/// [`BUDGET_FRESH_MICROS`].
+pub async fn newest_fresh(markets: &Shared) -> Result<Option<serde_json::Value>, String> {
+    let client = markets
+        .bus
+        .clone()
+        .ok_or("galata-markets is not connected to the bus")?;
+    let stream = jetstream::new(client)
+        .get_stream(RISK_STREAM)
+        .await
+        .map_err(|e| format!("the risk stream cannot be read: {e}"))?;
+    let message = match stream.get_last_raw_message_by_subject(FIGURES).await {
+        Ok(message) => message,
+        Err(e) if e.kind() == jetstream::stream::LastRawMessageErrorKind::NoMessageFound => {
+            return Ok(None);
+        }
+        Err(e) => return Err(format!("the book's measurement cannot be read: {e}")),
+    };
+    let measurement = serde_json::from_slice::<serde_json::Value>(&message.payload)
+        .map_err(|_| "the book's measurement is not JSON".to_string())?;
+    let at = measurement["measured_at"]
+        .as_i64()
+        .ok_or("the book's measurement states no time")?;
+    let age = crate::now_micros() - at;
+    if age > BUDGET_FRESH_MICROS {
+        return Err(format!(
+            "the book was last measured {} minutes ago",
+            age / 60_000_000
+        ));
+    }
+    Ok(Some(measurement))
+}
+
 /// [`strategy_var`]'s reading of one measurement, at `now` (micros).
 pub fn var_of(
     measurement: &serde_json::Value,

@@ -26,6 +26,12 @@ break. `galata_broker::grants::Grant` gains `leaf_only`, the same again.
 
 ### Added
 
+**A watched market the book holds stays on the watchlist**
+(`add-telegram-app`). A remove is refused (`409`) when a real account holds a
+position in the market, by the newest book-risk measurement, or rests an order
+in it. A book that cannot be told, for example a measurement older than 15
+minutes, refuses the remove as `503`.
+
 **The Telegram app's client, `telegram`** (`add-telegram-app`). It is a new
 galata-markets client with a token of its own. galata-markets refuses to start
 without `GALATA_MARKETS_TOKEN_TELEGRAM`, so mint it before deploying.

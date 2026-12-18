@@ -161,6 +161,21 @@ curl -sH "$T" "$M/v1/watchlist/candidates/derive-xyz/BTC/2026-12-25"
     writes are `403`.
   - Adding an entry already watched, pinned or not, changes nothing and says
     `already_watched`; removing one that is absent changes nothing.
+  - **The book keeps a market on the list** (`add-telegram-app`). Removing
+    an entry is refused (`409`) in two cases, with the reason in the
+    answer:
+    - **a live position:** a real account holds a position in it, by the
+      newest book-risk measurement's perpetual and option legs. A spot
+      balance is no position in a perpetual of its name.
+    - **resting orders:** an order rests in it, by any real account's newest
+      open orders.
+
+    Once the position is closed and measured again, or the last order is
+    gone, the entry is removed. Whether either holds is never guessed: a
+    measurement that cannot be read or is older than 15 minutes, or an
+    account's orders that cannot be read, refuse the remove as `503`. Where
+    galata-risk has never published a measurement, only the orders are
+    read. Paper accounts are not read.
   - An option's row carries its underlying, strike, the venue's expiry and its
     right, and `expired` once that has passed: it stays until removed.
 

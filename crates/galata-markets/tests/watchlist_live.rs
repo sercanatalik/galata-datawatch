@@ -21,7 +21,7 @@ use galata_markets::watchlist::{Listings, Pinned};
 use galata_markets::{Markets, app, routes};
 use galata_wire::watchlist::{Contract, Listed, Listing, OptionTerms, Right};
 use serde_json::{Value, json};
-use support::{Broker, connect_with};
+use support::{Broker, TEST_LEDGER, connect, connect_with};
 use tower::ServiceExt;
 
 struct Stand;
@@ -45,6 +45,10 @@ struct Harness {
     _tape: tempfile::TempDir,
     markets: Arc<Markets>,
     hyperliquid: async_nats::Client,
+    /// galata-risk, publishing the book's measurement.
+    risk: async_nats::Client,
+    /// The ledger, publishing an account's newest sets.
+    ledger: async_nats::jetstream::Context,
 }
 
 fn perp(ticker: &str, active: bool) -> Listed {
@@ -81,6 +85,13 @@ impl Harness {
             async_nats::ConnectOptions::new().custom_inbox_prefix(capture_inbox("hyperliquid")),
         )
         .await;
+        let risk = connect_with(
+            &broker,
+            galata_broker::GALATA_RISK,
+            async_nats::ConnectOptions::new().custom_inbox_prefix(galata_broker::GALATA_RISK_INBOX),
+        )
+        .await;
+        let ledger = async_nats::jetstream::new(connect(&broker, TEST_LEDGER).await);
         let tape = tempfile::tempdir().unwrap();
         let mut markets = Markets::over(tape.path().to_path_buf());
         markets.bus = Some(bus.clone());
@@ -101,6 +112,8 @@ impl Harness {
             _tape: tape,
             markets: Arc::new(markets),
             hyperliquid,
+            risk,
+            ledger,
         };
         harness
             .list(Listing {
@@ -711,4 +724,144 @@ async fn a_derive_perpetual_is_added_from_its_main_listing() {
     let perpetuals = candidates["perpetuals"].as_array().unwrap();
     assert_eq!(perpetuals[0]["ticker"], "BTC-PERP", "{candidates}");
     assert_eq!(perpetuals[0]["watched"], true, "{candidates}");
+}
+
+impl Harness {
+    /// Publish the book's measurement as galata-risk does, holding one perp
+    /// leg in `ticker` on `hyperliquid/acct`, measured `age_micros` ago.
+    async fn measured(&self, ticker: &str, units: f64, age_micros: i64) {
+        let measurement = json!({
+            "schema": 3,
+            "measured_at": now() - age_micros,
+            "breakdown": [{
+                "factor": ticker,
+                "legs": [{"venue": "hyperliquid", "account": "acct", "instrument": ticker,
+                          "leg": "perp", "units": units, "usd": units * 100.0}],
+            }],
+        });
+        async_nats::jetstream::new(self.risk.clone())
+            .publish("risk.book.figures", measurement.to_string().into())
+            .await
+            .unwrap()
+            .await
+            .expect("stored");
+    }
+
+    /// Publish `hyperliquid/acct`'s open orders as the ledger does: one
+    /// resting order in each ticker given.
+    async fn resting(&self, tickers: &[&str]) {
+        use galata_wire::{Account, Envelope, Event, Kind, Order, Side, StateSet, Venue};
+        let orders = tickers
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                Event::Order(Order {
+                    instrument_venue: None,
+                    dex: None,
+                    market: t.to_string(),
+                    side: Side::Bid,
+                    order_id: format!("{}", 9_000_000_000u64 + i as u64),
+                    client_id: None,
+                    order_type: "Limit".into(),
+                    trigger_type: None,
+                    is_trigger: Some(false),
+                    position_tpsl: Some(false),
+                    size: None,
+                    remaining: None,
+                    limit_price: None,
+                    trigger_price: None,
+                    trigger_condition: None,
+                    reduce_only: Some(false),
+                    time_in_force: None,
+                    status: None,
+                    placed_micros: Some(now()),
+                    strategy: None,
+                    reason: None,
+                })
+            })
+            .collect();
+        let envelope = Envelope::for_account(
+            Venue::new("hyperliquid").unwrap(),
+            Account::new("acct").unwrap(),
+            Some(now()),
+            now(),
+            Event::StateSet(StateSet::of(Kind::Orders, orders).unwrap()),
+        );
+        self.ledger
+            .publish(
+                "accounts.hyperliquid.acct.orders",
+                galata_broker::encode(&envelope).unwrap().into(),
+            )
+            .await
+            .unwrap()
+            .await
+            .expect("stored");
+    }
+}
+
+/// `watchlist-api`, "Entries can be removed except pinned ones": a market
+/// with a live position, or with resting orders, stays; once the last order
+/// is gone it is removed; and a book that cannot be told is not removed
+/// from blind.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_market_the_book_holds_or_rests_orders_in_is_not_removed() {
+    let h = Harness::start().await;
+    for ticker in ["SOL", "DOGE"] {
+        let (status, body) = h
+            .send(
+                "operator",
+                "POST",
+                "/v1/watchlist",
+                Some(json!({"venue": "hyperliquid", "ticker": ticker})),
+            )
+            .await;
+        assert!(status.is_success(), "{ticker}: {body}");
+    }
+    let remove = |ticker: &'static str| {
+        let h = &h;
+        async move {
+            h.send(
+                "operator",
+                "DELETE",
+                &format!("/v1/watchlist/hyperliquid/main/{ticker}"),
+                None,
+            )
+            .await
+        }
+    };
+
+    // A live position in SOL.
+    h.measured("SOL", 40.0, 0).await;
+    let (status, body) = remove("SOL").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.to_string().contains("live position"), "{body}");
+
+    // An order resting in DOGE, and no position in it.
+    h.resting(&["DOGE"]).await;
+    let (status, body) = remove("DOGE").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.to_string().contains("resting orders"), "{body}");
+
+    // The order gone: DOGE is removed.
+    h.resting(&[]).await;
+    let (status, body) = remove("DOGE").await;
+    assert_eq!(
+        (status, &body["removed"]),
+        (StatusCode::OK, &json!(true)),
+        "{body}"
+    );
+
+    // A measurement older than galata-risk's cadence allows: not told, not removed.
+    h.measured("BTC", 1.0, 20 * 60 * 1_000_000).await;
+    let (status, body) = remove("SOL").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+
+    // Closed and measured again: SOL is removed.
+    h.measured("SOL", 0.0, 0).await;
+    let (status, body) = remove("SOL").await;
+    assert_eq!(
+        (status, &body["removed"]),
+        (StatusCode::OK, &json!(true)),
+        "{body}"
+    );
 }
