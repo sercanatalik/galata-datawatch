@@ -336,6 +336,35 @@ mod tests {
     }
 
     #[test]
+    fn the_telegram_apps_table_resolves_as_any_clients_does() {
+        // add-telegram-app: `telegram` places on the shared accounts named
+        // for it, under its own number, and on no algo account.
+        let clients = BTreeMap::from([("telegram".to_string(), table(&["acct"]))]);
+        let s = Shared::resolve(
+            "hyperliquid",
+            &names(&["acct_s1"]),
+            &names(&["acct"]),
+            &clients,
+        )
+        .unwrap();
+        let rules = s.rules("telegram", "acct").unwrap();
+        assert_eq!(rules.number, 3);
+        assert_eq!(rules.price_band_pct, Num::from(5));
+        assert!(s.rules("telegram", "acct_s1").is_none());
+        assert!(s.knows_client(3));
+        let on_algo = BTreeMap::from([("telegram".to_string(), table(&["acct_s1"]))]);
+        assert!(
+            Shared::resolve(
+                "hyperliquid",
+                &names(&["acct_s1"]),
+                &names(&["acct"]),
+                &on_algo
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn neither_key_is_no_shared_account_and_no_client() {
         let s = Shared::resolve("hyperliquid", &names(&["acct_s1"]), &[], &BTreeMap::new());
         assert_eq!(s, Ok(Shared::default()));

@@ -14,7 +14,15 @@
 //!
 //! The one other way in is the listener admitted by tailnet login
 //! ([`crate::admit`]), which serves the client `desk` and takes no token.
+//!
+//! **One header is read beside the token**: [`ACTING_FOR`], from `telegram`
+//! alone (`telegram-client`). The Telegram app's backend admits the owner
+//! itself, by Telegram's signature and the login Tailscale states to it, and
+//! names that login on each write. galata-markets takes `telegram`'s word
+//! for it, as it takes its token, and refuses a write that names no login on
+//! the admitted list. From any other client the header is not read.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
@@ -25,8 +33,21 @@ use galata_datawatch::config::{ConfigError, Secret, SecretSource};
 
 /// The clients galata-markets serves. `mcp` is the owner's own assistant
 /// (`add-exec-shared-accounts`, design D11): it reads what the desk reads, and
-/// is the one client granted real orders ([`ORDER_CLIENTS`]).
-pub const CLIENTS: [&str; 5] = ["controlboard", "watcher", "operator", "risk", "mcp"];
+/// is granted real orders ([`ORDER_CLIENTS`]). `telegram` is the backend of
+/// the owner's Telegram app (`add-telegram-app`, `telegram-client`): it reads
+/// what the desk reads, and its writes only stop things, trade on its shared
+/// accounts, and keep the watchlist.
+pub const CLIENTS: [&str; 6] = [
+    "controlboard",
+    "watcher",
+    "operator",
+    "risk",
+    "mcp",
+    "telegram",
+];
+
+/// The Telegram app's backend (`telegram-client`).
+pub const TELEGRAM: &str = "telegram";
 
 /// **The clients admitted by tailnet login** (`tailnet-admission`), which
 /// hold no token: `desk`, the owner's desk app. No token names one of them,
@@ -44,7 +65,7 @@ pub const DESK: &str = "desk";
 /// that marks its orders' venue client ids, fixed in
 /// [`galata_wire::client_id::ORDER_CLIENTS`] and never reused; a test holds
 /// the two lists the same.
-pub const ORDER_CLIENTS: [&str; 2] = ["mcp", "desk"];
+pub const ORDER_CLIENTS: [&str; 3] = ["mcp", "desk", "telegram"];
 
 /// The client granted real orders that `client` is, with the number its
 /// orders' client ids carry; `None` for every other client, an algo included.
@@ -65,15 +86,31 @@ pub fn order_client(client: &Client) -> Option<(&'static str, u16)> {
 /// from the positions.
 /// `mcp` reads them for the owner (`add-exec-shared-accounts`).
 /// `desk` holds every grant controlboard holds (`tailnet-admission`).
-pub const ACCOUNT_CLIENTS: [&str; 6] =
-    ["watcher", "controlboard", "operator", "risk", "mcp", "desk"];
+/// `telegram` reads what `desk` reads (`telegram-client`).
+pub const ACCOUNT_CLIENTS: [&str; 7] = [
+    "watcher",
+    "controlboard",
+    "operator",
+    "risk",
+    "mcp",
+    "desk",
+    "telegram",
+];
 
 /// **The clients granted risk data** (`add-risk-controls`, `risk-data-access`):
 /// the book's figures and limit states, which say how large the book is. The
 /// watcher alerts on them, controlboard shows them, and galata-risk reads its
 /// own last states back at its start.
 /// `mcp` reads them for the owner (`add-exec-shared-accounts`).
-pub const RISK_CLIENTS: [&str; 6] = ["watcher", "controlboard", "operator", "risk", "mcp", "desk"];
+pub const RISK_CLIENTS: [&str; 7] = [
+    "watcher",
+    "controlboard",
+    "operator",
+    "risk",
+    "mcp",
+    "desk",
+    "telegram",
+];
 
 /// The clients a risk route answers: [`RISK_CLIENTS`] on the service, a
 /// narrower list in a test that needs a client without the grant.
@@ -106,8 +143,8 @@ pub async fn require_risk_grant(
 /// removing from the shared watchlist. galata-desk (`controlboard`), the
 /// operator, and galata-risk (`risk`), which adds every option the book holds
 /// so capture follows it (`option-risk`) and never removes one; the watcher
-/// only reads it.
-pub const WATCHLIST_CLIENTS: [&str; 4] = ["controlboard", "operator", "risk", "desk"];
+/// only reads it. The Telegram app (`telegram`) adds and removes for the owner.
+pub const WATCHLIST_CLIENTS: [&str; 5] = ["controlboard", "operator", "risk", "desk", "telegram"];
 
 /// **The clients granted strategy writes** (`add-strategy-attribution`):
 /// moving an order to another strategy, renaming one, clearing an override.
@@ -127,8 +164,15 @@ pub const PNL_START_CLIENTS: [&str; 4] = ["controlboard", "operator", "desk", "m
 /// (`add-algo-trade-alerts`), and alerts on no other paper account. To every
 /// other client a paper account does not exist. `mcp` reads them, and
 /// writes them, for the owner (`add-exec-shared-accounts`).
-pub const PAPER_READ_CLIENTS: [&str; 6] =
-    ["controlboard", "operator", "risk", "watcher", "mcp", "desk"];
+pub const PAPER_READ_CLIENTS: [&str; 7] = [
+    "controlboard",
+    "operator",
+    "risk",
+    "watcher",
+    "mcp",
+    "desk",
+    "telegram",
+];
 
 /// **The clients granted paper writes**: they create and reset paper
 /// accounts, and place, amend and cancel paper orders. A paper read is not a
@@ -237,7 +281,14 @@ impl Client {
 pub struct Tokens {
     clients: Arc<Vec<(&'static str, Secret)>>,
     algos: Option<crate::algos::Registry>,
+    /// The logins `telegram` may act for: the admitted listener's list.
+    /// Empty: every `telegram` write is refused.
+    logins: Arc<BTreeSet<String>>,
 }
+
+/// **The header `telegram` names the login it acts for in**
+/// (`telegram-client`). Read from `telegram`'s requests alone.
+pub const ACTING_FOR: &str = "galata-acting-for";
 
 impl std::fmt::Debug for Tokens {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -258,7 +309,15 @@ impl Tokens {
         Ok(Tokens {
             clients: Arc::new(tokens),
             algos: None,
+            logins: Arc::new(BTreeSet::new()),
         })
+    }
+
+    /// **And the logins `telegram` may act for**: the admitted listener's
+    /// list (`[markets.admitted] logins`), lower-cased as it holds them.
+    pub fn with_logins(mut self, logins: BTreeSet<String>) -> Tokens {
+        self.logins = Arc::new(logins);
+        self
     }
 
     /// **And every algo the registry holds**: a token that is no static
@@ -325,13 +384,51 @@ pub async fn require_token(
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "));
-    match presented.and_then(|token| tokens.named(token.as_bytes())) {
-        Some(client) => {
-            request.extensions_mut().insert(client);
-            next.run(request).await
-        }
-        None => refused(),
+    let Some(client) = presented.and_then(|token| tokens.named(token.as_bytes())) else {
+        return refused();
+    };
+    if client.name() != TELEGRAM {
+        request.extensions_mut().insert(client);
+        return next.run(request).await;
     }
+    // telegram: the login it acts for, judged before any grant.
+    let stated = request
+        .headers()
+        .get(ACTING_FOR)
+        .and_then(|value| value.to_str().ok())
+        .map(|login| login.trim().to_ascii_lowercase());
+    let admitted = stated
+        .as_deref()
+        .filter(|login| crate::admit::is_login(login) && tokens.logins.contains(*login))
+        .map(str::to_string);
+    let writes = crate::admit::writes(request.method());
+    if writes {
+        tracing::info!(
+            login = stated.as_deref().unwrap_or("none stated"),
+            admitted = admitted.is_some(),
+            method = %request.method(),
+            route = request.uri().path(),
+            "a write asked by telegram"
+        );
+    }
+    request.extensions_mut().insert(client);
+    match admitted {
+        Some(login) => crate::admit::LOGIN.scope(login, next.run(request)).await,
+        None if writes => not_acting_for_anyone(),
+        None => next.run(request).await,
+    }
+}
+
+/// **A `telegram` write that names no admitted login**: forbidden, and
+/// nothing is changed.
+pub fn not_acting_for_anyone() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        axum::Json(serde_json::json!({
+            "error": "the Telegram app's write names no admitted login it acts for"
+        })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -433,7 +530,7 @@ pub(crate) mod tests {
         // It stops an algo, and never enables one (add-mcp-algo-switches):
         // stopping is its own list, beside every client that switches.
         assert!(crate::algos::STOP_CLIENTS.contains(&"mcp"));
-        assert_eq!(crate::algos::MCP_CLIENT, "mcp");
+        assert!(crate::algos::PAPER_RESUME_CLIENTS.contains(&"mcp"));
         for client in crate::algos::SWITCH_CLIENTS {
             assert!(crate::algos::STOP_CLIENTS.contains(&client), "{client}");
         }
@@ -507,6 +604,132 @@ pub(crate) mod tests {
                 !crate::exec::may_halt(&Client::named(other), false),
                 "{other}"
             );
+        }
+    }
+
+    #[test]
+    fn telegram_reads_what_desk_reads_and_writes_only_what_it_is_granted() {
+        // telegram-client: "telegram is a token client of its own".
+        assert!(CLIENTS.contains(&TELEGRAM));
+        assert!(!LOGIN_CLIENTS.contains(&TELEGRAM));
+        for (grant, list) in [
+            ("account", &ACCOUNT_CLIENTS[..]),
+            ("risk", &RISK_CLIENTS[..]),
+            ("paper read", &PAPER_READ_CLIENTS[..]),
+        ] {
+            assert!(list.contains(&DESK), "{grant}");
+            assert!(list.contains(&TELEGRAM), "telegram lacks the {grant} read");
+        }
+        // "telegram writes the watchlist and conviction": watchlist here,
+        // conviction with its own grant; and real orders on its accounts.
+        assert!(WATCHLIST_CLIENTS.contains(&TELEGRAM));
+        assert!(ORDER_CLIENTS.contains(&TELEGRAM));
+        let (name, number) = order_client(&Client::named(TELEGRAM)).unwrap();
+        assert_eq!((name, number), (TELEGRAM, 3));
+        // No other write: strategies, paper, PnL starts, algo records,
+        // enabling or resuming any algo, resuming an account.
+        for (grant, list) in [
+            ("strategy", &STRATEGY_CLIENTS[..]),
+            ("paper write", &PAPER_WRITE_CLIENTS[..]),
+            ("PnL start", &PNL_START_CLIENTS[..]),
+            ("algo record", &crate::algos::RECORD_CLIENTS[..]),
+            ("algo switch", &crate::algos::SWITCH_CLIENTS[..]),
+            ("halt and resume", &crate::exec::HALT_CLIENTS[..]),
+            ("outcomes", &crate::exec_client::OUTCOME_CLIENTS[..]),
+        ] {
+            assert!(
+                !list.contains(&TELEGRAM),
+                "telegram holds the {grant} grant"
+            );
+        }
+        // "telegram stops algos and never starts them".
+        assert!(crate::algos::STOP_CLIENTS.contains(&TELEGRAM));
+        assert!(crate::algos::PAPER_RESUME_CLIENTS.contains(&TELEGRAM));
+        // "telegram halts accounts and never resumes them".
+        let telegram = Client::named(TELEGRAM);
+        assert!(crate::exec::may_halt(&telegram, true));
+        assert!(!crate::exec::may_halt(&telegram, false));
+    }
+
+    /// A route behind [`require_token`] that answers who it was served to
+    /// and the login it was served for.
+    fn behind_tokens(logins: &[&str]) -> axum::Router {
+        use axum::routing::get;
+        let tokens = stand_in().with_logins(logins.iter().map(|l| l.to_string()).collect());
+        let probe = |axum::Extension(who): axum::Extension<Client>| async move {
+            format!(
+                "{} {}",
+                who.name(),
+                crate::admit::current_login().unwrap_or_else(|| "-".into())
+            )
+        };
+        axum::Router::new()
+            .route("/probe", get(probe).post(probe))
+            .layer(axum::middleware::from_fn_with_state(tokens, require_token))
+    }
+
+    async fn ask(
+        app: &axum::Router,
+        method: &str,
+        client: &str,
+        acting_for: Option<&str>,
+    ) -> (StatusCode, String) {
+        use tower::ServiceExt;
+        let mut request = axum::http::Request::builder()
+            .method(method)
+            .uri("/probe")
+            .header(
+                header::AUTHORIZATION,
+                format!("Bearer stand-in-token-for-{client}"),
+            );
+        if let Some(login) = acting_for {
+            request = request.header(ACTING_FOR, login);
+        }
+        let response = app
+            .clone()
+            .oneshot(request.body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        (status, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    #[tokio::test]
+    async fn a_telegram_write_names_an_admitted_login_or_is_refused() {
+        // telegram-client: "Every telegram write names the person it is for".
+        let app = behind_tokens(&["owner@example.com"]);
+        let (status, body) = ask(&app, "POST", "telegram", None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(body.contains("names no admitted login"), "{body}");
+        let (status, _) = ask(&app, "POST", "telegram", Some("someone@example.com")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = ask(&app, "POST", "telegram", Some("owner example")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // The login is compared lower-cased, as the list holds it, and the
+        // change it asks for is made for it.
+        let (status, body) = ask(&app, "POST", "telegram", Some(" Owner@Example.com ")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body, "telegram owner@example.com");
+        // A read needs no login.
+        let (status, body) = ask(&app, "GET", "telegram", None).await;
+        assert_eq!((status, body.as_str()), (StatusCode::OK, "telegram -"));
+        // With no admitted list, telegram writes nothing.
+        let none = behind_tokens(&[]);
+        let (status, _) = ask(&none, "POST", "telegram", Some("owner@example.com")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn no_other_client_is_read_as_acting_for_anyone() {
+        // telegram-client: "Another client states a login".
+        let app = behind_tokens(&["owner@example.com"]);
+        for client in ["mcp", "controlboard", "operator"] {
+            let (status, body) = ask(&app, "POST", client, Some("owner@example.com")).await;
+            assert_eq!(status, StatusCode::OK, "{client}: {body}");
+            assert_eq!(body, format!("{client} -"), "{client}");
         }
     }
 

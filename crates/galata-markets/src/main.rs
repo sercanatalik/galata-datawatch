@@ -114,8 +114,17 @@ async fn serve(listen: &str) -> Result<(), String> {
     let config = FileSource::from_env("config/datawatch.toml")
         .and_then(|source| Config::load(&source, &Resolver))
         .map_err(|e| e.to_string())?;
-    let tokens = Tokens::from_source(&EnvSecrets).map_err(|e| e.to_string())?;
     let admitted = galata_markets::admit::Admitted::from_config(config.markets.as_ref())?;
+    // telegram acts for the logins the admitted listener serves, and for
+    // nobody where none is declared (telegram-client).
+    let tokens = Tokens::from_source(&EnvSecrets)
+        .map_err(|e| e.to_string())?
+        .with_logins(
+            admitted
+                .as_ref()
+                .map(|a| a.logins.clone())
+                .unwrap_or_default(),
+        );
     let asset_classes =
         galata_markets::asset_class::Declared::from_config(config.markets.as_ref())?;
     let environment = galata_markets::admit::Environment::from_config(

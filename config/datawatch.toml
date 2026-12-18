@@ -603,3 +603,15 @@ aliases = { UBTC = "BTC", UETH = "ETH", USOL = "SOL" }
 #   # accounts are shared, algo or halted, at GET /v1/exec/accounts.
 #   # What the login is granted, with no limit figures, it reads at
 #   # GET /v1/grants, on the admitted listener alone.
+#
+#   # The Telegram app (`telegram`, add-telegram-app) is a client with a
+#   # token of its own, and its accounts and limits are a client's too:
+#   # [exec.<venue>.clients.telegram], shaped as mcp's above, naming shared
+#   # accounts alone. Its writes act for a login on the `logins` list of
+#   # [markets.admitted]; with no such list, it writes nothing.
+#   # [exec.hyperliquid.clients.telegram]
+#   # accounts = ["example"]
+#   # order_usd = "<USD>"
+#   # instrument_usd = "<USD>"
+#   # price_band_pct = 5
+#   # orders_per_minute = 10

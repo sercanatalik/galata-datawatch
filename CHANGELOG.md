@@ -26,6 +26,22 @@ break. `galata_broker::grants::Grant` gains `leaf_only`, the same again.
 
 ### Added
 
+**The Telegram app's client, `telegram`** (`add-telegram-app`). It is a new
+galata-markets client with a token of its own. galata-markets refuses to start
+without `GALATA_MARKETS_TOKEN_TELEGRAM`, so mint it before deploying.
+
+- **Reads:** what the desk reads.
+- **Algos:** it disables and pauses any algo and resumes a paper one. It never
+  enables, and never resumes a real-account algo.
+- **Accounts:** it halts an execution account and does not resume one.
+- **Orders:** it places on the shared accounts named for it, under order-client
+  number 3 in `galata_wire::client_id::ORDER_CLIENTS`.
+- **Watchlist:** it writes it.
+- **The acting-for login:** each `telegram` write names an admitted login in
+  `Galata-Acting-For`, or is refused (403). The header is read from no other
+  client. An algo's change history and a halt keep that login beside
+  `telegram`.
+
 **galata-mcp may stop an algo** (`add-mcp-algo-switches`). galata-markets
 lets the `mcp` client disable and pause any algo and resume one on a paper
 account (`STOP_CLIENTS`). Enabling stays with controlboard, operator and desk,

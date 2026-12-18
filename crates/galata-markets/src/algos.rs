@@ -81,13 +81,16 @@ pub const RECORD_CLIENTS: [&str; 1] = ["operator"];
 pub const SWITCH_CLIENTS: [&str; 3] = ["controlboard", "operator", "desk"];
 
 /// The clients that stop an algo: disable it or pause it
-/// (`add-mcp-algo-switches`). galata-mcp (`mcp`) stops one but never
-/// enables one, and resumes only an algo on a paper account
-/// ([`MCP_CLIENT`]); stopping only lowers what an algo may do.
-pub const STOP_CLIENTS: [&str; 4] = ["controlboard", "operator", "desk", "mcp"];
+/// (`add-mcp-algo-switches`). galata-mcp (`mcp`) and the Telegram app
+/// (`telegram`, `add-telegram-app`) stop one but never enable one, and
+/// resume only an algo on a paper account ([`PAPER_RESUME_CLIENTS`]);
+/// stopping only lowers what an algo may do.
+pub const STOP_CLIENTS: [&str; 5] = ["controlboard", "operator", "desk", "mcp", "telegram"];
 
-/// galata-mcp's client name: it stops any algo and resumes a paper one.
-pub const MCP_CLIENT: &str = "mcp";
+/// The clients that stop any algo and resume only one on a paper account:
+/// galata-mcp and the Telegram app. A real-account algo is resumed from the
+/// desk.
+pub const PAPER_RESUME_CLIENTS: [&str; 2] = ["mcp", "telegram"];
 
 /// The longest name an algo may have: its order ids are
 /// `<name>-<run>-<seq>`, and a galata token is at most 64 characters.
@@ -989,7 +992,7 @@ pub fn change_body(
         "by": by,
         "at": at,
     });
-    if by == crate::access::DESK
+    if (by == crate::access::DESK || by == crate::access::TELEGRAM)
         && let Some(login) = crate::admit::current_login()
     {
         change["login"] = json!(login);
@@ -1788,7 +1791,7 @@ async fn pause(
         .algos
         .record(name)
         .ok_or_else(|| not_recorded(name))?;
-    if !pause && client.name() == MCP_CLIENT && !before.on_paper() {
+    if !pause && granted(&PAPER_RESUME_CLIENTS, client) && !before.on_paper() {
         return Err(refuse(
             StatusCode::FORBIDDEN,
             format!(

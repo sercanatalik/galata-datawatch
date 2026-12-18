@@ -10,7 +10,7 @@ watchlist's entries, and links no venue transport
 
 **Every request but `/health` and `/v1/health` carries a client's token**, as
 `Authorization: Bearer <token>`. The clients are a table in the code
-(`controlboard`, `watcher`, `operator`, `risk`, `mcp`), each token held in the
+(`controlboard`, `watcher`, `operator`, `risk`, `mcp`, `telegram`), each token held in the
 vault as `GALATA_MARKETS_TOKEN_<CLIENT>`. No token and a token not issued are
 refused alike, and the refusal names no client. galata-markets refuses to
 start without every client's token.
@@ -26,6 +26,28 @@ granted (`crates/galata-markets/src/access.rs`):
 | `risk` | galata-risk | reads | reads | adds to the watchlist | none | none |
 | `mcp` | galata-mcp (`add-exec-shared-accounts`) | reads | reads, writes | a strategy's PnL start only | none | places on the shared accounts named for it, and reads its own ([below](#real-orders-by-hand-a-client-on-a-shared-account)) |
 | `desk` | the desk app, by tailnet login and no token ([below](#the-listener-admitted-by-tailnet-login)) | reads | reads, writes | both | switches | places on the shared accounts named for it, and reads its own; halts, and does not resume |
+| `telegram` | the Telegram app's backend (`add-telegram-app`), acting for an admitted login ([below](#the-telegram-app-acts-for-a-login)) | reads | reads | watchlist only | stops: disables and pauses any algo, resumes a paper one | places on the shared accounts named for it, and reads its own; halts, and does not resume |
+
+### The Telegram app acts for a login
+
+`telegram` is a token client, and each of its writes names the person it is
+for, in the header `Galata-Acting-For: <login>`:
+
+- **Which logins:** the login must be on `[markets.admitted] logins`, the list
+  the desk's listener admits. It is compared lower-cased.
+- **Refusals:** a `telegram` write naming none, or one not on the list, is
+  `403`, and nothing changes. A deployment with no such list takes no
+  `telegram` write at all. A read needs no login.
+- **Only `telegram`'s header is read.** The header is ignored from every other
+  client. galata-markets takes `telegram`'s word for the login, as it takes its
+  token: the app's backend admits the owner itself, by Telegram's signature
+  and the login Tailscale states to it.
+- **What records the login:**
+  - an algo's change history and a halt keep it beside `telegram`, as they
+    keep a desk login beside `desk`;
+  - an order and a watchlist entry name `telegram` as their client;
+  - every `telegram` write is logged with its login, method and route, and
+    never its body.
 
 | Route | Answers | As |
 |---|---|---|
@@ -134,8 +156,9 @@ curl -sH "$T" "$M/v1/watchlist/candidates/derive-xyz/BTC/2026-12-25"
     reports it, is `409`. An option with no such terms is refused with the
     strikes listed on that expiry.
   - **Writing needs the grant**: `controlboard` (galata-desk), `operator`,
-    and `risk` (galata-risk, which adds each option the book holds). The
-    watcher and `mcp` read it; their writes are `403`.
+    `desk`, `telegram` (the Telegram app), and `risk` (galata-risk, which
+    adds each option the book holds). The watcher and `mcp` read it; their
+    writes are `403`.
   - Adding an entry already watched, pinned or not, changes nothing and says
     `already_watched`; removing one that is absent changes nothing.
   - An option's row carries its underlying, strike, the venue's expiry and its
@@ -309,7 +332,7 @@ are too. The ledger's record, which holds the venues' answers with
 addresses in them, is not mounted.
 
 **Only clients granted account data are answered**: `watcher`,
-`controlboard`, `operator`, `risk` and `mcp` (`ACCOUNT_CLIENTS`, beside the
+`controlboard`, `operator`, `risk`, `mcp`, `desk` and `telegram` (`ACCOUNT_CLIENTS`, beside the
 clients). Any other client's valid token, an algo's among them, is refused
 with `403`, which names no account.
 
@@ -422,8 +445,8 @@ The one write galata-markets makes to account data, and it reaches no venue
 `paper.orders.<alias>` and answered once the broker has stored it; galata-paper
 executes it ([Paper trading](paper-trading.md#paper-trading)), and its outcome is read on the
 account routes as `paper/<alias>`. **Paper reads and writes are granted
-apart** (`add-strategy-risk`): `controlboard`, `operator`, `risk`, `watcher`
-and `mcp` read paper accounts, and only `controlboard`, `operator` and `mcp`
+apart** (`add-strategy-risk`): `controlboard`, `operator`, `risk`, `watcher`,
+`mcp`, `desk` and `telegram` read paper accounts, and only `controlboard`, `operator`, `mcp` and `desk`
 write (create, reset, place, cancel), so galata-risk meets 403 on every
 write. To every other client a
 paper account does not exist, in the listing, `now`, history and the live
@@ -613,7 +636,7 @@ are synthetic.
 A **shared account** is one the owner also trades by hand: the master, or one
 of its sub-accounts, declared under `[exec.<venue>] shared`
 ([Shared accounts](execution.md#shared-accounts-an-account-the-owner-also-trades-by-hand)).
-No algo places there. A client granted real orders (`mcp`, `ORDER_CLIENTS`)
+No algo places there. A client granted real orders (`mcp`, `desk`, `telegram`; `ORDER_CLIENTS`)
 places on the shared accounts `[exec.<venue>.clients.<name>]` names for it,
 through the routes an algo uses on its own account
 (`add-exec-shared-accounts`). galata-markets checks the order and publishes
@@ -1004,10 +1027,10 @@ PUT    /v1/algos/{name}  {strategy, venue?, alias, token_sha256, scope, limits?}
                                                    create or change         operator, while disabled
 DELETE /v1/algos/{name}                                                       operator, while disabled
 POST   /v1/algos/{name}/enable                                                controlboard, operator, desk
-POST   /v1/algos/{name}/disable   -> {cancelled, unacknowledged}              controlboard, operator, desk, mcp
-POST   /v1/algos/{name}/pause     -> {changed, cancelled, unacknowledged}     controlboard, operator, desk, mcp
+POST   /v1/algos/{name}/disable   -> {cancelled, unacknowledged}              controlboard, operator, desk, mcp, telegram
+POST   /v1/algos/{name}/pause     -> {changed, cancelled, unacknowledged}     controlboard, operator, desk, mcp, telegram
 POST   /v1/algos/{name}/resume    -> {changed}                                controlboard, operator, desk;
-                                                                              mcp, a paper algo only
+                                                                              mcp, telegram: a paper algo only
 PUT    /v1/algos/{name}/params  {set?, clear?} -> {params, changed}           controlboard, operator
 PUT    /v1/algos/{name}/limits  {order_usd, instrument_usd, gross_usd, var_99_usd?, classes?, greeks?}
                                   -> {limits, changed, cancelled}             controlboard, operator
@@ -1021,6 +1044,9 @@ GET    /v1/algos/{name}/chains  -> {chains: [{venue, underlying, max_days, read_
   refused (403) enabling any algo or resuming one on a real account, which is
   resumed from the desk. Its changes are kept as made by `mcp`; galata-mcp's
   own record names the person behind each.
+- **So does the Telegram app** (`add-telegram-app`): `telegram` stops as `mcp`
+  does and is refused as `mcp` is. Each change it makes is kept as made by
+  `telegram`, with the login it acted for.
 - **A record starts disabled.** A strategy, a paper account and a token's
   digest each belong to one algo (409, naming the holder); the account must
   exist (422). A name is a token of at most 40 characters.

@@ -56,7 +56,8 @@ tokio::task_local! {
     /// **The admitted login a request was served for**, for as long as it
     /// is served (`algo-registry`, "A change made by an admitted login names
     /// the login"): what a change the request makes records beside `desk`.
-    /// Unset on the token port.
+    /// On the token port it is set only for `telegram`, from the login its
+    /// request states it acts for (`telegram-client`).
     pub static LOGIN: String;
 }
 
@@ -147,7 +148,7 @@ impl Admitted {
 
 /// Whether text is spelled as a login is: printable, no space, of a length a
 /// login has. What is compared with the list, and all that is ever recorded.
-fn is_login(text: &str) -> bool {
+pub(crate) fn is_login(text: &str) -> bool {
     !text.is_empty()
         && text.len() <= MAX_LOGIN
         && text
@@ -356,7 +357,7 @@ pub fn admit(headers: &HeaderMap, admitted: &Admitted) -> Result<String, Refusal
 }
 
 /// Whether a request changes something: what is recorded when it is taken.
-fn writes(method: &Method) -> bool {
+pub(crate) fn writes(method: &Method) -> bool {
     !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }
 

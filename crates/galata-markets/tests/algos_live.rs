@@ -263,7 +263,13 @@ async fn rig_with(rate: u32) -> Rig {
     markets.algo_activity =
         galata_markets::algo_activity::Activity::in_memory(galata_markets::now_micros());
     let markets = Arc::new(markets);
-    let app = service(Tokens::from_source(&Stand).unwrap(), markets.clone());
+    // The Telegram app acts for one admitted login (telegram-client).
+    let app = service(
+        Tokens::from_source(&Stand)
+            .unwrap()
+            .with_logins([OWNER.to_string()].into()),
+        markets.clone(),
+    );
     Rig {
         _broker: broker,
         writer,
@@ -302,6 +308,11 @@ impl Rig {
             .method(method)
             .uri(path)
             .header("Authorization", format!("Bearer {bearer}"));
+        // The Telegram app names the login it acts for; a bare token below
+        // (`Who::Token`) names none.
+        if matches!(who, Who::Client("telegram")) {
+            request = request.header("Galata-Acting-For", OWNER);
+        }
         let body = match body {
             Some(b) => {
                 request = request.header("Content-Type", "application/json");
@@ -455,6 +466,9 @@ fn order(id: &str, extra: Value) -> Value {
 }
 
 const A1: &str = "algo-token-a1-0123456789abcdef0123456789abcdef";
+
+/// The login the Telegram app acts for in these tests.
+const OWNER: &str = "owner@example.com";
 const A2: &str = "algo-token-a2-0123456789abcdef0123456789abcdef";
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3420,4 +3434,108 @@ async fn mcp_stops_an_algo_resumes_only_a_paper_one_and_never_enables() {
         let (status, _) = rig.switch("a2", false, Who::Client(client)).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{client}");
     }
+}
+
+/// `telegram-client`, "telegram stops algos and never starts them", and
+/// "telegram writes are recorded for the login": the Telegram app pauses,
+/// resumes a paper algo and disables, for the login it names; it never
+/// enables; and a write naming no login is refused before anything changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_telegram_app_stops_an_algo_for_its_login_and_never_starts_one() {
+    let rig = rig().await;
+    reports(&rig, &[], now_ms());
+    rig.account("p1").await;
+    assert_eq!(
+        rig.record("a1", "s1", "p1", A1).await.0,
+        StatusCode::CREATED
+    );
+    let verb = |verb: &'static str, who: Who<'static>| {
+        let rig = &rig;
+        async move {
+            rig.ask("POST", &format!("/v1/algos/a1/{verb}"), who, None)
+                .await
+        }
+    };
+    let telegram = Who::Client("telegram");
+    let bare = format!("stand-in-{}", token_var("telegram"));
+    let bare: &'static str = Box::leak(bare.into_boxed_str());
+
+    // It never enables.
+    let (status, body) = verb("enable", telegram).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    rig.switch("a1", true, Who::Client("controlboard")).await;
+
+    // A write naming no login is refused, and the algo is not paused.
+    let (status, body) = verb("pause", Who::Token(bare)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (_, read) = rig.op("GET", "/v1/algos/a1", None).await;
+    assert_eq!(read["paused"], false, "{read}");
+
+    // It pauses for its login, and resumes a paper algo.
+    let (status, body) = verb("pause", telegram).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["paused"], true, "{body}");
+    let (status, body) = verb("resume", telegram).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["paused"], false, "{body}");
+    // And disables.
+    let (status, body) = rig.switch("a1", false, telegram).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, read) = rig.op("GET", "/v1/algos/a1", None).await;
+    assert_eq!(read["enabled"], false, "{read}");
+
+    // A real-account algo: paused by telegram, resumed only from the desk.
+    let (status, body) = rig
+        .op(
+            "PUT",
+            "/v1/algos/a2",
+            Some(json!({
+                "strategy": "s2", "venue": "hyperliquid", "alias": "acct_s2",
+                "token_sha256": digest(A2.as_bytes()),
+                "scope": [{"venue": "hyperliquid", "ticker": "BTC"}],
+                "limits": {"order_usd": "1000", "instrument_usd": "5000", "gross_usd": "8000"},
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, body) = rig.switch("a2", true, telegram).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = rig.switch("a2", true, Who::Client("controlboard")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = rig.ask("POST", "/v1/algos/a2/pause", telegram, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = rig.ask("POST", "/v1/algos/a2/resume", telegram, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        body["error"].as_str().unwrap().contains("real account"),
+        "{body}"
+    );
+    let (_, read) = rig.op("GET", "/v1/algos/a2", None).await;
+    assert_eq!(read["paused"], true, "{read}");
+
+    // Each change names telegram and the login; the desk's own names none.
+    let (_, changes) = rig.op("GET", "/v1/algos/a1/changes", None).await;
+    let kept: Vec<(&str, &str, &str)> = changes["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c["action"].as_str().unwrap(),
+                c["by"].as_str().unwrap(),
+                c["login"].as_str().unwrap_or("-"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            ("create", "operator", "-"),
+            ("enable", "controlboard", "-"),
+            ("pause", "telegram", OWNER),
+            ("resume", "telegram", OWNER),
+            ("disable", "telegram", OWNER),
+        ],
+        "{changes}"
+    );
 }

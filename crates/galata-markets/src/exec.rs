@@ -67,7 +67,7 @@ pub const HALT_CLIENTS: [&str; 1] = ["operator"];
 /// The clients that halt an execution account and do not resume one
 /// (`tailnet-admission`): the desk stops trading from wherever the owner is,
 /// and starting it again stays the operator's, at the host.
-pub const HALT_ONLY_CLIENTS: [&str; 1] = ["desk"];
+pub const HALT_ONLY_CLIENTS: [&str; 2] = ["desk", "telegram"];
 
 /// The routes.
 pub fn routes(markets: Shared) -> Router {
@@ -1120,7 +1120,11 @@ async fn set_halt(
             "galata-markets is not connected to the bus",
         )
     })?;
-    let value = json!({"halted": halted, "by": who.name(), "at": crate::now_micros()});
+    let mut value = json!({"halted": halted, "by": who.name(), "at": crate::now_micros()});
+    // A login a halt was asked for, by the desk or the Telegram app.
+    if let Some(login) = crate::admit::current_login() {
+        value["login"] = json!(login);
+    }
     let bytes = serde_json::to_vec(&value).expect("serialises");
     let key = format!("{venue}.{alias}");
     // Kept on the host first: a halt not recorded is not made
