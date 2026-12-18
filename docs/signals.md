@@ -38,3 +38,42 @@ curl -s -H "Authorization: Bearer $TOKEN" \
   runs from a developer's environment to compare against the Rust writer
   (`galata-signals-compare`, `scripts/compare-signal-span.sh`) and to write
   the Rust tests' fixtures, which CI reads ([operations](operations.md)).
+
+## Conviction: a signal set by hand
+
+`conviction` is the one signal a person sets (`add-telegram-app`,
+`conviction-signal`). It is a value from −1 to +1, in steps of 0.1, on one
+watched instrument. It is read as any signal is, so an algo needs nothing new:
+
+```text
+GET    /v1/signals/latest?signal=conviction&horizon=static[&ticker=ETH]
+GET    /v1/conviction                                       every current conviction
+PUT    /v1/conviction/{venue}/{dex}/{name}  {"value": "0.6", "days": 7}
+DELETE /v1/conviction/{venue}/{dex}/{name}
+GET    /v1/conviction/{venue}/{dex}/{name}/history
+```
+
+- **Set by the desk and the Telegram app alone** (`desk`, `telegram`).
+  - Any other client's set or remove is 403. Reading needs a token alone.
+  - The instrument is named as the watchlist names it (`main` is the main
+    dex) and must be watched (422).
+  - The value is text, `"0.6"` or `"-1"`. Off the step or out of range is 422.
+- **Each conviction has a time entered and an expiry.** It lasts 1, 7 or 30
+  days from when it was entered, 7 when `days` is left out. Setting a new
+  one replaces the last, from now.
+- **Removed or expired, there is no conviction**, which is not conviction 0:
+  a reader tells "neutral" from "nothing said". An algo reading no row for an
+  instrument has no conviction on it.
+- **Its rows:**
+  - one per current conviction, with `measure` `score`, `model` `hand` and
+    `ticker_i` the instrument's name;
+  - `asof_micros` is the time entered, and `target_micros` the expiry;
+  - `params` gives the venue, dex, watchlist key, the value as text, the
+    expiry, the client and the login it was set for.
+
+  No current conviction is an empty `rows`, not 404.
+- **Kept on the bus**, in the `CONVICTION` bucket, one key per instrument
+  with 64 changes kept. A removal is a change too, so `history` says who
+  set and removed what, and when. Every change is kept in the state folder
+  first, as the other buckets' are. It outlives galata-markets; the bucket
+  and galata-markets' grant to write it are applied at the broker's start.

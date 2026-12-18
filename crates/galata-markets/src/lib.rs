@@ -21,6 +21,7 @@ pub mod algo_status;
 pub mod algos;
 pub mod allocator;
 pub mod asset_class;
+pub mod conviction;
 pub mod exec;
 pub mod exec_client;
 pub mod fill;
@@ -465,7 +466,8 @@ pub fn routes(markets: Shared) -> Router {
 pub fn routes_granting(markets: Shared, grant: access::AccountGrant) -> Router {
     let accounts = accounts::routes(markets.clone(), grant);
     let risk = risk::routes(markets.clone(), access::RiskGrant::default());
-    let watchlist = watchlist::routes(markets.clone(), access::WatchlistGrant::default());
+    let watchlist = watchlist::routes(markets.clone(), access::WatchlistGrant::default())
+        .merge(conviction::routes(markets.clone()));
     let paper = paper::routes(markets.clone());
     let strategies = strategies::routes(markets.clone(), grant);
     let algos = algos::routes(markets.clone(), grant);

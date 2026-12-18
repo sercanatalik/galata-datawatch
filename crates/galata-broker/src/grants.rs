@@ -240,6 +240,7 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
         crate::streams::STRATEGY_WINDOW_STREAM,
         crate::streams::EXEC_STREAM,
         crate::streams::EXEC_TWAPS_STREAM,
+        crate::streams::CONVICTION_STREAM,
     ] {
         markets.push(format!("$JS.API.STREAM.INFO.{stream}"));
         // An unnamed consumer — an ordered replay — is created on the stream's
@@ -284,6 +285,16 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
     ));
     markets.push(format!("$JS.FC.{}.>", crate::streams::STRATEGIES_STREAM));
     markets.push(format!("$KV.{}.>", crate::streams::STRATEGIES_BUCKET));
+    // **Conviction, written as the strategy overrides are**
+    // (`add-telegram-app`, `conviction-signal`): a put of one instrument's
+    // key, a key read directly, never the bucket's purge. Nobody else
+    // writes one.
+    markets.push(format!(
+        "$JS.API.DIRECT.GET.{}.>",
+        crate::streams::CONVICTION_STREAM
+    ));
+    markets.push(format!("$JS.FC.{}.>", crate::streams::CONVICTION_STREAM));
+    markets.push(format!("$KV.{}.>", crate::streams::CONVICTION_BUCKET));
     // **Algo records and their changes, its fourth write** (`add-algo-runner`,
     // design D2): a put or delete of one algo's key, a key read directly,
     // never the bucket's purge; and each change appended under
@@ -891,6 +902,9 @@ mod tests {
                     || subject == "$JS.API.DIRECT.GET.KV_STRATEGIES.>"
                     || subject == "$JS.FC.KV_STRATEGIES.>"
                     || subject == "$KV.STRATEGIES.>"
+                    || subject == "$JS.API.DIRECT.GET.KV_CONVICTION.>"
+                    || subject == "$JS.FC.KV_CONVICTION.>"
+                    || subject == "$KV.CONVICTION.>"
                     || subject == "$JS.API.DIRECT.GET.KV_ALGOS.>"
                     || subject == "$JS.FC.KV_ALGOS.>"
                     || subject == "$KV.ALGOS.>"

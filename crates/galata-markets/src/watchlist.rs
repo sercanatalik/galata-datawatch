@@ -935,7 +935,7 @@ pub struct Search {
     pub q: Option<String>,
 }
 
-async fn watched_keys(markets: &Shared) -> BTreeSet<String> {
+pub(crate) async fn watched_keys(markets: &Shared) -> BTreeSet<String> {
     let mut keys: BTreeSet<String> = markets.pinned.iter().map(Pinned::key).collect();
     if let Ok(store) = bucket(markets).await
         && let Ok(held) = entries(&store).await

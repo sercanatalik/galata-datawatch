@@ -26,17 +26,21 @@ use std::time::Duration;
 
 use async_nats::jetstream::{self, kv};
 use futures_util::StreamExt;
-use galata_broker::streams::{ALGOS_BUCKET, EXEC_BUCKET, STRATEGIES_BUCKET, WATCHLIST_BUCKET};
+use galata_broker::streams::{
+    ALGOS_BUCKET, CONVICTION_BUCKET, EXEC_BUCKET, STRATEGIES_BUCKET, WATCHLIST_BUCKET,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// The buckets whose every change is kept here; `EXEC`, the execution halts
-/// (`add-hyperliquid-algo-execution`), so a halt outlives the broker's volume.
-pub const BUCKETS: [&str; 4] = [
+/// (`add-hyperliquid-algo-execution`), so a halt outlives the broker's volume;
+/// `CONVICTION`, each instrument's hand-set signal (`conviction-signal`).
+pub const BUCKETS: [&str; 5] = [
     ALGOS_BUCKET,
     STRATEGIES_BUCKET,
     WATCHLIST_BUCKET,
     EXEC_BUCKET,
+    CONVICTION_BUCKET,
 ];
 
 /// The field of an algo record that never reaches a line.

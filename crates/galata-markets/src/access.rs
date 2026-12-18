@@ -623,6 +623,9 @@ pub(crate) mod tests {
         // "telegram writes the watchlist and conviction": watchlist here,
         // conviction with its own grant; and real orders on its accounts.
         assert!(WATCHLIST_CLIENTS.contains(&TELEGRAM));
+        assert!(crate::conviction::CONVICTION_CLIENTS.contains(&TELEGRAM));
+        assert!(crate::conviction::CONVICTION_CLIENTS.contains(&DESK));
+        assert!(!crate::conviction::CONVICTION_CLIENTS.contains(&"mcp"));
         assert!(ORDER_CLIENTS.contains(&TELEGRAM));
         let (name, number) = order_client(&Client::named(TELEGRAM)).unwrap();
         assert_eq!((name, number), (TELEGRAM, 3));

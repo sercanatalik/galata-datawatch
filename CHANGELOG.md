@@ -26,6 +26,17 @@ break. `galata_broker::grants::Grant` gains `leaf_only`, the same again.
 
 ### Added
 
+**Conviction, a signal set by hand** (`add-telegram-app`). The desk and the
+Telegram app set a value from −1 to +1, in steps of 0.1, on a watched
+instrument. It lasts 1, 7 or 30 days, 7 by default, and every change is kept.
+Any client reads it as `/v1/signals/latest?signal=conviction&horizon=static`.
+
+- **galata-broker:** a `CONVICTION` key-value bucket (`KV_CONVICTION`,
+  history 64), which galata-markets alone writes. It is applied at the
+  broker's start.
+- **galata-markets:** backs the bucket up in its state folder, and serves the
+  `/v1/conviction` routes.
+
 **A watched market the book holds stays on the watchlist**
 (`add-telegram-app`). A remove is refused (`409`) when a real account holds a
 position in the market, by the newest book-risk measurement, or rests an order

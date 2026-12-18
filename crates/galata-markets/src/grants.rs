@@ -49,6 +49,7 @@ pub fn of(markets: &Shared, who: &Client) -> Value {
             "watchlist": granted(&access::WATCHLIST_CLIENTS, who),
             "strategies": granted(&access::STRATEGY_CLIENTS, who),
             "paper": granted(&access::PAPER_WRITE_CLIENTS, who),
+            "conviction": granted(&crate::conviction::CONVICTION_CLIENTS, who),
         },
         "algos": {
             "switch": granted(&crate::algos::SWITCH_CLIENTS, who),

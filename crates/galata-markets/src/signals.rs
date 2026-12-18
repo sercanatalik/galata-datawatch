@@ -317,6 +317,30 @@ pub struct Ask {
 
 /// `GET /v1/signals/latest`, from the cache alone.
 pub async fn latest_route(State(markets): State<Shared>, Query(ask): Query<Ask>) -> Response {
+    // Conviction is set by hand and kept on the bus, not computed: read from
+    // its bucket, every current one, an empty list meaning none is held
+    // (`conviction-signal`).
+    if ask.signal == crate::conviction::SIGNAL {
+        if ask.horizon != crate::conviction::HORIZON {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": format!(
+                    "conviction is read with the horizon {}, not {}",
+                    crate::conviction::HORIZON, ask.horizon
+                )})),
+            )
+                .into_response();
+        }
+        return match crate::conviction::current(&markets, crate::now_micros()).await {
+            Ok(held) => Json(json!({
+                "signal": ask.signal,
+                "horizon": ask.horizon,
+                "rows": crate::conviction::signal_rows(&held, ask.ticker.as_deref()),
+            }))
+            .into_response(),
+            Err(refused) => refused,
+        };
+    }
     match markets.signals.latest(
         &ask.signal,
         &ask.horizon,
