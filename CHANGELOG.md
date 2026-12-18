@@ -1238,8 +1238,8 @@ take tens of seconds.
   galata-research or `py/signals`' environment. A machine that built the
   image before may delete `var/cache/galata-research.git`.
 - **The `jump_risk` signal is retired, and the lane no longer fetches
-  history** (`consolidate-market-data-fetch`). `punter`, the signal's only
-  reader, no longer reads it: `galata-signals jump_risk`, `[jump_risk.1h]` and
+  history** (`consolidate-market-data-fetch`). The algo that was the signal's
+  only reader no longer reads it: `galata-signals jump_risk`, `[jump_risk.1h]` and
   its run in `derive-the-signals` are gone. The flow `update-the-reference`
   and the `backup:reference` job are removed, with the reference store's mount
   in the flows container and `GALATA_REFERENCE`; `galata-backup-run` knows no

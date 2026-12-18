@@ -942,8 +942,8 @@ jobs report of 2026-12-04 (0.30 against the clock's 0.17), its median 0.06. The
 level runs about 25% high on BTC: a trailing intercept is a registration to come.
 
 **Jump risk and the reference update retired — 2026-12-12**
-(`consolidate-market-data-fetch`). `punter`, the signal's one reader, no longer
-reads it, so the calculator is removed, and with it the lane's daily fetch into
+(`consolidate-market-data-fetch`). The algo that was the signal's one reader no
+longer reads it, so the calculator is removed, and with it the lane's daily fetch into
 galata-research's reference store, that store's mount and its backup job. No
 scheduled process reads or writes a reference store. Historical data is
 fetched by hand with `galata-history`, into `~/marketdata`.
