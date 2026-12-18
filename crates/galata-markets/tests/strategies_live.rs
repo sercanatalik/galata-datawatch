@@ -1674,3 +1674,111 @@ async fn a_hand_order_and_an_opening_in_an_instrument_one_algo_trades_are_that_a
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
+
+fn btc_held_at(size: &str, mark: &str) -> Event {
+    let position: galata_wire::Position =
+        serde_json::from_value(json!({"ticker": "BTC", "size": size, "mark": mark})).unwrap();
+    Event::StateSet(
+        galata_wire::StateSet::of(
+            galata_wire::Kind::Positions,
+            vec![Event::Position(position)],
+        )
+        .unwrap(),
+    )
+}
+
+/// `rolling-pnl`: a real account's positions marked to market over 3h, 6h
+/// and 1d, summed into the account and the book; a position held at a
+/// window's start with no candle then is left out of every total, named.
+#[tokio::test(flavor = "multi_thread")]
+async fn rolling_pnl_is_marked_to_market_and_a_position_with_no_start_mark_is_left_out() {
+    const MINUTE: i64 = 60_000_000;
+    let rig = rig().await;
+    let broker = &rig._broker;
+    let t = now();
+    // Bought 1 BTC at 100,000 an hour ago, sold 0.5 at 101,000 half an hour
+    // ago: 500 realised, 0.5 held, marked 102,000 now (1,000 unrealised).
+    ledger(broker, t - 60 * MINUTE, real_order("601", None)).await;
+    ledger(
+        broker,
+        t - 60 * MINUTE,
+        real_fill("601", "bid", "1", "100000"),
+    )
+    .await;
+    ledger(broker, t - 30 * MINUTE, real_order("602", None)).await;
+    ledger(
+        broker,
+        t - 30 * MINUTE,
+        real_fill("602", "ask", "0.5", "101000"),
+    )
+    .await;
+    ledger(broker, t - MINUTE, btc_held_at("0.5", "102000")).await;
+
+    let rolling = rig
+        .until("/v1/pnl/rolling", "operator", |s, b| {
+            s == StatusCode::OK
+                && b["accounts"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|a| a["alias"] == "acct"))
+                && b["book"]["3h"]["pnl"] == "1500"
+        })
+        .await;
+    for window in ["3h", "6h", "1d"] {
+        assert_eq!(
+            rolling["book"][window]["pnl"], "1500",
+            "{window}: {rolling}"
+        );
+        assert_eq!(rolling["book"][window]["left_out"], json!([]), "{rolling}");
+        let to = rolling["book"][window]["to_micros"].as_i64().unwrap();
+        let from = rolling["book"][window]["from_micros"].as_i64().unwrap();
+        assert!(to >= t && from < t - 60 * MINUTE, "{window}: {rolling}");
+    }
+    let acct = rolling["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["alias"] == "acct")
+        .unwrap();
+    assert_eq!(acct["positions"][0]["ticker"], "BTC", "{acct}");
+    assert_eq!(acct["positions"][0]["pnl"]["3h"], "1500", "{acct}");
+
+    // A buy two days ago: BTC was held at every window's start, and no
+    // candle says what it was worth then, so it is left out, named.
+    ledger(broker, t - 2 * 1440 * MINUTE, real_order("600", None)).await;
+    ledger(
+        broker,
+        t - 2 * 1440 * MINUTE,
+        real_fill("600", "bid", "0.2", "90000"),
+    )
+    .await;
+    let rolling = rig
+        .until("/v1/pnl/rolling", "operator", |s, b| {
+            s == StatusCode::OK && b["book"]["3h"]["left_out"] != json!([])
+        })
+        .await;
+    assert_eq!(rolling["book"]["3h"]["pnl"], "0", "{rolling}");
+    assert!(
+        rolling["book"]["3h"]["left_out"][0]
+            .as_str()
+            .unwrap()
+            .contains("BTC"),
+        "{rolling}"
+    );
+    let acct = rolling["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["alias"] == "acct")
+        .unwrap();
+    assert!(
+        acct["positions"][0]["missing"]["3h"]
+            .as_str()
+            .unwrap()
+            .contains("start"),
+        "{acct}"
+    );
+
+    // Account data only.
+    let (status, _) = rig.ask("GET", "/v1/pnl/rolling", "watcher", None).await;
+    assert_eq!(status, StatusCode::OK, "the watcher holds account data");
+}

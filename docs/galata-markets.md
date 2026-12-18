@@ -646,6 +646,40 @@ That is 0.05 BTC bought at 1,001 under `trend`, marked at the 1,000/1,001
 mid, from galata-markets' own test (`tests/strategies_live.rs`); the figures
 are synthetic.
 
+## Rolling PnL
+
+`GET /v1/pnl/rolling` answers PnL over the last 3 hours, 6 hours and day
+(`3h`, `6h`, `1d`), each ending at the request (`add-telegram-app`,
+`rolling-pnl`). It goes to the clients granted account data, for the book,
+each real account, each algo and each position. It is galata's
+mark-to-market figure, not the venue's own PnL.
+
+- **A position**, one strategy's holding of one instrument on one account, as
+  the [drill-down](#strategies) folds it with its whole history. Its PnL in a
+  window is:
+  - the PnL it realised in the window, less fees, plus funding;
+  - plus its unrealised PnL now, less its unrealised PnL at the window's
+    start.
+
+  The start is marked at the close of the newest one-minute candle at or
+  before it, or of the sampled marks where the instrument has no candles.
+- **Sums:** an account is the sum of its positions, the book is the sum of
+  the real accounts, and an algo is the sum of its strategy's positions.
+  Paper accounts are not in it.
+- **A position with no mark**, at the start or now, is `null` in that window,
+  with `missing` saying which. Every total that would hold it is stated
+  without it, and names it under `left_out`.
+- **Computed when asked** from what galata-markets holds, and kept nowhere.
+
+```json
+{ "as_of_micros": 1797560000000000,
+  "book":  { "3h": { "from_micros": …, "to_micros": …, "pnl": "1500", "left_out": [] }, "6h": …, "1d": … },
+  "algos": { "<algo>": { "3h": …, "6h": …, "1d": … } },
+  "accounts": [ { "venue": "hyperliquid", "alias": "<alias>", "windows": { "3h": … },
+                  "positions": [ { "strategy": "…", "ticker": "BTC", "size": "0.5",
+                                   "pnl": { "3h": "1500", "6h": "1500", "1d": "1500" }, "missing": {} } ] } ] }
+```
+
 ## Real orders by hand: a client on a shared account
 
 A **shared account** is one the owner also trades by hand: the master, or one

@@ -158,6 +158,9 @@ pub fn routes(markets: Shared, grant: AccountGrant) -> Router {
         )
         .layer(axum::middleware::from_fn(require_start_grant));
     Router::new()
+        // Rolling PnL over the real book (add-telegram-app, rolling-pnl),
+        // behind the account grant as every route here is.
+        .route("/v1/pnl/rolling", get(rolling_route))
         .route("/v1/strategies/{venue}/{alias}", get(list_route))
         .route(
             "/v1/strategies/{venue}/{alias}/orders/{order_id}/history",
@@ -3028,6 +3031,274 @@ pub async fn start_history_route(
     }
 }
 
+// ---- rolling PnL (add-telegram-app, rolling-pnl) ---------------------------
+
+/// The windows rolling PnL is stated over, each ending at the request.
+pub const ROLLING: [(&str, i64); 3] = [
+    ("3h", 3 * 3_600_000_000),
+    ("6h", 6 * 3_600_000_000),
+    ("1d", 24 * 3_600_000_000),
+];
+
+/// **One position's PnL over a window** (`rolling-pnl`, "A position's
+/// rolling PnL is marked to market"): realised in the window, less fees,
+/// plus funding, plus its unrealised PnL now less its unrealised PnL at the
+/// window's start. `Err` names the mark it lacks.
+pub fn position_pnl(
+    now: &Ledger,
+    start: Option<&Ledger>,
+    mark_now: Option<Num>,
+    mark_start: Option<Num>,
+) -> Result<Num, String> {
+    let (realised, fees, funding) = now.since(start);
+    let realised = realised.ok_or("a close in the window has no known entry")?;
+    let unrealised = |l: &Ledger, mark: Option<Num>, when: &str| -> Result<Num, String> {
+        if l.size.is_zero() {
+            return Ok(Num::ZERO);
+        }
+        if l.entry_unknown {
+            return Err(format!("its entry {when} is not known"));
+        }
+        let mark = mark.ok_or_else(|| format!("no mark is held for {when}"))?;
+        Ok(l.size * (mark - l.entry))
+    };
+    let u_now = unrealised(now, mark_now, "now")?;
+    let u_start = match start {
+        Some(l) => unrealised(l, mark_start, "the window's start")?,
+        None => Num::ZERO,
+    };
+    Ok(money(realised + u_now - u_start - fees + funding))
+}
+
+/// The newest close at or before `at` of `ticker` on `venue`: its one-minute
+/// candles, else its sampled marks built into minutes.
+async fn close_at(markets: &Shared, venue: &str, ticker: &str, at: i64) -> Option<Num> {
+    for series in [None, Some("mark")] {
+        let query = crate::periods::CandleQuery {
+            venue: venue.to_string(),
+            ticker: ticker.to_string(),
+            period: "1m".into(),
+            from: at - 15 * 60_000_000,
+            to: at + 1,
+            format: Some("json".into()),
+            series: series.map(str::to_string),
+        };
+        let root = markets.tape.clone();
+        let max = markets.limits.bars;
+        let answer = tokio::task::spawn_blocking(move || {
+            crate::periods::read(&root, &query, max).map(|a| crate::periods::as_json(&query, &a))
+        })
+        .await
+        .ok()
+        .and_then(Result::ok);
+        let close = answer.and_then(|a| {
+            a["bars"]
+                .as_array()?
+                .iter()
+                .filter(|b| b["start_micros"].as_i64().is_some_and(|s| s <= at))
+                .max_by_key(|b| b["start_micros"].as_i64())
+                .and_then(|b| b["close"].as_str().and_then(|c| Num::from_str(c).ok()))
+        });
+        if close.is_some() {
+            return close;
+        }
+    }
+    None
+}
+
+/// **One account's rolling PnL**: each position's over each window of
+/// [`ROLLING`], and the account's, the sum of its positions', naming those
+/// left out. Positions are by strategy and instrument, as the drill-down
+/// keeps them, with the whole history (no strategy's PnL start applies).
+pub async fn rolling_account(
+    markets: &Shared,
+    venue: &str,
+    alias: &str,
+    now: i64,
+) -> Result<Value, Response> {
+    let f = folded(markets, venue, alias, None).await?;
+    let (books, _, _) = f.read(None, true);
+    let prices = prices(markets, venue, alias, &books).await;
+    let mut positions: BTreeMap<(String, String), Value> = BTreeMap::new();
+    let mut windows = serde_json::Map::new();
+    for (name, length) in ROLLING {
+        let start = now - length;
+        let (_, earlier, _) = f.read(Some(start), true);
+        let earlier = earlier.unwrap_or_default();
+        let mut keys: BTreeSet<(String, String)> = BTreeSet::new();
+        for b in [&books, &earlier] {
+            for (strategy, instruments) in b {
+                for ticker in instruments.keys() {
+                    keys.insert((strategy.clone(), ticker.clone()));
+                }
+            }
+        }
+        let mut total = Num::ZERO;
+        let mut left_out = Vec::new();
+        for (strategy, ticker) in keys {
+            let held_now = books.get(&strategy).and_then(|i| i.get(&ticker));
+            let held_then = earlier.get(&strategy).and_then(|i| i.get(&ticker));
+            let at_now = held_now.map(|b| b.ledger.clone()).unwrap_or_default();
+            let then = held_then.map(|b| &b.ledger);
+            let mark_venue = held_now
+                .or(held_then)
+                .and_then(|b| b.venue.clone())
+                .unwrap_or_else(|| venue.to_string());
+            let mark_start = match then {
+                Some(l) if !l.size.is_zero() => {
+                    close_at(markets, &mark_venue, &ticker, start).await
+                }
+                _ => None,
+            };
+            let figure = position_pnl(
+                &at_now,
+                then,
+                prices.marks.get(&ticker).copied(),
+                mark_start,
+            );
+            let entry = positions
+                .entry((strategy.clone(), ticker.clone()))
+                .or_insert_with(|| {
+                    json!({
+                        "strategy": strategy,
+                        "ticker": ticker,
+                        "size": at_now.size.normalize().to_string(),
+                        "pnl": {},
+                        "missing": {},
+                    })
+                });
+            match figure {
+                Ok(pnl) => {
+                    total += pnl;
+                    entry["pnl"][name] = json!(pnl.normalize().to_string());
+                }
+                Err(why) => {
+                    entry["pnl"][name] = Value::Null;
+                    entry["missing"][name] = json!(why);
+                    left_out.push(format!("{strategy}/{ticker}"));
+                }
+            }
+        }
+        windows.insert(
+            name.to_string(),
+            json!({
+                "from_micros": start,
+                "to_micros": now,
+                "pnl": money(total).normalize().to_string(),
+                "left_out": left_out,
+            }),
+        );
+    }
+    Ok(json!({
+        "venue": venue,
+        "alias": alias,
+        "windows": windows,
+        "positions": positions.into_values().collect::<Vec<_>>(),
+    }))
+}
+
+/// **Sum accounts' rolling PnL** into the book's and each algo's, by the
+/// strategy each algo's record names (`rolling-pnl`, "Algo, account and book
+/// PnL are sums of positions").
+pub fn rolling_sum(accounts: &[Value], algo_of: &BTreeMap<String, String>, now: i64) -> Value {
+    let mut book: BTreeMap<&str, (Num, Vec<String>)> = BTreeMap::new();
+    let mut algos: BTreeMap<String, BTreeMap<&str, (Num, Vec<String>)>> = BTreeMap::new();
+    for algo in algo_of.values() {
+        algos.entry(algo.clone()).or_default();
+    }
+    for account in accounts {
+        let where_ = format!(
+            "{}/{}",
+            account["venue"].as_str().unwrap_or(""),
+            account["alias"].as_str().unwrap_or("")
+        );
+        for (name, _) in ROLLING {
+            let w = &account["windows"][name];
+            let slot = book.entry(name).or_default();
+            slot.0 += w["pnl"]
+                .as_str()
+                .and_then(|p| Num::from_str(p).ok())
+                .unwrap_or_default();
+            for l in w["left_out"].as_array().into_iter().flatten() {
+                slot.1
+                    .push(format!("{where_} {}", l.as_str().unwrap_or("")));
+            }
+        }
+        for position in account["positions"].as_array().into_iter().flatten() {
+            let Some(algo) = position["strategy"].as_str().and_then(|s| algo_of.get(s)) else {
+                continue;
+            };
+            for (name, _) in ROLLING {
+                let slot = algos
+                    .entry(algo.clone())
+                    .or_default()
+                    .entry(name)
+                    .or_default();
+                match position["pnl"][name]
+                    .as_str()
+                    .and_then(|p| Num::from_str(p).ok())
+                {
+                    Some(p) => slot.0 += p,
+                    None => slot.1.push(format!(
+                        "{where_} {}",
+                        position["ticker"].as_str().unwrap_or("")
+                    )),
+                }
+            }
+        }
+    }
+    let figure = |m: &BTreeMap<&str, (Num, Vec<String>)>| -> Value {
+        ROLLING
+            .iter()
+            .map(|(name, length)| {
+                let (pnl, left_out) = m.get(name).cloned().unwrap_or_default();
+                (
+                    name.to_string(),
+                    json!({
+                        "from_micros": now - length,
+                        "to_micros": now,
+                        "pnl": money(pnl).normalize().to_string(),
+                        "left_out": left_out,
+                    }),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    };
+    json!({
+        "book": figure(&book),
+        "algos": algos.iter().map(|(a, m)| (a.clone(), figure(m))).collect::<serde_json::Map<_, _>>(),
+    })
+}
+
+/// `GET /v1/pnl/rolling`: the book's, each real account's, each algo's and
+/// each position's PnL over 3h, 6h and 1d to now. Computed when asked and
+/// kept nowhere.
+pub async fn rolling_route(State(markets): State<Shared>) -> Response {
+    let now = crate::now_micros();
+    let held = match crate::accounts::real_accounts(&markets).await {
+        Ok(held) => held,
+        Err(refused) => return refused.into_response(),
+    };
+    let mut accounts = Vec::new();
+    for (venue, alias) in held {
+        match rolling_account(&markets, &venue, &alias, now).await {
+            Ok(account) => accounts.push(account),
+            Err(refused) => return refused,
+        }
+    }
+    let algo_of: BTreeMap<String, String> = markets
+        .algos
+        .all()
+        .into_iter()
+        .map(|(name, record)| (record.strategy, name))
+        .collect();
+    let mut answer = rolling_sum(&accounts, &algo_of, now);
+    answer["as_of_micros"] = json!(now);
+    answer["accounts"] = Value::Array(accounts);
+    Json(answer).into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3048,6 +3319,86 @@ mod tests {
 
     fn n(s: &str) -> Num {
         Num::from_str(s).unwrap()
+    }
+
+    fn ledger(size: &str, entry: &str, realised: &str, fees: &str) -> Ledger {
+        Ledger {
+            size: n(size),
+            entry: n(entry),
+            realised: n(realised),
+            fees: n(fees),
+            ..Ledger::default()
+        }
+    }
+
+    #[test]
+    fn a_position_held_through_the_window_is_marked_from_start_to_now() {
+        // rolling-pnl: 2.4 ETH from 3,395.05 to 3,412.6, no fills or funding.
+        let held = ledger("2.4", "3300", "0", "0");
+        let pnl = position_pnl(&held, Some(&held), Some(n("3412.6")), Some(n("3395.05")));
+        assert_eq!(pnl, Ok(n("42.12")));
+        // Short: the same move loses.
+        let short = ledger("-2.4", "3300", "0", "0");
+        let pnl = position_pnl(&short, Some(&short), Some(n("3412.6")), Some(n("3395.05")));
+        assert_eq!(pnl, Ok(n("-42.12")));
+    }
+
+    #[test]
+    fn a_position_opened_in_the_window_counts_from_its_opening() {
+        // 1 SOL bought at 210.00 with a 0.10 fee, none before; marked 212.35.
+        let now = ledger("1", "210", "0", "0.1");
+        let pnl = position_pnl(&now, None, Some(n("212.35")), None);
+        assert_eq!(pnl, Ok(n("2.25")));
+        // Closed again inside it: realised alone.
+        let closed = ledger("0", "0", "5", "0.2");
+        assert_eq!(position_pnl(&closed, None, None, None), Ok(n("4.8")));
+    }
+
+    #[test]
+    fn a_position_with_no_mark_is_left_out_saying_which() {
+        let held = ledger("1", "100", "0", "0");
+        let why = position_pnl(&held, Some(&held), Some(n("101")), None).unwrap_err();
+        assert!(why.contains("the window's start"), "{why}");
+        let why = position_pnl(&held, Some(&held), None, Some(n("100"))).unwrap_err();
+        assert!(why.contains("now"), "{why}");
+        // Flat then and now needs no mark.
+        let flat = Ledger::default();
+        assert_eq!(position_pnl(&flat, Some(&flat), None, None), Ok(Num::ZERO));
+    }
+
+    #[test]
+    fn the_book_and_each_algo_are_sums_of_positions() {
+        let window = |pnl: &str, left: &[&str]| json!({"pnl": pnl, "left_out": left});
+        let account = |alias: &str, w3: Value, positions: Value| {
+            json!({
+                "venue": "hyperliquid", "alias": alias,
+                "windows": {"3h": w3, "6h": window("0", &[]), "1d": window("0", &[])},
+                "positions": positions,
+            })
+        };
+        let a = account(
+            "acct_s1",
+            window("50.85", &[]),
+            json!([
+                {"strategy": "s1", "ticker": "ETH", "pnl": {"3h": "42.1", "6h": "0", "1d": "0"}},
+                {"strategy": "s1", "ticker": "BTC", "pnl": {"3h": null, "6h": "0", "1d": "0"}},
+                {"strategy": "hand", "ticker": "SOL", "pnl": {"3h": "8.75", "6h": "0", "1d": "0"}},
+            ]),
+        );
+        let b = account("acct", window("-40.9", &["hand/GOLD"]), json!([]));
+        let algo_of = BTreeMap::from([("s1".to_string(), "a1".to_string())]);
+        let sum = rolling_sum(&[a, b], &algo_of, 1_000);
+        assert_eq!(sum["book"]["3h"]["pnl"], "9.95");
+        assert_eq!(
+            sum["book"]["3h"]["left_out"],
+            json!(["hyperliquid/acct hand/GOLD"])
+        );
+        assert_eq!(sum["book"]["3h"]["to_micros"], 1_000);
+        assert_eq!(sum["algos"]["a1"]["3h"]["pnl"], "42.1");
+        assert_eq!(
+            sum["algos"]["a1"]["3h"]["left_out"],
+            json!(["hyperliquid/acct_s1 BTC"])
+        );
     }
 
     fn fill(order: &str, side: &str, size: &str, price: &str, at: i64) -> Row {

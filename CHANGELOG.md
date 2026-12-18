@@ -26,6 +26,16 @@ break. `galata_broker::grants::Grant` gains `leaf_only`, the same again.
 
 ### Added
 
+**Rolling PnL over 3h, 6h and 1d** (`add-telegram-app`). `GET
+/v1/pnl/rolling` answers it for the book, each real account, each algo and each
+position, marked to market:
+
+- **A position's PnL:** realised PnL, fees and funding in the window, plus the
+  change in its unrealised PnL from the window's start, marked by the
+  one-minute candle then.
+- **Sums:** accounts, the book and algos are the sums of their positions.
+- **No mark:** a position with no mark is left out of every total and named.
+
 **Conviction, a signal set by hand** (`add-telegram-app`). The desk and the
 Telegram app set a value from −1 to +1, in steps of 0.1, on a watched
 instrument. It lasts 1, 7 or 30 days, 7 by default, and every change is kept.
