@@ -13,7 +13,9 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use arrow::array::{Array, ArrayRef, Float64Array, Int32Array, Int64Array, StringArray, UInt32Array};
+use arrow::array::{
+    Array, ArrayRef, Float64Array, Int32Array, Int64Array, StringArray, UInt32Array,
+};
 use arrow::compute::cast;
 use arrow::datatypes::{DataType, TimeUnit};
 use arrow::record_batch::RecordBatch;
@@ -143,7 +145,11 @@ fn strings(batch: &RecordBatch, name: &str) -> Result<StringArray, String> {
 }
 
 fn instants(batch: &RecordBatch, name: &str) -> Result<Int64Array, String> {
-    let micros = column(batch, name, &DataType::Timestamp(TimeUnit::Microsecond, None))?;
+    let micros = column(
+        batch,
+        name,
+        &DataType::Timestamp(TimeUnit::Microsecond, None),
+    )?;
     cast(&micros, &DataType::Int64)
         .map_err(|e| format!("the archive's {name} column: {e}"))?
         .as_any()
@@ -194,14 +200,21 @@ pub fn digest(path: &Path) -> Result<(u64, String), String> {
         size += n as u64;
         hasher.update(&buf[..n]);
     }
-    let hex: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    let hex: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     Ok((size, hex))
 }
 
 impl Archive {
     pub fn open(root: &Path) -> Result<Archive, String> {
         if !root.is_dir() {
-            return Err(format!("the archive root {} does not exist", root.display()));
+            return Err(format!(
+                "the archive root {} does not exist",
+                root.display()
+            ));
         }
         let table = root.join("crypto").join(TABLE);
         if !table.is_dir() {
@@ -351,7 +364,10 @@ impl Archive {
     pub fn gaps(&self, from: i64, to: i64, tickers: &[String]) -> Result<Vec<Gap>, String> {
         let mut out = BTreeSet::new();
         for path in self.gap_files(from, to) {
-            for batch in open(&path, &["key", "venue", "series", "cause", "from_ts", "to_ts"])? {
+            for batch in open(
+                &path,
+                &["key", "venue", "series", "cause", "from_ts", "to_ts"],
+            )? {
                 let (key, venue) = (strings(&batch, "key")?, strings(&batch, "venue")?);
                 let (series, cause) = (strings(&batch, "series")?, strings(&batch, "cause")?);
                 let (lo, hi) = (instants(&batch, "from_ts")?, instants(&batch, "to_ts")?);

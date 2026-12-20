@@ -60,8 +60,18 @@ pub const SCHEDULES: &[Schedule] = &[Schedule {
 /// The signals the lane computes whose history is not built here: their
 /// calculators do not name a past period in process.
 pub const NOT_YET: &[&str] = &[
-    "varcov", "jumps", "macro", "carry", "basis", "cascade", "activity", "liquidity", "flow",
-    "leadlag", "moments", "jump_risk",
+    "varcov",
+    "jumps",
+    "macro",
+    "carry",
+    "basis",
+    "cascade",
+    "activity",
+    "liquidity",
+    "flow",
+    "leadlag",
+    "moments",
+    "jump_risk",
 ];
 
 /// The schedule of `signal`, or why it has none.
@@ -73,7 +83,11 @@ pub fn schedule(signal: &str) -> Result<Schedule, String> {
         return Err(format!(
             "{signal}: no history is computed for it: its calculator cannot name a past period \
              in process (history is built for {})",
-            SCHEDULES.iter().map(|s| s.signal).collect::<Vec<_>>().join(", ")
+            SCHEDULES
+                .iter()
+                .map(|s| s.signal)
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
     Err(format!("{signal}: not a signal the lane computes"))
@@ -110,7 +124,10 @@ fn not_output(out: &Path, scratch: &Path) -> Option<String> {
     let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     let tape = real(&scratch.join("tape"));
     if real(out).starts_with(&tape) || out.starts_with(scratch.join("tape")) {
-        return Some(format!("{} lies under the scratch root's tape", out.display()));
+        return Some(format!(
+            "{} lies under the scratch root's tape",
+            out.display()
+        ));
     }
     // A folder holding a tape and no marker is a record.
     let mut at = Some(real(out));
@@ -324,12 +341,12 @@ pub fn run(signal: &str, scratch: &Path, out: &Path, asked: &Asked) -> Result<Do
             } else if before.archive_files != identity.archive_files {
                 "the archive files it was made from have changed".to_string()
             } else if before.first_day != identity.first_day {
-                format!(
-                    "it starts {}, not {}",
-                    before.first_day, identity.first_day
-                )
+                format!("it starts {}, not {}", before.first_day, identity.first_day)
             } else {
-                format!("it was computed by {}, this is {}", before.code, identity.code)
+                format!(
+                    "it was computed by {}, this is {}",
+                    before.code, identity.code
+                )
             };
             return Err(format!(
                 "{} holds another run ({what}): use another output folder",
@@ -412,9 +429,7 @@ pub fn run(signal: &str, scratch: &Path, out: &Path, asked: &Asked) -> Result<Do
     let file = format!("{signal}.jsonl");
     put(&out.join(&file), &whole)?;
     let (_, file_sha256) = crate::archive::digest(&out.join(&file))?;
-    let window = |d: &String| {
-        layout::parse_day(d).is_ok_and(|d| (first..=last).contains(&d))
-    };
+    let window = |d: &String| layout::parse_day(d).is_ok_and(|d| (first..=last).contains(&d));
     let inputs = Inputs {
         signal: signal.to_string(),
         horizon: schedule.horizon.to_string(),
@@ -434,7 +449,15 @@ pub fn run(signal: &str, scratch: &Path, out: &Path, asked: &Asked) -> Result<Do
         partial_days: laid
             .partial_days
             .iter()
-            .map(|(t, days)| (t.clone(), days.iter().filter(|d| window(d)).cloned().collect::<Vec<_>>()))
+            .map(|(t, days)| {
+                (
+                    t.clone(),
+                    days.iter()
+                        .filter(|d| window(d))
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                )
+            })
             .filter(|(_, days)| !days.is_empty())
             .collect(),
         gaps: laid

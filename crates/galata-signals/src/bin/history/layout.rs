@@ -205,7 +205,10 @@ fn resolve(
         None => coverage.keys().filter(|t| held(t)).cloned().collect(),
     };
     if instruments.is_empty() {
-        return Err(format!("the archive holds no {} bars at all", archive::VENUE));
+        return Err(format!(
+            "the archive holds no {} bars at all",
+            archive::VENUE
+        ));
     }
     let held_days = instruments.iter().flat_map(|t| {
         coverage[t]
@@ -229,7 +232,13 @@ fn resolve(
 }
 
 /// One 1m or 1h bar as the tape holds a received candle.
-fn row(seq: u64, ticker: &str, interval: &str, width: i64, bar: &archive::Bar) -> Result<Row, String> {
+fn row(
+    seq: u64,
+    ticker: &str,
+    interval: &str,
+    width: i64,
+    bar: &archive::Bar,
+) -> Result<Row, String> {
     let close_at = bar.ts + width;
     let envelope = Envelope::new(
         Venue::new(TAPE_VENUE).map_err(|e| e.to_string())?,
@@ -292,7 +301,11 @@ pub fn layout(archive: &Archive, scratch: &Path, asked: &Asked) -> Result<Inputs
     let (from, to) = (first_day * DAY, (last_day + 1) * DAY);
 
     // Every file the layout reads, digested before it is read.
-    let mut paths: Vec<PathBuf> = archive.bar_files(from, to).into_iter().map(|(_, p)| p).collect();
+    let mut paths: Vec<PathBuf> = archive
+        .bar_files(from, to)
+        .into_iter()
+        .map(|(_, p)| p)
+        .collect();
     paths.extend(archive.gap_files(from, to));
     paths.push(archive.coverage_file());
     let before: Vec<FileRead> = paths
@@ -373,8 +386,11 @@ pub fn layout(archive: &Archive, scratch: &Path, asked: &Asked) -> Result<Inputs
         bars,
     };
     let write = || -> Result<(), String> {
-        std::fs::write(building.join(MARKER), "a scratch root: galata-signals-history layout\n")
-            .map_err(|e| e.to_string())?;
+        std::fs::write(
+            building.join(MARKER),
+            "a scratch root: galata-signals-history layout\n",
+        )
+        .map_err(|e| e.to_string())?;
         let text = serde_json::to_string_pretty(&inputs).map_err(|e| e.to_string())? + "\n";
         std::fs::write(building.join("inputs.json"), text).map_err(|e| e.to_string())?;
         std::fs::rename(&building, scratch).map_err(|e| format!("{}: {e}", scratch.display()))
@@ -396,8 +412,10 @@ fn lay(
     gaps: &[Gap],
 ) -> Result<BTreeMap<String, Counted>, String> {
     let mut tape = Tape::open(root.join("tape"));
-    let mut counted: BTreeMap<String, Counted> =
-        instruments.iter().map(|t| (t.clone(), Counted::default())).collect();
+    let mut counted: BTreeMap<String, Counted> = instruments
+        .iter()
+        .map(|t| (t.clone(), Counted::default()))
+        .collect();
     let mut seq = 0u64;
     for (month, _) in archive.bar_files(from, to) {
         let bars = archive.month_bars(month, instruments, from, to)?;

@@ -69,7 +69,9 @@ type Keyed = BTreeMap<(String, String, i64), (Option<f64>, Option<String>)>;
 /// **Compare** a history folder against the live rows under `live`.
 pub fn compare(history: &Path, live: &Path, tolerance: f64) -> Result<Report, String> {
     if !(tolerance.is_finite() && tolerance >= 0.0) {
-        return Err(format!("--tolerance {tolerance}: a relative difference of at least 0"));
+        return Err(format!(
+            "--tolerance {tolerance}: a relative difference of at least 0"
+        ));
     }
     if !live.join(MARKER).is_file() {
         return Err(format!(
@@ -94,7 +96,10 @@ pub fn compare(history: &Path, live: &Path, tolerance: f64) -> Result<Report, St
         .map_err(|e| format!("{}: {e}", inputs.file))?;
     for line in text.lines() {
         let row: Line = serde_json::from_str(line).map_err(|e| format!("{}: {e}", inputs.file))?;
-        ours.insert((row.measure, row.ticker_i, row.asof_micros), (row.value, row.absent));
+        ours.insert(
+            (row.measure, row.ticker_i, row.asof_micros),
+            (row.value, row.absent),
+        );
     }
     // The live side: per key, the row computed last (a redo sits beside
     // what it repaired).
@@ -174,7 +179,7 @@ pub fn compare(history: &Path, live: &Path, tolerance: f64) -> Result<Report, St
             }
         }
     }
-    for (key @ (measure, ticker, asof), _) in &theirs {
+    for key @ (measure, ticker, asof) in theirs.keys() {
         if !shared.contains(ticker) || !inside(asof) || ours.contains_key(key) {
             continue;
         }
@@ -243,7 +248,10 @@ pub fn table(r: &Report) -> String {
         ));
     }
     if !r.only_live_instruments.is_empty() {
-        out.push_str(&format!("live only: {}\n", r.only_live_instruments.join(", ")));
+        out.push_str(&format!(
+            "live only: {}\n",
+            r.only_live_instruments.join(", ")
+        ));
     }
     out
 }

@@ -178,7 +178,12 @@ fn main() -> ExitCode {
         workers,
     };
     let started = std::time::Instant::now();
-    match drive::run(&command, &PathBuf::from(scratch), &PathBuf::from(out), &asked) {
+    match drive::run(
+        &command,
+        &PathBuf::from(scratch),
+        &PathBuf::from(out),
+        &asked,
+    ) {
         Ok(done) => {
             let i = &done.inputs;
             println!(
