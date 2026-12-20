@@ -23,7 +23,21 @@ path = "src/main.rs"
 name = "galata-signals-compare"
 path = "src/bin/compare.rs"
 
+# A development tool, not built into the flows image: a signal's history
+# recomputed from the crypto archive's Hyperliquid bars, for the backtest
+# (`add-signal-history-from-archive`). Behind `history`, so the image's
+# `cargo build -p galata-signals` compiles none of it; its archive reader is
+# the binary's own and never reaches the library the lane runs.
+[[bin]]
+name = "galata-signals-history"
+path = "src/bin/history/main.rs"
+required-features = ["history"]
+
+[features]
+history = ["dep:sha2"]
+
 [dependencies]
+sha2 = { workspace = true, optional = true }
 # The tape and the signals schema only: no runtime, no venue transport.
 galata-datawatch = { version = "0.1.0", path = "../galata-datawatch", default-features = false }
 galata-segments = { version = "0.1.0", path = "../galata-segments" }
