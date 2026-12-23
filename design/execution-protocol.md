@@ -145,3 +145,5 @@ POST `/v1/exec/hyperliquid/acct/intents` with the shared client's bearer token a
 ```
 
 The owner and account must match the authenticated grant and path. Both IDs must equal the client order ID. The route uses the existing default market and strategy selection, risk checks and duplicate handling. It accepts plain GTC, IOC and post-only limits and separately granted native TWAPs without a time policy. Conditional orders, FOK, VWAP, iceberg and multi-order identities are rejected. Successful responses wrap the existing order result in a protocol 1 envelope. After a lost reply, query `GET /v1/exec/hyperliquid/acct/orders/intent-1` with the same credential before taking further action. An unknown outcome gives no permission to submit a replacement.
+
+The Hyperliquid worker scopes running native schedules and placement repeats to the account alias plus client order ID. Slice identity is local to the account and TWAP. Recovery and live delivery use the same accounting, ignoring duplicate or blank trade IDs, nonpositive quantities and decimal overflow. The venue continues slicing during a worker outage. Managed TWAP, VWAP and iceberg remain unavailable.

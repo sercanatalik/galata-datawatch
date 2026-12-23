@@ -247,7 +247,7 @@ pub(crate) async fn retake_twaps<V: Venue>(
         }
     };
     // What each TWAP's slices filled, by its TWAP id, as the venue says.
-    let mut filled: BTreeMap<u64, (Decimal, BTreeSet<String>)> = BTreeMap::new();
+    let mut filled: BTreeMap<u64, Vec<(String, Decimal)>> = BTreeMap::new();
     if let Some(sub) = exec.sub_of(alias) {
         match venue
             .info(serde_json::json!({"type": "userTwapSliceFills", "user": sub.text()}))
@@ -266,10 +266,7 @@ pub(crate) async fn retake_twaps<V: Venue>(
                     if let (Some(id), Some(size), Some(trade)) =
                         (row["twapId"].as_u64(), size, trade)
                     {
-                        let (sum, seen) = filled.entry(id).or_default();
-                        if seen.insert(trade) {
-                            *sum += size;
-                        }
+                        filled.entry(id).or_default().push((trade, size));
                     }
                 }
             }
@@ -286,7 +283,7 @@ pub(crate) async fn retake_twaps<V: Venue>(
             );
             continue;
         };
-        let twap = crate::exec::Twap {
+        let mut twap = crate::exec::Twap {
             alias: alias.to_string(),
             twap_id: record.twap_id,
             cloid: record.cloid.clone(),
@@ -297,17 +294,14 @@ pub(crate) async fn retake_twaps<V: Venue>(
             coin: Assets::coin(t.ticker.as_str(), t.dex.as_deref()),
             side: t.side,
             size: t.size,
-            filled: filled
-                .get(&record.twap_id)
-                .map(|(sum, _)| *sum)
-                .unwrap_or_default(),
-            counted: filled
-                .remove(&record.twap_id)
-                .map(|(_, seen)| seen)
-                .unwrap_or_default(),
+            filled: Decimal::ZERO,
+            counted: BTreeSet::new(),
             minutes: t.minutes,
             started_ms: u64::try_from(received_micros / 1000).unwrap_or(0),
         };
+        for (trade, size) in filled.remove(&record.twap_id).unwrap_or_default() {
+            twap.slice(&trade, size);
+        }
         if twap.ends_ms() <= now || twap.filled >= twap.size {
             continue;
         }

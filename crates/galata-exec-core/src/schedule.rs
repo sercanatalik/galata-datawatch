@@ -97,10 +97,18 @@ pub fn resolve(route: Route, product: Product, instruction: Instruction) -> Resu
 impl Twap {
     /// True exactly when a new slice completes the schedule.
     pub fn slice(&mut self, id: &str, size: Decimal) -> bool {
-        if size <= Decimal::ZERO || !self.counted.insert(id.into()) {
+        if self.filled >= self.size
+            || id.trim().is_empty()
+            || size <= Decimal::ZERO
+            || self.counted.contains(id)
+        {
             return false;
         }
-        self.filled += size;
+        let Some(total) = self.filled.checked_add(size) else {
+            return false;
+        };
+        self.counted.insert(id.into());
+        self.filled = total;
         self.filled >= self.size
     }
     /// Legacy-compatible report with caller-supplied observation time.
