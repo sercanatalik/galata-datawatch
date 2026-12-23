@@ -774,9 +774,12 @@ async fn checkpoint_rejects_a_stale_writer() {
         open: Default::default(),
         managed: 3_u64,
     };
-    assert!(key.handover(&view).await.is_err(), "protection changed");
+    assert!(
+        key.handover(actual, &view).await.is_err(),
+        "protection changed"
+    );
     view.managed = 2;
-    let (claim, mut snapshot) = key.handover(&view).await.unwrap();
+    let (claim, mut snapshot) = key.handover(actual, &view).await.unwrap();
     assert!(key.commit(actual, &restored).await.is_err());
     let child = Child::new(
         Scoped {
@@ -806,13 +809,13 @@ async fn checkpoint_rejects_a_stale_writer() {
         .unwrap();
     assert!(matches!(effect, Effect::Send(..)));
     // Crash after write but before observing any response. Never replay the send.
-    assert!(key.handover(&view).await.is_err());
+    assert!(key.handover(staged.0, &view).await.is_err());
     let (lost, effect) = key
         .transition(staged, "child", 2, Event::Lost(1))
         .await
         .unwrap();
     assert_eq!(effect, Effect::Reconcile);
-    assert!(key.handover(&view).await.is_err());
+    assert!(key.handover(lost.0, &view).await.is_err());
     use galata_exec_core::recovery::{Fact, Observation};
     use galata_wire::Num as Decimal;
     let evidence = |fact| Observation {
@@ -884,7 +887,7 @@ async fn checkpoint_rejects_a_stale_writer() {
             .is_err()
     );
     view.open.clear();
-    assert!(restart.handover(&view).await.is_err());
+    assert!(restart.handover(rev, &view).await.is_err());
     view.managed = 3;
     assert!(
         restart
@@ -894,7 +897,7 @@ async fn checkpoint_rejects_a_stale_writer() {
     );
     assert_eq!(restart.read::<u64>().await.unwrap().unwrap().0, rev);
     view.managed = 2;
-    let (_, restored) = restart
+    let (reconciled, restored) = restart
         .recover(previous, &view, [trade(), evidence(Fact::Cancelled)])
         .await
         .unwrap();
@@ -902,7 +905,7 @@ async fn checkpoint_rejects_a_stale_writer() {
         restored.child("child").unwrap().report().value.state,
         galata_wire::execution::State::Cancelled
     );
-    assert!(restart.handover(&view).await.is_ok());
+    assert!(restart.handover(reconciled, &view).await.is_ok());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1479,7 +1482,7 @@ async fn derive_journal(uncertain: bool) {
         open: [(label.clone(), "order-2".to_owned())].into(),
         managed: (),
     };
-    assert!(restarted.handover(&inventory).await.is_err());
+    assert!(restarted.handover(staged, &inventory).await.is_err());
     let (revision, mut recovered) = restarted.read::<()>().await.unwrap().unwrap();
     assert_eq!(revision, staged);
     assert!(
@@ -1491,7 +1494,7 @@ async fn derive_journal(uncertain: bool) {
         .confirm_renewal(&label, "order-2", "order-3", now as i64)
         .unwrap();
     inventory.open = [(label.clone(), "order-3".to_owned())].into();
-    let (_, restored) = restarted
+    let (confirmed, restored) = restarted
         .recover(
             (revision, recovered),
             &inventory,
@@ -1505,7 +1508,7 @@ async fn derive_journal(uncertain: bool) {
     for id in ["order-1", "order-2", "order-3"] {
         assert_eq!(restored.client_for_order(id), Some(label.as_str()));
     }
-    assert!(restarted.handover(&inventory).await.is_ok());
+    assert!(restarted.handover(confirmed, &inventory).await.is_ok());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1927,4 +1930,48 @@ async fn process_exit_leaves_signer_claim_until_fenced_release() {
         .release()
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn rollback_requires_fresh_evidence_even_when_orders_are_unchanged() {
+    use galata_exec::checkpoint::Checkpoint;
+    use galata_exec_core::recovery::{Inventory, Snapshot};
+    let broker = Broker::start();
+    let admin = as_identity(&broker, BUS_ADMIN, BUS_ADMIN_INBOX).await;
+    streams::apply(&admin).await;
+    let bucket =
+        async_nats::jetstream::new(as_identity(&broker, GALATA_EXEC, GALATA_EXEC_INBOX).await)
+            .get_key_value(streams::PLACEMENTS_BUCKET)
+            .await
+            .unwrap();
+    let m = place(1);
+    let reader = || Checkpoint::new(&bucket, m.venue.clone(), m.alias.clone());
+    let prior = reader();
+    let candidate = reader();
+    let snapshot = Snapshot::new(m.venue.clone(), m.alias.clone(), ());
+    prior.commit(0, &snapshot).await.unwrap();
+    let inventory = || Inventory {
+        venue: m.venue.clone(),
+        alias: m.alias.clone(),
+        positions: Default::default(),
+        open: Default::default(),
+        managed: (),
+    };
+    let (before, _) = prior.read::<()>().await.unwrap().unwrap();
+    let view = inventory();
+    let (left, right) = tokio::join!(
+        prior.handover(before, &view),
+        candidate.handover(before, &view)
+    );
+    assert_ne!(left.is_ok(), right.is_ok());
+    let (claimed, _) = left.or(right).unwrap();
+    // A sequential retry must also fail, even though the broker read now
+    // sees the winner's revision and the open set is still empty.
+    assert!(prior.handover(before, &view).await.is_err());
+    let (fresh, _) = prior.read::<()>().await.unwrap().unwrap();
+    assert_eq!(fresh, claimed);
+    let (rollback, _) = prior.handover(fresh, &inventory()).await.unwrap();
+    assert!(rollback > claimed);
+    assert!(candidate.commit(claimed, &snapshot).await.is_err());
+    assert_eq!(prior.read::<()>().await.unwrap().unwrap().0, rollback);
 }

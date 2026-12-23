@@ -59,13 +59,17 @@ impl<'a> Checkpoint<'a> {
 }
 
 impl Checkpoint<'_> {
-    /// Atomically claim an already fenced account. A stale read cannot win
-    /// against a writer that has advanced the revision. This is not signer fencing.
+    /// Claim an already fenced account using the revision read before collecting
+    /// inventory. On conflict discard the inventory and repeat both reads.
     pub async fn handover<T: Serialize + DeserializeOwned + PartialEq>(
         &self,
+        expected_revision: u64,
         observed: &galata_exec_core::recovery::Inventory<T>,
     ) -> Result<(u64, Snapshot<T>), String> {
         let previous = self.read().await?.ok_or("missing execution checkpoint")?;
+        if previous.0 != expected_revision {
+            return Err("checkpoint changed during inventory collection".into());
+        }
         self.recover(previous, observed, std::iter::empty()).await
     }
 

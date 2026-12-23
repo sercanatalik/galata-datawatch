@@ -19,6 +19,8 @@ Use a dedicated, file-backed JetStream KV bucket per deployment with no expiry, 
 
 Read the checkpoint and take exclusive ownership before dispatch. Fence the old process at the signer before takeover. KV revision checks prevent stale writes but cannot retract a signed request. Reserve the intent, stage the operation, then commit with the last observed revision. Release a send effect only after successful CAS. Discard local effects on failure. After a timeout reread, never retry a send from the outbox. Persist a definitive reply or mark the result unknown. A restarted strategy reads its existing child.
 
+For takeover or rollback, call `Checkpoint::read` before collecting independent inventory. Pass that revision to `Checkpoint::handover(expected_revision, &inventory)`. A change before the internal read or during the conditional write invalidates the evidence even when all visible orders and positions match. Discard both reads on conflict and recheck signer fencing before repeating reconciliation.
+
 At startup compare the complete open set, fills since the last checkpoint and current positions. Import authoritative cancellations, including those by startup cleanup, and recheck surviving protective orders. Missing protection, unmatched orders and ambiguous outcomes require investigation. Keep risk additions disabled until resolved. Preserve venue guards and protective cancellation exceptions throughout. By default, both consumers acknowledge valid commands before dispatch. Enabling the snapshot path requires a bucket, signer fencing and verified handover for that account.
 
 ## Optional placement journal
