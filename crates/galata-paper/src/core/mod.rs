@@ -23,6 +23,7 @@ pub mod account;
 pub mod command;
 pub mod market;
 mod pairs;
+mod protection;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -140,6 +141,7 @@ pub struct Step {
 #[derive(Debug, Clone, Default)]
 pub struct Engine {
     config: Config,
+    protection: protection::Book,
     now: i64,
     hour: Option<i64>,
     pnl_slot: Option<i64>,
@@ -156,6 +158,8 @@ pub struct Engine {
 /// What an engine holds, as it is written to a checkpoint.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Snapshot {
+    #[serde(default, skip_serializing_if = "protection::Book::empty")]
+    protection: protection::Book,
     now: i64,
     hour: Option<i64>,
     pnl_slot: Option<i64>,
@@ -210,6 +214,7 @@ impl Engine {
     /// ([`Engine::restore`]): a restart from it gives the same outputs.
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
+            protection: self.protection.clone(),
             now: self.now,
             hour: self.hour,
             pnl_slot: self.pnl_slot,
@@ -228,6 +233,7 @@ impl Engine {
     pub fn restore(config: Config, snapshot: Snapshot) -> Engine {
         Engine {
             config,
+            protection: snapshot.protection,
             now: snapshot.now,
             hour: snapshot.hour,
             pnl_slot: snapshot.pnl_slot,
@@ -249,6 +255,7 @@ impl Engine {
             Input::Market(envelope) => self.market(*envelope, &mut out),
             Input::Command { seq, message } => self.command(seq, *message, &mut out),
         }
+        self.disarm_flat();
         self.publish(&mut out);
         Step {
             envelopes: out.envelopes,
@@ -484,6 +491,7 @@ impl Engine {
             }
             _ => {}
         }
+        self.fire_exits(&key, &envelope, out);
     }
 
     /// Whether no public trade on this instrument has reached the engine
@@ -652,6 +660,18 @@ impl Engine {
             return;
         }
         let alias = message.alias;
+        match &message.command {
+            Command::Reset { .. } | Command::CancelAll => {
+                self.protection.exits.retain(|x| x.alias != alias)
+            }
+            Command::Cancel { order_id } if self.withdraw_watch(&alias, order_id) => return,
+            Command::Place(p) if self.reserved(&alias, &p.order_id) => {
+                out.refusals
+                    .push(format!("#{seq}: reserved conditional id"));
+                return;
+            }
+            _ => {}
+        }
         match message.command {
             Command::Create { cash } => {
                 if self.accounts.contains_key(&alias) {

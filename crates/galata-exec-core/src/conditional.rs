@@ -84,7 +84,7 @@ pub enum Decision {
     Fire(Instruction),
 }
 /// Durable evaluator. Restore together with the child outbox.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Watch {
     rule: Protection,
     best: Option<Num>,
@@ -110,6 +110,10 @@ impl Watch {
             latched: false,
             done: false,
         })
+    }
+    /// An expired declaration no longer reserves a future child.
+    pub fn expired(&self, now: i64) -> bool {
+        self.rule.expires.is_some_and(|end| now >= end)
     }
     /// Observe one sequenced reference, with all times in microseconds.
     pub fn observe(

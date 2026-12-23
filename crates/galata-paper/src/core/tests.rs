@@ -1328,3 +1328,99 @@ fn a_fill_is_charged_what_the_shared_rule_computes() {
     );
     assert_eq!(f.fee, Some(n("3.5")), "0.03% of 10,000 plus 0.50");
 }
+
+#[test]
+fn managed_stop_survives_a_halted_crossing_and_fires_once() {
+    use galata_exec_core::conditional::{Protection, Reference};
+    use galata_wire::{
+        exec::TriggerKind,
+        execution::{Instruction, Permission},
+    };
+    let mut r = Rig::new();
+    r.btc();
+    r.place("entry", "hyperliquid", "BTC", Side::Bid, "2", None);
+    let child = Place {
+        order_id: "exit".into(),
+        client_order_id: "cx".into(),
+        venue: Venue::new("hyperliquid").unwrap(),
+        ticker: Ticker::new("BTC").unwrap(),
+        side: Side::Ask,
+        size: n("1"),
+        order_type: OrderType::Market,
+        limit_price: None,
+        time_in_force: TimeInForce::Ioc,
+        reduce_only: true,
+        strategy: "s".into(),
+    };
+    let rule = Protection {
+        side: Side::Ask,
+        kind: TriggerKind::StopLoss,
+        exit: Instruction::Market,
+        threshold: Some(n("89000")),
+        trail: None,
+        reference: Reference::Touch,
+        expires: None,
+    };
+    assert!(
+        r.engine
+            .protect(alpha(), child.clone(), rule.clone(), Permission::NativeOnly)
+            .is_err()
+    );
+    r.engine
+        .protect(
+            alpha(),
+            child.clone(),
+            rule.clone(),
+            Permission::AllowManaged,
+        )
+        .unwrap();
+    let mut copy = r.engine.clone();
+    let cancel = Message {
+        schema: SCHEMA,
+        alias: alpha(),
+        client: "operator".into(),
+        received_micros: r.clock,
+        command: Command::Cancel {
+            order_id: "exit".into(),
+        },
+    };
+    let step = copy.fold(Input::Command {
+        seq: 10,
+        message: Box::new(cancel),
+    });
+    assert!(step.refusals.is_empty());
+    assert!(!copy.reserved(&alpha(), "exit"));
+    let mut unsafe_child = child.clone();
+    unsafe_child.reduce_only = false;
+    assert!(
+        copy.protect(
+            alpha(),
+            unsafe_child,
+            rule.clone(),
+            Permission::AllowManaged
+        )
+        .is_err()
+    );
+    assert!(
+        copy.protect(
+            Alias::new("foreign").unwrap(),
+            child.clone(),
+            rule.clone(),
+            Permission::AllowManaged
+        )
+        .is_err()
+    );
+    r.engine.pause_exits(&alpha(), true).unwrap();
+    assert!(fills(&r.quote("hyperliquid", "BTC", "88999", "89001", "5")).is_empty());
+    let bytes = serde_json::to_vec(&r.engine.snapshot()).unwrap();
+    r.engine = Engine::restore(Config::default(), serde_json::from_slice(&bytes).unwrap());
+    r.engine.pause_exits(&alpha(), false).unwrap();
+    let recovered = r.quote("hyperliquid", "BTC", "90000", "90010", "5");
+    assert_eq!(fills(&recovered).len(), 1);
+    assert!(fills(&r.quote("hyperliquid", "BTC", "88999", "89001", "5")).is_empty());
+    assert!(
+        r.engine
+            .protect(alpha(), child, rule, Permission::AllowManaged)
+            .is_err()
+    );
+}

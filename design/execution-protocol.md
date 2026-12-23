@@ -119,3 +119,9 @@ cargo test --locked --no-fail-fast -p galata-wire -p galata-exec-core -p galata-
 ```
 
 The recorder in both_venues.rs exercises another adapter without importing a strategy or a signer. The broker checkpoint test covers conflicting writes, mismatched protection and lost responses. The live stand-ins exercise independent guard and halt behavior. Passing these tests does not certify any live account's inventory.
+
+### Paper exit replay
+
+For an authorized paper account, call `Engine::protect` with an existing position and a matching reduce-only child. Feed the simulation ordinary market envelopes. The selected mark or closing touch must carry a fresh venue timestamp after admission. `pause_exits` latches crossings for that account. Resume requires a later observation. The engine matches the child and consumes its watch in one fold. Snapshot the engine after admission and pause changes as well as after market events. A reset, cancellation or flat position disarms the pending exit.
+
+These are in-process simulation calls. They do not add a Markets endpoint or change the paper command stream. Replay drivers must record admission and pause inputs if replay starts before their checkpoint.
