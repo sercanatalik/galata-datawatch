@@ -579,17 +579,24 @@ impl Outcome {
     fn json(&self, client: &str, client_order_id: Option<&str>, cloid: &str) -> Value {
         let text = |n: &Option<Num>| n.map(|n| n.to_string());
         let refused = self.status == "refused";
+        let status = match (self.trigger, self.twap, self.status.as_str()) {
+            (Some(_), _, "open") => "waiting",
+            (_, true, "open") => "running",
+            (.., other) => other,
+        };
         json!({
             "client": client,
             "client_order_id": client_order_id,
             "cloid": cloid,
             // A trigger that rests is waiting for its price, not open to a
             // fill as a limit order is.
-            "status": match (self.trigger, self.twap, self.status.as_str()) {
-                (Some(_), _, "open") => "waiting",
-                // A TWAP being sliced is running, not resting.
-                (_, true, "open") => "running",
-                (.., other) => other,
+            "status": status,
+            "execution": {
+                "version": 1,
+                "owner": client,
+                "mode": "native",
+                "lifecycle": if self.status=="open" && self.filled>Num::ZERO {"partial"}else{status},
+                "outage": "reconcile_before_retry",
             },
             "type": if self.twap {
                 "twap"
@@ -1669,6 +1676,17 @@ fn readable(
         .collect())
 }
 
+/// Only routes a named client may request. The live API has no managed fallback.
+fn capabilities(venue: &str, twap: bool) -> Value {
+    use galata_wire::execution::Mode::{Native, Unsupported};
+    let live = venue == "hyperliquid";
+    let native = if live { Native } else { Unsupported };
+    json!({"version":1,"limit":native,"protection":native,
+        "twap":if live && twap{Native}else{Unsupported},
+        "managed":Unsupported,"fok":Unsupported,
+        "outage":"reconcile_before_retry"})
+}
+
 /// `GET /v1/exec/accounts`: **where and within what a client may trade**
 /// (`shared-account-orders`, "A granted client reads where and within what it
 /// may trade").
@@ -1756,6 +1774,7 @@ pub(crate) fn accounts(markets: &Shared, who: &Client) -> Result<Response, Respo
                 let order_usd = usd("order_usd", rules.limits.order_usd);
                 let instrument_usd = usd("instrument_usd", rules.limits.instrument_usd);
                 account["named"] = Value::Bool(true);
+                account["capabilities"] = capabilities(venue, rules.limits.twap_usd.is_some());
                 account["limits"] = json!({
                     "order_usd": order_usd,
                     "instrument_usd": instrument_usd,
@@ -2398,6 +2417,27 @@ mod tests {
             ..Window::default()
         };
         assert_eq!(w.of(C, false).unwrap().status, "cancelled");
+    }
+
+    #[test]
+    fn capability_and_unknown_response_contract() {
+        assert_eq!(capabilities("hyperliquid", false)["twap"], "unsupported");
+        assert_eq!(capabilities("hyperliquid", true)["twap"], "native");
+        assert_eq!(
+            capabilities("derive-xyz", true)["protection"],
+            "unsupported"
+        );
+        let w = Window {
+            updates: vec![update("exec", "unknown", 1)],
+            ..Window::default()
+        };
+        let seen = w.of(C, false).unwrap();
+        assert!(!seen.closed());
+        let j = seen.json("desk", None, C);
+        assert_eq!(j["status"], "unknown");
+        assert_eq!(j["execution"]["owner"], "desk");
+        assert_eq!(j["execution"]["lifecycle"], "unknown");
+        assert_eq!(j["execution"]["mode"], "native");
     }
 
     #[test]

@@ -1106,7 +1106,9 @@ impl<V: Venue> Exec<V> {
         let mut outcome = Outcome::Sent(format!("{} TWAPs cancelled", chosen.len()));
         for twap in chosen {
             let one = self.cancel_twap(&twap, why).await;
-            if matches!(one, Outcome::Failed(_)) && matches!(outcome, Outcome::Sent(_)) {
+            if matches!(one, Outcome::Failed(_) | Outcome::Refused(_))
+                && matches!(outcome, Outcome::Sent(_))
+            {
                 outcome = one;
             }
         }
@@ -1122,7 +1124,7 @@ impl<V: Venue> Exec<V> {
             t: twap.twap_id,
         };
         let outcome = match self.send(&twap.alias, &action).await {
-            Err(why) => Outcome::Failed(why),
+            Err(outcome) => outcome,
             Ok(answer) => read_twap_cancel(&answer),
         };
         match &outcome {
@@ -1365,8 +1367,10 @@ impl<V: Venue> Exec<V> {
     }
 
     /// **Send one action on `alias`**, counting it against the day.
-    async fn send(&mut self, alias: &str, action: &Action) -> Result<Value, String> {
-        let sub = self.sub(alias).ok_or("no such account")?;
+    async fn send(&mut self, alias: &str, action: &Action) -> Result<Value, Outcome> {
+        let sub = self
+            .sub(alias)
+            .ok_or_else(|| Outcome::Refused("no such account".into()))?;
         let today = now_ms() / 86_400_000;
         if today != self.day {
             self.day = today;
@@ -1377,7 +1381,15 @@ impl<V: Venue> Exec<V> {
         self.account(alias).actions_today += 1;
         let how = signing_of(alias, sub, self.master.as_deref());
         let body = self.signer.request_as(action, how);
-        self.venue.exchange(body).await.map_err(|e| e.to_string())
+        self.venue.exchange(body).await.map_err(|e| {
+            // Metered refused before transport. Other exchange errors may
+            // follow a successful submission and require reconciliation.
+            if e.why == crate::run::BUDGET_SPENT {
+                Outcome::Refused(e.why)
+            } else {
+                Outcome::Failed(e.to_string())
+            }
+        })
     }
 
     /// Whether `alias` has used its share of the venue's daily cap.
@@ -1531,7 +1543,7 @@ impl<V: Venue> Exec<V> {
                 // A lost answer is reported as unknown: no read of running
                 // TWAPs is known to match it by (design D3, Risks).
                 let answer = match self.send(alias, &action).await {
-                    Err(why) => return Outcome::Failed(why),
+                    Err(outcome) => return outcome,
                     Ok(answer) => answer,
                 };
                 match read_twap(&answer) {
@@ -1656,7 +1668,10 @@ impl<V: Venue> Exec<V> {
                         .cancel_twaps(alias, |t| t.client == name, "client")
                         .await;
                     return match (&orders, twaps) {
-                        (Outcome::Sent(_) | Outcome::Repeat, failed @ Outcome::Failed(_)) => failed,
+                        (
+                            Outcome::Sent(_) | Outcome::Repeat,
+                            failed @ (Outcome::Failed(_) | Outcome::Refused(_)),
+                        ) => failed,
                         _ => orders,
                     };
                 }
@@ -1730,7 +1745,7 @@ impl<V: Venue> Exec<V> {
     /// Send, and read the venue's answer to one action.
     async fn answered(&mut self, alias: &str, action: &Action) -> Outcome {
         match self.send(alias, action).await {
-            Err(why) => Outcome::Failed(why),
+            Err(outcome) => outcome,
             Ok(answer) => read(&answer),
         }
     }
@@ -1739,7 +1754,7 @@ impl<V: Venue> Exec<V> {
     /// the order it made beside its client id: resting or filled at once.
     async fn placed(&mut self, alias: &str, action: &Action, cloid: &str) -> Outcome {
         match self.send(alias, action).await {
-            Err(why) => Outcome::Failed(why),
+            Err(outcome) => outcome,
             Ok(answer) => {
                 let status = &answer["response"]["data"]["statuses"][0];
                 let oid = status["resting"]["oid"]
@@ -1900,7 +1915,7 @@ impl<V: Venue> Exec<V> {
                     a.deadline_until_ms = Some(until);
                     a.deadline_refused = None;
                 }
-                Outcome::VenueRefused(why) | Outcome::Failed(why) => {
+                Outcome::Refused(why) | Outcome::VenueRefused(why) | Outcome::Failed(why) => {
                     a.deadline_until_ms = None;
                     a.deadline_refused = Some(why);
                 }
@@ -1982,7 +1997,10 @@ impl<V: Venue> Exec<V> {
                 // a halt stops what adds exposure. One placed by hand runs on.
                 let twaps = self.cancel_twaps(alias, |_| true, "operator").await;
                 return Some(match (&orders, twaps) {
-                    (Outcome::Sent(_) | Outcome::Repeat, failed @ Outcome::Failed(_)) => failed,
+                    (
+                        Outcome::Sent(_) | Outcome::Repeat,
+                        failed @ (Outcome::Failed(_) | Outcome::Refused(_)),
+                    ) => failed,
                     _ => orders,
                 });
             }
