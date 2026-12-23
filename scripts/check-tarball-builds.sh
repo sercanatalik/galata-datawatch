@@ -280,7 +280,23 @@ purge
 if [[ -n "$git_sourced" ]]; then
     echo "tarball builds: not packaged, a git dependency (theirs, or a workspace crate's they take) makes them unpublishable: $(echo $git_sourced)"
 fi
-if ! output=$(cargo package --workspace "${excluded[@]}" --allow-dirty 2>&1); then
+# Cargo omits publish=false crates from its temporary index. Supply the
+# executor with a fresh copy of the packaged private core. The full run
+# below still verifies both archives and all the other workspace packages.
+core="galata-exec-core-$(version_of galata-exec-core)"
+mkdir -p "$target"
+stage=$(mktemp -d "$target/core-package.XXXXXXXX")
+# Resolve again without the temporary patch so its unused entry does not
+# persist in the workspace lockfile, even if the packaging check fails.
+cleanup_core() {
+    rm -rf "$stage"
+    cargo tree --offline --depth 0 >/dev/null
+}
+trap cleanup_core EXIT
+cargo package -q -p galata-wire -p galata-exec-core --allow-dirty --no-verify
+tar -xzf "$target/package/$core.crate" -C "$stage"
+if ! output=$(cargo package --color never --workspace "${excluded[@]}" --allow-dirty \
+    --config "patch.crates-io.galata-exec-core.path='$stage/$core'" 2>&1); then
     echo "tarball builds: a crate does not build from what it would ship" >&2
     # The compiler's own words, and the crate it was compiling. A guard that
     # reported only "packaging failed" would send somebody to run the command
@@ -288,6 +304,9 @@ if ! output=$(cargo package --workspace "${excluded[@]}" --allow-dirty 2>&1); th
     echo "$output" | grep -E "^(error|   Verifying|error\[)" | head -12 >&2
     exit 1
 fi
+
+cleanup_core
+trap - EXIT
 
 built=$(echo "$output" | grep -cE "^   Verifying " || true)
 
@@ -301,7 +320,7 @@ built=$(echo "$output" | grep -cE "^   Verifying " || true)
 # under test and leaves third-party resolution alone.
 patches=()
 for spec in $members; do
-    dir="$ROOT/target/package/$spec"
+    dir="$target/package/$spec"
     [[ -d "$dir" ]] || continue
     patches+=(--config "patch.crates-io.${spec%-*}.path='$dir'")
 done
@@ -316,7 +335,7 @@ shapes=(
 
 for shape in "${shapes[@]}"; do
     IFS='|' read -r crate flags why <<< "$shape"
-    manifest="$ROOT/target/package/$crate-$(version_of "$crate")/Cargo.toml"
+    manifest="$target/package/$crate-$(version_of "$crate")/Cargo.toml"
     if [[ ! -f "$manifest" ]]; then
         echo "tarball builds: $crate was not unpacked — the packaging step changed shape" >&2
         exit 2

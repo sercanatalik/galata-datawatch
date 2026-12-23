@@ -12,7 +12,7 @@ publish = false
 
 [dependencies]
 galata-wire = { version = "0.1.0", path = "../galata-wire" }
-galata-exec-core = { path = "../galata-exec-core" }
+galata-exec-core = { version = "0.1.0", path = "../galata-exec-core" }
 galata-broker = { version = "0.1.0", path = "../galata-broker" }
 # The deployment's document and the secrets handed on standard input, read as
 # every other service reads them.

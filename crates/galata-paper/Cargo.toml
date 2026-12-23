@@ -15,7 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 galata-wire = { version = "0.1.0", path = "../galata-wire" }
-galata-exec-core = { path = "../galata-exec-core" }
+galata-exec-core = { version = "0.1.0", path = "../galata-exec-core" }
 # How fills become positions, shared with galata-markets' strategy drill-down
 # (consolidate-valuation).
 galata-book = { path = "../galata-book" }
