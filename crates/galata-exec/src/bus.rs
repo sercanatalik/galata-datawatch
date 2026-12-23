@@ -1327,7 +1327,7 @@ pub async fn serve<V: Venue>(
                 () = &mut stop => return Ok(()),
                 Some(message) = orders.next() => {
                     let Some(message) = order_read(&mut polled, message)? else { continue };
-                    if let Some((command, outcome, name)) = crate::worker::process(
+                    if let Some((command, outcome, name, learned)) = crate::worker::process(
                         &js, venue_name, &mut exec, message, journal_placements, async move |adapter, command| {
                             let shared = adapter.is_shared(command.alias.as_str());
                             match crate::exec::before_start(command, started_micros, shared) {
@@ -1340,7 +1340,6 @@ pub async fn serve<V: Venue>(
                         // algo's or a client's: a fill names its order
                         // by that id alone, and one that fills at once
                         // is never in an order set.
-                        let learned = exec.take_learned();
                         if let Some(window) = windows.get_mut(command.alias.as_str()) {
                             let of = strategy_by_number(exec.numbers());
                             let mut moved = Vec::new();

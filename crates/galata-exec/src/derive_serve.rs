@@ -507,10 +507,10 @@ pub async fn serve<V: DeriveVenue>(
                         Ok(())
                     },
                 ).await;
-                if let Some((command, _, _)) = result
+                if let Some((command, _, _, learned)) = result
                     && let Some(window) = windows.get_mut(command.alias.as_str())
                 {
-                    crate::worker::learn(window, &exec.take_learned());
+                    crate::worker::learn(window, &learned);
                 }
                 exec.refresh_report();
                 write(&exec);

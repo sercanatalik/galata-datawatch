@@ -65,10 +65,25 @@ impl Checkpoint<'_> {
         &self,
         observed: &galata_exec_core::recovery::Inventory<T>,
     ) -> Result<(u64, Snapshot<T>), String> {
-        let (rev, s) = self.read().await?.ok_or("missing execution checkpoint")?;
-        if !s.ready_for_handover(Some(observed)) {
-            return Err("unreconciled account".into());
+        let previous = self.read().await?.ok_or("missing execution checkpoint")?;
+        self.recover(previous, observed, std::iter::empty()).await
+    }
+
+    /// Replay authoritative evidence without emitting commands. A failed
+    /// comparison discards the whole batch, including any validated prefix.
+    pub async fn recover<T: Serialize + PartialEq>(
+        &self,
+        previous: (u64, Snapshot<T>),
+        observed: &galata_exec_core::recovery::Inventory<T>,
+        facts: impl IntoIterator<Item = galata_exec_core::recovery::Observation>,
+    ) -> Result<(u64, Snapshot<T>), String> {
+        let (rev, s) = previous;
+        if rev == 0 {
+            return Err("missing execution checkpoint".into());
         }
+        let s = s
+            .recover(facts, observed)
+            .map_err(|_| "unreconciled account")?;
         let claimed = self.commit(rev, &s).await?;
         Ok((claimed, s))
     }
@@ -114,6 +129,9 @@ enum DispatchState {
 struct Placement {
     command: Message,
     state: DispatchState,
+    // (venue order ID, client order ID). Older claims have no mapping.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mappings: Vec<(String, String)>,
 }
 
 pub(crate) struct Claim {
@@ -157,6 +175,7 @@ impl Claim {
         let pending = Envelope::V1(Placement {
             command: m.clone(),
             state: DispatchState::Pending,
+            mappings: Vec::new(),
         });
         let bytes = serde_json::to_vec(&pending).map_err(|_| unknown())?;
         match bucket.update(&key, bytes.into(), 0).await {
@@ -201,7 +220,12 @@ impl Claim {
         }
     }
 
-    pub(crate) async fn complete(self, m: &Message, outcome: &Outcome) -> Result<(), String> {
+    pub(crate) async fn complete(
+        self,
+        m: &Message,
+        outcome: &Outcome,
+        mappings: &[(String, String)],
+    ) -> Result<(), String> {
         let state = match outcome {
             Outcome::Sent(_) => DispatchState::Sent,
             Outcome::Repeat => DispatchState::Repeat,
@@ -212,6 +236,7 @@ impl Claim {
         let bytes = serde_json::to_vec(&Envelope::V1(Placement {
             command: m.clone(),
             state,
+            mappings: mappings.to_vec(),
         }))
         .map_err(|e| e.to_string())?;
         timeout(

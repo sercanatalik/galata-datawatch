@@ -29,7 +29,15 @@ After routing and schema checks, the worker reserves the key at revision zero be
 
 A failed reservation prevents dispatch and the worker acknowledges the delivery after attempting to report uncertainty. If the final write fails, the initial claim still blocks a repeat. Each journal operation has a one-second timeout. Check the venue before retrying any uncertain request, including one with no visible record. Never switch IDs or clear a claim to force a retry.
 
-The bucket keeps the latest revision per key without expiry and refuses new writes at 4 MiB. Size the store, monitor capacity and define safe retention before rollout. The journal contains commands and outcome categories only. Full account recovery still requires durable venue mappings, fills, relationships, startup reconciliation and signer fencing. Keep the feature disabled in production pending those checks.
+The bucket keeps the latest revision per key without expiry and refuses new writes at 4 MiB. Size the store, monitor capacity and define safe retention before rollout. The result stores the command, outcome category and any venue and client order ID pairs returned by the adapter. Earlier entries without mappings remain readable. Full account recovery still requires venue history collection, startup reconciliation and signer fencing. Keep the feature disabled in production pending those checks.
+
+## Replaying a versioned checkpoint
+
+Use `Checkpoint::read` before collecting venue history. Keep the revision and snapshot together. With signing authority fenced, pass that pair to `Checkpoint::recover` alongside independent inventory and ordered, account-scoped observations. Each placement confirmation names the original request revision. Supply confirmed trades with their unique execution ID, side and positive quantity. Supply an explicit cancellation for startup cleanup. Omit zero positions from the inventory.
+
+Recovery checks the venue, account, instrument and both order identifiers. It deduplicates fills per child, compares projected positions, working orders and managed state, then writes one revision. A stale revision or mismatch requires a fresh read. A lost write acknowledgement requires rereading the checkpoint before acting. No replay operation issues venue commands.
+
+The legacy workers record placement mappings. They do not yet construct the full observation batch or automatically claim a versioned checkpoint. Keep unresolved amendments, missing protection and unknown outcomes under review.
 
 ## Conditional protection
 

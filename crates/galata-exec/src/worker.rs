@@ -23,14 +23,14 @@ fn micros() -> i64 {
 
 /// Both venues consume, validate the subject binding, prepare and publish
 /// through this path. Recheck age after any venue-specific pacing delay.
-pub(crate) async fn process<A: Adapter<Input = Delivery, Output = Outcome>>(
+pub(crate) async fn process<A: crate::adapter::LiveAdapter>(
     js: &jetstream::Context,
     venue: &str,
     adapter: &mut A,
     message: jetstream::Message,
     journal_placements: bool,
     prepare: impl AsyncFnOnce(&mut A, &Message) -> Result<(), Outcome>,
-) -> Option<(Message, Outcome, String)> {
+) -> Option<(Message, Outcome, String, Vec<(String, String)>)> {
     let redelivered = message.info().map(|i| i.delivered > 1).unwrap_or(false);
     let command = match serde_json::from_slice::<Message>(&message.payload) {
         Ok(m)
@@ -52,7 +52,7 @@ pub(crate) async fn process<A: Adapter<Input = Delivery, Output = Outcome>>(
             let _ = message.ack().await;
             let outcome = Outcome::Refused(why);
             let name = publish(js, venue, &command, &outcome).await;
-            return Some((command, outcome, name));
+            return Some((command, outcome, name, Vec::new()));
         }
         match Claim::begin(js, &command).await {
             Ok(claim) => Some(claim),
@@ -60,7 +60,7 @@ pub(crate) async fn process<A: Adapter<Input = Delivery, Output = Outcome>>(
                 // No send on this branch, including an uncertain earlier claim.
                 let name = publish(js, venue, &command, &outcome).await;
                 let _ = message.ack().await;
-                return Some((command, outcome, name));
+                return Some((command, outcome, name, Vec::new()));
             }
         }
     } else {
@@ -82,8 +82,9 @@ pub(crate) async fn process<A: Adapter<Input = Delivery, Output = Outcome>>(
         )
         .await
     };
+    let learned = adapter.mappings();
     if let Some(claim) = claim {
-        if let Err(error) = claim.complete(&command, &outcome).await {
+        if let Err(error) = claim.complete(&command, &outcome, &learned).await {
             // The initial claim remains the barrier to another submission.
             tracing::error!(
                 id = command.message_id(),
@@ -94,7 +95,7 @@ pub(crate) async fn process<A: Adapter<Input = Delivery, Output = Outcome>>(
         let _ = message.ack().await;
     }
     let name = publish(js, venue, &command, &outcome).await;
-    Some((command, outcome, name))
+    Some((command, outcome, name, learned))
 }
 
 pub(crate) async fn dispatch<A: Adapter<Input = Delivery, Output = Outcome>>(

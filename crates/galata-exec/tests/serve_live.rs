@@ -749,10 +749,9 @@ async fn checkpoint_rejects_a_stale_writer() {
     let broker = Broker::start();
     let admin = as_identity(&broker, BUS_ADMIN, BUS_ADMIN_INBOX).await;
     streams::apply(&admin).await;
-    // This isolated broker has no other consumers. Exercise CAS with a provisioned KV ACL.
-    let markets = as_identity(&broker, GALATA_MARKETS, GALATA_MARKETS_INBOX).await;
-    let bucket = async_nats::jetstream::new(markets)
-        .get_key_value(EXEC_BUCKET)
+    let exec = as_identity(&broker, GALATA_EXEC, GALATA_EXEC_INBOX).await;
+    let bucket = async_nats::jetstream::new(exec)
+        .get_key_value(streams::PLACEMENTS_BUCKET)
         .await
         .unwrap();
     let m = place(1);
@@ -814,12 +813,96 @@ async fn checkpoint_rejects_a_stale_writer() {
         .unwrap();
     assert_eq!(effect, Effect::Reconcile);
     assert!(key.handover(&view).await.is_err());
-    key.transition(lost, "child", 3, Event::Accepted(1, "venue".into()))
+    use galata_exec_core::recovery::{Fact, Observation};
+    use galata_wire::Num as Decimal;
+    let evidence = |fact| Observation {
+        venue: view.venue.clone(),
+        alias: view.alias.clone(),
+        ticker: Ticker::new("BTC").unwrap(),
+        client: "client".into(),
+        order: "venue".into(),
+        at: 3,
+        fact,
+    };
+    let placed = || evidence(Fact::Placed(1));
+    let trade = || evidence(Fact::Trade("trade".into(), Side::Ask, Decimal::new(4, 1)));
+    // An absent order alone cannot establish cancellation.
+    assert!(key.recover(lost.clone(), &view, [placed()]).await.is_err());
+    view.open.insert(("client".into(), "venue".into()));
+    assert!(
+        key.recover(lost.clone(), &view, [placed(), trade()])
+            .await
+            .is_err()
+    );
+    assert_eq!(key.read::<u64>().await.unwrap().unwrap().0, lost.0);
+    view.positions.insert("BTC".into(), Decimal::new(-4, 1));
+    let (rev, recovered) = key
+        .recover(lost.clone(), &view, [placed(), trade(), trade()])
         .await
         .unwrap();
-    assert!(key.handover(&view).await.is_err());
-    view.open.insert(("client".into(), "venue".into()));
-    assert!(key.handover(&view).await.is_ok());
+    assert_eq!(
+        recovered.child("child").unwrap().report().value.filled,
+        Decimal::new(4, 1)
+    );
+    assert!(key.commit(lost.0, &lost.1).await.is_err());
+    let restart = Checkpoint::new(&bucket, view.venue.clone(), view.alias.clone());
+    assert!(
+        restart
+            .recover(lost, &view, [placed(), trade()])
+            .await
+            .is_err()
+    );
+    let previous = restart.read::<u64>().await.unwrap().unwrap();
+    let mut foreign = trade();
+    foreign.alias = Account::new("other").unwrap();
+    assert!(
+        restart
+            .recover(previous.clone(), &view, [foreign])
+            .await
+            .is_err()
+    );
+    let mut conflict = trade();
+    conflict.order = "other".into();
+    assert!(
+        restart
+            .recover(previous.clone(), &view, [conflict])
+            .await
+            .is_err()
+    );
+    assert!(
+        restart
+            .recover(
+                previous.clone(),
+                &view,
+                [evidence(Fact::Trade(
+                    "trade".into(),
+                    Side::Bid,
+                    Decimal::new(4, 1)
+                ))]
+            )
+            .await
+            .is_err()
+    );
+    view.open.clear();
+    assert!(restart.handover(&view).await.is_err());
+    view.managed = 3;
+    assert!(
+        restart
+            .recover(previous.clone(), &view, [evidence(Fact::Cancelled)])
+            .await
+            .is_err()
+    );
+    assert_eq!(restart.read::<u64>().await.unwrap().unwrap().0, rev);
+    view.managed = 2;
+    let (_, restored) = restart
+        .recover(previous, &view, [trade(), evidence(Fact::Cancelled)])
+        .await
+        .unwrap();
+    assert_eq!(
+        restored.child("child").unwrap().report().value.state,
+        galata_wire::execution::State::Cancelled
+    );
+    assert!(restart.handover(&view).await.is_ok());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -855,6 +938,16 @@ async fn durable_placements_survive_restart_and_store_failure_does_not_hold_a_ca
     })
     .await;
     assert_eq!(placed(&venue), 1);
+    let record: serde_json::Value =
+        serde_json::from_slice(&kv.get(key(1)).await.unwrap().unwrap()).unwrap();
+    assert_eq!(
+        record["body"]["mappings"][0][0],
+        venue.open_on(SUB)[0].oid.to_string()
+    );
+    assert_eq!(
+        record["body"]["mappings"][0][1],
+        place(1).command.cloid().unwrap()
+    );
     let _ = stop.send(());
     tokio::time::sleep(Duration::from_millis(200)).await;
     // A crash after claiming an order or a lost placement response must

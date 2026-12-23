@@ -30,3 +30,18 @@ impl<V: DeriveVenue> Adapter for DeriveExec<V> {
         self.handle(&d.message, d.redelivered).await
     }
 }
+
+/// Consume the mappings once, before acknowledging the dispatch result.
+pub(crate) trait LiveAdapter: Adapter<Input = Delivery, Output = Outcome> {
+    fn mappings(&mut self) -> Vec<(String, String)>;
+}
+impl<V: Venue> LiveAdapter for Exec<V> {
+    fn mappings(&mut self) -> Vec<(String, String)> {
+        self.take_learned()
+    }
+}
+impl<V: DeriveVenue> LiveAdapter for DeriveExec<V> {
+    fn mappings(&mut self) -> Vec<(String, String)> {
+        self.take_learned()
+    }
+}
