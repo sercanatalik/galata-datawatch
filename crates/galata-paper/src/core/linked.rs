@@ -43,7 +43,9 @@ impl Engine {
     ) -> Result<Step, Error> {
         let account = self.accounts.get(&alias).ok_or(Error::Unauthorized)?;
         let (parent, ids) = match &link {
-            Link::Bracket(p, a, b) | Link::Otoco(p, a, b) => (Some(p), vec![p, a, b]),
+            // Limit templates cannot encode the stop loss.
+            Link::Bracket(..) => return Err(Error::Unsupported),
+            Link::Otoco(p, a, b) => (Some(p), vec![p, a, b]),
             Link::Oto(p, a) => (Some(p), vec![p, a]),
             Link::Oco(a, b) => (None, vec![a, b]),
         };

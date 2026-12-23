@@ -1452,6 +1452,17 @@ fn linked_children_follow_partial_parent_across_restart() {
         linked_leg("a", Side::Ask, "90100"),
         linked_leg("b", Side::Ask, "90200"),
     ];
+    assert!(matches!(
+        r.engine.link(
+            alpha(),
+            Link::Bracket("entry".into(), "a".into(), "b".into()),
+            legs.clone(),
+            None,
+            Permission::AllowManaged
+        ),
+        Err(galata_wire::execution::Error::Unsupported)
+    ));
+    assert!(state(&r).open.is_empty());
     let link = Link::Otoco("entry".into(), "a".into(), "b".into());
     assert!(
         r.engine

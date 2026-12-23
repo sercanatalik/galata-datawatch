@@ -128,7 +128,7 @@ These are in-process simulation calls. They do not add a Markets endpoint or cha
 
 ### Paper linked orders
 
-`Engine::link` accepts a managed relationship and GTC limit templates for one strategy, instrument and account. Each template must carry the full size. Parent-dependent exits must oppose the entry and be reduce-only. Use OTOCO for two alternative limits. Linkage alone supplies no trigger. A stop requires a separate conditional instruction and cannot be expressed by passing a plain limit.
+`Engine::link` accepts a managed relationship and GTC limit templates for one strategy, instrument and account. Each template must carry the full size. Parent-dependent exits must oppose the entry and be reduce-only. Use OTOCO for two alternative limits. The paper API rejects Bracket before reserving any IDs because limit templates cannot encode its stop loss. Linkage alone supplies no trigger. A stop requires a separate conditional instruction and cannot be expressed by passing a plain limit.
 
 The paper engine applies a matching batch before withdrawing siblings. Concurrent winners produce a reconciliation refusal in the step and cancel remaining group orders. A member cancellation withdraws the entire group. Individual amendments are refused. Expiry precedes matching at the deadline. Snapshot after admission. This simulation does not promise venue-atomic grouping.
 
