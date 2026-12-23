@@ -36,7 +36,7 @@ pub(crate) struct Rig {
     chain_options: BTreeMap<(String, String), Vec<ListedOption>>,
     terms: BTreeMap<Instrument, galata_wire::Instrument>,
     declared: Vec<Instrument>,
-    funding: BTreeMap<Instrument, StatedFunding>,
+    pub(crate) funding: BTreeMap<Instrument, StatedFunding>,
     counts: BTreeMap<String, u64>,
     scope: Scope,
     values: galata_wire::params::Values,
