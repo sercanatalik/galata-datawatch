@@ -9,6 +9,7 @@ pub mod example;
 pub mod exits;
 pub mod ids;
 pub mod markets;
+pub mod managed;
 pub mod real;
 pub mod report;
 pub mod run;
