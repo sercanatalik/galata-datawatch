@@ -125,3 +125,9 @@ The recorder in both_venues.rs exercises another adapter without importing a str
 For an authorized paper account, call `Engine::protect` with an existing position and a matching reduce-only child. Feed the simulation ordinary market envelopes. The selected mark or closing touch must carry a fresh venue timestamp after admission. `pause_exits` latches crossings for that account. Resume requires a later observation. The engine matches the child and consumes its watch in one fold. Snapshot the engine after admission and pause changes as well as after market events. A reset, cancellation or flat position disarms the pending exit.
 
 These are in-process simulation calls. They do not add a Markets endpoint or change the paper command stream. Replay drivers must record admission and pause inputs if replay starts before their checkpoint.
+
+### Paper linked orders
+
+`Engine::link` accepts a managed relationship and GTC limit templates for one strategy, instrument and account. Each template must carry the full size. Parent-dependent exits must oppose the entry and be reduce-only. Use OTOCO for two alternative limits. Linkage alone supplies no trigger. A stop requires a separate conditional instruction and cannot be expressed by passing a plain limit.
+
+The paper engine applies a matching batch before withdrawing siblings. Concurrent winners produce a reconciliation refusal in the step and cancel remaining group orders. A member cancellation withdraws the entire group. Individual amendments are refused. Expiry precedes matching at the deadline. Snapshot after admission. This simulation does not promise venue-atomic grouping.

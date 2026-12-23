@@ -29,7 +29,7 @@ pub enum Action {
     Reconcile,
 }
 /// One managed relationship. Venue-attached TP/SL uses legacy native grouping.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Group {
     parent: Option<String>,
     exits: Vec<String>,
@@ -80,6 +80,25 @@ impl Group {
     pub fn mode(&self) -> Mode {
         Mode::Managed
     }
+    /// Remaining quantities after a whole matching batch, including concurrent fills.
+    pub fn desired(&self) -> &BTreeMap<String, Num> {
+        &self.desired
+    }
+
+    /// Accumulate one internally generated fill in the current engine step.
+    pub fn execution(&mut self, id: &str, size: Num, now: i64) -> Result<(), Error> {
+        let total = self
+            .fills
+            .get(id)
+            .and_then(|q| q.checked_add(size))
+            .ok_or(Error::Invalid)?;
+        if size <= Num::ZERO {
+            return Err(Error::Invalid);
+        }
+        self.fill(id, total, now)?;
+        Ok(())
+    }
+
     /// Update with cumulative execution. The first positive exit elects a winner.
     pub fn fill(&mut self, id: &str, total: Num, now: i64) -> Result<Vec<Action>, Error> {
         let Some(old) = self.fills.get_mut(id) else {

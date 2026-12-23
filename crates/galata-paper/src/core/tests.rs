@@ -1424,3 +1424,100 @@ fn managed_stop_survives_a_halted_crossing_and_fires_once() {
             .is_err()
     );
 }
+
+fn linked_leg(id: &str, side: Side, price: &str) -> Place {
+    Place {
+        order_id: id.into(),
+        client_order_id: format!("c-{id}"),
+        venue: Venue::new("hyperliquid").unwrap(),
+        ticker: Ticker::new("BTC").unwrap(),
+        side,
+        size: n("1"),
+        order_type: OrderType::Limit,
+        limit_price: Some(n(price)),
+        time_in_force: TimeInForce::Gtc,
+        reduce_only: side == Side::Ask,
+        strategy: "s1".into(),
+    }
+}
+
+#[test]
+fn linked_children_follow_partial_parent_across_restart() {
+    use galata_exec_core::composite::Link;
+    use galata_wire::execution::Permission;
+    let mut r = Rig::new();
+    r.btc();
+    let legs = vec![
+        linked_leg("entry", Side::Bid, "90005"),
+        linked_leg("a", Side::Ask, "90100"),
+        linked_leg("b", Side::Ask, "90200"),
+    ];
+    let link = Link::Otoco("entry".into(), "a".into(), "b".into());
+    assert!(
+        r.engine
+            .link(
+                alpha(),
+                link.clone(),
+                legs.clone(),
+                None,
+                Permission::NativeOnly
+            )
+            .is_err()
+    );
+    let step = r
+        .engine
+        .link(alpha(), link, legs, None, Permission::AllowManaged)
+        .unwrap();
+    assert!(step.refusals.is_empty());
+    assert_eq!(state(&r).open.len(), 1);
+    hl_trade(&mut r, "90000", "0.4");
+    assert_eq!(state(&r).open["a"].remaining(), n("0.4"));
+    let bytes = serde_json::to_vec(&r.engine.snapshot()).unwrap();
+    r.engine = Engine::restore(Config::default(), serde_json::from_slice(&bytes).unwrap());
+    hl_trade(&mut r, "90000", "0.2");
+    assert_eq!(state(&r).open["b"].remaining(), n("0.6"));
+    hl_trade(&mut r, "90150", "0.1");
+    assert_eq!(state(&r).open.len(), 1);
+    assert_eq!(state(&r).open["a"].remaining(), n("0.5"));
+    assert_eq!(state(&r).closed["b"].status, "cancelled");
+    assert_eq!(state(&r).closed["entry"].status, "cancelled");
+}
+
+#[test]
+fn linked_exit_race_reconciles_and_withdrawal_or_expiry_precedes_matching() {
+    use galata_exec_core::composite::Link;
+    use galata_wire::execution::Permission;
+    for mode in ["cancel", "expire", "race"] {
+        let mut r = Rig::new();
+        r.btc();
+        r.place("held", "hyperliquid", "BTC", Side::Bid, "2", None);
+        let legs = vec![
+            linked_leg("a", Side::Ask, "90100"),
+            linked_leg("b", Side::Ask, "90200"),
+        ];
+        let end = (mode == "expire").then_some(r.clock + 1000);
+        r.engine
+            .link(
+                alpha(),
+                Link::Oco("a".into(), "b".into()),
+                legs,
+                end,
+                Permission::AllowManaged,
+            )
+            .unwrap();
+        assert_eq!(state(&r).open.len(), 2);
+        if mode == "cancel" {
+            r.command(Command::Cancel {
+                order_id: "a".into(),
+            });
+        }
+        let step = hl_trade(&mut r, "90300", "2");
+        assert!(state(&r).open.is_empty());
+        if mode == "race" {
+            assert_eq!(fills(&step).len(), 2);
+            assert!(step.refusals.iter().any(|s| s.contains("reconciliation")));
+        } else {
+            assert!(fills(&step).is_empty());
+        }
+    }
+}

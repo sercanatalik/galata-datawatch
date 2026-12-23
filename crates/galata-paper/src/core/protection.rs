@@ -101,10 +101,12 @@ impl Engine {
     }
 
     pub(super) fn reserved(&self, alias: &Alias, id: &str) -> bool {
-        self.protection
-            .exits
-            .iter()
-            .any(|x| &x.alias == alias && x.child.order_id == id)
+        self.linked.iter().any(|g| g.contains(alias, id))
+            || self
+                .protection
+                .exits
+                .iter()
+                .any(|x| &x.alias == alias && x.child.order_id == id)
     }
     pub(super) fn withdraw_watch(&mut self, alias: &Alias, id: &str) -> bool {
         let count = self.protection.exits.len();

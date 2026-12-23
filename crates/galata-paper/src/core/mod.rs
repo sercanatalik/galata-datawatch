@@ -21,6 +21,7 @@
 
 pub mod account;
 pub mod command;
+mod linked;
 pub mod market;
 mod pairs;
 mod protection;
@@ -141,6 +142,7 @@ pub struct Step {
 #[derive(Debug, Clone, Default)]
 pub struct Engine {
     config: Config,
+    linked: Vec<linked::Orders>,
     protection: protection::Book,
     now: i64,
     hour: Option<i64>,
@@ -158,6 +160,8 @@ pub struct Engine {
 /// What an engine holds, as it is written to a checkpoint.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Snapshot {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    linked: Vec<linked::Orders>,
     #[serde(default, skip_serializing_if = "protection::Book::empty")]
     protection: protection::Book,
     now: i64,
@@ -214,6 +218,7 @@ impl Engine {
     /// ([`Engine::restore`]): a restart from it gives the same outputs.
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
+            linked: self.linked.clone(),
             protection: self.protection.clone(),
             now: self.now,
             hour: self.hour,
@@ -233,6 +238,7 @@ impl Engine {
     pub fn restore(config: Config, snapshot: Snapshot) -> Engine {
         Engine {
             config,
+            linked: snapshot.linked,
             protection: snapshot.protection,
             now: snapshot.now,
             hour: snapshot.hour,
@@ -255,6 +261,7 @@ impl Engine {
             Input::Market(envelope) => self.market(*envelope, &mut out),
             Input::Command { seq, message } => self.command(seq, *message, &mut out),
         }
+        self.sync_links(&mut out);
         self.disarm_flat();
         self.publish(&mut out);
         Step {
@@ -279,6 +286,7 @@ impl Engine {
         }
         self.hour = Some(hour);
         self.now = at;
+        self.expire_links(out);
         self.expire(out);
         let slot = at.div_euclid(self.config.pnl_micros);
         if self.pnl_slot.is_some_and(|last| slot > last) {
@@ -660,6 +668,9 @@ impl Engine {
             return;
         }
         let alias = message.alias;
+        if self.link_command(&alias, &message.command, out) {
+            return;
+        }
         match &message.command {
             Command::Reset { .. } | Command::CancelAll => {
                 self.protection.exits.retain(|x| x.alias != alias)
