@@ -1,0 +1,32 @@
+//! Live adapters retain their own signers, account gates and venue state.
+use crate::{
+    derive::DeriveVenue,
+    derive_exec::DeriveExec,
+    exec::{Exec, Outcome},
+    venue::Venue,
+};
+use galata_exec_core::Adapter;
+use galata_wire::exec::Message;
+
+/// A stream delivery, including the evidence needed for duplicate checks.
+pub struct Delivery {
+    /// Validated by the receiving executor before signing.
+    pub message: Message,
+    /// The stream delivered this command previously.
+    pub redelivered: bool,
+}
+
+impl<V: Venue> Adapter for Exec<V> {
+    type Input = Delivery;
+    type Output = Outcome;
+    async fn dispatch(&mut self, d: Delivery) -> Outcome {
+        self.handle(&d.message, d.redelivered).await
+    }
+}
+impl<V: DeriveVenue> Adapter for DeriveExec<V> {
+    type Input = Delivery;
+    type Output = Outcome;
+    async fn dispatch(&mut self, d: Delivery) -> Outcome {
+        self.handle(&d.message, d.redelivered).await
+    }
+}

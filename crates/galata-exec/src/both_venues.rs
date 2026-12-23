@@ -156,7 +156,14 @@ mod hyperliquid {
             Hl { v, e }
         }
         async fn handle(&mut self, m: &Message, redelivered: bool) -> Outcome {
-            self.e.handle(m, redelivered).await
+            galata_exec_core::Adapter::dispatch(
+                &mut self.e,
+                crate::adapter::Delivery {
+                    message: m.clone(),
+                    redelivered,
+                },
+            )
+            .await
         }
         fn signed(&self) -> usize {
             self.v.with(|s| s.sent.len())
@@ -279,7 +286,14 @@ mod derive {
             Dx { v, e, key, mmp }
         }
         async fn handle(&mut self, m: &Message, redelivered: bool) -> Outcome {
-            self.e.handle(m, redelivered).await
+            galata_exec_core::Adapter::dispatch(
+                &mut self.e,
+                crate::adapter::Delivery {
+                    message: m.clone(),
+                    redelivered,
+                },
+            )
+            .await
         }
         fn signed(&self) -> usize {
             self.v.with(|s| s.signed())
@@ -724,5 +738,39 @@ mod derive_alone {
         );
         assert!(b.e.lifetimes.resting().is_empty());
         assert!(b.v.with(|s| s.open_on(S4)).is_empty());
+    }
+}
+
+#[test]
+fn capability_contract_is_specific_to_product_and_principal() {
+    use galata_wire::execution::{Instruction::*, Mode::*, Policy::*, Product::*, Route::*};
+    let limit = Limit(10.into());
+    for r in [HyperliquidAlgo, HyperliquidClient, DeriveAlgo, Paper] {
+        for p in [Perpetual, Option, Spot] {
+            assert_eq!(r.support(&p, &limit, Some(&Fok)), Unsupported);
+            assert_eq!(
+                r.support(&p, &Market, None),
+                if r == Paper { Native } else { Unsupported }
+            );
+            let listed = r == Paper || p == Perpetual || (r == DeriveAlgo && p == Option);
+            for t in [Gtc, Ioc, PostOnly] {
+                assert_eq!(
+                    r.support(&p, &limit, Some(&t)),
+                    if listed && !(r == Paper && t == PostOnly) {
+                        Native
+                    } else {
+                        Unsupported
+                    }
+                );
+            }
+            assert_eq!(
+                r.support(&p, &Twap(30), None),
+                if r == HyperliquidClient && p == Perpetual {
+                    Native
+                } else {
+                    Unsupported
+                }
+            );
+        }
     }
 }

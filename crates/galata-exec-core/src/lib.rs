@@ -298,3 +298,14 @@ mod tests {
         assert_eq!(c.report.value.state, State::Filled);
     }
 }
+
+/// A venue owns translation, signing and transport. Paper owns its simulator.
+/// Associated types keep credentials and transport types out of the core.
+pub trait Adapter {
+    /// One input in the adapter's protocol.
+    type Input;
+    /// Response including any venue-specific evidence.
+    type Output;
+    /// Dispatch without automatic retries.
+    fn dispatch(&mut self, input: Self::Input) -> impl Future<Output = Self::Output>;
+}

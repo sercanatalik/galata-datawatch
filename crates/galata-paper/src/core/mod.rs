@@ -1514,3 +1514,11 @@ fn direction_of(before: Num, signed: Num) -> String {
 
 #[cfg(test)]
 mod tests;
+
+impl galata_exec_core::Adapter for Engine {
+    type Input = Input;
+    type Output = Step;
+    async fn dispatch(&mut self, input: Input) -> Step {
+        self.fold(input)
+    }
+}

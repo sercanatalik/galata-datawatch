@@ -131,3 +131,39 @@ mod tests {
         assert!(serde_json::from_str::<crate::exec::Message>(&s).is_err());
     }
 }
+
+vocabulary! {
+ Route { HyperliquidAlgo=>"Dedicated or strategy window.", HyperliquidClient=>"Granted shared account client.", DeriveAlgo=>"Dedicated subaccount.", Paper=>"Simulator." }
+ Product { Perpetual=>"Perpetual future.", Option=>"Listed option.", Spot=>"Cash instrument." }
+}
+impl Route {
+    /// Protocol support only. Instrument listing, precision, grants and risk
+    /// must still be checked at admission. Market-like IOC has a limit price.
+    pub fn support(
+        &self,
+        product: &Product,
+        instruction: &Instruction,
+        policy: Option<&Policy>,
+    ) -> Mode {
+        use Instruction::*;
+        use Policy::*;
+        use Route::*;
+        if !matches!(
+            (self, product),
+            (Paper, _)
+                | (HyperliquidAlgo | HyperliquidClient, Product::Perpetual)
+                | (DeriveAlgo, Product::Perpetual | Product::Option)
+        ) {
+            return Mode::Unsupported;
+        }
+        match (self, instruction, policy) {
+            (_, Limit(_), Some(Gtc | Ioc)) => Mode::Native,
+            (HyperliquidAlgo | HyperliquidClient | DeriveAlgo, Limit(_), Some(PostOnly)) => {
+                Mode::Native
+            }
+            (Paper, Market, None | Some(Ioc)) => Mode::Native,
+            (HyperliquidClient, Twap(_), None) => Mode::Native,
+            _ => Mode::Unsupported,
+        }
+    }
+}

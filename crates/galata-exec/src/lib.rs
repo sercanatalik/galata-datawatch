@@ -20,6 +20,7 @@
 #![deny(missing_docs)]
 
 pub mod accounts;
+pub mod adapter;
 pub mod bus;
 pub mod config;
 pub mod derive;
