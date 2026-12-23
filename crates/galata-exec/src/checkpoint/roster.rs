@@ -223,14 +223,52 @@ impl Checkpoint<'_> {
         ),
         String,
     > {
-        let inventory = galata_exec_core::recovery::Inventory {
+        let inventory = self
+            .registered_inventory(js, declaration_revision, venue)
+            .await?;
+        self.restore_controllers(checkpoint_revision, &inventory, frames)
+            .await
+    }
+
+    /// Retry a partial report publication while admission remains frozen.
+    /// Read the committed revision before collecting fresh venue evidence.
+    /// This operation cannot advance the checkpoint or replay any frames.
+    pub async fn republish_registered(
+        &self,
+        js: &async_nats::jetstream::Context,
+        checkpoint_revision: u64,
+        declaration_revision: u64,
+        venue: &galata_exec_core::recovery::Inventory<()>,
+    ) -> Result<(), String> {
+        let inventory = self
+            .registered_inventory(js, declaration_revision, venue)
+            .await?;
+        let (revision, snapshot) = self
+            .read::<super::Controllers>()
+            .await?
+            .ok_or("missing managed checkpoint")?;
+        if revision != checkpoint_revision {
+            return Err("stale managed checkpoint".into());
+        }
+        let verified = snapshot
+            .restore_controllers(&inventory, &[])
+            .map_err(|_| "unreconciled managed account")?;
+        self.publish_controllers(revision, &verified, &inventory.managed)
+            .await
+    }
+
+    async fn registered_inventory(
+        &self,
+        js: &async_nats::jetstream::Context,
+        declaration_revision: u64,
+        venue: &galata_exec_core::recovery::Inventory<()>,
+    ) -> Result<galata_exec_core::recovery::Inventory<Roster>, String> {
+        Ok(galata_exec_core::recovery::Inventory {
             venue: venue.venue.clone(),
             alias: venue.alias.clone(),
             open: venue.open.clone(),
             positions: venue.positions.clone(),
             managed: self.collect_roster(js, declaration_revision).await?,
-        };
-        self.restore_controllers(checkpoint_revision, &inventory, frames)
-            .await
+        })
     }
 }

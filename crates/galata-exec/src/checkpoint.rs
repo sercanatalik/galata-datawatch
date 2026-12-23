@@ -278,8 +278,19 @@ impl Checkpoint<'_> {
             .restore_controllers(inventory, frames)
             .map_err(|_| "unreconciled managed account")?;
         let claimed = self.commit(expected, &candidate).await?;
+        self.publish_controllers(claimed, &candidate, &inventory.managed)
+            .await?;
+        Ok((claimed, candidate))
+    }
+
+    async fn publish_controllers(
+        &self,
+        claimed: u64,
+        candidate: &Snapshot<Controllers>,
+        roster: &Roster,
+    ) -> Result<(), String> {
         let mut published = std::collections::BTreeSet::new();
-        for scope in inventory.managed.values() {
+        for scope in roster.values() {
             let (Owner::Strategy(strategy), Some(number)) = (&scope.owner, scope.value.algo_number)
             else {
                 continue;
@@ -299,7 +310,7 @@ impl Checkpoint<'_> {
                 format!("managed checkpoint {claimed} committed, report publication failed: {why}")
             })?;
         }
-        Ok((claimed, candidate))
+        Ok(())
     }
 }
 
@@ -326,6 +337,9 @@ impl Checkpoint<'_> {
                 Some(e) => {
                     let Envelope::V1(old): Envelope<RecoveredControllers> =
                         serde_json::from_slice(&e.value).map_err(|e| e.to_string())?;
+                    if old.revision == report.revision && &old != report {
+                        return Err("conflicting controller report at the same revision".into());
+                    }
                     if old.revision >= report.revision {
                         return Ok(());
                     }

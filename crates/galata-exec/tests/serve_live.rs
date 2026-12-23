@@ -1714,10 +1714,22 @@ async fn managed_recovery_reports_restore_scoped_controllers_and_count_each_fill
             .await
             .is_err()
     );
-    let (next, partial) = key
+    let (rev, _) = key
         .recover_registered(&js, rev, index, &venue, &[fill(), fill()])
         .await
         .unwrap();
+    // The first owner publishes successfully, then unreadable data blocks
+    // the second publication after the checkpoint has already committed.
+    let second_key = streams::recovery_report_key("hyperliquid", "acct_s1", 8);
+    let backup = kv.get(&second_key).await.unwrap().unwrap();
+    kv.put(&second_key, "invalid".into()).await.unwrap();
+    let failure = key
+        .recover_registered(&js, rev, index, &venue, &[fill(), fill()])
+        .await
+        .unwrap_err();
+    assert!(failure.contains("report publication failed"), "{failure}");
+    let (next, partial) = key.read::<Controllers>().await.unwrap().unwrap();
+    assert!(next > rev);
     let report_key = streams::recovery_report_key("hyperliquid", "acct_s1", 7);
     let raw = kv.get(&report_key).await.unwrap().unwrap();
     let galata_wire::execution::Envelope::V1(recovered): galata_wire::execution::Envelope<
@@ -1725,6 +1737,75 @@ async fn managed_recovery_reports_restore_scoped_controllers_and_count_each_fill
     > = serde_json::from_slice(&raw).unwrap();
     assert_eq!(recovered.revision, next);
     assert!(recovered.matches_assignment("hyperliquid", "acct_s1", "s1", 7));
+    let first_write = kv.entry(&report_key).await.unwrap().unwrap().revision;
+    // Simulate repair to a readable older owner report.
+    let galata_wire::execution::Envelope::V1(mut sibling): galata_wire::execution::Envelope<
+        galata_wire::execution::RecoveredControllers,
+    > = serde_json::from_slice(&backup).unwrap();
+    assert_eq!(sibling.revision, rev);
+    assert_eq!(sibling.controllers, partial.controller_reports(&other));
+    let encode = |r| serde_json::to_vec(&galata_wire::execution::Envelope::V1(r)).unwrap();
+    let old = kv.put(&second_key, backup).await.unwrap();
+    let retry = Checkpoint::new(&kv, m.venue.clone(), m.alias.clone());
+    assert!(
+        retry
+            .republish_registered(&js, rev, index, &venue)
+            .await
+            .is_err()
+    );
+    assert!(
+        retry
+            .republish_registered(&js, next, index + 1, &venue)
+            .await
+            .is_err()
+    );
+    let mut drift = Inventory {
+        venue: venue.venue.clone(),
+        alias: venue.alias.clone(),
+        positions: venue.positions.clone(),
+        open: venue.open.clone(),
+        managed: (),
+    };
+    drift.open.clear();
+    assert!(
+        retry
+            .republish_registered(&js, next, index, &drift)
+            .await
+            .is_err()
+    );
+    assert_eq!(kv.entry(&second_key).await.unwrap().unwrap().revision, old);
+    retry
+        .republish_registered(&js, next, index, &venue)
+        .await
+        .unwrap();
+    sibling.revision = next;
+    let repaired = kv.entry(&second_key).await.unwrap().unwrap();
+    assert_eq!(repaired.value.as_ref(), encode(sibling.clone()).as_slice());
+    retry
+        .republish_registered(&js, next, index, &venue)
+        .await
+        .unwrap();
+    assert_eq!(
+        kv.entry(&second_key).await.unwrap().unwrap().revision,
+        repaired.revision
+    );
+    assert_eq!(
+        kv.entry(&report_key).await.unwrap().unwrap().revision,
+        first_write
+    );
+    sibling.controllers.clear();
+    let conflict = kv.put(&second_key, encode(sibling).into()).await.unwrap();
+    assert!(
+        retry
+            .republish_registered(&js, next, index, &venue)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        kv.entry(&second_key).await.unwrap().unwrap().revision,
+        conflict
+    );
+    assert_eq!(retry.read::<Controllers>().await.unwrap().unwrap().0, next);
     let reports = partial.controller_reports(&owner);
     assert_eq!(reports, recovered.controllers);
     assert_eq!(reports.len(), 2);
