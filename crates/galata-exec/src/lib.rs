@@ -22,6 +22,7 @@
 pub mod accounts;
 pub mod adapter;
 pub mod bus;
+pub mod checkpoint;
 pub mod config;
 pub mod derive;
 pub mod derive_exec;

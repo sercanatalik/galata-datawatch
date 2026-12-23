@@ -738,3 +738,29 @@ async fn an_algos_fill_reaches_it_with_the_venue_silent_at_once_or_late() {
     );
     let _ = stop.send(());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn checkpoint_rejects_a_stale_writer() {
+    use galata_exec::checkpoint::Checkpoint;
+    use galata_exec_core::recovery::Snapshot;
+
+    let broker = Broker::start();
+    let admin = as_identity(&broker, BUS_ADMIN, BUS_ADMIN_INBOX).await;
+    streams::apply(&admin).await;
+    // This isolated broker has no other consumers. Exercise CAS with a provisioned KV ACL.
+    let markets = as_identity(&broker, GALATA_MARKETS, GALATA_MARKETS_INBOX).await;
+    let bucket = async_nats::jetstream::new(markets)
+        .get_key_value(EXEC_BUCKET)
+        .await
+        .unwrap();
+    let m = place(1);
+    let key = Checkpoint::new(&bucket, m.venue.clone(), m.alias.clone());
+    let mut state = Snapshot::new(m.venue, m.alias, 1_u64);
+    let revision = key.commit(0, &state).await.unwrap();
+    state.managed = 2;
+    let next = key.commit(revision, &state).await.unwrap();
+    state.managed = 3;
+    assert!(key.commit(revision, &state).await.is_err());
+    let (actual, restored) = key.read::<u64>().await.unwrap().unwrap();
+    assert_eq!((actual, restored.managed), (next, 2));
+}

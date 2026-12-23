@@ -1,4 +1,5 @@
 //! Pure execution transitions. Callers supply time, persist decisions and deliver effects.
+pub mod recovery;
 use galata_wire::{
     Num,
     execution::{Error, Mode, Report, Scoped, State},
