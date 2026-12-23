@@ -125,6 +125,21 @@ async fn start_through<V: galata_exec::venue::Venue + Clone + 'static>(
     status: &std::path::Path,
     journal_placements: bool,
 ) -> tokio::sync::oneshot::Sender<()> {
+    start_joinable(broker, venue, through, status, journal_placements)
+        .await
+        .0
+}
+
+async fn start_joinable<V: galata_exec::venue::Venue + Clone + 'static>(
+    broker: &Broker,
+    venue: &Standin,
+    through: V,
+    status: &std::path::Path,
+    journal_placements: bool,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
     let accounts = Resolved(BTreeMap::from([(
         "acct_s1".to_string(),
         Address::parse(SUB).unwrap(),
@@ -158,7 +173,7 @@ async fn start_through<V: galata_exec::venue::Venue + Clone + 'static>(
     let client = as_identity(broker, GALATA_EXEC, GALATA_EXEC_INBOX).await;
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let (venue, status) = (through, status.to_path_buf());
-    tokio::spawn(async move {
+    let worker = tokio::spawn(async move {
         let result = serve(
             exec,
             &venue,
@@ -185,7 +200,7 @@ async fn start_through<V: galata_exec::venue::Venue + Clone + 'static>(
             panic!("galata-exec stopped: {e}");
         }
     });
-    stop
+    (stop, worker)
 }
 
 /// Waits up to 15 s: a mismatch is stated once it has lasted `SETTLE_MS`,
@@ -1234,15 +1249,29 @@ async fn enrolled_account_keeps_live_fills_and_yields_to_a_new_revision() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn derive_renewal_keeps_predecessors_and_stops_on_a_stale_revision() {
-    derive_journal(false).await;
+    derive_journal(DeriveCase::Renew).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn derive_reports_uncertain_placement_without_signing_again() {
-    derive_journal(true).await;
+    derive_journal(DeriveCase::Uncertain).await;
 }
 
-async fn derive_journal(uncertain: bool) {
+#[tokio::test(flavor = "multi_thread")]
+async fn derive_withdrawal_survives_a_timeout_without_renewing_the_order() {
+    derive_journal(DeriveCase::Withdraw).await;
+}
+
+enum DeriveCase {
+    Renew,
+    Uncertain,
+    Withdraw,
+}
+
+async fn derive_journal(case: DeriveCase) {
+    use galata_exec::checkpoint::withdrawals::Withdrawals;
+    let uncertain = matches!(case, DeriveCase::Uncertain);
+    let withdraw = matches!(case, DeriveCase::Withdraw);
     use galata_exec::{
         checkpoint::Checkpoint,
         derive::{KeyGate, KeyStanding, Subaccounts, check_universes},
@@ -1295,7 +1324,14 @@ async fn derive_journal(uncertain: bool) {
     let label = p.cloid.clone();
     let checkpoint = Checkpoint::new(&kv, m.venue.clone(), m.alias.clone());
     let initial = checkpoint
-        .commit(0, &Snapshot::new(m.venue.clone(), m.alias.clone(), ()))
+        .commit(
+            0,
+            &Snapshot::new(
+                m.venue.clone(),
+                m.alias.clone(),
+                withdraw.then(Withdrawals::default),
+            ),
+        )
         .await
         .unwrap();
     let v = DeriveStandin::default();
@@ -1357,7 +1393,13 @@ async fn derive_journal(uncertain: bool) {
         let _ = done.await;
     }));
     until_async("Derive checkpoint ownership", || async {
-        checkpoint.read::<()>().await.unwrap().unwrap().0 > initial
+        checkpoint
+            .read::<Option<Withdrawals>>()
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+            > initial
     })
     .await;
     m.received_micros = (now_ms() * 1000) as i64;
@@ -1378,6 +1420,51 @@ async fn derive_journal(uncertain: bool) {
     .unwrap()
     .await
     .unwrap();
+    if withdraw {
+        let read = || async {
+            checkpoint
+                .read::<Option<Withdrawals>>()
+                .await
+                .unwrap()
+                .unwrap()
+                .1
+        };
+        until_async("mapped Derive placement", || async {
+            read().await.client_for_order("order-1") == Some(label.as_str())
+        })
+        .await;
+        v.with(|s| s.unanswered = true);
+        m.command = Command::Cancel {
+            cloid: label.clone(),
+            ticker: Ticker::new("ETH-PERP").unwrap(),
+            dex: None,
+        };
+        bus.publish(
+            exec_orders_subject(DX, ALIAS),
+            serde_json::to_vec(&m).unwrap().into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+        until_async("reserved Derive cancellation", || async {
+            read().await.managed.unwrap().attempts(&label) == Some(1)
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(v.with(|s| s.open_with(&label).len()), 1);
+        v.with(|s| s.unanswered = false);
+        until("Derive timer retried through pacer", || {
+            v.with(|s| s.open_with(&label).is_empty())
+        })
+        .await;
+        assert_eq!(read().await.managed.unwrap().attempts(&label), Some(2));
+        assert!(!v.with(|s| s.asked.contains(&"private/replace")));
+        assert!(v.with(|s| s.asked.contains(&"private/cancel")));
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        return;
+    }
     if uncertain {
         let algos = as_identity(
             &broker,
@@ -2075,20 +2162,39 @@ async fn enrolled_withdrawals_survive_runner_loss_and_fence_stale_retries() {
         .unwrap();
     let m = place(1);
     let key = Checkpoint::new(&kv, m.venue.clone(), m.alias.clone());
-    let start = key
-        .commit(
-            0,
-            &AccountState::new(m.venue, m.alias, Some(Withdrawals::default())),
-        )
+    use galata_exec_core::recovery::{Fact, Inventory, Observation};
+    let inventory = Inventory {
+        venue: m.venue.clone(),
+        alias: m.alias.clone(),
+        positions: Default::default(),
+        open: Default::default(),
+        managed: (),
+    };
+    assert!(
+        key.transfer_withdrawals(0, true, &inventory, [])
+            .await
+            .is_err()
+    );
+    let initial = key
+        .commit(0, &AccountState::new(m.venue, m.alias, None))
         .await
         .unwrap();
+    let start = key
+        .transfer_withdrawals(initial, true, &inventory, [])
+        .await
+        .unwrap();
+    assert!(
+        key.transfer_withdrawals(initial, false, &inventory, [])
+            .await
+            .is_err()
+    );
     assert!(
         key.read::<()>().await.is_err(),
         "legacy readers cannot silently take over"
     );
     let venue = Standin::default();
     let status = tempfile::tempdir().unwrap();
-    let stop = start_through(&broker, &venue, venue.clone(), status.path(), true).await;
+    let (stop, worker) = start_joinable(&broker, &venue, venue.clone(), status.path(), true).await;
     let read = || async { key.read::<Option<Withdrawals>>().await.unwrap().unwrap() };
     until_async("verified", || async { read().await.0 > start }).await;
     for seq in 1..=2 {
@@ -2136,6 +2242,50 @@ async fn enrolled_withdrawals_survive_runner_loss_and_fence_stale_retries() {
             .await;
             assert_eq!(read().await.0, successor);
             assert_eq!(venue.open_on(SUB).len(), 1);
+            assert!(
+                key.transfer_withdrawals(successor, false, &inventory, [])
+                    .await
+                    .is_err()
+            );
+            // Drain through the independent cancellation path and stop the worker.
+            m.command = Command::CancelStrategy;
+            publish(&markets, &m, "drain-after-fence").await;
+            until("strategy drain", || venue.open_on(SUB).is_empty()).await;
+            stop.send(()).unwrap();
+            worker.await.unwrap();
+            assert!(
+                key.transfer_withdrawals(successor, false, &inventory, [])
+                    .await
+                    .is_err()
+            );
+            let evidence = Observation {
+                venue: m.venue,
+                alias: m.alias,
+                ticker: Ticker::new("BTC").unwrap(),
+                client: id.clone(),
+                order: oid,
+                at: now_ms() as i64,
+                fact: Fact::Cancelled,
+            };
+            let rolled_back = key
+                .transfer_withdrawals(successor, false, &inventory, [evidence])
+                .await
+                .unwrap();
+            let (revision, legacy) = key.read::<()>().await.unwrap().unwrap();
+            assert_eq!(rolled_back, revision);
+            for seq in 1..=2 {
+                let order = place(seq);
+                assert_eq!(
+                    legacy
+                        .child(order.command.cloid().unwrap())
+                        .unwrap()
+                        .report()
+                        .value
+                        .state,
+                    galata_wire::execution::State::Cancelled
+                );
+            }
+            assert!(key.commit(successor, &state).await.is_err());
             break;
         }
         venue.with(|s| s.silent.clear());
@@ -2155,5 +2305,4 @@ async fn enrolled_withdrawals_survive_runner_loss_and_fence_stale_retries() {
         .await;
     }
     assert_eq!(placed(&venue), 2);
-    let _ = stop.send(());
 }

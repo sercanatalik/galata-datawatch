@@ -322,6 +322,19 @@ impl<V: DeriveVenue> DeriveExec<V> {
             self.lifetimes.refuse(label, why);
             return Some(refused(why));
         }
+        // A cancellation owns this label until explicit terminal evidence.
+        // A queued replacement must never extend its lifetime.
+        if self
+            .sessions
+            .get(alias)
+            .and_then(|s| s.state.managed.as_ref())
+            .and_then(|policy| policy.attempts(label))
+            .is_some()
+        {
+            let why = "withdrawal outstanding";
+            self.lifetimes.refuse(label, why);
+            return Some(refused(why));
+        }
         if !self.sessions.contains_key(alias) {
             return crate::derive_renew::renew_one(
                 &self.venue,

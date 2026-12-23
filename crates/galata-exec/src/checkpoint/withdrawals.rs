@@ -217,3 +217,43 @@ fn replay_preserves_deadlines_and_attempt_budget() {
     assert!(p.reserve(15_000).is_err());
     assert_eq!(p.attempts, 3);
 }
+
+impl super::Checkpoint<'_> {
+    /// Enable or retire automatic withdrawals on an existing drained account.
+    /// Fence both controllers and the signer before the revision and venue
+    /// reads. Reconcile explicit terminal facts in the same conditional write.
+    pub async fn transfer_withdrawals(
+        &self,
+        expected: u64,
+        enable: bool,
+        inventory: &galata_exec_core::recovery::Inventory<()>,
+        facts: impl IntoIterator<Item = galata_exec_core::recovery::Observation>,
+    ) -> Result<u64, String> {
+        let (rev, snapshot) = self
+            .read::<Option<Withdrawals>>()
+            .await?
+            .ok_or("missing execution checkpoint")?;
+        if rev != expected || snapshot.managed.is_some() == enable {
+            return Err("stale checkpoint or unexpected withdrawal owner".into());
+        }
+        if !inventory.open.is_empty() {
+            return Err("working orders prevent ownership change".into());
+        }
+        let mut state = snapshot
+            .observe(facts)
+            .map_err(|_| "conflicting venue evidence")?;
+        Withdrawals::reconcile(&mut state);
+        let read = galata_exec_core::recovery::Inventory {
+            venue: inventory.venue.clone(),
+            alias: inventory.alias.clone(),
+            positions: inventory.positions.clone(),
+            open: inventory.open.clone(),
+            managed: state.managed.as_ref().map(|_| Withdrawals::default()),
+        };
+        if !state.ready_for_handover(Some(&read)) {
+            return Err("unresolved account or withdrawal".into());
+        }
+        state.managed = enable.then(Withdrawals::default);
+        self.commit(rev, &state).await
+    }
+}
