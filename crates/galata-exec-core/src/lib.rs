@@ -313,6 +313,7 @@ pub trait Adapter {
 pub mod composite;
 pub mod conditional;
 pub mod orders;
+pub mod schedule;
 pub mod sizing;
 pub mod slot;
 pub mod target;

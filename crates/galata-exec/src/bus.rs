@@ -103,23 +103,7 @@ pub(crate) fn twap_update(
     status: &str,
     reason: Option<String>,
 ) -> OrderUpdate {
-    OrderUpdate {
-        cloid: t.cloid.clone(),
-        order_id: Some(t.twap_id.to_string()),
-        by: "exec".into(),
-        status: status.into(),
-        coin: Some(t.coin.clone()),
-        side: Some(t.side),
-        size: Some(t.size),
-        remaining: Some(t.remaining()),
-        price: None,
-        reduce_only: false,
-        trigger: None,
-        reason,
-        twap: true,
-        minutes: Some(t.minutes),
-        at_ms: now_ms(),
-    }
+    t.update(status, reason, now_ms())
 }
 
 /// **A client's complete open set on `alias`**: its resting orders as the
