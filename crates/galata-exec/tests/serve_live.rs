@@ -1224,3 +1224,232 @@ async fn enrolled_account_keeps_live_fills_and_yields_to_a_new_revision() {
     assert_eq!(placed(&venue), 1);
     let _ = stop.send(());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn derive_renewal_keeps_predecessors_and_stops_on_a_stale_revision() {
+    use galata_exec::{
+        checkpoint::Checkpoint,
+        derive::{KeyGate, KeyStanding, Subaccounts, check_universes},
+        derive_exec::DeriveExec,
+        derive_mmp::{MmpGate, check_mmp},
+        derive_order::Signer as DeriveSigner,
+        derive_serve::{self, DeriveServing},
+        derive_sign::{Chain, OrderKey},
+        derive_standin::DeriveStandin,
+    };
+    use galata_exec_core::recovery::{Fact, Observation, Snapshot};
+    use serde_json::json;
+    use std::sync::Arc;
+    const SUB_ID: u64 = 125903;
+    const ALIAS: &str = "purse_s4";
+    const DX: &str = "derive-xyz";
+    let broker = Broker::start();
+    let admin = as_identity(&broker, BUS_ADMIN, BUS_ADMIN_INBOX).await;
+    streams::apply(&admin).await;
+    let markets = as_identity(&broker, GALATA_MARKETS, GALATA_MARKETS_INBOX).await;
+    let bus = async_nats::jetstream::new(markets);
+    bus.get_key_value(streams::ALGOS_BUCKET)
+        .await
+        .unwrap()
+        .put(
+            "a1",
+            serde_json::to_vec(&json!({
+                "strategy":"s1","venue":DX,"alias":ALIAS,"number":7,"enabled":true,
+                "limits":{"order_usd":"1000000","instrument_usd":"1000000","gross_usd":"1000000"}
+            }))
+            .unwrap()
+            .into(),
+        )
+        .await
+        .unwrap();
+    let executor = as_identity(&broker, GALATA_EXEC, GALATA_EXEC_INBOX).await;
+    let kv = async_nats::jetstream::new(executor.clone())
+        .get_key_value(streams::PLACEMENTS_BUCKET)
+        .await
+        .unwrap();
+    let mut m = place(1);
+    m.venue = Venue::new(DX).unwrap();
+    m.alias = Account::new(ALIAS).unwrap();
+    let Command::Place(p) = &mut m.command else {
+        unreachable!()
+    };
+    p.ticker = Ticker::new("ETH-PERP").unwrap();
+    p.size = galata_wire::Num::new(1, 1);
+    p.price = 2000.into();
+    let label = p.cloid.clone();
+    let checkpoint = Checkpoint::new(&kv, m.venue.clone(), m.alias.clone());
+    let initial = checkpoint
+        .commit(0, &Snapshot::new(m.venue.clone(), m.alias.clone(), ()))
+        .await
+        .unwrap();
+    let v = DeriveStandin::default();
+    let now = now_ms();
+    v.with(|s| {
+        s.now_s = now / 1000;
+        s.universes.insert(SUB_ID, 1);
+        s.instruments.insert("ETH-PERP".into(), 1);
+        s.set_mmp(SUB_ID, "ETH", false);
+        s.tickers.insert(
+            "ETH-PERP".into(),
+            json!({"t":now,"I":"3000","M":"3000","option_pricing":null}),
+        );
+    });
+    let subs = Subaccounts([(ALIAS.to_owned(), SUB_ID)].into());
+    let universes = check_universes(&v, &subs, &[(ALIAS.to_owned(), "PRIME".to_owned())].into())
+        .await
+        .unwrap();
+    let traded = [(ALIAS.to_owned(), ["ETH".to_owned()].into())].into();
+    let mmp = Arc::new(MmpGate::passed(
+        check_mmp(&v, &subs, &traded).await.unwrap(),
+    ));
+    let key = Arc::new(KeyGate::passed(KeyStanding {
+        expiry_ms: Some(now + 90 * 86_400_000),
+        days_left: Some(90),
+        warn: false,
+    }));
+    let signer = DeriveSigner::new(
+        OrderKey::from_hex(&format!("0x{}", "11".repeat(32))).unwrap(),
+        Chain::Mainnet,
+        [0x22; 20],
+    );
+    // Short synthetic lifetime to exercise the real timer and pacer.
+    let exec = DeriveExec::new(
+        v.clone(),
+        signer,
+        subs,
+        universes,
+        key.clone(),
+        mmp.clone(),
+        6,
+    );
+    let status = tempfile::tempdir().unwrap();
+    let serving = DeriveServing {
+        status: status.path().to_owned(),
+        books_from_ms: None,
+        adopt_after_ms: 0,
+        journal_placements: true,
+        key_check: Duration::from_secs(60),
+        warn_days: 14,
+        key,
+        mmp,
+        matching_share: 1.0,
+        exec_share: 0.5,
+        max_wait_secs: 5,
+    };
+    let (stop, done) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(derive_serve::serve(exec, executor, serving, async {
+        let _ = done.await;
+    }));
+    until_async("Derive checkpoint ownership", || async {
+        checkpoint.read::<()>().await.unwrap().unwrap().0 > initial
+    })
+    .await;
+    m.received_micros = (now_ms() * 1000) as i64;
+    bus.publish(
+        exec_orders_subject(DX, ALIAS),
+        serde_json::to_vec(&m).unwrap().into(),
+    )
+    .await
+    .unwrap()
+    .await
+    .unwrap();
+    until_async("durable renewal", || async {
+        checkpoint
+            .read::<()>()
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .client_for_order("order-2")
+            == Some(label.as_str())
+    })
+    .await;
+    let (rev, state) = checkpoint.read::<()>().await.unwrap().unwrap();
+    assert_eq!(state.client_for_order("order-1"), Some(label.as_str()));
+    let fact = |order: &str, fact| Observation {
+        venue: m.venue.clone(),
+        alias: m.alias.clone(),
+        ticker: Ticker::new("ETH-PERP").unwrap(),
+        client: label.clone(),
+        order: order.into(),
+        at: now as i64,
+        fact,
+    };
+    let cancelled = state
+        .clone()
+        .observe([fact("order-1", Fact::Cancelled)])
+        .unwrap();
+    assert_eq!(
+        cancelled.child(&label).unwrap().report().value.state,
+        galata_wire::execution::State::Open
+    );
+    let trade = |order: &str| {
+        fact(
+            order,
+            Fact::Trade("same".into(), Side::Bid, galata_wire::Num::new(1, 2)),
+        )
+    };
+    let mut filled = cancelled
+        .observe([trade("order-2"), trade("order-2")])
+        .unwrap();
+    assert!(filled.begin_renewal(&label, "order-2", 0).is_err());
+    let raced = filled
+        .observe([trade("order-1"), trade("order-1")])
+        .unwrap();
+    assert!(raced.renewal_race());
+    assert_eq!(raced.positions["ETH-PERP"], galata_wire::Num::new(2, 2));
+    let newer = checkpoint.commit(rev, &state).await.unwrap();
+    until("stale renewal blocked", || {
+        std::fs::read(status.path().join("exec-derive-xyz.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .is_some_and(|r| r["accounts"][ALIAS]["recovery_blocked"] == true)
+    })
+    .await;
+    assert_eq!(checkpoint.read::<()>().await.unwrap().unwrap().0, newer);
+    assert_eq!(v.with(|s| s.signed()), 2);
+    let _ = stop.send(());
+    task.await.unwrap().unwrap();
+
+    // A crash after reserving a replacement leaves an outstanding operation.
+    let mut pending = state;
+    pending
+        .begin_renewal(&label, "order-2", now as i64)
+        .unwrap();
+    let staged = checkpoint.commit(newer, &pending).await.unwrap();
+    let restarted = Checkpoint::new(&kv, m.venue.clone(), m.alias.clone());
+    let mut inventory = galata_exec_core::recovery::Inventory {
+        venue: m.venue.clone(),
+        alias: m.alias.clone(),
+        positions: Default::default(),
+        open: [(label.clone(), "order-2".to_owned())].into(),
+        managed: (),
+    };
+    assert!(restarted.handover(&inventory).await.is_err());
+    let (revision, mut recovered) = restarted.read::<()>().await.unwrap().unwrap();
+    assert_eq!(revision, staged);
+    assert!(
+        recovered
+            .confirm_renewal(&label, "order-2", "order-1", now as i64)
+            .is_err()
+    );
+    recovered
+        .confirm_renewal(&label, "order-2", "order-3", now as i64)
+        .unwrap();
+    inventory.open = [(label.clone(), "order-3".to_owned())].into();
+    let (_, restored) = restarted
+        .recover(
+            (revision, recovered),
+            &inventory,
+            [
+                fact("order-1", Fact::Cancelled),
+                fact("order-2", Fact::Cancelled),
+            ],
+        )
+        .await
+        .unwrap();
+    for id in ["order-1", "order-2", "order-3"] {
+        assert_eq!(restored.client_for_order(id), Some(label.as_str()));
+    }
+    assert!(restarted.handover(&inventory).await.is_ok());
+}

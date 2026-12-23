@@ -294,12 +294,64 @@ pub async fn renew_one<V: DeriveVenue>(
     label: &str,
     now_ms: u64,
 ) -> Option<Renewal> {
+    replace(venue, signer, lifetimes, label, now_ms, false).await
+}
+
+pub(crate) async fn renew_checked<V: DeriveVenue>(
+    venue: &V,
+    signer: &Signer,
+    lifetimes: &mut Lifetimes,
+    label: &str,
+    now_ms: u64,
+) -> Option<Renewal> {
+    replace(venue, signer, lifetimes, label, now_ms, true).await
+}
+
+async fn replace<V: DeriveVenue>(
+    venue: &V,
+    signer: &Signer,
+    lifetimes: &mut Lifetimes,
+    label: &str,
+    now_ms: u64,
+    checked: bool,
+) -> Option<Renewal> {
     let r = lifetimes.resting.get(label).cloned()?;
     let expiry = lifetimes.expiry(now_ms);
     let sent = if now_ms >= r.expiry * 1000 {
         Err("not sent before its expiry".to_string())
     } else {
         match signer.sign(&r.terms, now_ms, expiry) {
+            Ok(request) if checked => venue
+                .private("private/replace", request.replace_params(&r.order_id))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|reply| {
+                    let old = &reply["cancelled_order"];
+                    let new = &reply["order"];
+                    let matches = |o: &Value| {
+                        o["subaccount_id"].as_u64() == Some(r.terms.subaccount_id)
+                            && o["label"].as_str() == Some(label)
+                            && o["instrument_name"] == r.terms.instrument
+                            && o["direction"] == if r.terms.order.is_bid { "buy" } else { "sell" }
+                            && serde_json::from_value::<galata_wire::Num>(o["amount"].clone()).ok()
+                                == Some(r.terms.order.amount)
+                            && serde_json::from_value::<galata_wire::Num>(o["limit_price"].clone())
+                                .ok()
+                                == Some(r.terms.order.limit_price)
+                    };
+                    if !matches(old)
+                        || !matches(new)
+                        || old["order_id"] != r.order_id
+                        || old["order_status"] != "cancelled"
+                        || new["order_status"] != "open"
+                        || !new["order_id"]
+                            .as_str()
+                            .is_some_and(|id| !id.is_empty() && id != r.order_id)
+                    {
+                        return Err("inconsistent replacement evidence".into());
+                    }
+                    Ok(new.clone())
+                }),
             Ok(request) => derive_order::renew(venue, &r.order_id, &request)
                 .await
                 .map_err(|e| e.to_string()),

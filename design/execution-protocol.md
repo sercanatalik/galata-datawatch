@@ -29,7 +29,7 @@ After routing and schema checks, the worker reserves the key at revision zero be
 
 A failed reservation prevents dispatch and the worker acknowledges the delivery after attempting to report uncertainty. If the final write fails, the initial claim still blocks a repeat. Each journal operation has a one-second timeout. Check the venue before retrying any uncertain request, including one with no visible record. Never switch IDs or clear a claim to force a retry.
 
-The bucket keeps the latest revision per key without expiry and refuses new writes at 4 MiB. Size the store, monitor capacity and define safe retention before rollout. The result stores the command, outcome category and any venue and client order ID pairs returned by the adapter. Earlier entries without mappings remain readable. Full account recovery still requires replacement history, managed protection reconciliation and distributed signer fencing. Keep the feature disabled in production pending those checks.
+The bucket keeps the latest revision per key without expiry and refuses new writes at 4 MiB. Size the store, monitor capacity and define safe retention before rollout. The result stores the command, outcome category and any venue and client order ID pairs returned by the adapter. Earlier entries without mappings remain readable. Full account recovery still requires managed protection reconciliation and distributed signer fencing. Keep the feature disabled in production pending those checks.
 
 ## Replaying a versioned checkpoint
 
@@ -47,9 +47,17 @@ The verification timeout is five seconds per account. A full Hyperliquid page of
 
 The worker keeps the revision returned by startup verification. For each supported placement it claims the placement ID, commits a pending child with its side and owner, runs the usual venue checks, dispatches, then records the result and completes the claim. The two writes use separate keys. A crash between them can leave a pending record that requires investigation. A revision conflict stops further risk additions. The worker never takes a newer revision to retry a failed write.
 
-This path covers ordinary strategy placements on the main Hyperliquid dex and immediate-or-cancel placements on Derive. Derive resting orders can acquire new venue IDs on renewal. Until replacement history is supported, enrolled accounts refuse those orders, amendments, named dex placements, triggers, attached orders and TWAPs. These restrictions apply only after verifying an existing account checkpoint.
+This path covers ordinary strategy placements on the main Hyperliquid dex and on Derive, including resting Derive limits. Enrolled accounts refuse client amendments, named dex placements, triggers, attached orders and TWAPs. These restrictions apply only after verifying an existing account checkpoint.
 
 The account stream supplies fills and explicit venue cancellations. Fills are identified by order and trade, with direction checked against the reserved child. A cancellation request alone leaves the child unchanged. A conflicting execution, missing mapping, ambiguous dispatch or failed checkpoint write latches the recovery block. Cancellation remains available. A stale worker may already have signed a request before losing its revision. Keep production journaling disabled.
+
+### Derive signature renewal
+
+Both the renewal timer and the command pacer check the enrolled account before replacing an order. A renewal requires the current ID, an open child without fills, the existing key, universe and MMP checks, and a successful reservation at the held account revision. An explicit response must identify the cancelled predecessor and the new open order with the same account, label, instrument, direction, size and price. An incomplete reply leaves a pending operation for investigation. Never resend it automatically.
+
+The current ID alone enters the open inventory. Earlier IDs remain mapped to the same child, and trade IDs are scoped to their venue order. A delayed cancellation of a predecessor cannot close its replacement. A fill on an earlier ID may mean the new order is oversized. The worker records the fill and blocks risk additions. Inspect the remaining orders and reconcile the account before resuming. The guard and cancellation routes remain available.
+
+A checkpoint with replacement history requires a reader that understands predecessor IDs. Keep older binaries away from these accounts during rollback. Startup cleanup still requires evidence of each closed order. Neither signature expiry nor absence from an open-order list proves cancellation.
 
 ### Local executor ownership
 

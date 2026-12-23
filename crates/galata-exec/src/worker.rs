@@ -99,6 +99,9 @@ pub(crate) async fn process<A: crate::adapter::LiveAdapter>(
         why
     } else if let Err(why) = prepare(adapter, &command).await {
         why
+    } else if enrolled && adapter.recovery_blocked(alias) {
+        // The pacer may have attempted a renewal while preparing this command.
+        Outcome::Refused("account checkpoint blocked during preparation".into())
     } else {
         dispatch(
             adapter,

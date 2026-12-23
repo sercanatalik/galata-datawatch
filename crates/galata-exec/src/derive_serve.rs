@@ -533,6 +533,10 @@ pub async fn serve<V: DeriveVenue>(
                     }
                 }
                 learn_renewed(&mut windows, &exec, &renewed);
+                if !renewed.is_empty() {
+                    exec.refresh_report();
+                    write(&exec);
+                }
             }
             _ = open_reads.tick() => {
                 let now = now_ms();

@@ -309,14 +309,72 @@ impl<V: DeriveVenue> DeriveExec<V> {
         label: &str,
         now_ms: u64,
     ) -> Option<crate::derive_renew::Renewal> {
-        crate::derive_renew::renew_one(
+        use crate::adapter::LiveAdapter;
+        use crate::derive_renew::Renewal;
+        let resting = self.lifetimes.resting().get(label)?.clone();
+        let alias = &resting.alias;
+        let refused = |why: &str| Renewal::Refused {
+            label: label.to_owned(),
+            why: why.into(),
+        };
+        if self.recovery_blocked(alias) {
+            let why = "account checkpoint requires reconciliation";
+            self.lifetimes.refuse(label, why);
+            return Some(refused(why));
+        }
+        if !self.sessions.contains_key(alias) {
+            return crate::derive_renew::renew_one(
+                &self.venue,
+                &self.signer,
+                &mut self.lifetimes,
+                label,
+                now_ms,
+            )
+            .await;
+        }
+        if self.report.accounts.get(alias).is_none_or(|a| a.halted)
+            || self
+                .before_signing(alias, &resting.terms.instrument)
+                .await
+                .is_err()
+        {
+            let why = "renewal admission failed";
+            self.lifetimes.refuse(label, why);
+            return Some(refused(why));
+        }
+        if let Err(why) = self
+            .sessions
+            .get_mut(alias)?
+            .begin_renewal(label, &resting.order_id, now_ms)
+            .await
+        {
+            self.block(alias, why);
+            self.lifetimes.refuse(label, why);
+            return Some(refused(why));
+        }
+        let signed_at = self.now().max(now_ms);
+        let result = crate::derive_renew::renew_checked(
             &self.venue,
             &self.signer,
             &mut self.lifetimes,
             label,
-            now_ms,
+            signed_at,
         )
-        .await
+        .await;
+        let confirmed = match &result {
+            Some(Renewal::Renewed { old, new, .. }) => {
+                self.sessions
+                    .get_mut(alias)?
+                    .confirm_renewal(label, old, new, now_ms)
+                    .await
+            }
+            _ => Err("renewal outcome requires reconciliation"),
+        };
+        if let Err(why) = confirmed {
+            self.block(alias, why);
+            self.lifetimes.refuse(label, why);
+        }
+        result
     }
 
     /// What galata-exec holds of `alias` for the checks.

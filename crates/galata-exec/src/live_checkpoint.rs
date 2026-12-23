@@ -37,11 +37,33 @@ impl Session {
     }
 
     pub fn supported(m: &Message) -> bool {
-        // Derive renews resting orders under new venue identifiers. Until
-        // replacement chains are tracked, only IOC has a stable mapping.
         matches!(&m.command, Command::Place(p) if !p.bears_trigger() && p.dex.is_none()
-            && m.client.is_none() && (m.venue.as_str() != crate::config::DERIVE
-                || p.time_in_force == galata_wire::exec::TimeInForce::Ioc))
+            && m.client.is_none())
+    }
+
+    pub async fn begin_renewal(
+        &mut self,
+        label: &str,
+        old: &str,
+        at: u64,
+    ) -> Result<(), &'static str> {
+        let mut next = self.state.clone();
+        next.begin_renewal(label, old, at as i64)
+            .map_err(|_| "order cannot be renewed at its original size")?;
+        self.save(next).await
+    }
+
+    pub async fn confirm_renewal(
+        &mut self,
+        label: &str,
+        old: &str,
+        new: &str,
+        at: u64,
+    ) -> Result<(), &'static str> {
+        let mut next = self.state.clone();
+        next.confirm_renewal(label, old, new, at as i64)
+            .map_err(|_| "conflicting renewal confirmation")?;
+        self.save(next).await
     }
 
     pub async fn reserve(&mut self, m: &Message) -> Result<(), &'static str> {
@@ -172,6 +194,10 @@ impl Session {
             .clone()
             .observe([observation])
             .map_err(|_| "conflicting ledger event")?;
-        self.save(next).await
+        self.save(next).await?;
+        if self.state.renewal_race() {
+            return Err("execution on a predecessor requires reconciliation");
+        }
+        Ok(())
     }
 }

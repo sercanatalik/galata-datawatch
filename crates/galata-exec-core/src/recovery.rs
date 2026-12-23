@@ -17,6 +17,10 @@ pub struct Snapshot<T> {
     children: BTreeMap<String, Child>,
     #[serde(default)]
     fill_sides: BTreeMap<String, galata_wire::Side>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    predecessors: BTreeMap<String, String>,
+    #[serde(default)]
+    renewal_race: bool,
     outbox: BTreeMap<String, (u64, Operation)>,
 }
 impl<T> Snapshot<T> {
@@ -29,6 +33,8 @@ impl<T> Snapshot<T> {
             positions: BTreeMap::new(),
             children: BTreeMap::new(),
             fill_sides: BTreeMap::new(),
+            predecessors: BTreeMap::new(),
+            renewal_race: false,
             outbox: BTreeMap::new(),
         }
     }
@@ -74,7 +80,7 @@ impl<T> Snapshot<T> {
         positions: &BTreeMap<String, Num>,
         open: &BTreeSet<(String, String)>,
     ) -> bool {
-        if positions != &self.positions || !self.outbox.is_empty() {
+        if self.renewal_race || positions != &self.positions || !self.outbox.is_empty() {
             return false;
         }
         let mut expected = BTreeSet::new();
@@ -179,11 +185,71 @@ impl<T: PartialEq> Snapshot<T> {
         Ok(())
     }
 
+    /// A predecessor filled after its full-size replacement was staged.
+    pub fn renewal_race(&self) -> bool {
+        self.renewal_race
+    }
+
+    /// Durably stage an unchanged-size replacement before signing it.
+    /// Known partial fills preclude signing the original size again.
+    pub fn begin_renewal(&mut self, label: &str, old: &str, at: i64) -> Result<(), Error> {
+        let c = self.children.get(label).ok_or(Error::Invalid)?;
+        let r = &c.report.value;
+        if self.renewal_race
+            || r.client_id != label
+            || r.venue_id.as_deref() != Some(old)
+            || r.state != State::Open
+            || !r.filled.is_zero()
+            || !c.fills.is_empty()
+        {
+            return Err(Error::Invalid);
+        }
+        let revision = c.revision.checked_add(1).ok_or(Error::Invalid)?;
+        let op = Operation::Amend(c.total);
+        if self.stage(label, at, Event::Request(revision, op.clone()))?
+            != Effect::Send(revision, op)
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+
+    /// Switch to a distinct venue identifier without losing predecessor ownership.
+    pub fn confirm_renewal(
+        &mut self,
+        label: &str,
+        old: &str,
+        new: &str,
+        at: i64,
+    ) -> Result<(), Error> {
+        let c = self.children.get(label).ok_or(Error::Invalid)?;
+        if c.report.value.venue_id.as_deref() != Some(old)
+            || c.report.value.client_id != label
+            || c.pending != Some(Operation::Amend(c.total))
+            || new.is_empty()
+            || self.client_for_order(new).is_some()
+            || self.predecessors.contains_key(old)
+            || !c.report.value.filled.is_zero()
+        {
+            return Err(Error::Invalid);
+        }
+        if self.stage(label, at, Event::Accepted(c.revision, new.to_owned()))? != Effect::Report {
+            return Err(Error::Invalid);
+        }
+        self.predecessors.insert(old.to_owned(), label.to_owned());
+        Ok(())
+    }
+
     /// Match ledger executions which carry only the venue order ID.
     pub fn client_for_order(&self, order: &str) -> Option<&str> {
-        self.children
-            .values()
-            .find(|c| c.report.value.venue_id.as_deref() == Some(order))
+        self.predecessors
+            .get(order)
+            .and_then(|id| self.children.get(id))
+            .or_else(|| {
+                self.children
+                    .values()
+                    .find(|c| c.report.value.venue_id.as_deref() == Some(order))
+            })
             .map(|c| c.report.value.client_id.as_str())
     }
 
@@ -191,7 +257,14 @@ impl<T: PartialEq> Snapshot<T> {
     /// not establish ownership or replace the full inventory check at startup.
     pub fn observe(mut self, facts: impl IntoIterator<Item = Observation>) -> Result<Self, Error> {
         let mut clients = BTreeMap::new();
-        let mut orders = BTreeMap::new();
+        let mut orders = self.predecessors.clone();
+        let renewed: BTreeSet<_> = self.predecessors.values().cloned().collect();
+        if orders
+            .iter()
+            .any(|(order, id)| order.is_empty() || !self.children.contains_key(id))
+        {
+            return Err(Error::Invalid);
+        }
         for (id, child) in &self.children {
             let scope = child.report();
             let r = &scope.value;
@@ -219,17 +292,18 @@ impl<T: PartialEq> Snapshot<T> {
             let id = clients.get(&client).ok_or(Error::Invalid)?;
             let child = &self.children[id];
             let previous = child.report.value.venue_id.as_ref();
+            let retired = self.predecessors.get(&order) == Some(id);
             if venue != self.venue
                 || alias != self.alias
                 || ticker != child.report.ticker
                 || order.is_empty()
-                || previous.is_some_and(|v| v != &order)
+                || (!retired && previous.is_some_and(|v| v != &order))
                 || orders.get(&order).is_some_and(|v| v != id)
             {
                 return Err(Error::Invalid);
             }
             if let Fact::Placed(revision) = fact {
-                if revision != child.revision {
+                if retired || revision != child.revision {
                     return Err(Error::Invalid);
                 }
                 if previous.is_some() && child.pending.is_none() {
@@ -256,12 +330,23 @@ impl<T: PartialEq> Snapshot<T> {
                     {
                         return Err(Error::Invalid);
                     }
+                    // A renewal starts only with zero fills. Hence all fills
+                    // on a renewed child can use order-scoped trade keys.
+                    if trade.is_empty() {
+                        return Err(Error::Invalid);
+                    }
+                    let trade = if renewed.contains(id) {
+                        format!("{}:{}{}", order.len(), order, trade)
+                    } else {
+                        trade
+                    };
                     let ticker = child.report.ticker.to_string();
                     match self.stage(id, at, Event::Fill(trade, qty))? {
                         Effect::Ignore => continue,
                         Effect::Report => {}
                         _ => return Err(Error::Invalid),
                     }
+                    self.renewal_race |= retired;
                     let current = self.positions.get(&ticker).copied().unwrap_or_default();
                     let delta = match side {
                         galata_wire::Side::Bid => qty,
@@ -274,7 +359,9 @@ impl<T: PartialEq> Snapshot<T> {
                         self.positions.insert(ticker, position);
                     }
                 }
-                Fact::Cancelled if child.report.value.state == State::Cancelled => continue,
+                Fact::Cancelled if retired || child.report.value.state == State::Cancelled => {
+                    continue;
+                }
                 Fact::Cancelled if matches!(child.pending, None | Some(Operation::Cancel)) => {
                     if self.stage(id, at, Event::Cancelled)? != Effect::Report {
                         return Err(Error::Invalid);

@@ -216,10 +216,10 @@ mod derive {
     }
 
     #[test]
-    fn checkpointed_derive_orders_require_stable_venue_identity() {
+    fn checkpointed_derive_orders_support_resting_and_ioc() {
         use crate::live_checkpoint::Session;
         let mut m = Dx::message(Dx::ALIAS, "s1", Dx::place(&cloid(7, 1)));
-        assert!(!Session::supported(&m));
+        assert!(Session::supported(&m));
         let Command::Place(p) = &mut m.command else {
             unreachable!()
         };
