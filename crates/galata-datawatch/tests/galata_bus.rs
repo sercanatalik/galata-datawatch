@@ -180,6 +180,7 @@ fn it_applies_the_streams_and_then_is_the_server() {
             "KV_CONVICTION",
             "KV_EXEC",
             "KV_EXEC_TWAPS",
+            "KV_PLACEMENTS",
             "KV_STRATEGIES",
             "KV_WATCHLIST",
             "LISTINGS",
