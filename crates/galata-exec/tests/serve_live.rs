@@ -1096,3 +1096,131 @@ async fn startup_replays_verified_history_and_keeps_cancels_available_on_drift()
     .await;
     let _ = stop.send(());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn enrolled_account_keeps_live_fills_and_yields_to_a_new_revision() {
+    use galata_exec::checkpoint::Checkpoint;
+    use galata_exec_core::recovery::Snapshot;
+    use galata_wire::execution::State;
+    let broker = Broker::start();
+    let admin = as_identity(&broker, BUS_ADMIN, BUS_ADMIN_INBOX).await;
+    streams::apply(&admin).await;
+    let markets = as_identity(&broker, GALATA_MARKETS, GALATA_MARKETS_INBOX).await;
+    record(&markets, "a1", "s1", 7).await;
+    let exec = as_identity(&broker, GALATA_EXEC, GALATA_EXEC_INBOX).await;
+    let kv = async_nats::jetstream::new(exec)
+        .get_key_value(streams::PLACEMENTS_BUCKET)
+        .await
+        .unwrap();
+    let m = place(1);
+    let client = m.command.cloid().unwrap().to_owned();
+    let key = Checkpoint::new(&kv, m.venue.clone(), m.alias.clone());
+    let initial = key
+        .commit(0, &Snapshot::new(m.venue, m.alias, ()))
+        .await
+        .unwrap();
+    let venue = Standin::default();
+    let status = tempfile::tempdir().unwrap();
+    let stop = start_through(&broker, &venue, venue.clone(), status.path(), true).await;
+    until_async("ownership verified", || async {
+        key.read::<()>().await.unwrap().unwrap().0 > initial
+    })
+    .await;
+    publish(&markets, &place(1), "continuous-first").await;
+    until_async("mapped placement", || async {
+        key.read::<()>()
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .child(&client)
+            .is_some_and(|c| c.report().value.state == State::Open)
+    })
+    .await;
+    let oid = venue.open_on(SUB)[0].oid.to_string();
+    for _ in 0..2 {
+        ledger(&broker, fill_event(&oid, "81", "bid", "0.0004")).await;
+    }
+    let mut cancelled = order_event(&oid, &client);
+    if let galata_wire::Event::OrderUpdate(ref mut o) = cancelled {
+        o.status = Some("canceled".into());
+    }
+    ledger(&broker, cancelled).await;
+    until_async("confirmed cancellation", || async {
+        key.read::<()>()
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .child(&client)
+            .unwrap()
+            .report()
+            .value
+            .state
+            == State::Cancelled
+    })
+    .await;
+    let (rev, state) = key.read::<()>().await.unwrap().unwrap();
+    assert_eq!(state.positions["BTC"], galata_wire::Num::new(4, 4));
+    let newer = key.commit(rev, &state).await.unwrap();
+    publish(&markets, &place(2), "continuous-stale").await;
+    until_async("stale writer refused", || async {
+        newest(&broker, "s1", "refusals")
+            .await
+            .is_some_and(|r| r["reason"] == "account checkpoint reservation failed")
+    })
+    .await;
+    assert_eq!(key.read::<()>().await.unwrap().unwrap().0, newer);
+    assert_eq!(placed(&venue), 1);
+    let mut cancel = place(3);
+    cancel.command = Command::CancelStrategy;
+    publish(&markets, &cancel, "continuous-cancel").await;
+    until("cancel after ownership loss", || {
+        venue.open_on(SUB).is_empty()
+    })
+    .await;
+    let _ = stop.send(());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Overlapping history after restart must not count the trade twice.
+    venue.with(|s| {
+        s.positions
+            .insert(SUB.into(), vec![("BTC".into(), "0.0004".into())]);
+        s.fills.insert(
+            SUB.into(),
+            vec![
+                serde_json::json!({"coin":"BTC","side":"B","sz":"0.0004","px":"41000",
+            "oid":oid.parse::<u64>().unwrap(),"tid":81,"cloid":client,"time":now_ms()}),
+            ],
+        );
+    });
+    let status = tempfile::tempdir().unwrap();
+    let stop = start_through(&broker, &venue, venue.clone(), status.path(), true).await;
+    until_async("new owner replays the same fill", || async {
+        let (revision, restored) = key.read::<()>().await.unwrap().unwrap();
+        revision > newer
+            && restored.positions["BTC"] == galata_wire::Num::new(4, 4)
+            && restored.child(&client).unwrap().report().value.state == State::Cancelled
+    })
+    .await;
+    assert_eq!(placed(&venue), 1);
+    // A conflicting replay must latch the block before a later command.
+    ledger(&broker, fill_event(&oid, "81", "ask", "0.0004")).await;
+    until("conflicting fill blocks the account", || {
+        std::fs::read(status.path().join("exec-hyperliquid.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .is_some_and(|r| r["accounts"]["acct_s1"]["recovery_blocked"] == true)
+    })
+    .await;
+    let (_, restored) = key.read::<()>().await.unwrap().unwrap();
+    assert_eq!(restored.positions["BTC"], galata_wire::Num::new(4, 4));
+    publish(&markets, &place(5), "continuous-conflict").await;
+    until_async("conflicting execution refused", || async {
+        newest(&broker, "s1", "refusals")
+            .await
+            .is_some_and(|r| r["reason"] == "account checkpoint requires reconciliation")
+    })
+    .await;
+    assert_eq!(placed(&venue), 1);
+    let _ = stop.send(());
+}

@@ -44,5 +44,6 @@ pub mod window;
 
 #[cfg(test)]
 mod both_venues;
+mod live_checkpoint;
 mod startup;
 mod worker;

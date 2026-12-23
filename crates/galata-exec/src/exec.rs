@@ -982,6 +982,7 @@ pub struct Exec<V: Venue> {
     /// TWAPs ended since last asked, with why: `client`, `venue: ...`,
     /// `finished`.
     ended_twaps: Vec<(Twap, String)>,
+    pub(crate) sessions: BTreeMap<String, crate::live_checkpoint::Session>,
     /// What it reports.
     pub report: Report,
 }
@@ -1026,6 +1027,7 @@ impl<V: Venue> Exec<V> {
             twaps: BTreeMap::new(),
             started_twaps: Vec::new(),
             ended_twaps: Vec::new(),
+            sessions: BTreeMap::new(),
             report,
         }
     }

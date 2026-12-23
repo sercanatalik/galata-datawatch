@@ -387,18 +387,14 @@ pub async fn serve<V: DeriveVenue>(
     for alias in &aliases {
         let sub = exec.subaccounts().0[alias];
         if serving.journal_placements {
-            let blocked = crate::startup::blocked(
-                &js,
-                VENUE,
-                alias,
-                crate::startup::derive(exec.venue(), sub),
-            )
-            .await;
-            exec.report
-                .accounts
-                .entry(alias.clone())
-                .or_default()
-                .recovery_blocked = blocked;
+            let evidence = crate::startup::derive(exec.venue(), sub);
+            match crate::startup::verify(&js, VENUE, alias, evidence).await {
+                Ok(Some(session)) => {
+                    exec.sessions.insert(alias.clone(), session);
+                }
+                Ok(None) => {}
+                Err(why) => crate::adapter::LiveAdapter::block(&mut exec, alias, why),
+            }
         }
         let mut window = Window::adopting(serving.adopt_after_ms);
         let unbuilt = match rebuild(
@@ -574,6 +570,7 @@ pub async fn serve<V: DeriveVenue>(
                 let Some(alias) = frame.subject.as_str().split('.').nth(2).map(str::to_string) else { continue };
                 let Some(window) = windows.get_mut(&alias) else { continue };
                 let Ok(envelope) = galata_broker::decode(&frame.payload) else { continue };
+                crate::adapter::LiveAdapter::observe_account(&mut exec, &alias, &envelope).await;
                 window.last_frame_ms = Some(now_ms());
                 let at_ms = envelope.at_micros.map_or_else(now_ms, |m| (m / 1_000) as u64);
                 match &envelope.event {

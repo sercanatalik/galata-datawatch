@@ -29,7 +29,7 @@ After routing and schema checks, the worker reserves the key at revision zero be
 
 A failed reservation prevents dispatch and the worker acknowledges the delivery after attempting to report uncertainty. If the final write fails, the initial claim still blocks a repeat. Each journal operation has a one-second timeout. Check the venue before retrying any uncertain request, including one with no visible record. Never switch IDs or clear a claim to force a retry.
 
-The bucket keeps the latest revision per key without expiry and refuses new writes at 4 MiB. Size the store, monitor capacity and define safe retention before rollout. The result stores the command, outcome category and any venue and client order ID pairs returned by the adapter. Earlier entries without mappings remain readable. Full account recovery still requires continuous account checkpointing, managed protection reconciliation and distributed signer fencing. Keep the feature disabled in production pending those checks.
+The bucket keeps the latest revision per key without expiry and refuses new writes at 4 MiB. Size the store, monitor capacity and define safe retention before rollout. The result stores the command, outcome category and any venue and client order ID pairs returned by the adapter. Earlier entries without mappings remain readable. Full account recovery still requires replacement history, managed protection reconciliation and distributed signer fencing. Keep the feature disabled in production pending those checks.
 
 ## Replaying a versioned checkpoint
 
@@ -43,7 +43,13 @@ With journaling enabled, both workers check for an existing account checkpoint a
 
 The verification timeout is five seconds per account. A full Hyperliquid page of 2,000 fills or Derive page of 1,000 trades, multiple Derive pages, unsupported account state, missing identifiers, a failed read or drift requires manual review. Affected accounts show `recovery_blocked` in the executor report. Placements and amendments are refused before reservation. Cancellation remains available. Reconcile the evidence and restart to recheck. Never delete a checkpoint to remove a block.
 
-The serving loops still write new placements to the journal separately. They do not continuously update the complete child and managed state in a versioned snapshot. A later restart can therefore require operator reconciliation. Keep production journaling disabled.
+### Continuous updates for verified accounts
+
+The worker keeps the revision returned by startup verification. For each supported placement it claims the placement ID, commits a pending child with its side and owner, runs the usual venue checks, dispatches, then records the result and completes the claim. The two writes use separate keys. A crash between them can leave a pending record that requires investigation. A revision conflict stops further risk additions. The worker never takes a newer revision to retry a failed write.
+
+This path covers ordinary strategy placements on the main Hyperliquid dex and immediate-or-cancel placements on Derive. Derive resting orders can acquire new venue IDs on renewal. Until replacement history is supported, enrolled accounts refuse those orders, amendments, named dex placements, triggers, attached orders and TWAPs. These restrictions apply only after verifying an existing account checkpoint.
+
+The account stream supplies fills and explicit venue cancellations. Fills are identified by order and trade, with direction checked against the reserved child. A cancellation request alone leaves the child unchanged. A conflicting execution, missing mapping, ambiguous dispatch or failed checkpoint write latches the recovery block. Cancellation remains available. A stale worker may already have signed a request before losing its revision. Keep production journaling disabled.
 
 ### Local executor ownership
 

@@ -51,6 +51,14 @@ pub(crate) async fn process<A: crate::adapter::LiveAdapter>(
         let _ = message.ack().await;
         return Some((command, outcome, name, Vec::new()));
     }
+    let alias = command.alias.as_str();
+    let enrolled = command.command.adds() && adapter.session(alias).is_some();
+    if enrolled && !crate::live_checkpoint::Session::supported(&command) {
+        let outcome = Outcome::Refused("unsupported for a checkpointed account".into());
+        let name = publish(js, venue, &command, &outcome).await;
+        let _ = message.ack().await;
+        return Some((command, outcome, name, Vec::new()));
+    }
     let durable =
         journal_placements && matches!(command.command, Command::Place(_) | Command::PlaceTwap(_));
     let claim = if durable {
@@ -63,6 +71,9 @@ pub(crate) async fn process<A: crate::adapter::LiveAdapter>(
         match Claim::begin(js, &command).await {
             Ok(claim) => Some(claim),
             Err(outcome) => {
+                if enrolled && matches!(outcome, Outcome::Failed(_)) {
+                    adapter.block(alias, "uncertain placement claim");
+                }
                 // No send on this branch, including an uncertain earlier claim.
                 let name = publish(js, venue, &command, &outcome).await;
                 let _ = message.ack().await;
@@ -73,6 +84,17 @@ pub(crate) async fn process<A: crate::adapter::LiveAdapter>(
         let _ = message.ack().await;
         None
     };
+    if enrolled
+        && let Some(session) = adapter.session(alias)
+        && let Err(why) = session.reserve(&command).await
+    {
+        adapter.block(alias, why);
+        let outcome = Outcome::Refused("account checkpoint reservation failed".into());
+        // No send. The placement claim remains pending for reconciliation.
+        let name = publish(js, venue, &command, &outcome).await;
+        let _ = message.ack().await;
+        return Some((command, outcome, name, Vec::new()));
+    }
     let outcome = if let Some(why) = too_old(&command, micros()) {
         why
     } else if let Err(why) = prepare(adapter, &command).await {
@@ -89,8 +111,17 @@ pub(crate) async fn process<A: crate::adapter::LiveAdapter>(
         .await
     };
     let learned = adapter.mappings();
+    if enrolled
+        && let Some(session) = adapter.session(alias)
+        && let Err(why) = session.finish(&command, &outcome, &learned).await
+    {
+        adapter.block(alias, why);
+    }
     if let Some(claim) = claim {
         if let Err(error) = claim.complete(&command, &outcome, &learned).await {
+            if enrolled {
+                adapter.block(alias, "placement result write failed");
+            }
             // The initial claim remains the barrier to another submission.
             tracing::error!(
                 id = command.message_id(),

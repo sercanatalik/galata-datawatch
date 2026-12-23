@@ -19,12 +19,12 @@ pub(crate) struct Evidence {
 
 // Only accounts with a pre-existing checkpoint have an inventory to compare.
 // Never bootstrap from the very same observations used to verify the account.
-pub(crate) async fn blocked(
+pub(crate) async fn verify(
     js: &jetstream::Context,
     venue: &str,
     alias: &str,
     read: impl Future<Output = Result<Evidence, &'static str>>,
-) -> bool {
+) -> Result<Option<crate::live_checkpoint::Session>, &'static str> {
     let check = async {
         let venue = Venue::new(venue).map_err(|_| "invalid venue")?;
         let alias = Account::new(alias).map_err(|_| "invalid alias")?;
@@ -38,7 +38,7 @@ pub(crate) async fn blocked(
             .await
             .map_err(|_| "unreadable or managed checkpoint")?
         else {
-            return Ok(());
+            return Ok(None);
         };
         let mut evidence = read.await?;
         evidence.fills.sort_by_key(|f| f.time_ms);
@@ -71,21 +71,19 @@ pub(crate) async fn blocked(
             open: Default::default(),
             managed: (),
         };
-        key.recover(previous, &inventory, facts)
+        let (revision, state) = key
+            .recover(previous, &inventory, facts)
             .await
             .map_err(|_| "checkpoint mismatch or stale revision")?;
-        Ok(())
+        Ok(Some(crate::live_checkpoint::Session {
+            bucket,
+            revision,
+            state,
+        }))
     };
-    match tokio::time::timeout(Duration::from_secs(5), check)
+    tokio::time::timeout(Duration::from_secs(5), check)
         .await
         .unwrap_or(Err("checkpoint verification timed out"))
-    {
-        Ok(()) => false,
-        Err(why) => {
-            tracing::warn!(venue, alias, why, "startup recovery blocks risk additions");
-            true
-        }
-    }
 }
 
 pub(crate) async fn hyperliquid<V: crate::venue::Venue>(

@@ -215,6 +215,18 @@ mod derive {
         pub mmp: Arc<MmpGate>,
     }
 
+    #[test]
+    fn checkpointed_derive_orders_require_stable_venue_identity() {
+        use crate::live_checkpoint::Session;
+        let mut m = Dx::message(Dx::ALIAS, "s1", Dx::place(&cloid(7, 1)));
+        assert!(!Session::supported(&m));
+        let Command::Place(p) = &mut m.command else {
+            unreachable!()
+        };
+        p.time_in_force = TimeInForce::Ioc;
+        assert!(Session::supported(&m));
+    }
+
     impl Bench for Dx {
         const VENUE: &'static str = "derive-xyz";
         const ALIAS: &'static str = "purse_s4";

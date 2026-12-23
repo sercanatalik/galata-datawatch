@@ -128,6 +128,7 @@ pub struct DeriveExec<V: DeriveVenue> {
     pricing: BTreeMap<String, Greeks>,
     marks: BTreeMap<String, (Decimal, i64)>,
     learned: Vec<(String, String)>,
+    pub(crate) sessions: BTreeMap<String, crate::live_checkpoint::Session>,
     /// What it reports.
     pub report: Report,
 }
@@ -208,6 +209,7 @@ impl<V: DeriveVenue> DeriveExec<V> {
             pricing: BTreeMap::new(),
             marks: BTreeMap::new(),
             learned: Vec::new(),
+            sessions: BTreeMap::new(),
             report,
         }
     }

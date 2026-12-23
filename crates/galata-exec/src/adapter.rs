@@ -31,12 +31,39 @@ impl<V: DeriveVenue> Adapter for DeriveExec<V> {
     }
 }
 
+type Sessions = std::collections::BTreeMap<String, crate::live_checkpoint::Session>;
+
 /// Consume the mappings once, before acknowledging the dispatch result.
 pub(crate) trait LiveAdapter: Adapter<Input = Delivery, Output = Outcome> {
     fn mappings(&mut self) -> Vec<(String, String)>;
     fn recovery_blocked(&self, alias: &str) -> bool;
+    fn session(&mut self, alias: &str) -> Option<&mut crate::live_checkpoint::Session> {
+        self.sessions_and_report().0.get_mut(alias)
+    }
+    fn sessions_and_report(&mut self) -> (&mut Sessions, &mut crate::exec::Report);
+    fn block(&mut self, alias: &str, why: &'static str) {
+        tracing::error!(alias, why, "account checkpoint requires reconciliation");
+        let (sessions, report) = self.sessions_and_report();
+        sessions.remove(alias);
+        report
+            .accounts
+            .entry(alias.to_owned())
+            .or_default()
+            .recovery_blocked = true;
+    }
+
+    async fn observe_account(&mut self, alias: &str, frame: &galata_wire::Envelope) {
+        if let Some(s) = self.session(alias)
+            && let Err(why) = s.ledger(frame).await
+        {
+            self.block(alias, why);
+        }
+    }
 }
 impl<V: Venue> LiveAdapter for Exec<V> {
+    fn sessions_and_report(&mut self) -> (&mut Sessions, &mut crate::exec::Report) {
+        (&mut self.sessions, &mut self.report)
+    }
     fn recovery_blocked(&self, alias: &str) -> bool {
         self.report
             .accounts
@@ -48,6 +75,9 @@ impl<V: Venue> LiveAdapter for Exec<V> {
     }
 }
 impl<V: DeriveVenue> LiveAdapter for DeriveExec<V> {
+    fn sessions_and_report(&mut self) -> (&mut Sessions, &mut crate::exec::Report) {
+        (&mut self.sessions, &mut self.report)
+    }
     fn recovery_blocked(&self, alias: &str) -> bool {
         self.report
             .accounts

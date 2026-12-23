@@ -1177,18 +1177,15 @@ pub async fn serve<V: Venue>(
     for alias in aliases {
         let sub = exec.sub_of(alias).expect("resolved");
         if journal_placements {
-            let blocked = crate::startup::blocked(
-                &js,
-                venue_name,
-                alias,
-                crate::startup::hyperliquid(venue, sub, exec.assets(), exec.is_shared(alias)),
-            )
-            .await;
-            exec.report
-                .accounts
-                .entry(alias.clone())
-                .or_default()
-                .recovery_blocked = blocked;
+            let evidence =
+                crate::startup::hyperliquid(venue, sub, exec.assets(), exec.is_shared(alias));
+            match crate::startup::verify(&js, venue_name, alias, evidence).await {
+                Ok(Some(session)) => {
+                    exec.sessions.insert(alias.clone(), session);
+                }
+                Ok(None) => {}
+                Err(why) => crate::adapter::LiveAdapter::block(&mut exec, alias, why),
+            }
         }
         if exec.is_shared(alias) {
             // A shared account: its position now, and no history.
@@ -1397,6 +1394,7 @@ pub async fn serve<V: Venue>(
                     let Ok(envelope) = galata_broker::decode(&frame.payload) else {
                         continue;
                     };
+                    crate::adapter::LiveAdapter::observe_account(&mut exec, &alias, &envelope).await;
                     window.last_frame_ms = Some(now_ms());
                     let at_ms = envelope.at_micros.map_or_else(now_ms, |m| (m / 1_000) as u64);
                     let shared = window.is_shared();

@@ -160,10 +160,36 @@ pub enum Fact {
 impl<T: PartialEq> Snapshot<T> {
     /// Consume the candidate so an invalid prefix cannot be committed.
     pub fn recover(
-        mut self,
+        self,
         facts: impl IntoIterator<Item = Observation>,
         inventory: &Inventory<T>,
     ) -> Result<Self, Error> {
+        let candidate = self.observe(facts)?;
+        candidate
+            .ready_for_handover(Some(inventory))
+            .then_some(candidate)
+            .ok_or(Error::Invalid)
+    }
+
+    /// Bind the order direction before sending, so the first fill must match.
+    pub fn reserve_directed(&mut self, child: Child, side: galata_wire::Side) -> Result<(), Error> {
+        let id = child.report.value.child_id.clone();
+        self.reserve(child)?;
+        self.fill_sides.insert(id, side);
+        Ok(())
+    }
+
+    /// Match ledger executions which carry only the venue order ID.
+    pub fn client_for_order(&self, order: &str) -> Option<&str> {
+        self.children
+            .values()
+            .find(|c| c.report.value.venue_id.as_deref() == Some(order))
+            .map(|c| c.report.value.client_id.as_str())
+    }
+
+    /// Fold authoritative events into an already verified session. This does
+    /// not establish ownership or replace the full inventory check at startup.
+    pub fn observe(mut self, facts: impl IntoIterator<Item = Observation>) -> Result<Self, Error> {
         let mut clients = BTreeMap::new();
         let mut orders = BTreeMap::new();
         for (id, child) in &self.children {
@@ -257,8 +283,6 @@ impl<T: PartialEq> Snapshot<T> {
                 _ => return Err(Error::Invalid),
             }
         }
-        self.ready_for_handover(Some(inventory))
-            .then_some(self)
-            .ok_or(Error::Invalid)
+        Ok(self)
     }
 }
