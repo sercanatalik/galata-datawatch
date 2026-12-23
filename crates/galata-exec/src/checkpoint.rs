@@ -249,3 +249,30 @@ impl Claim {
         Ok(())
     }
 }
+
+use galata_exec_core::recovery::controllers::{Controllers, Roster};
+
+impl Checkpoint<'_> {
+    /// Restore an already fenced controller set from an independently checked
+    /// roster and venue inventory. The supplied revision must predate the read.
+    /// Recovery cannot call a strategy, schedule retries or send venue orders.
+    pub async fn restore_controllers(
+        &self,
+        expected: u64,
+        inventory: &galata_exec_core::recovery::Inventory<Roster>,
+        frames: &[galata_wire::Envelope],
+    ) -> Result<(u64, Snapshot<Controllers>), String> {
+        let (revision, state) = self
+            .read::<Controllers>()
+            .await?
+            .ok_or("missing managed checkpoint")?;
+        if revision != expected || expected == 0 {
+            return Err("stale managed checkpoint".into());
+        }
+        let candidate = state
+            .restore_controllers(inventory, frames)
+            .map_err(|_| "unreconciled managed account")?;
+        let claimed = self.commit(expected, &candidate).await?;
+        Ok((claimed, candidate))
+    }
+}

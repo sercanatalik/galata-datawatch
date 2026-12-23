@@ -373,3 +373,6 @@ impl<T: PartialEq> Snapshot<T> {
         Ok(self)
     }
 }
+
+/// Typed controller recovery and owner-scoped observations.
+pub mod controllers;

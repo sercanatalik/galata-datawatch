@@ -1453,3 +1453,252 @@ async fn derive_renewal_keeps_predecessors_and_stops_on_a_stale_revision() {
     }
     assert!(restarted.handover(&inventory).await.is_ok());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn managed_recovery_restores_scoped_controllers_and_counts_each_fill_once() {
+    use galata_exec::checkpoint::Checkpoint;
+    use galata_exec_core::{
+        Child, Event, Operation,
+        orders::Instrument,
+        recovery::{
+            Inventory, Snapshot,
+            controllers::{Binding, ChildBinding, Controller, Controllers, Kind, Roster},
+        },
+        slot::Slot,
+        target::Target,
+        tracked::Tracked,
+    };
+    use galata_wire::{
+        Envelope, Num,
+        execution::{Mode, Owner, Permission, Scoped, State},
+    };
+    let broker = Broker::start();
+    let admin = as_identity(&broker, BUS_ADMIN, BUS_ADMIN_INBOX).await;
+    streams::apply(&admin).await;
+    let exec = as_identity(&broker, GALATA_EXEC, GALATA_EXEC_INBOX).await;
+    let kv = async_nats::jetstream::new(exec)
+        .get_key_value(streams::PLACEMENTS_BUCKET)
+        .await
+        .unwrap();
+    let m = place(1);
+    let key = Checkpoint::new(&kv, m.venue.clone(), m.alias.clone());
+    let instrument = Instrument::new("hyperliquid", "BTC");
+    let mut account = Snapshot::new(m.venue.clone(), m.alias.clone(), Controllers::default());
+    let mut roster = Roster::new();
+    let owner = Owner::Strategy("s1".into());
+    let other = Owner::Strategy("s2".into());
+    fn scoped<T>(m: &Message, id: &str, owner: &Owner, value: T) -> Scoped<T> {
+        Scoped {
+            venue: m.venue.clone(),
+            alias: m.alias.clone(),
+            ticker: Ticker::new("BTC").unwrap(),
+            intent_id: format!("intent-{id}"),
+            logical_id: id.into(),
+            owner: owner.clone(),
+            permission: Permission::AllowManaged,
+            value,
+        }
+    }
+    let mut slot = Slot::new(instrument.clone(), Side::Bid, Default::default());
+    for (id, client, oid, who) in [
+        ("quote", "client-a", "41", &owner),
+        ("single", "client-b", "42", &other),
+    ] {
+        let order: galata_wire::Order = serde_json::from_value(serde_json::json!({
+            "market":"BTC","side":"bid","order_id":oid,"client_id":client,"order_type":"Limit",
+            "limit_price":"41000","size":"1","remaining":"1","status":"open"
+        }))
+        .unwrap();
+        let (kind, controller) = if id == "quote" {
+            assert!(slot.adopt(&order, 1));
+            (Kind::Slot(Side::Bid), Controller::Slot(slot.clone()))
+        } else {
+            (
+                Kind::Tracked,
+                Controller::Tracked(Tracked::adopt(&order, instrument.clone(), 1).unwrap()),
+            )
+        };
+        let child = Child::new(
+            scoped(&m, id, who, Num::ONE),
+            id.into(),
+            client.into(),
+            Mode::Managed,
+        )
+        .unwrap();
+        account.reserve_directed(child, Side::Bid).unwrap();
+        account
+            .stage(id, 1, Event::Request(1, Operation::Place))
+            .unwrap();
+        account
+            .stage(id, 2, Event::Accepted(1, oid.into()))
+            .unwrap();
+        account
+            .managed
+            .entries
+            .insert(id.into(), scoped(&m, id, who, controller));
+        roster.insert(
+            id.into(),
+            scoped(
+                &m,
+                id,
+                who,
+                Binding {
+                    kind,
+                    children: [(
+                        client.into(),
+                        ChildBinding {
+                            id: id.into(),
+                            venue_id: oid.into(),
+                            side: Side::Bid,
+                            size: Num::ONE,
+                            price: Some(41000.into()),
+                            reduce_only: false,
+                        },
+                    )]
+                    .into(),
+                },
+            ),
+        );
+    }
+    let mut target = Target::new(instrument, Default::default());
+    target.set(Some(2.into()));
+    account.managed.entries.insert(
+        "goal".into(),
+        scoped(&m, "goal", &owner, Controller::Target(target.clone())),
+    );
+    roster.insert(
+        "goal".into(),
+        scoped(
+            &m,
+            "goal",
+            &owner,
+            Binding {
+                kind: Kind::Target,
+                children: Default::default(),
+            },
+        ),
+    );
+    let rev = key.commit(0, &account).await.unwrap();
+    let mut inventory = Inventory {
+        venue: m.venue.clone(),
+        alias: m.alias.clone(),
+        managed: roster,
+        open: [
+            ("client-a".into(), "41".into()),
+            ("client-b".into(), "42".into()),
+        ]
+        .into(),
+        positions: [("BTC".into(), Num::new(4, 1))].into(),
+    };
+    let frame =
+        |event| Envelope::for_account(m.venue.clone(), m.alias.clone(), Some(1000), 1000, event);
+    let fill = || frame(fill_event("41", "t1", "bid", "0.4"));
+    let (next, partial) = key
+        .restore_controllers(rev, &inventory, &[fill(), fill()])
+        .await
+        .unwrap();
+    let reports = partial.controller_reports(&owner);
+    assert_eq!(reports.len(), 2);
+    assert!(reports["goal"].is_empty());
+    assert_eq!(reports["quote"][0].value.state, State::Partial);
+    assert_eq!(reports["quote"][0].value.filled, Num::new(4, 1));
+    assert!(!reports.contains_key("single"));
+    assert_eq!(partial.controller_reports(&other).len(), 1);
+    assert!(key.restore_controllers(rev, &inventory, &[]).await.is_err());
+    inventory.managed.get_mut("quote").unwrap().owner = other;
+    assert!(
+        key.restore_controllers(next, &inventory, &[])
+            .await
+            .is_err()
+    );
+    inventory.managed.get_mut("quote").unwrap().owner = owner.clone();
+    let foreign = Envelope::for_account(
+        m.venue.clone(),
+        Account::new("other").unwrap(),
+        Some(1000),
+        1000,
+        fill().event,
+    );
+    assert!(
+        key.restore_controllers(next, &inventory, &[foreign])
+            .await
+            .is_err()
+    );
+    let quote = inventory.managed.get_mut("quote").unwrap();
+    quote.value.children.get_mut("client-a").unwrap().price = Some(Num::ONE);
+    assert!(
+        key.restore_controllers(next, &inventory, &[])
+            .await
+            .is_err()
+    );
+    inventory
+        .managed
+        .get_mut("quote")
+        .unwrap()
+        .value
+        .children
+        .get_mut("client-a")
+        .unwrap()
+        .price = Some(41000.into());
+    let mut conflict = fill();
+    if let galata_wire::Event::Fill(f) = &mut conflict.event {
+        f.price = Num::ONE;
+    }
+    assert!(
+        key.restore_controllers(next, &inventory, &[conflict])
+            .await
+            .is_err()
+    );
+    let mut cancel = order_event("41", "client-a");
+    if let galata_wire::Event::OrderUpdate(ref mut o) = cancel {
+        o.status = Some("cancelled".into());
+    }
+    assert!(
+        key.restore_controllers(next, &inventory, &[frame(cancel.clone())])
+            .await
+            .is_err()
+    );
+    assert_eq!(key.read::<Controllers>().await.unwrap().unwrap().0, next);
+    inventory.open.remove(&("client-a".into(), "41".into()));
+    let mut overflow = frame(cancel.clone());
+    overflow.at_micros = Some(i64::MAX);
+    assert!(
+        key.restore_controllers(next, &inventory, &[overflow])
+            .await
+            .is_err()
+    );
+    let restarted = Checkpoint::new(&kv, m.venue.clone(), m.alias.clone());
+    let (last, restored) = restarted
+        .restore_controllers(next, &inventory, &[fill(), frame(cancel.clone())])
+        .await
+        .unwrap();
+    let Controller::Slot(slot) = &restored.managed.entries["quote"].value else {
+        panic!()
+    };
+    assert_eq!(slot.waits_until(), 30_001_000);
+    assert_eq!(slot.ended()[0].filled(), Num::new(4, 1));
+    assert_eq!(
+        restored.managed.entries["goal"].value,
+        Controller::Target(target)
+    );
+    let (revision, again) = restarted
+        .restore_controllers(last, &inventory, &[fill(), frame(cancel)])
+        .await
+        .unwrap();
+    assert_eq!(again.managed, restored.managed);
+    inventory.positions.insert("BTC".into(), Num::new(5, 1));
+    let late = || frame(fill_event("41", "late", "bid", "0.1"));
+    let (_, after) = restarted
+        .restore_controllers(revision, &inventory, &[late(), late()])
+        .await
+        .unwrap();
+    let Controller::Slot(slot) = &after.managed.entries["quote"].value else {
+        panic!()
+    };
+    assert_eq!(slot.waits_until(), 30_001_000);
+    assert_eq!(slot.ended()[0].filled(), Num::new(5, 1));
+    assert_eq!(
+        after.controller_reports(&owner)["quote"][0].value.state,
+        State::Cancelled
+    );
+}

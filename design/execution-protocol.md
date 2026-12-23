@@ -59,6 +59,17 @@ The current ID alone enters the open inventory. Earlier IDs remain mapped to the
 
 A checkpoint with replacement history requires a reader that understands predecessor IDs. Keep older binaries away from these accounts during rollback. Startup cleanup still requires evidence of each closed order. Neither signature expiry nor absence from an open-order list proves cancellation.
 
+### Managed controller recovery
+
+Use `Snapshot<Controllers>` for a dedicated managed account. The executor checkpoint API restores tracked orders, quote slots and position targets together. This is a passive recovery operation. It cannot call a strategy, sign a request or start a retry.
+
+1. Fence the previous signer and read the current revision before collecting evidence. Build the roster independently from authenticated intent records and confirmed order terms. Include every active and retained order, its client and venue IDs, side, quantity, limit and reduce-only flag. Each controller requires explicit managed permission.
+2. Collect ordered account fills and confirmed cancellations or full-fill updates. Include the executions before the corresponding full-fill notice. Supply the final positions and all working client and venue ID pairs. A missing order alone cannot close a child.
+3. Call `Checkpoint::restore_controllers` with the initial revision, inventory and events. The executor checks the roster and child state before and after replay. A conflicting event or revision aborts the write. Re-read after an uncertain write acknowledgement.
+4. Use `controller_reports` with the authenticated owner to read normalized child reports. An idle target returns an empty list. Retry deadlines, desired quotes, targets and retained orders remain in the executor snapshot.
+
+This API requires a complete managed account, with no pending requests, ambiguous outcomes, unverified amendments or Derive predecessor chains. Mixed native and managed accounts, independent roster collection and live scheduling are still outside the serving path. The legacy workers continue to block managed snapshots. Keep automatic controller takeover disabled.
+
 ### Local executor ownership
 
 The binary holds an exclusive OS lock on `.exec-<venue>.lock` in the configured status directory before loading signing credentials. Leave the file in place across restarts. The operating system releases the lock on process exit. The independent guard remains separate. Other hosts, other status directories and older binaries can still use credentials. Fence the previous signer independently before any transfer of authority.

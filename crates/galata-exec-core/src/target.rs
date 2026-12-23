@@ -153,6 +153,11 @@ impl Target {
         }
     }
 
+    /// The instrument bound to this controller even when it has no order.
+    pub fn instrument(&self) -> &Instrument {
+        &self.instrument
+    }
+
     /// Its settings, to change.
     pub fn settings_mut(&mut self) -> &mut TargetSettings {
         &mut self.settings

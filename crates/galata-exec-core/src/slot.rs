@@ -164,6 +164,16 @@ impl Slot {
         }
     }
 
+    /// The instrument bound to this controller even when it has no order.
+    pub fn instrument(&self) -> &Instrument {
+        &self.instrument
+    }
+
+    /// The side this slot maintains.
+    pub fn side(&self) -> Side {
+        self.side
+    }
+
     /// Its settings, to change.
     pub fn settings_mut(&mut self) -> &mut SlotSettings {
         &mut self.settings
