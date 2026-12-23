@@ -110,6 +110,8 @@ pub enum Input {
     Timer,
     /// Placement confirmation unavailable. The runner ID remains outstanding.
     Uncertain(String),
+    /// Executor reserved the cancellation in its account checkpoint.
+    WithdrawalOwned(String),
     /// galata-markets refused what was sent under this client id.
     Refused {
         /// The order's client id, or `cancel_all`.
@@ -508,6 +510,10 @@ impl Core {
                 self.call("on_listing", now_micros, |algo, ctx| {
                     algo.on_listing(ctx, &listing)
                 })
+            }
+            Input::WithdrawalOwned(id) => {
+                self.registry.delegate(id);
+                Ok(Vec::new())
             }
             Input::Uncertain(id) => {
                 self.call("on_uncertain", now_micros, |algo, _| algo.on_uncertain(&id))
@@ -1835,6 +1841,28 @@ mod tests {
             std::slice::from_ref(client_order_id)
         );
         assert!(core.handle(tick(), 3).unwrap().is_empty());
+        core.handle(Input::WithdrawalOwned("another".into()), 4)
+            .unwrap();
+        let cancel = core.handle(tick(), 31_000_000).unwrap();
+        assert!(
+            matches!(&cancel[..],[Out::Send{intent:Intent::Cancel{client_order_id:id},..}] if id==client_order_id)
+        );
+        core.handle(Input::WithdrawalOwned(client_order_id.clone()), 32_000_000)
+            .unwrap();
+        core.restart_strategy(make(), 33_000_000).unwrap();
+        for at in [65_000_000, 100_000_000, 135_000_000] {
+            assert!(core.handle(tick(), at).unwrap().is_empty());
+        }
+        assert!(core.registry.owned(client_order_id));
+        core.handle(
+            Input::Refused {
+                client_order_id: client_order_id.clone(),
+                reason: "cancel refused".into(),
+            },
+            136_000_000,
+        )
+        .unwrap();
+        assert!(!core.registry.owned(client_order_id));
     }
 
     fn btc() -> Scope {

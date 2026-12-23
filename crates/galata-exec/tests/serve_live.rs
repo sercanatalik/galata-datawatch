@@ -2115,7 +2115,13 @@ async fn enrolled_withdrawals_survive_runner_loss_and_fence_stale_retries() {
             read().await.1.managed.unwrap().attempts(&id) == Some(1)
         })
         .await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        until_async("withdrawal ownership", || async {
+            newest(&broker, "s1", "order_updates")
+                .await
+                .is_some_and(|n| n["status"] == "withdrawal_owned" && n["cloid"] == id)
+        })
+        .await;
+        assert!(newest(&broker, "s2", "order_updates").await.is_none());
         assert_eq!(venue.open_on(SUB).len(), 1);
         let (rev, state) = read().await;
         if seq == 2 {

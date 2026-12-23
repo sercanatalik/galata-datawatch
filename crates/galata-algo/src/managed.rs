@@ -155,7 +155,9 @@ impl Withdrawals {
     }
     fn send(&mut self, ctx: &mut Ctx) {
         for p in &self.pending {
-            ctx.cancel(&p.id);
+            if !ctx.registry.owned(&p.id) {
+                ctx.cancel(&p.id);
+            }
         }
         self.since = ctx.now_micros();
         self.attempts = self.attempts.saturating_add(1);
@@ -164,7 +166,7 @@ impl Withdrawals {
     pub fn waiting(&mut self, ctx: &mut Ctx, timeout: i64) -> bool {
         if !self.pending.is_empty() && ctx.now_micros().saturating_sub(self.since) >= timeout {
             if self.attempts >= 2 {
-                self.pending.retain(|p| p.seen);
+                self.pending.retain(|p| p.seen || ctx.registry.owned(&p.id));
             }
             self.send(ctx);
         }
@@ -208,7 +210,7 @@ use galata_wire::{Envelope, Side};
 pub struct Handle(usize);
 
 #[derive(Default, Clone, Debug)]
-pub(crate) struct Registry(Vec<InstrumentState>);
+pub(crate) struct Registry(Vec<InstrumentState>, std::collections::BTreeSet<String>);
 
 #[derive(Clone, Debug)]
 struct InstrumentState {
@@ -225,6 +227,12 @@ fn index(side: Side) -> usize {
 }
 
 impl Registry {
+    pub(crate) fn owned(&self, id: &str) -> bool {
+        self.1.contains(id)
+    }
+    pub(crate) fn delegate(&mut self, id: String) {
+        self.1.insert(id);
+    }
     fn handle(&mut self, instrument: &Instrument) -> Handle {
         if let Some(n) = self.0.iter().position(|s| s.instrument == *instrument) {
             return Handle(n);
@@ -242,6 +250,15 @@ impl Registry {
     }
 
     pub(crate) fn account(&mut self, event: &Envelope, now: i64) {
+        if let galata_wire::Event::OrderUpdate(o) = &event.event
+            && matches!(
+                o.status.as_deref(),
+                Some("cancelled" | "canceled" | "filled" | "expired" | "rejected")
+            )
+            && let Some(id) = &o.client_id
+        {
+            self.1.remove(id);
+        }
         for inst in &mut self.0 {
             inst.ended_side = None;
             for (i, slot) in inst.slots.iter_mut().enumerate() {
@@ -259,6 +276,7 @@ impl Registry {
     }
 
     pub(crate) fn refused(&mut self, id: &str, now: i64) {
+        self.1.remove(id);
         for inst in &mut self.0 {
             for (i, slot) in inst.slots.iter_mut().enumerate() {
                 inst.refused[i] = slot.as_mut().and_then(|s| s.on_refused(id, now));
@@ -305,9 +323,9 @@ impl Handle {
             .contains(&Some(Refusal::Cancel))
     }
     fn edit<R>(self, ctx: &mut Ctx, f: impl FnOnce(&mut InstrumentState, &mut Ctx) -> R) -> R {
-        let mut registry = std::mem::take(ctx.registry);
-        let result = f(&mut registry.0[self.0], ctx);
-        *ctx.registry = registry;
+        let mut instruments = std::mem::take(&mut ctx.registry.0);
+        let result = f(&mut instruments[self.0], ctx);
+        ctx.registry.0 = instruments;
         result
     }
     /// Submit the desired quote, with optional price and size tolerances.

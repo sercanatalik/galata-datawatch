@@ -558,7 +558,7 @@ impl Tracked {
         touch: Option<Touch>,
     ) -> Stepped {
         let now = ctx.now_micros();
-        if !self.is_live() {
+        if !self.is_live() || (self.state == State::Cancelling && ctx.withdrawal_owned(&self.id)) {
             return Stepped::Nothing;
         }
         if self.immediate {

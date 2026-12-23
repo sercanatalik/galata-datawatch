@@ -139,6 +139,21 @@ pub(crate) async fn process<A: crate::adapter::LiveAdapter>(
     {
         adapter.block(alias, why);
     }
+    if tracked
+        && !adapter.recovery_blocked(alias)
+        && matches!(outcome, Outcome::Sent(_) | Outcome::Failed(_))
+    {
+        let notice = serde_json::json!({
+            "by":"exec", "status":"withdrawal_owned",
+            "cloid":command.command.cloid(), "at_ms":now_ms()
+        });
+        send(
+            js,
+            strategy_subject(venue, alias, &command.strategy, "order_updates"),
+            &notice,
+        )
+        .await;
+    }
     if track {
         let _ = message.ack().await;
     }

@@ -509,9 +509,15 @@ pub async fn real_account(
                 "order_updates" => {
                     serde_json::from_slice::<galata_wire::exec::window::OrderUpdate>(p)
                         .ok()
-                        .filter(|u| u.by == "exec" && u.status == "unknown")
-                        .and_then(|u| crate::real::runner_id(name, &u.cloid))
-                        .map(Input::Uncertain)
+                        .filter(|u| u.by == "exec")
+                        .and_then(|u| {
+                            let id = crate::real::runner_id(name, &u.cloid)?;
+                            match u.status.as_str() {
+                                "unknown" => Some(Input::Uncertain(id)),
+                                "withdrawal_owned" => Some(Input::WithdrawalOwned(id)),
+                                _ => None,
+                            }
+                        })
                 }
                 "refusals" => serde_json::from_slice::<Refusal>(p).ok().map(|r| {
                     let (client_order_id, reason) = crate::real::refused(name, &r);

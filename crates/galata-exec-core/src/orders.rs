@@ -177,6 +177,10 @@ pub trait Context {
     fn place(&mut self, order: Order) -> String;
     /// Queue withdrawal by client id.
     fn cancel(&mut self, client_order_id: &str);
+    /// Whether the executor acknowledged responsibility for this cancellation.
+    fn withdrawal_owned(&self, _id: &str) -> bool {
+        false
+    }
     /// Queue a revision of a working order.
     fn amend(&mut self, client_order_id: &str, price: Option<Num>, size: Option<Num>);
     /// Current input time.

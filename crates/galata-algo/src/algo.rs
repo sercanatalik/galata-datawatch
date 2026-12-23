@@ -853,6 +853,9 @@ impl galata_exec_core::orders::Context for Ctx<'_> {
     fn place(&mut self, order: Order) -> String {
         self.place(order)
     }
+    fn withdrawal_owned(&self, id: &str) -> bool {
+        self.registry.owned(id)
+    }
     fn cancel(&mut self, client_order_id: &str) {
         self.cancel(client_order_id)
     }
