@@ -1000,3 +1000,99 @@ async fn durable_placements_survive_restart_and_store_failure_does_not_hold_a_ca
     assert!(kv.get(key(1)).await.unwrap().is_some());
     let _ = stop.send(());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_replays_verified_history_and_keeps_cancels_available_on_drift() {
+    use galata_exec::checkpoint::Checkpoint;
+    use galata_exec_core::{Child, Event, Operation, recovery::Snapshot};
+    use galata_wire::execution::{Mode, Owner, Permission, Scoped};
+    let broker = Broker::start();
+    let admin = as_identity(&broker, BUS_ADMIN, BUS_ADMIN_INBOX).await;
+    streams::apply(&admin).await;
+    let markets = as_identity(&broker, GALATA_MARKETS, GALATA_MARKETS_INBOX).await;
+    record(&markets, "a1", "s1", 7).await;
+    let exec = as_identity(&broker, GALATA_EXEC, GALATA_EXEC_INBOX).await;
+    let kv = async_nats::jetstream::new(exec)
+        .get_key_value(streams::PLACEMENTS_BUCKET)
+        .await
+        .unwrap();
+    let m = place(1);
+    let client = m.command.cloid().unwrap().to_string();
+    let key = Checkpoint::new(&kv, m.venue.clone(), m.alias.clone());
+    let mut state = Snapshot::new(m.venue.clone(), m.alias.clone(), ());
+    state
+        .reserve(
+            Child::new(
+                Scoped {
+                    venue: m.venue,
+                    alias: m.alias,
+                    ticker: Ticker::new("BTC").unwrap(),
+                    owner: Owner::Strategy("s1".into()),
+                    intent_id: "entry".into(),
+                    logical_id: "entry".into(),
+                    permission: Permission::NativeOnly,
+                    value: 1.into(),
+                },
+                "child".into(),
+                client.clone(),
+                Mode::Native,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    state
+        .stage("child", 1, Event::Request(1, Operation::Place))
+        .unwrap();
+    state
+        .stage("child", 2, Event::Accepted(1, "42".into()))
+        .unwrap();
+    let original = key.commit(0, &state).await.unwrap();
+    let venue = Standin::default();
+    venue.with(|s| {
+        s.positions.insert(SUB.into(),vec![("BTC".into(),"1".into())]);
+        s.fills.insert(SUB.into(),vec![serde_json::json!({"coin":"BTC","side":"B","sz":"1","px":"40000","oid":42,"tid":80,"cloid":client,"time":now_ms()})]);
+    });
+    let status = tempfile::tempdir().unwrap();
+    let stop = start_through(&broker, &venue, venue.clone(), status.path(), true).await;
+    until_async("verified startup fill", || async {
+        key.read::<()>()
+            .await
+            .unwrap()
+            .is_some_and(|(rev, s)| rev > original && s.positions.get("BTC") == Some(&1.into()))
+    })
+    .await;
+    let verified = key.read::<()>().await.unwrap().unwrap().0;
+    let _ = stop.send(());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    venue.with(|s| {
+        s.positions
+            .insert(SUB.into(), vec![("BTC".into(), "2".into())]);
+    });
+    let status = tempfile::tempdir().unwrap();
+    let stop = start_through(&broker, &venue, venue.clone(), status.path(), true).await;
+    until("recovery block", || {
+        std::fs::read(status.path().join("exec-hyperliquid.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .is_some_and(|r| r["accounts"]["acct_s1"]["recovery_blocked"] == true)
+    })
+    .await;
+    publish(&markets, &place(2), "startup-drift").await;
+    until_async("reconciliation refusal", || async {
+        newest(&broker, "s1", "refusals")
+            .await
+            .is_some_and(|r| r["reason"] == "account checkpoint requires reconciliation")
+    })
+    .await;
+    assert_eq!(placed(&venue), 0);
+    assert_eq!(key.read::<()>().await.unwrap().unwrap().0, verified);
+    venue.rest(SUB, place(3).command.cloid());
+    let mut cancel = place(4);
+    cancel.command = Command::CancelStrategy;
+    publish(&markets, &cancel, "startup-cancel").await;
+    until("cancel on blocked account", || {
+        venue.open_on(SUB).is_empty()
+    })
+    .await;
+    let _ = stop.send(());
+}

@@ -34,13 +34,26 @@ impl<V: DeriveVenue> Adapter for DeriveExec<V> {
 /// Consume the mappings once, before acknowledging the dispatch result.
 pub(crate) trait LiveAdapter: Adapter<Input = Delivery, Output = Outcome> {
     fn mappings(&mut self) -> Vec<(String, String)>;
+    fn recovery_blocked(&self, alias: &str) -> bool;
 }
 impl<V: Venue> LiveAdapter for Exec<V> {
+    fn recovery_blocked(&self, alias: &str) -> bool {
+        self.report
+            .accounts
+            .get(alias)
+            .is_some_and(|a| a.recovery_blocked)
+    }
     fn mappings(&mut self) -> Vec<(String, String)> {
         self.take_learned()
     }
 }
 impl<V: DeriveVenue> LiveAdapter for DeriveExec<V> {
+    fn recovery_blocked(&self, alias: &str) -> bool {
+        self.report
+            .accounts
+            .get(alias)
+            .is_some_and(|a| a.recovery_blocked)
+    }
     fn mappings(&mut self) -> Vec<(String, String)> {
         self.take_learned()
     }

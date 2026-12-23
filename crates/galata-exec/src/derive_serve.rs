@@ -386,6 +386,20 @@ pub async fn serve<V: DeriveVenue>(
     let mut windows: BTreeMap<String, Window> = BTreeMap::new();
     for alias in &aliases {
         let sub = exec.subaccounts().0[alias];
+        if serving.journal_placements {
+            let blocked = crate::startup::blocked(
+                &js,
+                VENUE,
+                alias,
+                crate::startup::derive(exec.venue(), sub),
+            )
+            .await;
+            exec.report
+                .accounts
+                .entry(alias.clone())
+                .or_default()
+                .recovery_blocked = blocked;
+        }
         let mut window = Window::adopting(serving.adopt_after_ms);
         let unbuilt = match rebuild(
             exec.venue(),

@@ -68,6 +68,7 @@ async fn start(venue: &str) -> Result<(), String> {
     let config = FileSource::from_env("config/datawatch.toml")
         .and_then(|source| Config::load(&source, &Resolver))
         .map_err(|e| e.to_string())?;
+    let _executor_lock = galata_exec::run::executor_lock(&config.paths.status, venue)?;
     let secrets = EnvSecrets;
     // Derive's module (`add-derive-algo-execution`): its own start checks and
     // serving; nothing of Hyperliquid's below is started for it.

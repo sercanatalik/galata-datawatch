@@ -45,6 +45,12 @@ pub(crate) async fn process<A: crate::adapter::LiveAdapter>(
             return None;
         }
     };
+    if command.command.adds() && adapter.recovery_blocked(command.alias.as_str()) {
+        let outcome = Outcome::Refused("account checkpoint requires reconciliation".into());
+        let name = publish(js, venue, &command, &outcome).await;
+        let _ = message.ack().await;
+        return Some((command, outcome, name, Vec::new()));
+    }
     let durable =
         journal_placements && matches!(command.command, Command::Place(_) | Command::PlaceTwap(_));
     let claim = if durable {

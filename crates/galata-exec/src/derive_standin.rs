@@ -60,6 +60,8 @@ pub struct State {
     pub tickers: BTreeMap<String, Value>,
     /// The wallet's trades, as `private/get_trade_history` lists them.
     pub trades: Vec<Value>,
+    /// Position rows returned by private/get_positions for each subaccount.
+    pub positions: BTreeMap<u64, Vec<Value>>,
     /// The subaccounts whose `private/cancel_all` is refused, and why.
     pub refuse_cancel_all: BTreeMap<u64, String>,
 }
@@ -404,6 +406,11 @@ impl DeriveVenue for DeriveStandin {
                         .cloned()
                         .collect();
                     Ok(json!({ "orders": kept }))
+                }
+                "private/get_positions" => {
+                    let id = params["subaccount_id"].as_u64().unwrap_or_default();
+                    let positions = s.positions.get(&id).map(Vec::as_slice).unwrap_or_default();
+                    Ok(json!({"subaccount_id":id, "positions":positions}))
                 }
                 "private/get_open_orders" => {
                     let id = params["subaccount_id"].clone();

@@ -730,3 +730,30 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+/// Keep the returned handle alive until all signing work has stopped.
+/// The file must remain in place so every process locks the same inode.
+pub fn executor_lock(folder: &Path, venue: &str) -> Result<std::fs::File, String> {
+    let venue = galata_wire::Venue::new(venue).map_err(|_| "invalid executor venue")?;
+    std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(folder.join(format!(".exec-{venue}.lock")))
+        .map_err(|e| e.to_string())?;
+    file.try_lock()
+        .map_err(|e| format!("cannot exclusively lock the local {venue} executor: {e}"))?;
+    Ok(file)
+}
+
+#[test]
+fn local_executor_exclusion_lasts_until_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = executor_lock(dir.path(), "hyperliquid").unwrap();
+    assert!(executor_lock(dir.path(), "hyperliquid").is_err());
+    assert!(executor_lock(dir.path(), "derive-xyz").is_ok());
+    drop(lock);
+    assert!(executor_lock(dir.path(), "hyperliquid").is_ok());
+}

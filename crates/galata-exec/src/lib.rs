@@ -44,4 +44,5 @@ pub mod window;
 
 #[cfg(test)]
 mod both_venues;
+mod startup;
 mod worker;

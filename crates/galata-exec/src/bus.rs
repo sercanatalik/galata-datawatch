@@ -1176,6 +1176,20 @@ pub async fn serve<V: Venue>(
     let mut windows: BTreeMap<String, Window> = BTreeMap::new();
     for alias in aliases {
         let sub = exec.sub_of(alias).expect("resolved");
+        if journal_placements {
+            let blocked = crate::startup::blocked(
+                &js,
+                venue_name,
+                alias,
+                crate::startup::hyperliquid(venue, sub, exec.assets(), exec.is_shared(alias)),
+            )
+            .await;
+            exec.report
+                .accounts
+                .entry(alias.clone())
+                .or_default()
+                .recovery_blocked = blocked;
+        }
         if exec.is_shared(alias) {
             // A shared account: its position now, and no history.
             let (window, unbuilt) = match record_shared(venue, sub, exec.assets()).await {

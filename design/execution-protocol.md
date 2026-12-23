@@ -29,7 +29,7 @@ After routing and schema checks, the worker reserves the key at revision zero be
 
 A failed reservation prevents dispatch and the worker acknowledges the delivery after attempting to report uncertainty. If the final write fails, the initial claim still blocks a repeat. Each journal operation has a one-second timeout. Check the venue before retrying any uncertain request, including one with no visible record. Never switch IDs or clear a claim to force a retry.
 
-The bucket keeps the latest revision per key without expiry and refuses new writes at 4 MiB. Size the store, monitor capacity and define safe retention before rollout. The result stores the command, outcome category and any venue and client order ID pairs returned by the adapter. Earlier entries without mappings remain readable. Full account recovery still requires venue history collection, startup reconciliation and signer fencing. Keep the feature disabled in production pending those checks.
+The bucket keeps the latest revision per key without expiry and refuses new writes at 4 MiB. Size the store, monitor capacity and define safe retention before rollout. The result stores the command, outcome category and any venue and client order ID pairs returned by the adapter. Earlier entries without mappings remain readable. Full account recovery still requires continuous account checkpointing, managed protection reconciliation and distributed signer fencing. Keep the feature disabled in production pending those checks.
 
 ## Replaying a versioned checkpoint
 
@@ -37,7 +37,17 @@ Use `Checkpoint::read` before collecting venue history. Keep the revision and sn
 
 Recovery checks the venue, account, instrument and both order identifiers. It deduplicates fills per child, compares projected positions, working orders and managed state, then writes one revision. A stale revision or mismatch requires a fresh read. A lost write acknowledgement requires rereading the checkpoint before acting. No replay operation issues venue commands.
 
-The legacy workers record placement mappings. They do not yet construct the full observation batch or automatically claim a versioned checkpoint. Keep unresolved amendments, missing protection and unknown outcomes under review.
+### Startup checks
+
+With journaling enabled, both workers check for an existing account checkpoint after startup cleanup. A missing checkpoint keeps the placement journal path. No account is automatically enrolled. Dedicated accounts with an unmanaged checkpoint (unit managed state) replay attributed trades against existing order mappings and compare the resulting positions to an independent venue read. This path requires an empty post-cleanup order set. It never infers a cancellation from an absent order.
+
+The verification timeout is five seconds per account. A full Hyperliquid page of 2,000 fills or Derive page of 1,000 trades, multiple Derive pages, unsupported account state, missing identifiers, a failed read or drift requires manual review. Affected accounts show `recovery_blocked` in the executor report. Placements and amendments are refused before reservation. Cancellation remains available. Reconcile the evidence and restart to recheck. Never delete a checkpoint to remove a block.
+
+The serving loops still write new placements to the journal separately. They do not continuously update the complete child and managed state in a versioned snapshot. A later restart can therefore require operator reconciliation. Keep production journaling disabled.
+
+### Local executor ownership
+
+The binary holds an exclusive OS lock on `.exec-<venue>.lock` in the configured status directory before loading signing credentials. Leave the file in place across restarts. The operating system releases the lock on process exit. The independent guard remains separate. Other hosts, other status directories and older binaries can still use credentials. Fence the previous signer independently before any transfer of authority.
 
 ## Conditional protection
 

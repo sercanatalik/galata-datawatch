@@ -579,6 +579,9 @@ pub struct AccountReport {
     pub window_rebuilt: bool,
     /// Why it could not be, while it cannot.
     pub window_unbuilt: Option<String>,
+    /// Startup could not verify this account's execution checkpoint.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub recovery_blocked: bool,
     /// Coins whose strategies do not sum to the venue's position.
     pub mismatched: Vec<String>,
     /// Coins no algo's fills were seen on, with when.
