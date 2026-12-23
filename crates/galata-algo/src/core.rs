@@ -112,6 +112,8 @@ pub enum Input {
     Uncertain(String),
     /// Executor reserved the cancellation in its account checkpoint.
     WithdrawalOwned(String),
+    /// Executor no longer retries the cancellation. The order may still rest.
+    WithdrawalReleased(String),
     /// galata-markets refused what was sent under this client id.
     Refused {
         /// The order's client id, or `cancel_all`.
@@ -513,6 +515,10 @@ impl Core {
             }
             Input::WithdrawalOwned(id) => {
                 self.registry.delegate(id);
+                Ok(Vec::new())
+            }
+            Input::WithdrawalReleased(id) => {
+                self.registry.reclaim(&id);
                 Ok(Vec::new())
             }
             Input::Uncertain(id) => {
@@ -1854,6 +1860,19 @@ mod tests {
             assert!(core.handle(tick(), at).unwrap().is_empty());
         }
         assert!(core.registry.owned(client_order_id));
+        // Given back: the order is still held, and its cancel goes out again.
+        core.handle(
+            Input::WithdrawalReleased(client_order_id.clone()),
+            135_500_000,
+        )
+        .unwrap();
+        assert!(!core.registry.owned(client_order_id));
+        let again = core.handle(tick(), 135_600_000).unwrap();
+        assert!(
+            matches!(&again[..],[Out::Send{intent:Intent::Cancel{client_order_id:id},..}] if id==client_order_id)
+        );
+        core.handle(Input::WithdrawalOwned(client_order_id.clone()), 135_700_000)
+            .unwrap();
         core.handle(
             Input::Refused {
                 client_order_id: client_order_id.clone(),

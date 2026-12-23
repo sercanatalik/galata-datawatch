@@ -182,6 +182,34 @@ pub(crate) async fn process<A: crate::adapter::LiveAdapter>(
     Some((command, outcome, name, learned))
 }
 
+/// Give each withdrawal of a blocked account back to its strategy, which
+/// resumes its own cancellation timer. Not a refusal: a strategy reads a
+/// refused cancel as an order that is gone, and this one may still rest.
+pub(crate) async fn release<A: crate::adapter::LiveAdapter>(
+    js: &jetstream::Context,
+    venue: &str,
+    adapter: &mut A,
+) {
+    for r in std::mem::take(adapter.released()) {
+        tracing::warn!(
+            alias = r.alias,
+            strategy = r.strategy,
+            cloid = r.cloid,
+            "withdrawal returned to its strategy"
+        );
+        let notice = serde_json::json!({
+            "by":"exec", "status":"withdrawal_released",
+            "cloid":r.cloid, "at_ms":now_ms()
+        });
+        send(
+            js,
+            strategy_subject(venue, &r.alias, &r.strategy, "order_updates"),
+            &notice,
+        )
+        .await;
+    }
+}
+
 /// At most one withdrawal per tick. No placement can enter this path.
 pub(crate) async fn retry_due<A: crate::adapter::LiveAdapter>(
     js: &jetstream::Context,

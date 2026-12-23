@@ -34,6 +34,8 @@ Order reports include ownership, lifecycle, enforcement mode and outage
 behavior. A placement with an unreadable venue response requires
 reconciliation. The [execution guide](design/execution-protocol.md)
 describes the shared worker, managed controllers and rollout limits.
+When an account is blocked, each cancellation its executor was retrying goes
+back to the strategy that asked for it, as `withdrawal_released`.
 
 **The owner's clients act on any order no algo placed** (`add-telegram-app`).
 `PATCH` and `DELETE /v1/exec/{venue}/{alias}/venue-orders/{oid}` let `desk`

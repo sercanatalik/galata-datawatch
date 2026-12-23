@@ -2246,6 +2246,19 @@ async fn enrolled_withdrawals_survive_runner_loss_and_fence_stale_retries() {
             .await;
             assert_eq!(read().await.0, successor);
             assert_eq!(venue.open_on(SUB).len(), 1);
+            until_async("withdrawal returned to its strategy", || async {
+                newest(&broker, "s1", "order_updates")
+                    .await
+                    .is_some_and(|n| n["status"] == "withdrawal_released" && n["cloid"] == id)
+            })
+            .await;
+            assert!(newest(&broker, "s1", "refusals").await.is_none());
+            // The strategy's own cancel now reaches the venue.
+            publish(&markets, &m, "withdraw-after-release").await;
+            until("the released cancel reaches the venue", || {
+                venue.open_on(SUB).is_empty()
+            })
+            .await;
             assert!(
                 key.transfer_withdrawals(successor, false, &inventory, [])
                     .await

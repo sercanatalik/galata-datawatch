@@ -129,6 +129,8 @@ pub struct DeriveExec<V: DeriveVenue> {
     marks: BTreeMap<String, (Decimal, i64)>,
     learned: Vec<(String, String)>,
     pub(crate) sessions: BTreeMap<String, crate::live_checkpoint::Session>,
+    /// Withdrawals given up with a blocked account, to tell their strategies.
+    pub(crate) released: Vec<crate::live_checkpoint::Released>,
     /// What it reports.
     pub report: Report,
 }
@@ -210,6 +212,7 @@ impl<V: DeriveVenue> DeriveExec<V> {
             marks: BTreeMap::new(),
             learned: Vec::new(),
             sessions: BTreeMap::new(),
+            released: Vec::new(),
             report,
         }
     }

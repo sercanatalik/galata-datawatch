@@ -1407,6 +1407,8 @@ pub async fn serve<V: Venue>(
     // in place of holding the loop (`run::Metered`).
     venue.serving();
     loop {
+        // Whatever blocked an account in the last turn.
+        crate::worker::release(&js, venue_name, &mut exec).await;
         let took = polled.back(std::time::Instant::now());
         if took >= HELD_LONG {
             tracing::warn!(

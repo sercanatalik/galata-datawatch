@@ -233,6 +233,10 @@ impl Registry {
     pub(crate) fn delegate(&mut self, id: String) {
         self.1.insert(id);
     }
+    /// The executor gave the cancellation up: the runner's timer resumes.
+    pub(crate) fn reclaim(&mut self, id: &str) {
+        self.1.remove(id);
+    }
     fn handle(&mut self, instrument: &Instrument) -> Handle {
         if let Some(n) = self.0.iter().position(|s| s.instrument == *instrument) {
             return Handle(n);

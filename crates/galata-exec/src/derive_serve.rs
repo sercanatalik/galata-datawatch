@@ -605,6 +605,8 @@ pub async fn serve<V: DeriveVenue>(
     tokio::pin!(stop);
     let mut polled = crate::bus::Polled::new(std::time::Instant::now());
     loop {
+        // Whatever blocked an account in the last turn.
+        crate::worker::release(&js, VENUE, &mut exec).await;
         let took = polled.back(std::time::Instant::now());
         if took >= crate::bus::HELD_LONG {
             tracing::warn!(

@@ -63,6 +63,21 @@ pub(crate) enum Admission {
 }
 
 impl Session {
+    /// Every outstanding withdrawal, as its strategy and client ID. One the
+    /// venue accepted is included: only the ledger closes it, and a blocked
+    /// account no longer reads the ledger.
+    pub(crate) fn withdrawals(&self) -> Vec<(String, String)> {
+        self.state
+            .managed
+            .iter()
+            .flat_map(|policy| policy.pending.keys())
+            .filter_map(|id| match &self.state.child(id)?.report().owner {
+                Owner::Strategy(strategy) => Some((strategy.clone(), id.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub(crate) fn due(&self) -> Option<(u64, String)> {
         self.state
             .managed

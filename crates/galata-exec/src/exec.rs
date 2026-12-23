@@ -1015,6 +1015,8 @@ pub struct Exec<V: Venue> {
     /// `finished`.
     ended_twaps: Vec<(Twap, String)>,
     pub(crate) sessions: BTreeMap<String, crate::live_checkpoint::Session>,
+    /// Withdrawals given up with a blocked account, to tell their strategies.
+    pub(crate) released: Vec<crate::live_checkpoint::Released>,
     /// What it reports.
     pub report: Report,
 }
@@ -1060,6 +1062,7 @@ impl<V: Venue> Exec<V> {
             started_twaps: Vec::new(),
             ended_twaps: Vec::new(),
             sessions: BTreeMap::new(),
+            released: Vec::new(),
             report,
         }
     }
