@@ -8004,3 +8004,39 @@ these rows (`max_correlation_target_gap`, `max_constancy_p`,
 2026-12-13 to leave them off and close the slice; switching them on is a
 decision of its own. On today's figures 1h constancy would raise a
 correlation regime flag once two consecutive runs are below 0.001.
+
+## What capture spends at Hyperliquid, on production — 2026-12-23
+
+`resume-walk-and-report-capture-weight` (tasks 4.2 to 4.4), read on the
+production host. The change reached production with the capture image of
+2026-12-13 22:25 UTC; the development host no longer runs capture (it takes
+production's market data), so these figures are production's, not a
+development hour's. 30 instruments, read from `var/status/datawatch-hyperliquid.json`
+at 2026-12-23 12:27 UTC, after 9 days 14 hours without a restart (about
+13,800 minutes):
+
+| Purpose | Weight since start | A minute, on average |
+|---|---|---|
+| `settle` | 1,902,851 | 138 |
+| `reference` | 220,740 | 16 |
+| `gap` | 7,399 | 0.5 |
+| `history` | 1,890 | (boot) |
+| `walk` | 1,226 | (boot) |
+| all | 2,134,106 | 155 |
+
+The allowance capture's share gives is 300 a minute; the last full minute
+read 143. The venue refused 8 requests for pace in those nine days, the last
+at 2026-12-22 21:06 UTC, inside a run of gaps filled one after another after
+a reconnect. The settle is nine tenths of the spend and stays as it is: the
+stream's last message is not the bar (*Whether the stream's last candle
+message is the bar*, above). Derive spends weight on reference reads only
+(69,271 since start) and was refused nothing.
+
+The boot of 2026-12-13 22:28 UTC read the record for the newest held bar of
+each walked width in 282 ms and found all 90 (30 instruments at 1h, 4h and
+1d); every walked width resumed, none was asked whole. That boot's walk and
+history together weighed 3,116. Before the change each walked width was asked
+for its whole reach, 104 a width per instrument: 9,360 for the same 90 pairs
+before the 1m and funding walks, computed from the declared cost rule, not
+measured (no boot before the change was weighed, since capture stated no
+spend then).
