@@ -143,6 +143,7 @@ async fn start(venue: &str) -> Result<(), String> {
             },
             books_from_ms: started.exec.books_from_ms,
             adopt_after_ms: started.exec.adopt_after_ms,
+            journal_placements: started.exec.journal_placements,
         },
         async {
             let _ = tokio::signal::ctrl_c().await;

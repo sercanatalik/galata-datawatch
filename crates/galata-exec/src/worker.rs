@@ -2,6 +2,7 @@
 use crate::{
     adapter::Delivery,
     bus::send,
+    checkpoint::Claim,
     exec::{Outcome, too_old},
     venue::now_ms,
     window::Window,
@@ -11,7 +12,7 @@ use galata_broker::streams::{exec_orders_subject, strategy_subject};
 use galata_exec_core::Adapter;
 use galata_wire::{
     client_id,
-    exec::{Message, window::Refusal},
+    exec::{Command, Message, window::Refusal},
 };
 
 fn micros() -> i64 {
@@ -27,11 +28,10 @@ pub(crate) async fn process<A: Adapter<Input = Delivery, Output = Outcome>>(
     venue: &str,
     adapter: &mut A,
     message: jetstream::Message,
+    journal_placements: bool,
     prepare: impl AsyncFnOnce(&mut A, &Message) -> Result<(), Outcome>,
 ) -> Option<(Message, Outcome, String)> {
     let redelivered = message.info().map(|i| i.delivered > 1).unwrap_or(false);
-    // Keep legacy acknowledgement timing until an account has been fenced.
-    let _ = message.ack().await;
     let command = match serde_json::from_slice::<Message>(&message.payload) {
         Ok(m)
             if m.venue.as_str() == venue
@@ -40,9 +40,32 @@ pub(crate) async fn process<A: Adapter<Input = Delivery, Output = Outcome>>(
             m
         }
         _ => {
+            let _ = message.ack().await;
             tracing::warn!("discarded invalid execution delivery or account mismatch");
             return None;
         }
+    };
+    let durable =
+        journal_placements && matches!(command.command, Command::Place(_) | Command::PlaceTwap(_));
+    let claim = if durable {
+        if let Err(why) = command.schema_read() {
+            let _ = message.ack().await;
+            let outcome = Outcome::Refused(why);
+            let name = publish(js, venue, &command, &outcome).await;
+            return Some((command, outcome, name));
+        }
+        match Claim::begin(js, &command).await {
+            Ok(claim) => Some(claim),
+            Err(outcome) => {
+                // No send on this branch, including an uncertain earlier claim.
+                let name = publish(js, venue, &command, &outcome).await;
+                let _ = message.ack().await;
+                return Some((command, outcome, name));
+            }
+        }
+    } else {
+        let _ = message.ack().await;
+        None
     };
     let outcome = if let Some(why) = too_old(&command, micros()) {
         why
@@ -59,6 +82,17 @@ pub(crate) async fn process<A: Adapter<Input = Delivery, Output = Outcome>>(
         )
         .await
     };
+    if let Some(claim) = claim {
+        if let Err(error) = claim.complete(&command, &outcome).await {
+            // The initial claim remains the barrier to another submission.
+            tracing::error!(
+                id = command.message_id(),
+                error,
+                "placement result requires reconciliation"
+            );
+        }
+        let _ = message.ack().await;
+    }
     let name = publish(js, venue, &command, &outcome).await;
     Some((command, outcome, name))
 }

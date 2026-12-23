@@ -79,6 +79,8 @@ pub struct DeriveServing {
     pub books_from_ms: Option<u64>,
     /// How long a coin may differ before the difference is the hand's, ms.
     pub adopt_after_ms: u64,
+    /// Require a durable placement claim before sending a new order.
+    pub journal_placements: bool,
     /// How often the key and MMP are checked again.
     pub key_check: Duration,
     /// Days before the key's expiry from which to warn.
@@ -497,7 +499,7 @@ pub async fn serve<V: DeriveVenue>(
             Some(message) = orders.next() => {
                 let Some(message) = crate::bus::order_read(&mut polled, message)? else { continue };
                 let result = crate::worker::process(
-                    &js, VENUE, &mut exec, message, async |adapter, command| {
+                    &js, VENUE, &mut exec, message, serving.journal_placements, async |adapter, command| {
                         let (kind, instrument) = paced(&command.command);
                         let renewed = turn(&mut pacer, adapter, kind, &instrument, now_ms)
                             .await.map_err(|why| Outcome::Refused(why.to_string()))?;
@@ -804,6 +806,7 @@ async fn checked(
             status: config.paths.status.clone(),
             books_from_ms: exec.books_from_ms,
             adopt_after_ms: exec.adopt_after_ms,
+            journal_placements: exec.journal_placements,
             key_check: Duration::from_secs(exec.key_check_secs()),
             warn_days: exec.agent_key_warn_days,
             key: key_gate,

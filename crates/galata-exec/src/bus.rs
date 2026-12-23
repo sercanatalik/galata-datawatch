@@ -1084,6 +1084,8 @@ pub struct Serving {
     /// How long an algo account's coin may differ before the difference is
     /// adopted as the hand's, in ms; zero never.
     pub adopt_after_ms: u64,
+    /// Require a durable placement claim before sending a new order.
+    pub journal_placements: bool,
 }
 
 /// **Serve one venue's accounts until `stop`**, or until something it cannot
@@ -1102,6 +1104,7 @@ pub async fn serve<V: Venue>(
         wallet,
         books_from_ms,
         adopt_after_ms,
+        journal_placements,
     } = serving;
     let (venue_name, aliases) = (venue_name.as_str(), aliases.as_slice());
     let js = jetstream::new(client);
@@ -1325,7 +1328,7 @@ pub async fn serve<V: Venue>(
                 Some(message) = orders.next() => {
                     let Some(message) = order_read(&mut polled, message)? else { continue };
                     if let Some((command, outcome, name)) = crate::worker::process(
-                        &js, venue_name, &mut exec, message, async move |adapter, command| {
+                        &js, venue_name, &mut exec, message, journal_placements, async move |adapter, command| {
                             let shared = adapter.is_shared(command.alias.as_str());
                             match crate::exec::before_start(command, started_micros, shared) {
                                 Some(refusal) => Err(refusal),

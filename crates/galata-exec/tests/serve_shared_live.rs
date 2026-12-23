@@ -204,6 +204,7 @@ async fn start(
                 },
                 books_from_ms: None,
                 adopt_after_ms: 0,
+                journal_placements: true,
             },
             async {
                 let _ = stopped.await;
@@ -215,6 +216,21 @@ async fn start(
         }
     });
     stop
+}
+
+async fn assert_journaled(broker: &Broker, id: &str) {
+    let exec = as_identity(broker, GALATA_EXEC, GALATA_EXEC_INBOX).await;
+    let kv = async_nats::jetstream::new(exec)
+        .get_key_value(streams::PLACEMENTS_BUCKET)
+        .await
+        .unwrap();
+    let key = format!("v1.hyperliquid.acct.{}", mine(id).as_str());
+    until_async("durable shared placement result", || async {
+        kv.get(&key).await.unwrap().is_some_and(|bytes| {
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["body"]["state"] == "sent"
+        })
+    })
+    .await;
 }
 
 async fn until(what: &str, ok: impl Fn() -> bool) {
@@ -623,6 +639,7 @@ async fn a_shared_account_whose_position_cannot_be_read_takes_no_order() {
                 },
                 books_from_ms: None,
                 adopt_after_ms: 0,
+                journal_placements: false,
             },
             async {
                 let _ = stopped.await;
@@ -763,6 +780,7 @@ async fn a_clients_stop_is_signed_and_its_life_is_stated_with_its_kind() {
     let placed = newest(&broker, "client-mcp", "order_updates")
         .await
         .unwrap();
+    assert_journaled(&broker, "a-stop").await;
     assert_eq!(placed["trigger"], "stop_loss");
     assert_eq!(placed["reduce_only"], true);
     assert_eq!(placed["price"], "39000");
@@ -900,6 +918,7 @@ async fn a_clients_twap_is_recorded_told_attributed_and_taken_back_after_a_resta
     .await;
     let record: serde_json::Value =
         serde_json::from_slice(&kv.get(&key).await.unwrap().unwrap()).unwrap();
+    assert_journaled(&broker, "tw-1").await;
     assert_eq!(record["cloid"], mine("tw-1").as_str());
     assert_eq!(record["client"], "mcp");
     assert_eq!(record["strategy"], NAMED);

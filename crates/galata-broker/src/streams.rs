@@ -396,6 +396,11 @@ pub const EXEC_HISTORY: i64 = 64;
 /// long as fills are read.
 pub const EXEC_TWAPS_BUCKET: &str = "EXEC_TWAPS";
 
+/// Executor-only placement claims. A full bucket refuses additional writes.
+pub const PLACEMENTS_BUCKET: &str = "PLACEMENTS";
+/// Persistent store behind [`PLACEMENTS_BUCKET`].
+pub const PLACEMENTS_STREAM: &str = "KV_PLACEMENTS";
+
 /// The stream behind [`EXEC_TWAPS_BUCKET`].
 pub const EXEC_TWAPS_STREAM: &str = "KV_EXEC_TWAPS";
 
@@ -534,6 +539,15 @@ pub fn table() -> Vec<Stream> {
             max_age: Duration::ZERO,
             max_bytes: -1,
             max_messages_per_subject: EXEC_HISTORY,
+            duplicate_window: Duration::ZERO,
+        },
+        Stream {
+            kind: Kind::KeyValue,
+            name: PLACEMENTS_STREAM,
+            subjects: vec![format!("$KV.{PLACEMENTS_BUCKET}.>")],
+            max_age: Duration::ZERO,
+            max_bytes: 4 * MIB,
+            max_messages_per_subject: 1,
             duplicate_window: Duration::ZERO,
         },
         Stream {

@@ -90,3 +90,137 @@ impl Checkpoint<'_> {
         Ok(((revision, snapshot), effect))
     }
 }
+
+// The durable dispatch boundary is narrower than an account snapshot. A
+// placement can be claimed without fabricating a reconciled venue inventory.
+use crate::exec::Outcome;
+use galata_wire::exec::{Command, Message};
+use serde::Deserialize;
+use std::time::Duration;
+use tokio::time::timeout;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DispatchState {
+    Pending,
+    Sent,
+    Repeat,
+    Refused,
+    VenueRefused,
+    Unknown,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Placement {
+    command: Message,
+    state: DispatchState,
+}
+
+pub(crate) struct Claim {
+    bucket: kv::Store,
+    key: String,
+    revision: u64,
+}
+
+// Bound time spent waiting in the same loop that observes protective cancels.
+const WRITE_LIMIT: Duration = Duration::from_secs(1);
+const UNCERTAIN: &str = "placement outstanding or journal unavailable, reconcile before retry";
+
+impl Claim {
+    pub(crate) async fn begin(
+        js: &async_nats::jetstream::Context,
+        m: &Message,
+    ) -> Result<Self, Outcome> {
+        timeout(WRITE_LIMIT, Self::reserve(js, m))
+            .await
+            .unwrap_or_else(|_| Err(Outcome::Failed(UNCERTAIN.into())))
+    }
+
+    async fn reserve(js: &async_nats::jetstream::Context, m: &Message) -> Result<Self, Outcome> {
+        let cloid = match &m.command {
+            Command::Place(p) => &p.cloid,
+            Command::PlaceTwap(t) => &t.cloid,
+            _ => return Err(Outcome::Refused("not a placement".into())),
+        };
+        if !cloid
+            .strip_prefix("0x")
+            .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(Outcome::Refused("invalid placement client id".into()));
+        }
+        let key = format!("v1.{}.{}.{}", m.venue, m.alias, cloid.to_ascii_lowercase());
+        let unknown = || Outcome::Failed(UNCERTAIN.into());
+        let bucket = js
+            .get_key_value(galata_broker::streams::PLACEMENTS_BUCKET)
+            .await
+            .map_err(|_| unknown())?;
+        let pending = Envelope::V1(Placement {
+            command: m.clone(),
+            state: DispatchState::Pending,
+        });
+        let bytes = serde_json::to_vec(&pending).map_err(|_| unknown())?;
+        match bucket.update(&key, bytes.into(), 0).await {
+            Ok(revision) => Ok(Self {
+                bucket,
+                key,
+                revision,
+            }),
+            Err(_) => {
+                // Never treat a failed CAS as authorization to resend, even
+                // when a direct read is stale or an acknowledgement was lost.
+                let entry = bucket
+                    .entry(key)
+                    .await
+                    .map_err(|_| unknown())?
+                    .ok_or_else(unknown)?;
+                let Envelope::V1(previous): Envelope<Placement> =
+                    serde_json::from_slice(&entry.value).map_err(|_| unknown())?;
+                let old = previous.command;
+                if old.venue != m.venue
+                    || old.alias != m.alias
+                    || old.algo != m.algo
+                    || old.client != m.client
+                    || old.strategy != m.strategy
+                    || old.command != m.command
+                {
+                    return Err(Outcome::Failed(
+                        "placement identity conflict, reconcile before retry".into(),
+                    ));
+                }
+                Err(match previous.state {
+                    DispatchState::Pending | DispatchState::Unknown => unknown(),
+                    DispatchState::Sent | DispatchState::Repeat => Outcome::Repeat,
+                    DispatchState::Refused => {
+                        Outcome::Refused("previously refused by executor".into())
+                    }
+                    DispatchState::VenueRefused => {
+                        Outcome::VenueRefused("previously refused by venue".into())
+                    }
+                })
+            }
+        }
+    }
+
+    pub(crate) async fn complete(self, m: &Message, outcome: &Outcome) -> Result<(), String> {
+        let state = match outcome {
+            Outcome::Sent(_) => DispatchState::Sent,
+            Outcome::Repeat => DispatchState::Repeat,
+            Outcome::Failed(_) => DispatchState::Unknown,
+            Outcome::Refused(_) => DispatchState::Refused,
+            Outcome::VenueRefused(_) => DispatchState::VenueRefused,
+        };
+        let bytes = serde_json::to_vec(&Envelope::V1(Placement {
+            command: m.clone(),
+            state,
+        }))
+        .map_err(|e| e.to_string())?;
+        timeout(
+            WRITE_LIMIT,
+            self.bucket.update(self.key, bytes.into(), self.revision),
+        )
+        .await
+        .map_err(|_| "placement result write timed out".to_string())?
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}

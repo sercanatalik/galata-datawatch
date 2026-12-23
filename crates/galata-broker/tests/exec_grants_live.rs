@@ -232,3 +232,42 @@ async fn exec_alone_writes_a_twap_record_and_the_guard_reads_it_alone() {
         .await;
     assert!(halts.is_err(), "the guard opens no other bucket");
 }
+
+#[tokio::test]
+async fn executor_alone_claims_placements_under_the_versioned_namespace() {
+    let broker = Broker::start();
+    ready(&broker).await;
+    let exec = as_identity(&broker, GALATA_EXEC, GALATA_EXEC_INBOX).await;
+    let kv = async_nats::jetstream::new(exec.clone())
+        .get_key_value(streams::PLACEMENTS_BUCKET)
+        .await
+        .unwrap();
+    for alias in ["alpha", "beta"] {
+        let key = format!("v1.hyperliquid.{alias}.same");
+        let rev = kv.update(&key, "pending".into(), 0).await.unwrap();
+        assert!(kv.update(&key, "again".into(), 0).await.is_err());
+        kv.update(&key, "sent".into(), rev).await.unwrap();
+        assert_eq!(&kv.get(&key).await.unwrap().unwrap()[..], b"sent");
+    }
+    assert!(!stored(exec, "$KV.PLACEMENTS.unversioned", None).await);
+    for (who, inbox) in [
+        (GALATA_MARKETS, GALATA_MARKETS_INBOX),
+        (GALATA_EXEC_GUARD, GALATA_EXEC_GUARD_INBOX),
+    ] {
+        let other = as_identity(&broker, who, inbox).await;
+        assert!(
+            !stored(
+                other.clone(),
+                "$KV.PLACEMENTS.v1.hyperliquid.alpha.same",
+                None
+            )
+            .await
+        );
+        assert!(
+            async_nats::jetstream::new(other)
+                .get_key_value(streams::PLACEMENTS_BUCKET)
+                .await
+                .is_err()
+        );
+    }
+}

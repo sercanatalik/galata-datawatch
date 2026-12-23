@@ -316,6 +316,7 @@ async fn rig(venue: Standin) -> Rig {
                 },
                 books_from_ms: None,
                 adopt_after_ms: 0,
+                journal_placements: false,
             },
             async {
                 let _ = stopped.await;

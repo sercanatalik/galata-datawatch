@@ -113,6 +113,9 @@ pub struct ExecVenue {
     /// hand position then mismatches its coin for as long as it stands.
     #[serde(default = "adopt_after")]
     pub adopt_after_ms: u64,
+    /// Require a durable placement claim before sending a new order.
+    #[serde(default)]
+    pub journal_placements: bool,
     /// The share of the venue's daily action cap from which new orders are
     /// refused.
     #[serde(default = "cap_share")]
@@ -684,6 +687,12 @@ guard_key_var = "GUARD_KEY"
     #[test]
     fn a_whole_table_loads_with_its_defaults() {
         let e = exec(GOOD).unwrap();
+        assert!(!e.journal_placements);
+        assert!(
+            exec(&format!("{GOOD}journal_placements = true\n"))
+                .unwrap()
+                .journal_placements
+        );
         assert_eq!(e.network, Network::Mainnet);
         assert_eq!(e.accounts, vec!["acct_s1"]);
         assert_eq!(e.agent_key_warn_days, 14);

@@ -384,7 +384,7 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
         "$JS.API.STREAM.INFO.{}",
         crate::streams::STRATEGY_WINDOW_STREAM
     ));
-    // **Its one write: the TWAP records** (`add-exec-twap-orders`, design
+    // **TWAP records** (`add-exec-twap-orders`, design
     // D2): a put of one TWAP's key, a key read directly, never the bucket's
     // purge. Nobody else writes one.
     exec.push(format!(
@@ -393,6 +393,11 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
     ));
     exec.push(format!("$JS.FC.{}.>", crate::streams::EXEC_TWAPS_STREAM));
     exec.push(format!("$KV.{}.>", crate::streams::EXEC_TWAPS_BUCKET));
+    // Claim and complete placements. No stream administration or scans.
+    let placements = crate::streams::PLACEMENTS_STREAM;
+    exec.push(format!("$JS.API.STREAM.INFO.{placements}"));
+    exec.push(format!("$JS.API.DIRECT.GET.{placements}.>"));
+    exec.push(format!("$KV.{}.v1.>", crate::streams::PLACEMENTS_BUCKET));
     grants.push(Grant {
         identity: GALATA_EXEC.into(),
         publish: exec,
@@ -992,12 +997,10 @@ mod tests {
     #[test]
     fn only_galata_markets_writes_the_watchlist() {
         for grant in table(&["hyperliquid", "derive-xyz"], &["hyperliquid"]).iter() {
-            // galata-exec writes one bucket, the TWAP records
-            // (`add-exec-twap-orders`), and no other.
-            let writes = grant
-                .publish
-                .iter()
-                .any(|s| s.starts_with("$KV.") && s != "$KV.EXEC_TWAPS.>");
+            // Exclude only the two executor-owned namespaces.
+            let writes = grant.publish.iter().any(|s| {
+                s.starts_with("$KV.") && s != "$KV.EXEC_TWAPS.>" && s != "$KV.PLACEMENTS.v1.>"
+            });
             assert_eq!(
                 writes,
                 grant.identity == GALATA_MARKETS,
@@ -1118,13 +1121,23 @@ mod tests {
     fn galata_exec_reads_its_orders_and_publishes_the_strategy_window_alone() {
         let grants = table(&["hyperliquid"], &["hyperliquid"]);
         let exec = grants.iter().find(|g| g.identity == GALATA_EXEC).unwrap();
-        // Its one write to a bucket: the TWAP records.
+        // Only TWAP records and the versioned placement journal.
         let kv: Vec<&String> = exec
             .publish
             .iter()
             .filter(|s| s.starts_with("$KV."))
             .collect();
-        assert_eq!(kv, vec!["$KV.EXEC_TWAPS.>"]);
+        assert_eq!(kv, vec!["$KV.EXEC_TWAPS.>", "$KV.PLACEMENTS.v1.>"]);
+        for other in grants.iter().filter(|g| g.identity != GALATA_EXEC) {
+            assert!(
+                !other
+                    .publish
+                    .iter()
+                    .any(|s| s.starts_with("$KV.PLACEMENTS.")),
+                "{}",
+                other.identity
+            );
+        }
         let data: Vec<&String> = exec
             .publish
             .iter()
@@ -1139,6 +1152,8 @@ mod tests {
                     ".KV_ALGOS",
                     ".KV_EXEC",
                     ".EXEC_TWAPS",
+                    ".KV_PLACEMENTS",
+                    ".PLACEMENTS.v1.",
                     ".STRATEGY_WINDOW"
                 ]
                 .iter()
@@ -1149,8 +1164,10 @@ mod tests {
                 assert!(!subject.contains(forbidden), "{subject}");
             }
             assert!(
-                !subject.starts_with("$KV.") || subject == "$KV.EXEC_TWAPS.>",
-                "it writes no key but a TWAP record: {subject}"
+                !subject.starts_with("$KV.")
+                    || subject == "$KV.EXEC_TWAPS.>"
+                    || subject == "$KV.PLACEMENTS.v1.>",
+                "unexpected executor key: {subject}"
             );
         }
         assert_eq!(exec.subscribe, vec![format!("{GALATA_EXEC_INBOX}.>")]);

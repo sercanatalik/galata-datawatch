@@ -19,7 +19,17 @@ Use a dedicated, file-backed JetStream KV bucket per deployment with no expiry, 
 
 Read the checkpoint and take exclusive ownership before dispatch. Fence the old process at the signer before takeover. KV revision checks prevent stale writes but cannot retract a signed request. Reserve the intent, stage the operation, then commit with the last observed revision. Release a send effect only after successful CAS. Discard local effects on failure. After a timeout reread, never retry a send from the outbox. Persist a definitive reply or mark the result unknown. A restarted strategy reads its existing child.
 
-At startup compare the complete open set, fills since the last checkpoint and current positions. Import authoritative cancellations, including those by startup cleanup, and recheck surviving protective orders. Missing protection, unmatched orders and ambiguous outcomes require investigation. Keep risk additions disabled until resolved. Preserve venue guards and protective cancellation exceptions throughout. The legacy consumers still acknowledge on receipt. Enabling the snapshot path requires a bucket, signer fencing and verified handover for that account.
+At startup compare the complete open set, fills since the last checkpoint and current positions. Import authoritative cancellations, including those by startup cleanup, and recheck surviving protective orders. Missing protection, unmatched orders and ambiguous outcomes require investigation. Keep risk additions disabled until resolved. Preserve venue guards and protective cancellation exceptions throughout. By default, both consumers acknowledge valid commands before dispatch. Enabling the snapshot path requires a bucket, signer fencing and verified handover for that account.
+
+## Optional placement journal
+
+For isolated testing, set `journal_placements = true` under the relevant `[exec.<venue>]` table after provisioning the broker and executor grants. The default is false. Both workers use the file-backed `PLACEMENTS` bucket. A key combines the venue, account alias and lowercase client order ID. The executor can access all accounts in the bucket. The keys separate records within that trust boundary.
+
+After routing and schema checks, the worker reserves the key at revision zero before dispatching an ordinary, attached, trigger or TWAP placement. It attempts to record the outcome against that revision before acknowledging the delivery. A duplicate of a confirmed submission returns a repeat. A prior refusal remains refused. Pending, unknown or conflicting records prevent dispatch. Cancellations and amendments bypass the journal.
+
+A failed reservation prevents dispatch and the worker acknowledges the delivery after attempting to report uncertainty. If the final write fails, the initial claim still blocks a repeat. Each journal operation has a one-second timeout. Check the venue before retrying any uncertain request, including one with no visible record. Never switch IDs or clear a claim to force a retry.
+
+The bucket keeps the latest revision per key without expiry and refuses new writes at 4 MiB. Size the store, monitor capacity and define safe retention before rollout. The journal contains commands and outcome categories only. Full account recovery still requires durable venue mappings, fills, relationships, startup reconciliation and signer fencing. Keep the feature disabled in production pending those checks.
 
 ## Conditional protection
 

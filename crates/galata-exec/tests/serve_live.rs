@@ -113,7 +113,7 @@ async fn start(
     venue: &Standin,
     status: &std::path::Path,
 ) -> tokio::sync::oneshot::Sender<()> {
-    start_through(broker, venue, venue.clone(), status).await
+    start_through(broker, venue, venue.clone(), status, false).await
 }
 
 /// The same, reaching the stand-in `venue` through `through`: itself, or it
@@ -123,6 +123,7 @@ async fn start_through<V: galata_exec::venue::Venue + Clone + 'static>(
     venue: &Standin,
     through: V,
     status: &std::path::Path,
+    journal_placements: bool,
 ) -> tokio::sync::oneshot::Sender<()> {
     let accounts = Resolved(BTreeMap::from([(
         "acct_s1".to_string(),
@@ -173,6 +174,7 @@ async fn start_through<V: galata_exec::venue::Venue + Clone + 'static>(
                 },
                 books_from_ms: None,
                 adopt_after_ms: 0,
+                journal_placements,
             },
             async {
                 let _ = stopped.await;
@@ -348,7 +350,7 @@ async fn a_spent_budget_refuses_a_placement_at_once_and_still_cancels() {
     let venue = Standin::default();
     let metered = Metered::new(venue.clone(), 1.0);
 
-    let stop = start_through(&broker, &venue, metered.clone(), status.path()).await;
+    let stop = start_through(&broker, &venue, metered.clone(), status.path(), false).await;
     until("serving", || {
         galata_exec::run::heartbeat(status.path(), "hyperliquid").is_some()
     })
@@ -818,4 +820,90 @@ async fn checkpoint_rejects_a_stale_writer() {
     assert!(key.handover(&view).await.is_err());
     view.open.insert(("client".into(), "venue".into()));
     assert!(key.handover(&view).await.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn durable_placements_survive_restart_and_store_failure_does_not_hold_a_cancel() {
+    let broker = Broker::start();
+    let admin = as_identity(&broker, BUS_ADMIN, BUS_ADMIN_INBOX).await;
+    streams::apply(&admin).await;
+    let markets = as_identity(&broker, GALATA_MARKETS, GALATA_MARKETS_INBOX).await;
+    record(&markets, "a1", "s1", 7).await;
+    let exec = as_identity(&broker, GALATA_EXEC, GALATA_EXEC_INBOX).await;
+    let kv = async_nats::jetstream::new(exec)
+        .get_key_value(streams::PLACEMENTS_BUCKET)
+        .await
+        .unwrap();
+    let key = |n| {
+        format!(
+            "v1.hyperliquid.acct_s1.{}",
+            place(n).command.cloid().unwrap()
+        )
+    };
+    let venue = Standin::default();
+    let status = tempfile::tempdir().unwrap();
+    let stop = start_through(&broker, &venue, venue.clone(), status.path(), true).await;
+    until("worker started", || {
+        galata_exec::run::heartbeat(status.path(), "hyperliquid").is_some()
+    })
+    .await;
+    publish(&markets, &place(1), "journal-first").await;
+    until_async("completed placement", || async {
+        kv.get(key(1)).await.unwrap().is_some_and(|bytes| {
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["body"]["state"] == "sent"
+        })
+    })
+    .await;
+    assert_eq!(placed(&venue), 1);
+    let _ = stop.send(());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // A crash after claiming an order or a lost placement response must
+    // never authorize a resend, even when startup cancellation finds nothing.
+    for (n, state) in [(2, "pending"), (3, "unknown")] {
+        let value = serde_json::json!({"protocol":"1","body":{"command":place(n),"state":state}});
+        kv.update(key(n), serde_json::to_vec(&value).unwrap().into(), 0)
+            .await
+            .unwrap();
+    }
+    let status = tempfile::tempdir().unwrap();
+    let stop = start_through(&broker, &venue, venue.clone(), status.path(), true).await;
+    until("replacement started", || {
+        galata_exec::run::heartbeat(status.path(), "hyperliquid").is_some()
+    })
+    .await;
+    for n in 1..=4 {
+        publish(&markets, &place(n), &format!("journal-retry-{n}")).await;
+    }
+    until_async("fresh order after duplicates", || async {
+        kv.get(key(4)).await.unwrap().is_some_and(|bytes| {
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["body"]["state"] == "sent"
+        })
+    })
+    .await;
+    assert_eq!(placed(&venue), 2);
+    assert_eq!(venue.open_on(SUB).len(), 1);
+
+    // Make the disposable bucket refuse new writes without breaking reads.
+    let mut config = streams::table()
+        .into_iter()
+        .find(|s| s.name == streams::PLACEMENTS_STREAM)
+        .unwrap()
+        .config();
+    config.max_bytes = 1;
+    async_nats::jetstream::new(admin)
+        .update_stream(config)
+        .await
+        .unwrap();
+    publish(&markets, &place(5), "journal-unavailable").await;
+    let mut cancel = place(6);
+    cancel.command = Command::CancelStrategy;
+    publish(&markets, &cancel, "journal-cancel").await;
+    until("cancel while journal is full", || {
+        venue.open_on(SUB).is_empty()
+    })
+    .await;
+    assert_eq!(placed(&venue), 2);
+    assert!(kv.get(key(5)).await.unwrap().is_none());
+    assert!(kv.get(key(1)).await.unwrap().is_some());
+    let _ = stop.send(());
 }
