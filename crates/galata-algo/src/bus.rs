@@ -515,6 +515,7 @@ pub async fn real_account(
                             match u.status.as_str() {
                                 "unknown" => Some(Input::Uncertain(id)),
                                 "withdrawal_owned" => Some(Input::WithdrawalOwned(id)),
+                                "withdrawal_released" => Some(Input::WithdrawalReleased(id)),
                                 _ => None,
                             }
                         })

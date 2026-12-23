@@ -186,47 +186,48 @@ async fn until<F: std::future::Future<Output = bool>>(what: &str, mut ok: impl F
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "child process supplied with a disposable broker on stdin"]
+async fn recovery_observer_child() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (markets_url, broker_url, resting): (String, String, Option<String>) =
+        serde_json::from_reader(std::io::stdin()).unwrap();
+    let expected_order = resting.map(|v| serde_json::from_str::<(String, String)>(&v).unwrap());
+    assert!(markets_url.starts_with("http://127.0.0.1:"));
+    assert!(broker_url.starts_with("nats://127.0.0.1:"));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let signal = started.clone();
+    let name = if expected_order.is_some() { "a2" } else { "a1" };
+    let registry = Registry::new().register(name, move || {
+        Box::new(Poster {
+            started: Some(signal.clone()),
+            expected_order: expected_order.clone(),
+            expected_revision: (name == "a1").then_some(42),
+            observed: false,
+            placed: true,
+            fills: Default::default(),
+            handed: Default::default(),
+        })
+    });
+    let settings = Settings {
+        name: name.into(),
+        markets_url,
+        token: token(name),
+        broker_url,
+        broker_password: support::password(GALATA_ALGOS),
+        status: None,
+    };
+    tokio::time::timeout(
+        Duration::from_secs(12),
+        galata_algo::run(registry, settings, started.notified()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone() {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    // Run this same test binary in observer mode in a fresh process.
-    if let Ok(markets_url) = std::env::var("GALATA_TEST_RECOVERY_MARKETS") {
-        let broker_url = std::env::var("GALATA_TEST_RECOVERY_BUS").unwrap();
-        assert!(markets_url.starts_with("http://127.0.0.1:"));
-        assert!(broker_url.starts_with("nats://127.0.0.1:"));
-        let started = Arc::new(tokio::sync::Notify::new());
-        let signal = started.clone();
-        let expected_order = std::env::var("GALATA_TEST_RESTING")
-            .ok()
-            .map(|v| serde_json::from_str::<(String, String)>(&v).unwrap());
-        let name = if expected_order.is_some() { "a2" } else { "a1" };
-        let registry = Registry::new().register(name, move || {
-            Box::new(Poster {
-                started: Some(signal.clone()),
-                expected_order: expected_order.clone(),
-                expected_revision: (name == "a1").then_some(42),
-                observed: false,
-                placed: true,
-                fills: Default::default(),
-                handed: Default::default(),
-            })
-        });
-        let settings = Settings {
-            name: name.into(),
-            markets_url,
-            token: token(name),
-            broker_url,
-            broker_password: support::password(GALATA_ALGOS),
-            status: None,
-        };
-        tokio::time::timeout(
-            Duration::from_secs(12),
-            galata_algo::run(registry, settings, started.notified()),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        return;
-    }
     let broker = Broker::start();
     let admin = connect_with(
         &broker,
@@ -435,21 +436,14 @@ async fn two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone() {
     .await;
 
     let observer = |resting: Option<String>| {
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        if let Some(resting) = resting {
-            command.env("GALATA_TEST_RESTING", resting);
-        }
-        let child = command
-            .args([
-                "--exact",
-                "two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone",
-            ])
-            .env("GALATA_TEST_RECOVERY_MARKETS", &url)
-            .env("GALATA_TEST_RECOVERY_BUS", broker.url())
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "recovery_observer_child"])
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
+        serde_json::to_writer(child.stdin.take().unwrap(), &(&url, broker.url(), resting)).unwrap();
         async move {
             let result = tokio::task::spawn_blocking(move || child.wait_with_output())
                 .await

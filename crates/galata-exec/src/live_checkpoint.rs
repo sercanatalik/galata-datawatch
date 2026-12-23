@@ -24,6 +24,14 @@ pub(crate) struct Session {
     pub state: AccountState,
 }
 
+/// A cancellation the executor no longer retries, and whose it is again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Released {
+    pub alias: String,
+    pub strategy: String,
+    pub cloid: String,
+}
+
 impl Session {
     pub(crate) async fn save(&mut self, mut candidate: AccountState) -> Result<(), &'static str> {
         Withdrawals::reconcile(&mut candidate);

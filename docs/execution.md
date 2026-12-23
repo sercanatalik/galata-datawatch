@@ -163,6 +163,27 @@ than a few means `exec_share` is too small for what the algos send.
 galata-exec's loop and its commands now meter against one budget; before,
 each had the whole share.
 
+**A slow venue does not hold the loop for long** (`bound-exec-routine-reads`).
+A routine read is one galata-exec makes on its own timer, not for a command:
+on Derive each account's open orders, the key check and the MMP read; on
+Hyperliquid the minute's margins, protective-order and shared-account reads,
+the asks again about a fill's owner, and the daily wallet check. Each is
+given 4 s (`round::READ_DEADLINE`), and the reads of one round 8 s together
+(`round::ROUND_LIMIT`). A read the venue has not answered by then is
+abandoned: it is logged with the read and the account ("a routine read was
+abandoned"), and what it would have changed stays as last read, so no order
+is taken for gone. The first read of a round that fails or is abandoned ends
+the round. The next round starts with the accounts it did not ask, or, if it
+asked them all, with the first that got no answer. Each round ends with a
+heartbeat. A command's own requests (place, amend, cancel, a cancel-all, a
+halt, the start cancel, the deadline's renewal) keep the HTTP client's 10 s.
+Before this, on 2026-12-19, Derive failing its open-orders reads held the
+loop for 20 s and 26 s, and the guard cancelled for a stale heartbeat. The
+report's `routine_reads_abandoned` counts the reads abandoned since the
+start, and `last_routine_read_abandoned_ms` says when the last was. A count
+that keeps rising means the venue is slow to answer, not that galata-exec
+is stuck.
+
 **The guard** asks the venue only while galata-exec's heartbeat is stale. Its
 share is one read of the open orders on every declared dex of every account,
 half as much again, a minute (0.1 for two accounts on two dexes; it was a

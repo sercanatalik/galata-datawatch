@@ -69,6 +69,8 @@ trait Bench: Sized {
     fn open(&self) -> usize;
     /// An order left resting by an earlier run, with `label`.
     fn leave_open(&self, label: &str);
+    /// Make the venue answer every new order after `secs`.
+    fn slow_placement(&self, secs: u64);
     async fn start_cancel(&mut self) -> Result<(), String>;
     fn started_clean(&self) -> bool;
     async fn halt(&mut self, halted: bool);
@@ -177,6 +179,12 @@ mod hyperliquid {
         }
         fn leave_open(&self, label: &str) {
             self.v.rest(SUB, Some(label));
+        }
+        fn slow_placement(&self, secs: u64) {
+            self.v.with(|s| {
+                s.delays
+                    .insert("order".into(), std::time::Duration::from_secs(secs));
+            });
         }
         async fn start_cancel(&mut self) -> Result<(), String> {
             self.e.start_cancel().await
@@ -334,6 +342,12 @@ mod derive {
         fn leave_open(&self, label: &str) {
             self.v.with(|s| s.rest(S4, "ETH-PERP", label));
         }
+        fn slow_placement(&self, secs: u64) {
+            self.v.with(|s| {
+                s.delays
+                    .insert("private/order", std::time::Duration::from_secs(secs));
+            });
+        }
         async fn start_cancel(&mut self) -> Result<(), String> {
             self.e.start_cancel().await
         }
@@ -482,6 +496,34 @@ async fn a_placement_teaches_its_venue_order_id_and_a_refused_one_nothing<B: Ben
     b.handle(&B::message(B::ALIAS, "s1", B::place(&cloid(7, 2))), false)
         .await;
     assert!(b.learned().is_empty());
+}
+
+/// *A placement while the venue is slow* (`execution-gateway`, "A slow
+/// venue does not make the heartbeat stale"): a command's own request keeps
+/// its time limit, so an answer after 6 s, past a routine read's 4 s, still
+/// places the order.
+async fn a_placement_answered_after_six_seconds_is_placed<B: Bench>() {
+    let mut b = B::new().await;
+    b.slow_placement(6);
+    let began = tokio::time::Instant::now();
+    let out = b
+        .handle(&B::message(B::ALIAS, "s1", B::place(&cloid(7, 1))), false)
+        .await;
+    assert!(began.elapsed() >= std::time::Duration::from_secs(6));
+    assert!(matches!(out, Outcome::Sent(_)), "{out:?}");
+    assert_eq!(b.open(), 1);
+}
+
+mod a_slow_venue {
+    #[tokio::test(start_paused = true)]
+    async fn on_hyperliquid_a_placement_answered_after_six_seconds_is_placed() {
+        super::a_placement_answered_after_six_seconds_is_placed::<super::hyperliquid::Hl>().await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn on_derive_a_placement_answered_after_six_seconds_is_placed() {
+        super::a_placement_answered_after_six_seconds_is_placed::<super::derive::Dx>().await
+    }
 }
 
 macro_rules! on_both_venues {

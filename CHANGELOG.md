@@ -96,6 +96,8 @@ Order reports include ownership, lifecycle, enforcement mode and outage
 behavior. A placement with an unreadable venue response requires
 reconciliation. The [execution guide](design/execution-protocol.md)
 describes the shared worker, managed controllers and rollout limits.
+When an account is blocked, each cancellation its executor was retrying goes
+back to the strategy that asked for it, as `withdrawal_released`.
 
 **The owner's clients act on any order no algo placed** (`add-telegram-app`).
 `PATCH` and `DELETE /v1/exec/{venue}/{alias}/venue-orders/{oid}` let `desk`
@@ -1334,6 +1336,14 @@ take tens of seconds.
   through galata-markets' STATUS consumer.
 
 ### Fixed
+
+**A venue slow to answer a routine read no longer makes the exec guard
+cancel** (`galata-exec`, `bound-exec-routine-reads`). On both venues each
+read galata-exec makes on its own timer has 4 s and a round of them 8 s, and
+a round stops at its first failed or abandoned read. The next round starts
+with what it did not reach, and each round ends with a heartbeat. Commands
+keep their limits. The exec report gains `routine_reads_abandoned` and
+`last_routine_read_abandoned_ms`.
 
 **An exec guard no longer cancels on one failed read of galata-exec's
 report** (`galata-exec`, `guard-keeps-last-heartbeat`). The report is

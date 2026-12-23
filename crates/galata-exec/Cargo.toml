@@ -10,7 +10,7 @@ publish = false
 
 [dependencies]
 galata-wire = { version = "0.1.0", path = "../galata-wire" }
-galata-exec-core = { path = "../galata-exec-core" }
+galata-exec-core = { version = "0.1.0", path = "../galata-exec-core" }
 galata-broker = { version = "0.1.0", path = "../galata-broker" }
 # The deployment's document, the secrets, and the ledger's bindings and
 # fingerprints: the sub-accounts are resolved as the ledger bound them.

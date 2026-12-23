@@ -3,6 +3,7 @@ use crate::{
     derive::DeriveVenue,
     derive_exec::DeriveExec,
     exec::{Exec, Outcome},
+    live_checkpoint::Released,
     venue::Venue,
 };
 use galata_exec_core::Adapter;
@@ -41,15 +42,29 @@ pub(crate) trait LiveAdapter: Adapter<Input = Delivery, Output = Outcome> {
         self.sessions_and_report().0.get_mut(alias)
     }
     fn sessions_and_report(&mut self) -> (&mut Sessions, &mut crate::exec::Report);
+    /// Withdrawals given up with a blocked account, not yet told to their
+    /// strategies.
+    fn released(&mut self) -> &mut Vec<Released>;
     fn block(&mut self, alias: &str, why: &'static str) {
         tracing::error!(alias, why, "account checkpoint requires reconciliation");
         let (sessions, report) = self.sessions_and_report();
-        sessions.remove(alias);
+        let given_up = sessions.remove(alias).map(|s| s.withdrawals());
         report
             .accounts
             .entry(alias.to_owned())
             .or_default()
             .recovery_blocked = true;
+        // Nothing here retries them any more: their strategies must.
+        self.released().extend(
+            given_up
+                .into_iter()
+                .flatten()
+                .map(|(strategy, cloid)| Released {
+                    alias: alias.to_owned(),
+                    strategy,
+                    cloid,
+                }),
+        );
     }
 
     async fn observe_account(&mut self, alias: &str, frame: &galata_wire::Envelope) {
@@ -64,6 +79,9 @@ impl<V: Venue> LiveAdapter for Exec<V> {
     fn sessions_and_report(&mut self) -> (&mut Sessions, &mut crate::exec::Report) {
         (&mut self.sessions, &mut self.report)
     }
+    fn released(&mut self) -> &mut Vec<Released> {
+        &mut self.released
+    }
     fn recovery_blocked(&self, alias: &str) -> bool {
         self.report
             .accounts
@@ -77,6 +95,9 @@ impl<V: Venue> LiveAdapter for Exec<V> {
 impl<V: DeriveVenue> LiveAdapter for DeriveExec<V> {
     fn sessions_and_report(&mut self) -> (&mut Sessions, &mut crate::exec::Report) {
         (&mut self.sessions, &mut self.report)
+    }
+    fn released(&mut self) -> &mut Vec<Released> {
+        &mut self.released
     }
     fn recovery_blocked(&self, alias: &str) -> bool {
         self.report
