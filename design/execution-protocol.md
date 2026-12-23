@@ -63,9 +63,9 @@ A checkpoint with replacement history requires a reader that understands predece
 
 Use `Snapshot<Controllers>` for a dedicated managed account. The executor checkpoint API restores tracked orders, quote slots and position targets together. This is a passive recovery operation. It cannot call a strategy, sign a request or start a retry.
 
-1. Fence the previous signer and read the current revision before collecting evidence. Build the roster independently from authenticated intent records and confirmed order terms. Include every active and retained order, its client and venue IDs, side, quantity, limit and reduce-only flag. Each controller requires explicit managed permission.
+1. Fence the previous signer and read the current revision before collecting evidence. Freeze admission. Read the revision of the independent declaration index saved with `Checkpoint::declare` when managed intent relationships were admitted. Never infer permission from a legacy placement. Include every active and retained order, its client and venue IDs, side, quantity, limit and reduce-only flag. Each controller requires explicit managed permission.
 2. Collect ordered account fills and confirmed cancellations or full-fill updates. Include the executions before the corresponding full-fill notice. Supply the final positions and all working client and venue ID pairs. A missing order alone cannot close a child.
-3. Call `Checkpoint::restore_controllers` with the initial revision, inventory and events. The executor checks the roster and child state before and after replay. A conflicting event or revision aborts the write. Re-read after an uncertain write acknowledgement.
+3. Call `Checkpoint::recover_registered` with the initial checkpoint and declaration revisions, venue inventory and events. It looks up each algo assignment and every confirmed limit placement before invoking `restore_controllers`. Unknown placements, missing venue mappings and changed assignments block recovery. The executor checks the roster and child state before and after replay. A conflicting event or revision aborts the write. Re-read after an uncertain write acknowledgement.
 4. Use `controller_reports` with the authenticated owner to read normalized child reports. An idle target returns an empty list. Retry deadlines, desired quotes, targets and retained orders remain in the executor snapshot.
 
 After committing the checkpoint, the executor publishes each strategy’s normalized reports under its permanent algo number. Publication is separate for each owner. A delayed write cannot replace a newer revision. On publication failure, the error identifies the committed checkpoint. Re-read it before taking further action. Other owners may already have received their reports.
@@ -74,7 +74,7 @@ An enabled algo can read its latest published recovery with its bearer token at 
 
 The revision identifies historical evidence. The book and report are read separately and can differ. Neither a report nor its absence authorizes retry, replacement or controller takeover.
 
-This API requires a complete managed account, with no pending requests, ambiguous outcomes, unverified amendments or Derive predecessor chains. Mixed native and managed accounts, independent roster collection and live scheduling are still outside the serving path. The legacy workers continue to block managed snapshots. Keep automatic controller takeover disabled.
+This API requires a complete managed account, with no pending requests, ambiguous outcomes, unverified amendments or Derive predecessor chains. Mixed native and managed accounts, live declaration admission and live scheduling are still outside the serving path. The legacy workers continue to block managed snapshots. Keep automatic controller takeover disabled.
 
 ### Local executor ownership
 

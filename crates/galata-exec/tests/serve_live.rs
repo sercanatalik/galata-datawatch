@@ -1456,13 +1456,16 @@ async fn derive_renewal_keeps_predecessors_and_stops_on_a_stale_revision() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn managed_recovery_reports_restore_scoped_controllers_and_count_each_fill_once() {
-    use galata_exec::checkpoint::Checkpoint;
+    use galata_exec::checkpoint::{
+        Checkpoint,
+        roster::{Declaration, Declarations},
+    };
     use galata_exec_core::{
         Child, Event, Operation,
         orders::Instrument,
         recovery::{
             Inventory, Snapshot,
-            controllers::{Binding, ChildBinding, Controller, Controllers, Kind, Roster},
+            controllers::{Controller, Controllers, Kind},
         },
         slot::Slot,
         target::Target,
@@ -1476,15 +1479,19 @@ async fn managed_recovery_reports_restore_scoped_controllers_and_count_each_fill
     let admin = as_identity(&broker, BUS_ADMIN, BUS_ADMIN_INBOX).await;
     streams::apply(&admin).await;
     let exec = as_identity(&broker, GALATA_EXEC, GALATA_EXEC_INBOX).await;
-    let kv = async_nats::jetstream::new(exec)
-        .get_key_value(streams::PLACEMENTS_BUCKET)
-        .await
-        .unwrap();
+    let registry = async_nats::jetstream::new(
+        as_identity(&broker, GALATA_MARKETS, GALATA_MARKETS_INBOX).await,
+    )
+    .get_key_value(streams::ALGOS_BUCKET)
+    .await
+    .unwrap();
+    let js = async_nats::jetstream::new(exec);
+    let kv = js.get_key_value(streams::PLACEMENTS_BUCKET).await.unwrap();
     let m = place(1);
     let key = Checkpoint::new(&kv, m.venue.clone(), m.alias.clone());
     let instrument = Instrument::new("hyperliquid", "BTC");
     let mut account = Snapshot::new(m.venue.clone(), m.alias.clone(), Controllers::default());
-    let mut roster = Roster::new();
+    let mut declarations = Declarations::new();
     let owner = Owner::Strategy("s1".into());
     let other = Owner::Strategy("s2".into());
     fn scoped<T>(m: &Message, id: &str, owner: &Owner, value: T) -> Scoped<T> {
@@ -1548,27 +1555,45 @@ async fn managed_recovery_reports_restore_scoped_controllers_and_count_each_fill
             .managed
             .entries
             .insert(id.into(), scoped(&m, id, who, controller));
-        roster.insert(
+        let mut msg = place(1);
+        let number = AlgoId::decode(client).unwrap().number;
+        if number == 8 {
+            msg.algo = "a2".into();
+            msg.strategy = "s2".into();
+        }
+        let Command::Place(p) = &mut msg.command else {
+            unreachable!()
+        };
+        p.cloid = client.into();
+        p.size = Num::ONE;
+        registry
+            .put(
+                &msg.algo,
+                serde_json::to_vec(&serde_json::json!({
+                    "venue":msg.venue,"alias":msg.alias,"strategy":msg.strategy,"number":number
+                }))
+                .unwrap()
+                .into(),
+            )
+            .await
+            .unwrap();
+        let journal = serde_json::json!({"protocol":"1","body":{"command":msg,"state":"sent","mappings":[[oid,client]]}});
+        kv.put(
+            format!("v1.hyperliquid.acct_s1.{client}"),
+            serde_json::to_vec(&journal).unwrap().into(),
+        )
+        .await
+        .unwrap();
+        declarations.insert(
             id.into(),
             scoped(
                 &m,
                 id,
                 who,
-                Binding {
-                    algo_number: Some(if id == "quote" { 7 } else { 8 }),
+                Declaration {
+                    algo: msg.algo,
                     kind,
-                    children: [(
-                        client.into(),
-                        ChildBinding {
-                            id: id.into(),
-                            venue_id: oid.into(),
-                            side: Side::Bid,
-                            size: Num::ONE,
-                            price: Some(41000.into()),
-                            reduce_only: false,
-                        },
-                    )]
-                    .into(),
+                    children: [(client.into(), id.into())].into(),
                 },
             ),
         );
@@ -1579,19 +1604,32 @@ async fn managed_recovery_reports_restore_scoped_controllers_and_count_each_fill
         "goal".into(),
         scoped(&m, "goal", &owner, Controller::Target(target.clone())),
     );
-    roster.insert(
+    declarations.insert(
         "goal".into(),
         scoped(
             &m,
             "goal",
             &owner,
-            Binding {
-                algo_number: Some(7),
+            Declaration {
+                algo: "a1".into(),
                 kind: Kind::Target,
-                children: Default::default(),
+                children: BTreeMap::new(),
             },
         ),
     );
+    let index = key.declare(0, &declarations).await.unwrap();
+    assert!(key.declare(0, &declarations).await.is_err());
+    assert!(key.collect_roster(&js, index + 1).await.is_err());
+    let roster = key.collect_roster(&js, index).await.unwrap();
+    let placement = format!("v1.hyperliquid.acct_s1.{a}");
+    let original = kv.get(&placement).await.unwrap().unwrap();
+    let mut bad: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    bad["body"]["state"] = "unknown".into();
+    kv.put(&placement, serde_json::to_vec(&bad).unwrap().into())
+        .await
+        .unwrap();
+    assert!(key.collect_roster(&js, index).await.is_err());
+    kv.put(&placement, original).await.unwrap();
     let rev = key.commit(0, &account).await.unwrap();
     let mut inventory = Inventory {
         venue: m.venue.clone(),
@@ -1607,8 +1645,20 @@ async fn managed_recovery_reports_restore_scoped_controllers_and_count_each_fill
     let frame =
         |event| Envelope::for_account(m.venue.clone(), m.alias.clone(), Some(1000), 1000, event);
     let fill = || frame(fill_event("41", "t1", "bid", "0.4"));
+    let venue = Inventory {
+        venue: m.venue.clone(),
+        alias: m.alias.clone(),
+        positions: inventory.positions.clone(),
+        open: inventory.open.clone(),
+        managed: (),
+    };
+    assert!(
+        key.recover_registered(&js, rev, index + 1, &venue, &[])
+            .await
+            .is_err()
+    );
     let (next, partial) = key
-        .restore_controllers(rev, &inventory, &[fill(), fill()])
+        .recover_registered(&js, rev, index, &venue, &[fill(), fill()])
         .await
         .unwrap();
     let report_key = streams::recovery_report_key("hyperliquid", "acct_s1", 7);

@@ -30,7 +30,8 @@ pub enum Controller {
 }
 
 /// Declaration supplied independently of the checkpoint.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Kind {
     /// One order.
     Tracked,
@@ -239,6 +240,8 @@ impl Snapshot<Controllers> {
                     || order.instrument() != instrument
                     || matches!(kind, Kind::Slot(side) if side != order.side())
                     || self.fill_sides.get(child_id) != Some(&order.side())
+                    || report.intent_id != scope.intent_id
+                    || report.logical_id != scope.logical_id
                     || report.owner != scope.owner
                     || report.ticker != scope.ticker
                     || report.venue != self.venue
