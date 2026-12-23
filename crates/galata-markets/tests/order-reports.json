@@ -1,0 +1,39 @@
+[
+  {
+    "client_order_id": "test-id",
+    "status": "unknown",
+    "execution": {
+      "version": 1,
+      "owner": "desk",
+      "mode": "native",
+      "lifecycle": "unknown",
+      "outage": "reconcile_before_retry"
+    }
+  },
+  {
+    "client_order_id": "test-id",
+    "status": "open",
+    "execution": {
+      "version": 1,
+      "owner": "desk",
+      "mode": "native",
+      "lifecycle": "partial",
+      "outage": "reconcile_before_retry"
+    }
+  },
+  {
+    "client_order_id": "test-id",
+    "status": "refused",
+    "execution": {
+      "version": 1,
+      "owner": "desk",
+      "mode": "native",
+      "lifecycle": "refused",
+      "outage": "reconcile_before_retry"
+    }
+  },
+  {
+    "client_order_id": "test-id",
+    "status": "open"
+  }
+]

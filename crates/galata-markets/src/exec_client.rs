@@ -2438,6 +2438,21 @@ mod tests {
         assert_eq!(j["execution"]["owner"], "desk");
         assert_eq!(j["execution"]["lifecycle"], "unknown");
         assert_eq!(j["execution"]["mode"], "native");
+        let cases: Vec<Value> =
+            serde_json::from_str(include_str!("../tests/order-reports.json")).unwrap();
+        let mut seen = seen;
+        for case in cases.iter().filter(|c| c.get("execution").is_some()) {
+            seen.status = case["status"].as_str().unwrap().into();
+            seen.filled = if seen.status == "open" {
+                n("0.25")
+            } else {
+                Num::ZERO
+            };
+            let out = seen.json("desk", Some("test-id"), C);
+            for key in ["execution", "status", "client_order_id"] {
+                assert_eq!(out[key], case[key]);
+            }
+        }
     }
 
     #[test]
