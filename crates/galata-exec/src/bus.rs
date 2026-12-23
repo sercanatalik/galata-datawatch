@@ -39,9 +39,7 @@ use galata_broker::streams::{
 use galata_broker::{GALATA_EXEC, GALATA_EXEC_INBOX};
 use galata_wire::client_id::{self, ClientId};
 use galata_wire::exec::checks;
-use galata_wire::exec::window::{
-    OpenOrder, OpenOrders, OrderUpdate, Positions, Refusal, StrategyFill,
-};
+use galata_wire::exec::window::{OpenOrder, OpenOrders, OrderUpdate, Positions, StrategyFill};
 use galata_wire::exec::{Command, Message, TriggerKind};
 use galata_wire::{Event, Kind, Side};
 use rust_decimal::Decimal;
@@ -779,8 +777,10 @@ pub const PROTECTIVE_EVERY_MINUTES: u64 = 5;
 /// What galata-exec did with a client's command, as an order update; `None`
 /// where it named no order or was refused, which a refusal states instead.
 fn exec_update(command: &Command, outcome: &Outcome) -> Option<OrderUpdate> {
-    let Outcome::Sent(word) = outcome else {
-        return None;
+    let word = match outcome {
+        Outcome::Sent(word) => word.as_str(),
+        Outcome::Failed(_) if matches!(command, Command::Place(_)) => "unknown",
+        _ => return None,
     };
     let cloid = command.cloid()?.to_string();
     // A trigger is stated as one, with its kind, so that a later amendment
@@ -788,7 +788,7 @@ fn exec_update(command: &Command, outcome: &Outcome) -> Option<OrderUpdate> {
     // (`protective-orders`). It is always reduce-only.
     let (status, coin, side, size, price, reduce_only, trigger) = match command {
         Command::Place(p) => (
-            word.clone(),
+            word.to_string(),
             Some(Assets::coin(p.ticker.as_str(), p.dex.as_deref())),
             Some(p.side),
             Some(p.size),
@@ -1340,52 +1340,17 @@ pub async fn serve<V: Venue>(
                 () = &mut stop => return Ok(()),
                 Some(message) = orders.next() => {
                     let Some(message) = order_read(&mut polled, message)? else { continue };
-                    let redelivered = message.info().map(|i| i.delivered > 1).unwrap_or(false);
-                    // Acknowledged as it is taken, before the venue is
-                    // asked: a command is sent at most once, and a queue
-                    // being worked off is not handed over again while the
-                    // venue answers the commands ahead of it.
-                    let _ = message.ack().await;
-                    match serde_json::from_slice::<Message>(&message.payload) {
-                        Ok(command) => {
+                    match crate::worker::receive(message).await {
+                        Ok(delivery) => {
+                            let command = delivery.message.clone();
                             let now_micros = i64::try_from(now_ms()).unwrap_or(i64::MAX).saturating_mul(1000);
                             let shared = exec.is_shared(command.alias.as_str());
-                            let unsent = crate::exec::before_start(&command, started_micros, shared)
-                                .or_else(|| crate::exec::too_old(&command, now_micros));
+                            let unsent = crate::exec::before_start(&command, started_micros, shared);
                             let outcome = match unsent {
                                 Some(unsent) => unsent,
-                                None => exec.handle(&command, redelivered).await,
+                                None => crate::worker::dispatch(&mut exec, delivery, now_micros).await,
                             };
-                            let refusal = match &outcome {
-                                Outcome::Sent(_) | Outcome::Repeat => None,
-                                Outcome::Refused(why) => Some(("exec", why.clone())),
-                                Outcome::VenueRefused(why) | Outcome::Failed(why) => {
-                                    Some(("venue", why.clone()))
-                                }
-                            };
-                            // A client's are published under its reserved
-                            // name, never under the strategy its order names.
-                            let name = command
-                                .client
-                                .as_deref()
-                                .map(client_id::window_name)
-                                .unwrap_or_else(|| command.strategy.clone());
-                            if let Some((by, reason)) = refusal {
-                                tracing::warn!(id = command.message_id(), by, reason, "not placed");
-                                let refusal = Refusal {
-                                    cloid: command.command.cloid().map(str::to_string),
-                                    by: by.into(),
-                                    reason,
-                                    at_ms: now_ms(),
-                                };
-                                let subject = strategy_subject(
-                                    venue_name,
-                                    command.alias.as_str(),
-                                    &name,
-                                    "refusals",
-                                );
-                                send(&js, subject, &refusal).await;
-                            }
+                            let name = crate::worker::publish(&js, venue_name, &command, &outcome).await;
                             // The venue's id of an order just placed, an
                             // algo's or a client's: a fill names its order
                             // by that id alone, and one that fills at once
@@ -1394,10 +1359,10 @@ pub async fn serve<V: Venue>(
                             if let Some(window) = windows.get_mut(command.alias.as_str()) {
                                 let of = strategy_by_number(exec.numbers());
                                 let mut moved = Vec::new();
-                                for (order_id, cloid) in &learned {
-                                    if window.is_shared() {
-                                        window.learn(order_id, cloid);
-                                    } else {
+                                if window.is_shared() {
+                                    crate::worker::learn(window, &learned);
+                                } else {
+                                    for (order_id, cloid) in &learned {
                                         moved.extend(window.settle(order_id, cloid, &of));
                                     }
                                 }

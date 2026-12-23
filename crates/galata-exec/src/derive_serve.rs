@@ -32,8 +32,8 @@ use galata_broker::streams::{
     ACCOUNT_STREAM, ALGOS_BUCKET, EXEC_BUCKET, EXEC_ORDER_STREAM, exec_orders_subject,
     strategy_subject,
 };
-use galata_wire::exec::window::{OpenOrder, OpenOrders, Refusal, StrategyFill};
-use galata_wire::exec::{Command, Message};
+use galata_wire::exec::Command;
+use galata_wire::exec::window::{OpenOrder, OpenOrders, StrategyFill};
 use galata_wire::{Event, Kind, Side};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -496,15 +496,11 @@ pub async fn serve<V: DeriveVenue>(
             () = &mut stop => return Ok(()),
             Some(message) = orders.next() => {
                 let Some(message) = crate::bus::order_read(&mut polled, message)? else { continue };
-                let redelivered = message.info().map(|i| i.delivered > 1).unwrap_or(false);
-                // Acknowledged as it is taken, before the venue is asked: a
-                // command is sent at most once, and a queue being worked off
-                // is not handed over again meanwhile.
-                let _ = message.ack().await;
-                match serde_json::from_slice::<Message>(&message.payload) {
-                    Ok(command) => {
-                        let (kind, instrument) = paced(&command.command);
+                match crate::worker::receive(message).await {
+                    Ok(delivery) => {
+                        let command = delivery.message.clone();
                         let now_micros = i64::try_from(now_ms()).unwrap_or(i64::MAX).saturating_mul(1000);
+                        let (kind, instrument) = paced(&command.command);
                         let outcome = match crate::exec::too_old(&command, now_micros) {
                             // Before its turn is waited for: a command that
                             // will not be sent holds nobody up.
@@ -512,30 +508,14 @@ pub async fn serve<V: DeriveVenue>(
                             None => match turn(&mut pacer, &mut exec, kind, &instrument, now_ms).await {
                                 Ok(renewed) => {
                                     learn_renewed(&mut windows, &exec, &renewed);
-                                    exec.handle(&command, redelivered).await
+                                    crate::worker::dispatch(&mut exec, delivery, now_micros).await
                                 }
                                 Err(why) => Outcome::Refused(why.to_string()),
                             },
                         };
-                        let refusal = match &outcome {
-                            Outcome::Sent(_) | Outcome::Repeat => None,
-                            Outcome::Refused(why) => Some(("exec", why.clone())),
-                            Outcome::VenueRefused(why) | Outcome::Failed(why) => Some(("venue", why.clone())),
-                        };
-                        if let Some((by, reason)) = refusal {
-                            tracing::warn!(id = command.message_id(), by, reason, "not placed");
-                            let refusal = Refusal {
-                                cloid: command.command.cloid().map(str::to_string),
-                                by: by.into(),
-                                reason,
-                                at_ms: now_ms(),
-                            };
-                            send(&js, strategy_subject(VENUE, command.alias.as_str(), &command.strategy, "refusals"), &refusal).await;
-                        }
+                        crate::worker::publish(&js, VENUE, &command, &outcome).await;
                         if let Some(window) = windows.get_mut(command.alias.as_str()) {
-                            for (order_id, label) in exec.take_learned() {
-                                window.learn(&order_id, &label);
-                            }
+                            crate::worker::learn(window, &exec.take_learned());
                         }
                     }
                     Err(e) => tracing::warn!(error = %e, "a command that is not one was acknowledged and dropped"),

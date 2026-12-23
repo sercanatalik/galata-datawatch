@@ -156,12 +156,13 @@ mod hyperliquid {
             Hl { v, e }
         }
         async fn handle(&mut self, m: &Message, redelivered: bool) -> Outcome {
-            galata_exec_core::Adapter::dispatch(
+            crate::worker::dispatch(
                 &mut self.e,
                 crate::adapter::Delivery {
                     message: m.clone(),
                     redelivered,
                 },
+                m.received_micros,
             )
             .await
         }
@@ -286,12 +287,13 @@ mod derive {
             Dx { v, e, key, mmp }
         }
         async fn handle(&mut self, m: &Message, redelivered: bool) -> Outcome {
-            galata_exec_core::Adapter::dispatch(
+            crate::worker::dispatch(
                 &mut self.e,
                 crate::adapter::Delivery {
                     message: m.clone(),
                     redelivered,
                 },
+                m.received_micros,
             )
             .await
         }
