@@ -61,6 +61,7 @@ fn n(s: &str) -> Num {
 /// Places one post-only buy far below the market at its first quote, and
 /// keeps every fill it is handed.
 struct Poster {
+    started: Option<Arc<tokio::sync::Notify>>,
     expected_revision: Option<u64>,
     observed: bool,
     placed: bool,
@@ -82,10 +83,27 @@ impl Algo for Poster {
         snapshot: Option<&galata_wire::execution::RecoveredControllers>,
     ) {
         assert_eq!(snapshot.map(|r| r.revision), self.expected_revision);
+        if let Some(snapshot) = snapshot {
+            let children = &snapshot.controllers["goal"];
+            assert_eq!(children.len(), 1);
+            assert_eq!(children[0].value.venue_id.as_deref(), Some("42"));
+            assert_eq!(
+                children[0].value.client_id,
+                AlgoId {
+                    number: 1,
+                    run: 1,
+                    seq: 2
+                }
+                .to_cloid()
+            );
+        }
         self.observed = true;
     }
     fn on_start(&mut self, _ctx: &mut Ctx, _book: &Book) {
         assert!(std::mem::take(&mut self.observed));
+        if let Some(signal) = &self.started {
+            signal.notify_one();
+        }
     }
     fn on_market(&mut self, ctx: &mut Ctx, _envelope: &Envelope) {
         if self.placed {
@@ -145,6 +163,40 @@ async fn until<F: std::future::Future<Output = bool>>(what: &str, mut ok: impl F
 #[tokio::test(flavor = "multi_thread")]
 async fn two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone() {
     let _ = rustls::crypto::ring::default_provider().install_default();
+    // Run this same test binary in observer mode in a fresh process.
+    if let Ok(markets_url) = std::env::var("GALATA_TEST_RECOVERY_MARKETS") {
+        let broker_url = std::env::var("GALATA_TEST_RECOVERY_BUS").unwrap();
+        assert!(markets_url.starts_with("http://127.0.0.1:"));
+        assert!(broker_url.starts_with("nats://127.0.0.1:"));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let signal = started.clone();
+        let registry = Registry::new().register("a1", move || {
+            Box::new(Poster {
+                started: Some(signal.clone()),
+                expected_revision: Some(42),
+                observed: false,
+                placed: true,
+                fills: Default::default(),
+                handed: Default::default(),
+            })
+        });
+        let settings = Settings {
+            name: "a1".into(),
+            markets_url,
+            token: token("a1"),
+            broker_url,
+            broker_password: support::password(GALATA_ALGOS),
+            status: None,
+        };
+        tokio::time::timeout(
+            Duration::from_secs(12),
+            galata_algo::run(registry, settings, started.notified()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        return;
+    }
     let broker = Broker::start();
     let admin = connect_with(
         &broker,
@@ -310,7 +362,12 @@ async fn two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone() {
         .await
         .unwrap();
     let key = galata_broker::streams::recovery_report_key("hyperliquid", "acct_s1", 1);
-    let snapshot = serde_json::json!({"protocol":"1","body":{"venue":"hyperliquid","alias":"acct_s1","strategy":"s1","number":1,"revision":42,"controllers":{"goal":[]}}});
+    let snapshot = serde_json::json!({"protocol":"1","body":{"venue":"hyperliquid","alias":"acct_s1","strategy":"s1","number":1,"revision":42,"controllers":{"goal":[{
+        "venue":"hyperliquid","alias":"acct_s1","ticker":"BTC","owner":{"strategy":"s1"},
+        "intent_id":"intent","logical_id":"goal","permission":"allow_managed",
+        "value":{"child_id":"child","client_id":(AlgoId{number:1,run:1,seq:2}.to_cloid()),"venue_id":"42","mode":"managed",
+        "state":"open","filled":"0","error":null}
+    }]}}});
     reports
         .put(key, serde_json::to_vec(&snapshot).unwrap().into())
         .await
@@ -346,6 +403,26 @@ async fn two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone() {
     })
     .await;
 
+    for _ in 0..2 {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone",
+            ])
+            .env("GALATA_TEST_RECOVERY_MARKETS", &url)
+            .env("GALATA_TEST_RECOVERY_BUS", broker.url())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let result = tokio::task::spawn_blocking(move || child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        assert!(venue.with(|s| s.sent.iter().all(|b| b["action"]["type"] != "order")));
+    }
     // The two runners.
     let mut fills = BTreeMap::new();
     let mut handed = BTreeMap::new();
@@ -356,6 +433,7 @@ async fn two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone() {
         handed.insert(name, sets.clone());
         let registry = Registry::new().register(name, move || {
             Box::new(Poster {
+                started: None,
                 expected_revision: (name == "a1").then_some(42),
                 observed: false,
                 placed: false,
@@ -425,6 +503,7 @@ async fn two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone() {
     })
     .await;
     let placed = placed();
+    assert_eq!(placed.len(), 2);
     for order in &placed {
         assert_eq!(order["vaultAddress"], SUB, "signed on the sub-account");
         assert_eq!(order["action"]["orders"][0]["t"]["limit"]["tif"], "Alo");
