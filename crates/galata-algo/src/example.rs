@@ -6,8 +6,9 @@
 //!
 //! It also says what its instruments cost (`add-algo-market-helpers`): the
 //! first quote of each instrument logs that instrument's fee rule, or that
-//! its venue has none; and each funding rate newly stated logs the rate and
-//! when it is next paid. A deployment can so check, reading only, that an
+//! its venue has none; and its funding is logged when first known and again
+//! whenever its rate or its next payment time changes (a venue may restate
+//! the same rate every second). A deployment can so check, reading only, that an
 //! algo is handed its instruments' fees and funding.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,13 +35,14 @@ pub struct Quiet {
     pub quotes: u64,
     /// The instruments whose fee rule it has logged, as `venue/ticker`.
     pub fees_told: BTreeSet<String>,
-    /// For each instrument, when the funding rate it last logged was stated.
-    pub funding_told: BTreeMap<String, i64>,
+    /// For each instrument, the funding rate and next payment time it last
+    /// logged.
+    pub funding_told: BTreeMap<String, (galata_wire::Num, Option<i64>)>,
 }
 
 impl Quiet {
     /// Logs the instrument's fee rule on its first quote, and its funding
-    /// each time a newer rate is stated.
+    /// when first known and whenever its rate or next payment time changes.
     fn tell_costs(&mut self, ctx: &Ctx, venue: &str, ticker: &str) {
         let key = format!("{venue}/{ticker}");
         if self.fees_told.insert(key.clone()) {
@@ -62,10 +64,11 @@ impl Quiet {
         let Some(funding) = ctx.funding(venue, ticker) else {
             return;
         };
-        if self.funding_told.get(&key) == Some(&funding.stated_micros) {
+        let told = (funding.rate, funding.next_micros);
+        if self.funding_told.get(&key) == Some(&told) {
             return;
         }
-        self.funding_told.insert(key.clone(), funding.stated_micros);
+        self.funding_told.insert(key.clone(), told);
         tracing::info!(
             instrument = %key,
             rate = %funding.rate,
@@ -112,7 +115,7 @@ mod tests {
     use crate::testing::{Rig, SEC, instrument, n};
 
     #[test]
-    fn it_tells_the_fee_rule_once_and_each_newly_stated_funding_and_sends_nothing() {
+    fn it_tells_the_fee_rule_once_and_funding_when_it_changes_and_sends_nothing() {
         let mut rig = Rig::new();
         let mut quiet = Quiet::default();
         let (_, sent) = rig.run(|ctx| quiet.tell_costs(ctx, "hyperliquid", "X"));
@@ -130,19 +133,26 @@ mod tests {
                 next_micros: None,
             },
         );
-        rig.after(1);
         rig.run(|ctx| quiet.tell_costs(ctx, "hyperliquid", "X"));
-        assert_eq!(quiet.funding_told.get("hyperliquid/X"), Some(&stated));
+        let first = *quiet.funding_told.get("hyperliquid/X").unwrap();
+        assert_eq!(first.0, n("0.0000125"));
+        assert!(
+            first.1.is_some(),
+            "paid on the interval: a next payment time"
+        );
 
-        // A newer statement is told; the fee rule is not told again.
-        rig.after(3600);
-        rig.funding.get_mut(&instrument()).unwrap().stated_micros = stated + 3600 * SEC;
+        // The same rate restated a second later, in the same interval: the
+        // same thing told, so nothing new.
+        rig.after(1);
+        rig.funding.get_mut(&instrument()).unwrap().stated_micros = stated + SEC;
+        rig.run(|ctx| quiet.tell_costs(ctx, "hyperliquid", "X"));
+        assert_eq!(quiet.funding_told.get("hyperliquid/X"), Some(&first));
+
+        // A new rate is told; the fee rule is not told again.
+        rig.funding.get_mut(&instrument()).unwrap().rate = n("0.00002");
         let (_, sent) = rig.run(|ctx| quiet.tell_costs(ctx, "hyperliquid", "X"));
         assert!(sent.is_empty());
-        assert_eq!(
-            quiet.funding_told.get("hyperliquid/X"),
-            Some(&(stated + 3600 * SEC))
-        );
+        assert_eq!(quiet.funding_told["hyperliquid/X"].0, n("0.00002"));
         assert_eq!(quiet.fees_told.len(), 1);
     }
 }
