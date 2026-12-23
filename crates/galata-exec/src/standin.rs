@@ -98,6 +98,10 @@ pub struct State {
     pub twaps: BTreeMap<String, Vec<(u64, u32)>>,
     /// What `userTwapSliceFills` answers.
     pub twap_slice_fills: Vec<Value>,
+    /// **How long the venue takes to answer**, by info type or by exchange
+    /// action type (`order`, `cancel`, ...), where it is slow: the answer
+    /// comes after the delay, as a slow venue's does (`bound-exec-routine-reads`).
+    pub delays: BTreeMap<String, std::time::Duration>,
     next_oid: u64,
 }
 
@@ -109,6 +113,13 @@ impl Standin {
     /// Read or change what it holds.
     pub fn with<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
         f(&mut self.0.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// Wait as long as the venue is set to take to answer `kind`.
+    async fn slow(&self, kind: &str) {
+        if let Some(delay) = self.with(|s| s.delays.get(kind).copied()) {
+            tokio::time::sleep(delay).await;
+        }
     }
 
     /// Rest an order on `sub` as if an earlier run had placed it.
@@ -191,9 +202,12 @@ impl Standin {
 impl Venue for Standin {
     async fn info(&self, body: Value) -> Result<Value, VenueError> {
         let kind = body["type"].as_str().unwrap_or_default().to_string();
+        // Asked as it is sent: a read abandoned while the venue is slow was
+        // still asked.
         self.down(&kind)?;
-        let user = body["user"].as_str().unwrap_or_default().to_lowercase();
         self.with(|s| s.asked.push(kind.clone()));
+        self.slow(&kind).await;
+        let user = body["user"].as_str().unwrap_or_default().to_lowercase();
         Ok(self.with(|s| match kind.as_str() {
             "subAccounts" => Value::Array(
                 s.subs
@@ -323,6 +337,7 @@ impl Venue for Standin {
             .as_str()
             .unwrap_or_default()
             .to_string();
+        self.slow(&kind).await;
         self.down(&kind)?;
         Ok(self.with(|s| {
             s.sent.push(body.clone());
@@ -451,5 +466,29 @@ impl Venue for Standin {
                 _ => json!({"status": "err", "response": format!("unknown action {kind}")}),
             }
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_delayed_read_answers_after_its_delay_and_the_others_at_once() {
+        let v = Standin::default();
+        v.with(|s| {
+            s.delays
+                .insert("clearinghouseState".into(), Duration::from_secs(6));
+        });
+        let began = tokio::time::Instant::now();
+        v.info(serde_json::json!({"type": "openOrders", "user": "0xa"}))
+            .await
+            .unwrap();
+        assert_eq!(began.elapsed(), Duration::ZERO);
+        v.info(serde_json::json!({"type": "clearinghouseState", "user": "0xa"}))
+            .await
+            .unwrap();
+        assert_eq!(began.elapsed(), Duration::from_secs(6));
     }
 }
