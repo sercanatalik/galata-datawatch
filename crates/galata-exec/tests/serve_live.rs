@@ -1873,3 +1873,58 @@ async fn signer_claim_excludes_competitors_and_survives_crash() {
     drop(successor);
     assert!(SignerClaim::acquire(second, venue).await.is_err());
 }
+
+#[tokio::test]
+async fn process_exit_leaves_signer_claim_until_fenced_release() {
+    use galata_exec::checkpoint::SignerClaim;
+    const VENUE: &str = "hyperliquid";
+    const KEY: &str = "v1.signer.hyperliquid";
+    const BUS: &str = "GALATA_TEST_SIGNER_BUS";
+    if let Ok(url) = std::env::var(BUS) {
+        assert!(url.starts_with("nats://127.0.0.1:"));
+        let client = galata_exec::bus::connect(&url, &support::password(GALATA_EXEC))
+            .await
+            .unwrap();
+        let _held = SignerClaim::acquire(client, VENUE).await.unwrap();
+        // Skip shutdown and all destructors. No key material is involved.
+        std::process::exit(73);
+    }
+
+    let broker = Broker::start();
+    let admin = as_identity(&broker, BUS_ADMIN, BUS_ADMIN_INBOX).await;
+    streams::apply(&admin).await;
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "process_exit_leaves_signer_claim_until_fenced_release",
+        ])
+        .env(BUS, broker.url())
+        .output()
+        .unwrap();
+    assert_eq!(child.status.code(), Some(73), "{child:?}");
+    let client = as_identity(&broker, GALATA_EXEC, GALATA_EXEC_INBOX).await;
+    let kv = async_nats::jetstream::new(client.clone())
+        .get_key_value(streams::PLACEMENTS_BUCKET)
+        .await
+        .unwrap();
+    let revision = kv.entry(KEY).await.unwrap().unwrap().revision;
+    assert!(SignerClaim::acquire(client.clone(), VENUE).await.is_err());
+    // The child has been reaped. Clear only the observed claim in this broker.
+    kv.delete_expect_revision(KEY, Some(revision))
+        .await
+        .unwrap();
+    let successor = SignerClaim::acquire(client.clone(), VENUE).await.unwrap();
+    assert!(
+        kv.delete_expect_revision(KEY, Some(revision))
+            .await
+            .is_err()
+    );
+    assert!(SignerClaim::acquire(client.clone(), VENUE).await.is_err());
+    successor.release().await.unwrap();
+    SignerClaim::acquire(client, VENUE)
+        .await
+        .unwrap()
+        .release()
+        .await
+        .unwrap();
+}
