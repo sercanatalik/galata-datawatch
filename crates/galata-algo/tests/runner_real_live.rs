@@ -62,6 +62,7 @@ fn n(s: &str) -> Num {
 /// keeps every fill it is handed.
 struct Poster {
     started: Option<Arc<tokio::sync::Notify>>,
+    expected_order: Option<(String, String)>,
     expected_revision: Option<u64>,
     observed: bool,
     placed: bool,
@@ -99,7 +100,31 @@ impl Algo for Poster {
         }
         self.observed = true;
     }
-    fn on_start(&mut self, _ctx: &mut Ctx, _book: &Book) {
+    fn on_start(&mut self, ctx: &mut Ctx, book: &Book) {
+        if let Some((client, oid)) = &self.expected_order {
+            let orders = book.open_orders();
+            assert_eq!(orders.len(), 1);
+            let h = ctx.managed_quote(
+                &Instrument::new("hyperliquid", "BTC"),
+                galata_wire::Side::Bid,
+                Default::default(),
+            );
+            h.adopt(ctx, orders[0]);
+            let tracked = h.resting(ctx, galata_wire::Side::Bid).unwrap();
+            assert_eq!(tracked.id(), client);
+            assert_eq!(tracked.venue_id(), Some(oid.as_str()));
+            assert_eq!(
+                h.quote(
+                    ctx,
+                    galata_wire::Side::Bid,
+                    Some(galata_algo::slot::Want::at(n("700"), n("0.001"))),
+                    None,
+                    Num::ZERO,
+                    None
+                ),
+                galata_algo::slot::Did::Nothing
+            );
+        }
         assert!(std::mem::take(&mut self.observed));
         if let Some(signal) = &self.started {
             signal.notify_one();
@@ -170,10 +195,15 @@ async fn two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone() {
         assert!(broker_url.starts_with("nats://127.0.0.1:"));
         let started = Arc::new(tokio::sync::Notify::new());
         let signal = started.clone();
-        let registry = Registry::new().register("a1", move || {
+        let expected_order = std::env::var("GALATA_TEST_RESTING")
+            .ok()
+            .map(|v| serde_json::from_str::<(String, String)>(&v).unwrap());
+        let name = if expected_order.is_some() { "a2" } else { "a1" };
+        let registry = Registry::new().register(name, move || {
             Box::new(Poster {
                 started: Some(signal.clone()),
-                expected_revision: Some(42),
+                expected_order: expected_order.clone(),
+                expected_revision: (name == "a1").then_some(42),
                 observed: false,
                 placed: true,
                 fills: Default::default(),
@@ -181,9 +211,9 @@ async fn two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone() {
             })
         });
         let settings = Settings {
-            name: "a1".into(),
+            name: name.into(),
             markets_url,
-            token: token("a1"),
+            token: token(name),
             broker_url,
             broker_password: support::password(GALATA_ALGOS),
             status: None,
@@ -403,8 +433,12 @@ async fn two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone() {
     })
     .await;
 
-    for _ in 0..2 {
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
+    let observer = |resting: Option<String>| {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        if let Some(resting) = resting {
+            command.env("GALATA_TEST_RESTING", resting);
+        }
+        let child = command
             .args([
                 "--exact",
                 "two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone",
@@ -415,15 +449,21 @@ async fn two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone() {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let result = tokio::task::spawn_blocking(move || child.wait_with_output())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(result.status.success(), "{result:?}");
-        assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        async move {
+            let result = tokio::task::spawn_blocking(move || child.wait_with_output())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+            assert!(String::from_utf8_lossy(&result.stdout).contains("1 passed"));
+        }
+    };
+    for _ in 0..2 {
+        observer(None).await;
         assert!(venue.with(|s| s.sent.iter().all(|b| b["action"]["type"] != "order")));
     }
     // The two runners.
+    let mut runners = BTreeMap::new();
     let mut fills = BTreeMap::new();
     let mut handed = BTreeMap::new();
     for name in ["a1", "a2"] {
@@ -434,6 +474,7 @@ async fn two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone() {
         let registry = Registry::new().register(name, move || {
             Box::new(Poster {
                 started: None,
+                expected_order: None,
                 expected_revision: (name == "a1").then_some(42),
                 observed: false,
                 placed: false,
@@ -449,7 +490,10 @@ async fn two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone() {
             broker_password: support::password(GALATA_ALGOS),
             status: Some(status.clone()),
         };
-        tokio::spawn(galata_algo::run(registry, settings, std::future::pending()));
+        runners.insert(
+            name,
+            tokio::spawn(galata_algo::run(registry, settings, std::future::pending())),
+        );
     }
     // A quote of BTC, until each has placed its one order on the sub-account.
     let capture = connect_with(
@@ -690,4 +734,93 @@ async fn two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone() {
             })
     })
     .await;
+
+    // Stop the original owner before attaching a new process to its order.
+    let runner = runners.remove("a2").unwrap();
+    runner.abort();
+    assert!(runner.await.unwrap_err().is_cancelled());
+    let resting = venue.open_on(SUB);
+    let order = resting
+        .iter()
+        .find(|r| {
+            r.cloid
+                .as_deref()
+                .and_then(AlgoId::decode)
+                .is_some_and(|a| a.number == 2)
+        })
+        .unwrap();
+    let expected = AlgoId::decode(order.cloid.as_ref().unwrap())
+        .unwrap()
+        .runner_id("a2");
+    let rows =
+        resting
+            .iter()
+            .map(|r| {
+                Event::Order(serde_json::from_value(json!({
+        "market":"BTC","side":"bid","order_id":r.oid.to_string(),"client_id":r.cloid,
+        "order_type":"Limit","remaining":"0.001","limit_price":"700"
+    })).unwrap())
+            })
+            .collect();
+    let at = galata_markets::now_micros();
+    let frame = Envelope::for_account(
+        Venue::new("hyperliquid").unwrap(),
+        Account::new("acct_s1").unwrap(),
+        Some(at),
+        at,
+        Event::StateSet(galata_wire::StateSet::of(Kind::Orders, rows).unwrap()),
+    );
+    ledger
+        .publish(
+            format!("accounts.hyperliquid.acct_s1.{}", frame.kind().as_str()),
+            galata_broker::encode(&frame).unwrap().into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let reader = async_nats::jetstream::new(
+        galata_algo::bus::connect(&broker.url(), &support::password(GALATA_ALGOS))
+            .await
+            .unwrap(),
+    );
+    let account = galata_algo::bus::RealAccount {
+        venue: "hyperliquid".into(),
+        alias: "acct_s1".into(),
+        name: "a2".into(),
+        strategy: "s2".into(),
+    };
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        until("a2's signed order in the restart book", || async {
+            galata_algo::bus::real_book(&reader, &account)
+                .await
+                .is_ok_and(|b| {
+                    b.open_orders()
+                        .iter()
+                        .any(|o| o.client_id.as_ref() == Some(&expected))
+                })
+        }),
+    )
+    .await
+    .expect("strategy book read timed out");
+    let before = venue.with(|s| {
+        s.sent
+            .iter()
+            .filter(|v| v["action"]["type"] == "order")
+            .count()
+    });
+    observer(Some(
+        serde_json::to_string(&(expected, order.oid.to_string())).unwrap(),
+    ))
+    .await;
+    assert_eq!(
+        venue.with(|s| s
+            .sent
+            .iter()
+            .filter(|v| v["action"]["type"] == "order")
+            .count()),
+        before
+    );
+    assert_eq!(venue.open_on(SUB).len(), resting.len());
 }
