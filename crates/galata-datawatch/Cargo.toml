@@ -191,5 +191,9 @@ name = "tape-demo"
 required-features = []
 
 [[example]]
+name = "measure-bookings"
+required-features = ["capture", "ledger", "derive-xyz"]
+
+[[example]]
 name = "restore-labels"
 required-features = ["ledger"]

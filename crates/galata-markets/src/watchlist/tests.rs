@@ -38,6 +38,7 @@ fn listing(venue: &str, part: &str, read_at: i64, instruments: Vec<Listed>) -> L
         dex: (venue == "hyperliquid" && part != MAIN_DEX).then(|| part.to_string()),
         read_at_micros: read_at,
         refresh_secs: 300,
+        quote: None,
         instruments,
     }
 }

@@ -2975,6 +2975,7 @@ mod tests {
             dex: None,
             read_at_micros: 0,
             refresh_secs: 1_800,
+            quote: None,
             instruments: vec![
                 option("BTC-19700111-60000-P", day(10), true),
                 option("BTC-19700215-60000-C", day(45), true),

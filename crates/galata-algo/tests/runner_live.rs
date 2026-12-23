@@ -1049,6 +1049,7 @@ async fn an_algo_follows_an_option_of_its_chain_and_is_handed_its_quotes() {
         dex: None,
         read_at_micros: galata_markets::now_micros(),
         refresh_secs: 1_800,
+        quote: None,
         instruments: vec![Listed {
             name: option.clone(),
             ticker: option.clone(),

@@ -49,7 +49,7 @@ use std::collections::BTreeMap;
 use galata_wire::{
     Account, Collateral, Counterparty, DexEffect, Direction, Effect, Envelope, Event, Fill,
     FundingPayment, LedgerUpdate, Liquidation, LiquidationEntry, LiquidationPhase, MarginState,
-    Num, Order, PnlPoint, PositionState, Side, Ticker, Venue, millis_to_micros,
+    Num, OptionSettlement, Order, PnlPoint, PositionState, Side, Ticker, Venue, millis_to_micros,
 };
 use serde_json::Value;
 
@@ -82,6 +82,9 @@ pub const TRANSFERS_CHANNEL: &str = "history/transfers";
 /// The liquidation auctions of a wallet's subaccounts: every page of each
 /// one's `public/get_liquidation_history`, verbatim, as one window.
 pub const LIQUIDATION_HISTORY_CHANNEL: &str = "public/get_liquidation_history";
+
+/// What a wallet's expired options paid: the whole history, one answer.
+pub const SETTLEMENT_HISTORY_CHANNEL: &str = "private/get_option_settlement_history";
 
 /// The streamed channels (`add-realtime-account-ledger`, design D2), each
 /// subaccount's, after a login signed with the ledger's key. Their shapes are
@@ -601,6 +604,8 @@ fn trade_of(t: &Value) -> Option<Fill> {
         twap_id: None,
         liquidated: None,
         fill_model: None,
+        package: text(t.get("rfq_id")),
+        is_transfer: t.get("is_transfer").and_then(Value::as_bool),
     })
 }
 
@@ -843,6 +848,7 @@ pub fn transfer_rows(
                 amount,
                 fee: num(row.get("fee")),
                 direction: Some(direction),
+                fee_token: None,
             }),
         ));
     };
@@ -1015,6 +1021,47 @@ pub fn liquidation_rows(
     Ok(out)
 }
 
+/// The rows of a wallet's settlement history
+/// ([`SETTLEMENT_HISTORY_CHANNEL`]): one for each option a bound subaccount
+/// held to expiry, every figure as the venue stated it.
+///
+/// - **Its time is its expiry**: no settlement time is stated, and no id.
+/// - **A row that does not state its option, expiry, amount or value is left
+///   out**: its position then stays listed as awaiting settlement.
+pub fn settlement_rows(
+    venue: &Venue,
+    recv_micros: i64,
+    bytes: &[u8],
+) -> Result<Vec<Envelope>, NormaliseError> {
+    let composed = Composed::read(bytes, "option_settlements")?;
+    let settlements = composed.answer()["result"]["settlements"]
+        .as_array()
+        .ok_or_else(|| NormaliseError::Shape {
+            kind: "option_settlements",
+            detail: "an answer without its settlements".into(),
+        })?;
+    let row = |s: &Value| {
+        let account = composed.alias(s.get("subaccount_id"))?;
+        let expiry_micros = s.get("expiry")?.as_i64()?.checked_mul(1_000_000)?;
+        let settlement = OptionSettlement {
+            instrument: text(s.get("instrument_name"))?,
+            expiry_micros,
+            amount: num(s.get("amount"))?,
+            settlement_price: num(s.get("settlement_price")),
+            value: num(s.get("settlement_value"))?,
+            realised_pnl: num(s.get("option_settlement_pnl")),
+        };
+        Some(Envelope::for_account(
+            venue.clone(),
+            account,
+            Some(expiry_micros),
+            recv_micros,
+            Event::OptionSettlement(settlement),
+        ))
+    };
+    Ok(settlements.iter().filter_map(row).collect())
+}
+
 fn list<'a>(portfolio: &'a Value, field: &str) -> &'a [Value] {
     portfolio
         .get(field)
@@ -1117,6 +1164,9 @@ impl Normalise for LedgerNormaliser {
             TRANSFERS_CHANNEL => transfer_rows(&self.venue, payload.recv_micros, &payload.payload),
             LIQUIDATION_HISTORY_CHANNEL => {
                 liquidation_rows(&self.venue, payload.recv_micros, &payload.payload)
+            }
+            SETTLEMENT_HISTORY_CHANNEL => {
+                settlement_rows(&self.venue, payload.recv_micros, &payload.payload)
             }
             other => Err(NormaliseError::UnknownChannel(other.to_string())),
         }
@@ -1780,12 +1830,36 @@ mod tests {
                 assert_eq!(f.crossed, Some(t["liquidity_role"] == "taker"));
                 assert_eq!(f.trade_id, t["trade_id"].as_str().unwrap());
                 assert_eq!(f.order_id, t["order_id"].as_str().unwrap());
+                assert_eq!(f.package, None, "a fill of the book");
+                assert_eq!(f.is_transfer, Some(false));
                 assert_eq!(
                     row.at_micros,
                     Some(millis_to_micros(t["timestamp"].as_i64().unwrap()))
                 );
             }
             names_neither(&rows);
+        }
+
+        #[test]
+        fn an_rfqs_legs_and_a_transfer_are_told_from_fills_of_the_book() {
+            let mut answer: Value = serde_json::from_slice(TRADES).unwrap();
+            let trades = answer["result"]["trades"].as_array_mut().unwrap();
+            for t in trades.iter_mut() {
+                t["rfq_id"] = "rfq-1".into();
+            }
+            trades[1]["is_transfer"] = true.into();
+            let rows = window(TRADE_HISTORY_CHANNEL, None, answer.to_string().as_bytes());
+            let told: Vec<_> = rows
+                .iter()
+                .map(|row| match &row.event {
+                    Event::Fill(f) => (f.package.as_deref(), f.is_transfer),
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(
+                told,
+                [(Some("rfq-1"), Some(false)), (Some("rfq-1"), Some(true))]
+            );
         }
 
         #[test]

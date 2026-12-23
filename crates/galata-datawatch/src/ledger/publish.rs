@@ -41,14 +41,17 @@ use crate::record::Payload;
 
 /// The event kinds the ledger publishes, each event once. An account's other
 /// rows are state ([`Kind::is_state`]), or the ledger's own (its bindings and
-/// reach, its gaps), which stay in the record.
-pub const PUBLISHED_EVENTS: [Kind; 6] = [
+/// reach, its gaps), which stay in the record. A fill's revision
+/// ([`Kind::FillRevisions`]) is told by comparing answers, not by one, so it
+/// reaches a reader through the projection.
+pub const PUBLISHED_EVENTS: [Kind; 7] = [
     Kind::Fills,
     Kind::FundingPayments,
     Kind::LedgerUpdates,
     Kind::OrderUpdates,
     Kind::PnlHistory,
     Kind::Liquidations,
+    Kind::OptionSettlements,
 ];
 
 /// The least time between two sets of one account and kind.

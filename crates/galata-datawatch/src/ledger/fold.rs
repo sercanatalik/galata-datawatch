@@ -154,17 +154,30 @@ pub struct LiquidationBreak {
     pub share: Option<Num>,
 }
 
-/// An option the books held past its expiry, absent from the venue's
-/// snapshot: its book is closed, with nothing realised, since the fold holds
-/// no settlement price.
+/// An option held to its expiry: its book is closed, by its settlement or by
+/// a snapshot after the expiry that no longer holds it.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct Expired {
     /// The instrument.
     pub ticker: String,
-    /// The snapshot that no longer held it.
+    /// When it expired.
     pub at_micros: i64,
     /// The position the book held.
     pub position: Num,
+    /// What that position had cost, by unit.
+    pub basis: Basis,
+    /// What the venue settled. **`None` is awaiting settlement**: what it
+    /// realised is not known, and is not zero.
+    pub settlement: Option<Settled>,
+}
+
+/// An option's settlement, as the venue stated it.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct Settled {
+    /// The position settled, signed as held.
+    pub amount: Num,
+    /// What the account received, negative where it paid.
+    pub value: Num,
 }
 
 /// One book, as reported.
@@ -234,7 +247,8 @@ pub struct AccountFold {
     /// Liquidations that stated no amounts, and changed no book.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub liquidation_breaks: Vec<LiquidationBreak>,
-    /// Options closed as expired.
+    /// Options held to expiry, each settled or awaiting settlement, by
+    /// expiry.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expired: Vec<Expired>,
     /// **What the record shows moved into the account less what moved out**,
@@ -359,7 +373,7 @@ pub struct FoldReport {
 }
 
 /// The kinds a fold reads.
-pub const FOLD_KINDS: [galata_wire::Kind; 8] = [
+pub const FOLD_KINDS: [galata_wire::Kind; 9] = [
     galata_wire::Kind::Fills,
     galata_wire::Kind::FundingPayments,
     galata_wire::Kind::LedgerUpdates,
@@ -368,6 +382,7 @@ pub const FOLD_KINDS: [galata_wire::Kind; 8] = [
     // A liquidation's takings, and a venue read by wallet's snapshots
     // (`capture-liquidations-and-transfers`, design D6).
     galata_wire::Kind::Liquidations,
+    galata_wire::Kind::OptionSettlements,
     galata_wire::Kind::MarginState,
     galata_wire::Kind::PositionState,
 ];
@@ -470,9 +485,20 @@ impl Folder {
         apply_ordered(books, out, modes, &ordered, &tolerances);
     }
 
+    /// Whether an option that expired after `since_micros` has no settlement.
+    pub fn awaits_settlement(&self, since_micros: i64) -> bool {
+        self.out
+            .expired
+            .iter()
+            .any(|e| e.settlement.is_none() && e.at_micros > since_micros)
+    }
+
     /// The report as of every row applied so far.
     pub fn report(&self) -> AccountFold {
         let mut out = self.out.clone();
+        // A settlement and a snapshot may close them in either order.
+        out.expired
+            .sort_by(|a, b| (a.at_micros, &a.ticker).cmp(&(b.at_micros, &b.ticker)));
         for ((dex, ticker), book) in &self.books {
             out.books.push(BookReport {
                 dex: dex.clone(),
@@ -536,6 +562,7 @@ fn apply_ordered(
                 net_transfer(out, u);
             }
             Event::Liquidation(l) => liquidate(books, out, row, l),
+            Event::OptionSettlement(s) => settle(books, out, s, tolerances),
             // **A venue read by wallet's snapshot** (Derive): the margin row,
             // then the positions sharing its moment. Positions only: the
             // venue's average price keeps the whole original cost against a
@@ -827,18 +854,71 @@ fn expire(
             || book.position.is_zero()
             || book.poisoned_by.is_some()
             || held.contains_key(ticker)
-            || option_expiry_micros(ticker).is_none_or(|expiry| expiry > at)
         {
             continue;
         }
+        let Some(expiry) = option_expiry_micros(ticker).filter(|expiry| *expiry <= at) else {
+            continue;
+        };
         out.expired.push(Expired {
             ticker: ticker.clone(),
-            at_micros: at,
+            at_micros: expiry,
             position: book.position,
+            basis: book.basis(),
+            settlement: None,
         });
         book.position = Num::ZERO;
         book.basis = Some(Basis::Flat);
+        // Until its settlement is read.
         book.realised_not_held += 1;
+    }
+}
+
+/// **An option's settlement**, whichever is read first: it, or the snapshot
+/// that no longer holds the option. The book closes for the value stated, and
+/// what that realised is held where the book held the amount settled at a
+/// known cost.
+fn settle(
+    books: &mut BTreeMap<Key, Book>,
+    out: &mut AccountFold,
+    s: &galata_wire::OptionSettlement,
+    tolerances: &Tolerances,
+) {
+    let book = books.entry((None, s.instrument.clone())).or_default();
+    let at = out.expired.iter().position(|e| e.ticker == s.instrument);
+    let at = at.unwrap_or_else(|| {
+        let poisoned = book.poisoned_by.is_some();
+        out.expired.push(Expired {
+            ticker: s.instrument.clone(),
+            at_micros: s.expiry_micros,
+            position: book.position,
+            basis: if poisoned {
+                Basis::Unknown
+            } else {
+                book.basis()
+            },
+            settlement: None,
+        });
+        if !poisoned {
+            book.position = Num::ZERO;
+            book.basis = Some(Basis::Flat);
+        }
+        book.realised_not_held += 1;
+        out.expired.len() - 1
+    });
+    let expired = &mut out.expired[at];
+    if expired.settlement.is_some() {
+        return;
+    }
+    expired.settlement = Some(Settled {
+        amount: s.amount,
+        value: s.value,
+    });
+    if let Basis::Known(basis) = expired.basis
+        && (expired.position - s.amount).abs() <= tolerances.position
+    {
+        book.realised += s.value - s.amount * basis;
+        book.realised_not_held -= 1;
     }
 }
 
@@ -858,6 +938,14 @@ fn check_snapshot(
             .map(|((_, t), _)| t),
     );
     for ticker in tickers {
+        // Settled, and still in a snapshot read as it expired.
+        if out
+            .expired
+            .iter()
+            .any(|e| e.ticker == *ticker && e.settlement.is_some() && e.at_micros <= at)
+        {
+            continue;
+        }
         let book = books
             .get(&(dex.clone(), ticker.clone()))
             .filter(|b| b.poisoned_by.is_none());
@@ -947,6 +1035,8 @@ mod tests {
                 twap_id: None,
                 liquidated: None,
                 fill_model: None,
+                package: None,
+                is_transfer: None,
             }),
         )
     }
@@ -1356,36 +1446,64 @@ mod tests {
         assert_eq!(report.liquidations_applied, 0);
     }
 
-    #[test]
-    fn an_option_past_its_expiry_and_gone_from_the_snapshot_is_expired_not_a_difference() {
-        // 08:00 UTC on the date in the name.
-        assert_eq!(option_expiry_micros(OLD), Some(1_795_766_400_000_000));
-        assert_eq!(option_expiry_micros(PERP), None);
-        assert_eq!(option_expiry_micros("BTC"), None);
-        assert_eq!(option_expiry_micros("ETH-20261340-1-C"), None);
+    /// 08:00 UTC on the date in `OLD`'s name.
+    const OLD_EXPIRY: i64 = 1_795_766_400_000_000;
 
+    /// `OLD` held to expiry beside an option that is not: agreed with before
+    /// it, gone from the snapshot after it.
+    fn held_to_expiry() -> Vec<Envelope> {
         let mut rows = vec![trade(1, 10, OLD, "2", "5"), trade(2, 11, CALL, "-10", "5")];
-        // Before it expires, it is held, and agrees.
         rows.extend(state(
             1_795_000_000_000_000,
             None,
             &[(OLD, "2"), (CALL, "-10")],
         ));
-        // After, the venue no longer states it.
         rows.extend(state(DEC_1, None, &[(CALL, "-10")]));
-        let report = fold(&rows, &tol());
+        rows
+    }
+
+    fn settlement(amount: &str, value: &str) -> Envelope {
+        let mut row = env(
+            OLD_EXPIRY,
+            Event::OptionSettlement(galata_wire::OptionSettlement {
+                instrument: OLD.into(),
+                expiry_micros: OLD_EXPIRY,
+                amount: n(amount),
+                settlement_price: Some(n("3507")),
+                value: n(value),
+                realised_pnl: None,
+            }),
+        );
+        row.recv_micros = DEC_1 + 1;
+        row
+    }
+
+    fn book_of<'a>(report: &'a AccountFold, ticker: &str) -> &'a BookReport {
+        report.books.iter().find(|b| b.ticker == ticker).unwrap()
+    }
+
+    #[test]
+    fn an_expired_option_awaits_its_settlement_and_is_not_a_difference() {
+        assert_eq!(option_expiry_micros(OLD), Some(OLD_EXPIRY));
+        assert_eq!(option_expiry_micros(PERP), None);
+        assert_eq!(option_expiry_micros("BTC"), None);
+        assert_eq!(option_expiry_micros("ETH-20261340-1-C"), None);
+
+        let report = fold(&held_to_expiry(), &tol());
         assert!(report.snapshot_differences.is_empty(), "{report:?}");
         assert_eq!(
             report.expired,
             vec![Expired {
                 ticker: OLD.into(),
-                at_micros: DEC_1,
+                at_micros: OLD_EXPIRY,
                 position: n("2"),
+                basis: Basis::Known(n("5")),
+                settlement: None,
             }]
         );
-        assert_eq!(position_of(&report, OLD), n("0"));
-        let old = report.books.iter().find(|b| b.ticker == OLD).unwrap();
-        assert_eq!(old.realised_not_held, 1, "no settlement price is held");
+        let old = book_of(&report, OLD);
+        assert_eq!(old.position, Some(n("0")));
+        assert_eq!(old.realised_not_held, 1, "unknown, and not zero");
 
         // One not yet expired and absent is a difference, as before.
         let mut rows = vec![trade(2, 11, CALL, "-10", "5")];
@@ -1393,6 +1511,69 @@ mod tests {
         let report = fold(&rows, &tol());
         assert!(report.expired.is_empty());
         assert_eq!(report.snapshot_differences.len(), 1);
+    }
+
+    #[test]
+    fn a_settlement_realises_the_expired_option_whichever_is_read_first() {
+        let mut rows = held_to_expiry();
+        let mut folder = Folder::new(tol());
+        folder.apply(&rows);
+        assert!(folder.awaits_settlement(OLD_EXPIRY - 1));
+        assert!(!folder.awaits_settlement(OLD_EXPIRY), "long ago");
+        folder.apply(&[settlement("2", "14")]);
+        assert!(!folder.awaits_settlement(0));
+        let late = folder.report();
+        assert_eq!(late.expired.len(), 1);
+        assert_eq!(
+            late.expired[0].settlement,
+            Some(Settled {
+                amount: n("2"),
+                value: n("14")
+            })
+        );
+        let old = book_of(&late, OLD);
+        assert_eq!((old.realised, old.realised_not_held), (n("4"), 0));
+
+        // In time order the settlement is before the snapshot, and one read
+        // at the expiry may still state the option.
+        rows.push(settlement("2", "14"));
+        assert_eq!(fold(&rows, &tol()), late);
+        rows.extend(state(OLD_EXPIRY + 1, None, &[(OLD, "2"), (CALL, "-10")]));
+        assert!(fold(&rows, &tol()).snapshot_differences.is_empty());
+    }
+
+    #[test]
+    fn a_settlement_of_another_amount_or_an_unknown_cost_realises_nothing_known() {
+        let mut rows = held_to_expiry();
+        rows.push(settlement("3", "21"));
+        let report = fold(&rows, &tol());
+        let old = book_of(&report, OLD);
+        assert_eq!((old.realised, old.realised_not_held), (n("0"), 1));
+        assert_eq!(report.expired[0].position, n("2"), "beside what settled");
+
+        // An option no fill of which is held.
+        let report = fold(&[settlement("2", "14")], &tol());
+        assert_eq!(book_of(&report, OLD).realised_not_held, 1);
+    }
+
+    #[test]
+    fn each_past_expiry_is_settled_or_listed_as_awaiting() {
+        const OLDER: &str = "ETH-20261120-3500-C";
+        let mut rows = held_to_expiry();
+        rows.push(trade(3, 12, OLDER, "1", "9"));
+        rows.extend(state(
+            1_795_000_000_000_001,
+            None,
+            &[(OLDER, "1"), (OLD, "2"), (CALL, "-10")],
+        ));
+        rows.push(settlement("2", "14"));
+        let report = fold(&rows, &tol());
+        let listed: Vec<_> = report
+            .expired
+            .iter()
+            .map(|e| (e.ticker.as_str(), e.settlement.is_some()))
+            .collect();
+        assert_eq!(listed, [(OLDER, false), (OLD, true)]);
     }
 
     fn movement(
@@ -1412,6 +1593,7 @@ mod tests {
                 amount: amount.map(n),
                 fee: None,
                 direction,
+                fee_token: None,
             }),
         )
     }
@@ -1605,6 +1787,7 @@ mod tests {
                     amount: None,
                     fee: None,
                     direction: None,
+                    fee_token: None,
                 }),
             )
         };

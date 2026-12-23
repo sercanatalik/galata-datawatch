@@ -172,6 +172,7 @@ impl Adapter for Watchwood {
             dex: None,
             read_at_micros: payload.recv_micros,
             refresh_secs: 300,
+            quote: None,
             instruments: INSTRUMENTS
                 .iter()
                 .map(|(ticker, symbol)| Listed {

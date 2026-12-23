@@ -256,6 +256,7 @@ mod tests {
             dex: (part != MAIN_DEX).then(|| part.to_string()),
             read_at_micros: 0,
             refresh_secs: 300,
+            quote: None,
             instruments: listed
                 .iter()
                 .map(|(t, active)| Listed {

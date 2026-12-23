@@ -263,6 +263,7 @@ async fn two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone() {
             dex: None,
             read_at_micros: galata_markets::now_micros(),
             refresh_secs: 300,
+            quote: None,
             instruments: ["BTC", "ETH"]
                 .into_iter()
                 .map(|ticker| Listed {

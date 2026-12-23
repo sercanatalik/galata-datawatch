@@ -8004,3 +8004,217 @@ these rows (`max_correlation_target_gap`, `max_constancy_p`,
 2026-12-13 to leave them off and close the slice; switching them on is a
 decision of its own. On today's figures 1h constancy would raise a
 correlation regime flag once two consecutive runs are below 0.001.
+
+## What the account record holds for a booking — 2026-12-23
+
+`add-normalized-trade-model` tasks 1.1 to 1.3, on production, by
+`examples/measure-bookings.rs`: `history` over the ledger's projection and
+paper's (read only, about four seconds), and `settlements` against mainnet REST,
+400 ms apart, signed by the ledger's session key from the vault. The program was
+built elsewhere and removed afterwards. No account, instrument, identifier or
+amount is recorded.
+
+**1.1: `private/get_option_settlement_history` answers the ledger's key**, whose
+scopes were `trade:all` and `account_info`. Whether a key with no scope may call
+it was not measured.
+
+```text
+asked with                {wallet}; it documents no window and no page
+result                    settlements[], and nothing beside it
+a settlement              subaccount_id, expiry: numbers
+                          instrument_name, amount, settlement_price, settlement_value,
+                          option_settlement_pnl, option_settlement_pnl_excl_fees: strings
+null fields               none
+two reads, 400 ms apart   the same
+settlements held          4, expiries 2026-12-06 to 2026-12-18
+```
+
+- **Every field a settlement booking needs is stated**: the account
+  (`subaccount_id`), the option (`instrument_name`), when (`expiry`, in
+  seconds), the quantity (`amount`, signed as the position was held), the price
+  and the cash (`settlement_value`).
+- **`settlement_price` is the underlying's.** `settlement_value` was the
+  intrinsic value at that price times `amount` on 4 of 4, within a cent.
+- **Subaccount, instrument and expiry identify one**: 4 rows, 4 ids. No
+  settlement id and no settlement time is stated.
+- **Nothing was missing**: of the options traded in the last 365 days, 4 were
+  held past expiry and all 4 are settled there. How long the venue keeps one is
+  not known beyond the oldest, 17 days.
+- **Trades**: 46 in 365 days. Two state an `rfq_id` and a `quote_id`, none a
+  `block_trade_id`, and none is marked `is_transfer`, so the shape of a
+  transferred position is still unmeasured.
+
+**1.2: every row, by what it is.** Products are the reference data's (105
+instruments; no option lacks its strike, right or expiry).
+
+```text
+rows   venue         kind               what                          fee
+  24   derive-xyz    fills              option                        currency not stated
+  22   derive-xyz    fills              perp                          currency not stated
+  44   derive-xyz    funding_payments   perp
+   2   derive-xyz    ledger_updates     deposit, in                   stated
+   6   derive-xyz    ledger_updates     transfer, 3 in and 3 out      stated
+   3   derive-xyz    liquidations       opened, solvent
+  17   derive-xyz    liquidations       taken, 14 position and 3 collateral
+5516   hyperliquid   fills              perp                          USDC
+  50   hyperliquid   fills              NO REFERENCE, not a pair      USDC
+  14   hyperliquid   fills              NO REFERENCE, a spot pair     HYPE 9, USDC 5
+5047   hyperliquid   funding_payments   perp
+  69   hyperliquid   funding_payments   NO REFERENCE, not a pair
+  14   hyperliquid   ledger_updates     send, 8 in and 6 out          stated
+   1   hyperliquid   ledger_updates     withdraw, out                 stated
+   4   hyperliquid   liquidations       taken, market
+ 816   paper         fills              810 perp, 3 option touched,   USDC
+                                        3 option settled
+1575   paper         funding_payments   NO REFERENCE: names no venue
+   7   paper         ledger_updates     paper_epoch
+```
+
+The counts sum to the rows read for every kind. No row lacks its venue time.
+
+- **133 real rows have no reference**: 14 are Hyperliquid spot pairs, and 119
+  are on Hyperliquid instruments the deployment does not capture. Reference
+  data covers captured instruments alone.
+- **A paper funding row names no venue**, unlike a paper fill, so its 1,575
+  rows cannot be looked up by the row alone.
+
+**What identifies a row.** `(trade_id, order_id)` for a fill, and the keys
+proposed for ledger updates and liquidations, are unique on every account.
+Funding by instrument and time is unique on Hyperliquid and paper and **not on
+Derive**:
+
+```text
+Derive funding                              rows   ids
+by subaccount, instrument and time            44    33
+by subaccount, instrument and batch_uuid      44    25
+rows sharing an instrument and time           11 pairs, their amounts different in all 11
+```
+
+So Derive pays one position twice at one moment, and only the amount tells the
+two apart. All 44 events state `batch_status` `Settled`.
+
+**1.3: the multiplier is one** wherever a recorded value could test it. Each
+ratio is the venue's figure over the same at a multiplier of one, passing
+within 1%:
+
+```text
+venue and product              tested by                                     rows
+hyperliquid perp               value less unrealised P&L, over size × entry  2,969,468, all one
+hyperliquid perp, no reference the same                                         18,018, all one
+derive-xyz option              mark_value over amount × mark                     23,381, all one
+derive-xyz option              unrealised_pnl over amount × (mark − average)     23,481, all one
+derive-xyz perp                unrealised_pnl over amount × (mark − average)      7,215, all one
+derive-xyz collateral          mark_value over amount × mark                     15,913, all one
+hyperliquid spot               a sale's fee rate over a buy's                     1 ratio, one
+paper                          not testable from its rows
+```
+
+- **A Derive perpetual's `mark_value` is not its notional**: none of 7,215 rows
+  was within 1% of amount × mark. The venue settles perpetual P&L in cash, so it
+  is what has not been settled yet. A reader must not take it as exposure.
+- **Hyperliquid spot rests on little**: the one fee ratio, and 11 of 14 fills
+  that end, in tokens, where another starts.
+- **Paper's is one by construction**: the engine values a position as size ×
+  price (`galata-paper/src/core/mod.rs`). Its three option settlements and its
+  spot, which has no row yet, were not tested.
+
+## The whole account record, converted — 2026-12-23
+
+`add-normalized-trade-model` group 3, on production: `galata_book::bookings`
+over both ledgers and paper's, by a throwaway program, read only, about three
+seconds. Reference data was the tape's instruments and Hyperliquid's whole
+public listing (11 dexes, 590 perpetuals, 362 spot pairs).
+
+```text
+venue         events   bookings                                             unconverted
+derive-xyz       104   118: 60 fill, 44 funding, 8 transfer, 6 fee          0
+hyperliquid   10,723   10,718: 5,585 fill, 5,119 funding, 13 transfer, 1 fee   2
+paper          2,399   2,399: 813 fill, 1,576 funding, 3 settlement, 7 transfer   0
+```
+
+- Two builds of each were identical.
+- **With the whole listing no instrument lacks its terms**: the 133 rows with
+  no reference in the captured set all resolve.
+- **The two are sends that state a fee.** The venue names its token and
+  `LedgerUpdate` does not keep it.
+- The 46 Derive fills do not say whether they were transfers: the projection on
+  production predates that column.
+
+**What a Derive liquidation takes.** The 17 rows are three takings: 14 positions
+and 3 USDC slices. Every position had a mark on the tape under one second old.
+Each figure is the taking's cost, as a share of the options' value taken plus
+the cash:
+
+```text
+taking                       options valued at mark   and the perpetual's unsettled P&L
+4 options                    1.7%                     the same, none held
+4 options                    2.1%                     the same, none held
+5 options, 1 perpetual       1.4%                     -2.0%, a gain
+```
+
+- **So a perpetual is given no value of its own.** Counting its unsettled P&L
+  turns a cost into a gain, and it was settled to cash in the same interval
+  (2026-12-05, above). This rests on one taking.
+
+**What follows**: a taking is booked as a fill of each position at the venue's
+mark, and a fee for what the cash fell short. With no fresh mark for one of
+them, none of it is booked.
+
+## The settlement capture on the real record — 2026-12-23
+
+`add-normalized-trade-model` group 4, on production, read only, about six
+seconds: Derive's and Hyperliquid's events normalised again from the raw
+record, one read of Derive's settlement history, then the fold and the
+bookings.
+
+```text
+venue         events   bookings                                                  unconverted
+derive-xyz       108   122: 60 fill, 44 funding, 8 transfer, 6 fee, 4 settlement   0
+hyperliquid   10,749   10,748: 5,606 fill, 5,124 funding, 15 transfer, 3 fee       0
+paper          2,400   2,400: 813 fill, 1,577 funding, 3 settlement, 7 transfer    0
+```
+
+- **The two Hyperliquid sends name their fee's token**, and none states a
+  second fee.
+- **No fill was ever restated** with a figure a booking uses: 5,606 on
+  Hyperliquid, 46 on Derive. No revision has been seen for real.
+- **Derive lists only some of a wallet's subaccounts at a time.** The listing
+  moved between two of them five times in 25 days, both listed for one read at
+  each move. One of the 4 options settled in the one not listed now, so a
+  settlement read naming only listed subaccounts lost it.
+- **All 4 settled the amount the book held**, and all 4 were worthless. On 2,
+  what the fold realises equals the venue's P&L before fees. On the other 2
+  the venue's loss is larger by 1.15 times what the position had cost: both
+  options had been cut by the liquidations, after which the venue keeps the
+  whole original cost.
+- The live fold agrees and differs with the snapshots as production's does
+  (1,187 differences, all 2026-12-03 to 2026-12-09).
+
+## Building bookings on read — 2026-12-23
+
+`add-normalized-trade-model` task 5.2, each build made five times in release.
+Memory is what the step added at its peak, the events themselves not counted.
+
+**The real record**, on production, read only: each venue's largest account.
+
+```text
+venue         events   converted to bookings     positions at two moments
+hyperliquid    7,241   9.5 to 11.3 ms, 13.4 MB   11.3 to 11.9 ms, 2.4 MB
+paper          2,050   5.3 to 5.4 ms,   5.2 MB   3.0 to 3.2 ms,   0.7 MB
+derive-xyz        91   0.1 ms,          0.2 MB   0.1 ms,          under 0.1 MB
+```
+
+**A synthetic record**, half fills and half funding on 40 perpetuals, on the
+development Mac, to see how it grows. The first size is all of Hyperliquid's.
+
+```text
+events       converted to bookings            positions at two moments
+10,749       15 to 24 ms,        22 MB        about 19 ms,        4 MB
+107,490      180 to 205 ms,      209 MB       about 220 ms,       37 MB
+1,074,900    2,063 to 3,398 ms,  2,701 MB     2,524 to 2,976 ms,  371 MB
+```
+
+- **No cache.** The largest account builds in about 23 ms and 13 MB. Time and
+  memory grow about in step with the record: 107,490 events, fifteen times that
+  account, take under half a second and about 210 MB.
+- Neither times reading the Parquet files on its own.

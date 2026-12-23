@@ -269,7 +269,9 @@ pub fn references(root: &Path, at: i64) -> Result<Vec<(String, String, Instrumen
 
 /// The tape's instrument rows, back into the one format. A column a file
 /// written before it lacks is absent.
-fn reference_rows(batch: &RecordBatch) -> Result<Vec<(String, String, Instrument)>, Refusal> {
+pub(crate) fn reference_rows(
+    batch: &RecordBatch,
+) -> Result<Vec<(String, String, Instrument)>, Refusal> {
     let text = |name: &str| {
         batch
             .column_by_name(name)
@@ -373,7 +375,7 @@ fn reference_rows(batch: &RecordBatch) -> Result<Vec<(String, String, Instrument
 }
 
 /// The days a dataset is partitioned into, oldest first, as micros.
-fn days(root: &Path, kind: Kind) -> Vec<i64> {
+pub(crate) fn days(root: &Path, kind: Kind) -> Vec<i64> {
     let Ok(entries) = std::fs::read_dir(root.join(format!("kind={}", kind.as_str()))) else {
         return Vec::new();
     };

@@ -70,6 +70,9 @@ pub enum Series {
     /// An account's liquidations, read by the ledger at the events cadence
     /// and when a snapshot says one is under way.
     Liquidations,
+    /// The settlements of an account's options, read by the ledger after an
+    /// expiry and once a day.
+    OptionSettlements,
 }
 
 /// A dataset a store writes, and the last token of a market-data subject.
@@ -164,6 +167,11 @@ pub enum Kind {
     /// [`Series::Liquidations`]: each liquidation of the account, once, as
     /// the venue states it.
     Liquidations,
+    /// [`Series::OptionSettlements`]: what each option held to expiry paid.
+    OptionSettlements,
+    /// A fill the venue stated again with another figure, riding a fills
+    /// read. **Apart from [`Kind::Fills`]**, which holds each fill once.
+    FillRevisions,
 }
 
 /// The partition level a dataset sits under, above `date=`.
@@ -196,7 +204,7 @@ impl Addressing {
 impl Series {
     /// Every series, for a loader that must refuse an unknown one by listing
     /// the known ones.
-    pub const ALL: [Series; 18] = [
+    pub const ALL: [Series; 19] = [
         Series::Trades,
         Series::Book,
         Series::Candles,
@@ -215,6 +223,7 @@ impl Series {
         Series::OrderUpdates,
         Series::PnlHistory,
         Series::Liquidations,
+        Series::OptionSettlements,
     ];
 
     /// The discriminator written to disk and to a subject.
@@ -238,6 +247,7 @@ impl Series {
             Series::OrderUpdates => "order_updates",
             Series::PnlHistory => "pnl_history",
             Series::Liquidations => "liquidations",
+            Series::OptionSettlements => "option_settlements",
         }
     }
 
@@ -262,6 +272,7 @@ impl Series {
             Series::OrderUpdates => Kind::OrderUpdates,
             Series::PnlHistory => Kind::PnlHistory,
             Series::Liquidations => Kind::Liquidations,
+            Series::OptionSettlements => Kind::OptionSettlements,
         }
     }
 }
@@ -297,7 +308,7 @@ impl Kind {
     /// variant without extending this array is a length mismatch and the build
     /// fails — which is the check a consumer cannot have, offered to it as a
     /// list it can iterate.
-    pub const ALL: [Kind; 33] = [
+    pub const ALL: [Kind; 35] = [
         Kind::Trades,
         Kind::Book,
         Kind::Candles,
@@ -331,6 +342,8 @@ impl Kind {
         Kind::OrderUpdates,
         Kind::PnlHistory,
         Kind::Liquidations,
+        Kind::OptionSettlements,
+        Kind::FillRevisions,
     ];
 
     /// How this dataset is addressed above `date=`.
@@ -370,7 +383,9 @@ impl Kind {
             | Kind::Orders
             | Kind::OrderUpdates
             | Kind::PnlHistory
-            | Kind::Liquidations => Addressing::Account,
+            | Kind::Liquidations
+            | Kind::OptionSettlements
+            | Kind::FillRevisions => Addressing::Account,
             Kind::Signals => Addressing::Market,
         }
     }
@@ -399,6 +414,8 @@ impl Kind {
             | Kind::OrderUpdates
             | Kind::PnlHistory
             | Kind::Liquidations
+            | Kind::OptionSettlements
+            | Kind::FillRevisions
             | Kind::Accounts
             | Kind::Trades
             | Kind::Book
@@ -454,6 +471,8 @@ impl Kind {
             Kind::OrderUpdates => "order_updates",
             Kind::PnlHistory => "pnl_history",
             Kind::Liquidations => "liquidations",
+            Kind::OptionSettlements => "option_settlements",
+            Kind::FillRevisions => "fill_revisions",
         }
     }
 }
@@ -490,7 +509,7 @@ mod tests {
         for kind in Kind::ALL {
             let _ = kind.addressing().key();
         }
-        assert_eq!(Kind::ALL.len(), 33);
+        assert_eq!(Kind::ALL.len(), 35);
     }
 
     #[test]
@@ -505,6 +524,8 @@ mod tests {
             Kind::FundingPayments,
             Kind::PnlHistory,
             Kind::Liquidations,
+            Kind::OptionSettlements,
+            Kind::FillRevisions,
         ] {
             assert!(!kind.is_state(), "{kind} is an event");
         }
@@ -539,6 +560,7 @@ mod tests {
             Kind::TokenMargin,
             Kind::PositionState,
             Kind::Collateral,
+            Kind::FillRevisions,
         ] {
             assert!(!declarable.contains(&kind), "{kind} must not be declarable");
         }
@@ -595,6 +617,8 @@ mod tests {
             Kind::OrderUpdates,
             Kind::PnlHistory,
             Kind::Liquidations,
+            Kind::OptionSettlements,
+            Kind::FillRevisions,
         ] {
             assert!(matches!(kind.addressing(), Addressing::Account), "{kind}");
         }

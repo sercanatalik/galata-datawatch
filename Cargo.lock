@@ -1471,6 +1471,7 @@ dependencies = [
  "galata-quant 0.5.0",
  "galata-wire",
  "serde_json",
+ "thiserror 2.0.20",
  "toml 1.1.6+spec-1.1.0",
 ]
 

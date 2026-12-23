@@ -851,6 +851,17 @@ impl Bindings {
             .collect()
     }
 
+    /// Every fingerprint bound under a master, and its alias, listed by the
+    /// venue now or not.
+    pub fn bound(&self, master: &Account) -> BTreeMap<String, Account> {
+        self.masters
+            .get(master)
+            .into_iter()
+            .flatten()
+            .filter_map(|(fp, b)| Some((fp.clone(), sub_alias(master, b.ordinal).ok()?)))
+            .collect()
+    }
+
     /// The alias a fingerprint is bound to under a master, if it is.
     pub fn alias_of(&self, master: &Account, fingerprint: &str) -> Option<Account> {
         let bound = self.masters.get(master)?.get(fingerprint)?;

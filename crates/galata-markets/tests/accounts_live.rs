@@ -80,6 +80,8 @@ fn fill(tid: u64, recv: i64) -> Envelope {
             twap_id: None,
             liquidated: None,
             fill_model: None,
+            package: None,
+            is_transfer: None,
         }),
     );
     // The venue's time: fills in trade-id order.

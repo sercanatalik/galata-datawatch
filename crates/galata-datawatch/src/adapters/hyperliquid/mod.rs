@@ -538,6 +538,7 @@ impl Adapter for Hyperliquid {
             dex,
             read_at_micros: payload.recv_micros,
             refresh_secs: u64::try_from(REFERENCE_INTERVAL_MICROS / 1_000_000).unwrap_or(300),
+            quote: wire::collateral_name(meta.collateral_token).map(str::to_string),
             instruments,
         })
     }
@@ -1093,6 +1094,7 @@ mod tests {
             ("hyperliquid", "main")
         );
         assert_eq!(listing.dex, None);
+        assert_eq!(listing.quote.as_deref(), Some("USDC"));
         assert_eq!(listing.read_at_micros, 7);
         assert_eq!(listing.refresh_secs, 300);
         assert!(

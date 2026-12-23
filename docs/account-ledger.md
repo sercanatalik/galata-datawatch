@@ -82,6 +82,17 @@ session key ([below](#derive-a-wallet-read-with-a-session-key)).
   - A liquidator's own fill names somebody else and makes none.
   - Hyperliquid's `liquidation` ledger update stays a ledger update. None was
     stated for the liquidations measured (`design/measured.md`, 2026-12-05).
+- **A fill the venue states again with another figure is a row beside it**
+  (`fill_revisions`, `add-normalized-trade-model`): the fill as it reads now,
+  where its market, side, price, size, fee or transfer mark changed. `fills`
+  keeps the first statement, so a reader of fills counts it once, and the
+  bookings made from the record take the revision as a correction.
+  - It is told by comparing one answer with the last, so it is projected at
+    the next events pass and is not published on the bus.
+- **A send's fee names its token** (`fee_token`), where Hyperliquid states it.
+  A send can also state a second fee, `nativeTokenFee`, whose token the
+  venue's documentation does not give; where that is not zero, no fee is
+  recorded for it, and it is not booked.
 - **A movement says in or out** where the venue's answer does: a ledger
   update's `direction` is `in` or `out` of the account, and its amount stays
   unsigned as stated. A deposit is in, a withdrawal out, a send or transfer
@@ -199,6 +210,8 @@ session_key_warn_days = 14
                                   private/get_erc20_transfer_history   ─┘
                                   public/get_liquidation_history       ──▶ liquidations
                                   UNSIGNED, one read per subaccount
+  once a day, after 08:00 UTC     private/get_option_settlement_history ─▶ option_settlements
+                                  ONE request per wallet, the whole history
   a snapshot that states a        public/get_liquidation_history       at once, once a snapshot
   liquidation
 ```
@@ -294,12 +307,28 @@ session_key_warn_days = 14
     bound subaccount `under_liquidation`, or its maintenance margin below
     zero, is followed by the liquidation history without waiting for the
     events pass, once a snapshot.
+- **An option's settlement is a row** (`option_settlements`,
+  `add-normalized-trade-model`): the option, the amount settled (signed as it
+  was held), the underlying's settlement price and the value received,
+  negative where paid, each as the venue states it.
+  - **Its time is its expiry.** The venue states no settlement time and no
+    identifier, so account, option and expiry identify one.
+  - The venue states the whole history at once, whatever is asked, so it is
+    read once a day, after the hour options expire at, and at every events
+    pass while an option that expired in the last day is not in it. The first
+    read is therefore the backfill.
+  - **A subaccount no longer listed still settles.** The venue can stop
+    listing one that holds an option, so the read names every subaccount ever
+    bound, not only those polled now.
+  - A row without its option, expiry, amount or value is left out, and its
+    option stays listed as awaiting settlement.
 - **Its cost**: Derive allows 300 reads a minute per wallet, shared with the
   owner's own use. A rate refusal's stated wait holds the venue, and a
   snapshot due inside it is a throttled gap. The four history windows cost a
   read each, a page each as measured; the three movement histories a read
   each; the liquidation history a read a subaccount, declared against the
-  wallet though it is public, and once more after a snapshot at worst.
+  wallet though it is public, and once more after a snapshot at worst; the
+  settlement history one read a day, and one a pass while it is awaited.
 
 ## The fold: liquidations, Derive snapshots and net transfers
 
@@ -323,8 +352,12 @@ following to it.
     against a position a liquidation cut, so it is no basis to check.
   - An option past its expiry (08:00 UTC on the date in its name) that the
     snapshot no longer holds is closed and listed under `expired`, not
-    reported as a difference. Nothing is realised for it: the fold holds no
-    settlement price.
+    reported as a difference.
+  - **It is awaiting settlement until its settlement is read**: `settlement`
+    is null, and what it realised is counted as not held, not as zero. The
+    settlement then realises its value less what the position cost, whichever
+    of the two is read first. Where the amount settled is not the position the
+    book held, or its cost is not known, what it realised stays not held.
 - **Net transfers.** `net_transfers` is, per token, what the record shows
   moved into the account less what moved out: each ledger update's amount by
   its direction. An update stating neither is no movement across the

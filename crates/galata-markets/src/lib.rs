@@ -102,6 +102,12 @@ pub struct Markets {
     /// Each account's strategy drill-down, as last folded, by account and
     /// epoch (`add-strategy-attribution`, design D3).
     pub strategies: strategies::Cache,
+    /// What instruments are, for bookings, as last read
+    /// (`add-normalized-trade-model`).
+    pub references: strategies::booked::References,
+    /// The accounts whose strategies are answered from bookings
+    /// (`[markets] bookings`): `<venue>/<alias>`, or `<venue>/*`.
+    pub bookings: BTreeSet<String>,
     /// How assets are named, from the committed `[risk_assets]`, as
     /// galata-risk names them (`consolidate-valuation`).
     pub assets: galata_book::assets::Assets,
@@ -182,6 +188,8 @@ impl Markets {
             paper_writers: &access::PAPER_WRITE_CLIENTS,
             strategies: strategies::Cache::default(),
             assets: galata_book::assets::Assets::default(),
+            references: strategies::booked::References::default(),
+            bookings: BTreeSet::new(),
             algos: algos::Registry::default(),
             algo_orders_per_minute: algos::ORDERS_PER_MINUTE,
             algo_report_allowance_secs: algo_status::ALLOWANCE_SECS,
@@ -199,6 +207,12 @@ impl Markets {
             state_sync: None,
             status_files: status_file::Kept::default(),
         }
+    }
+
+    /// Whether an account's strategies are to be answered from bookings.
+    pub fn on_bookings(&self, venue: &str, alias: &str) -> bool {
+        self.bookings.contains(&format!("{venue}/{alias}"))
+            || self.bookings.contains(&format!("{venue}/*"))
     }
 
     /// Whether galata-exec trades `venue`/`alias`.
@@ -372,6 +386,10 @@ pub struct Settings {
     /// where absent. Declared here, not in `[paths]`, which the capture and
     /// ledger images refuse a key of they do not know.
     pub state: std::path::PathBuf,
+    /// The accounts answered from bookings (`add-normalized-trade-model`):
+    /// `<venue>/<alias>`, or `<venue>/*` for a venue's every account. None
+    /// where absent.
+    pub bookings: BTreeSet<String>,
 }
 
 impl Default for Settings {
@@ -382,6 +400,7 @@ impl Default for Settings {
             signals_lookback_days: 7,
             signals_refresh_secs: 30,
             state: std::path::PathBuf::from("var/state"),
+            bookings: BTreeSet::new(),
         }
     }
 }
@@ -425,6 +444,31 @@ pub fn settings_of(table: Option<&toml::Table>) -> Result<Settings, String> {
                         format!("[markets] state must be a folder's path, not {value}")
                     })?;
             }
+            "bookings" => {
+                let list = value
+                    .as_array()
+                    .ok_or("[markets] bookings is not a list of accounts")?;
+                for account in list {
+                    let name = |s: &str| {
+                        !s.is_empty()
+                            && s.chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                    };
+                    let account = account
+                        .as_str()
+                        .filter(|a| {
+                            a.split_once('/')
+                                .is_some_and(|(v, a)| name(v) && (a == "*" || name(a)))
+                        })
+                        .ok_or_else(|| {
+                            format!(
+                                "[markets] bookings holds {account}, not <venue>/<alias> or \
+                                 <venue>/*"
+                            )
+                        })?;
+                    settings.bookings.insert(account.to_string());
+                }
+            }
             // The listener admitted by tailnet login and the environment's
             // name, each a table of its own with a strict reader of its own
             // ([`admit::Admitted::from_config`], [`admit::Environment::from_config`]),
@@ -436,7 +480,7 @@ pub fn settings_of(table: Option<&toml::Table>) -> Result<Settings, String> {
                 return Err(format!(
                     "[markets] {other} is not a setting galata-markets reads; it reads \
                      algo_orders_per_minute, algo_report_allowance_secs, \
-                     signals_lookback_days, signals_refresh_secs, state, and the tables \
+                     signals_lookback_days, signals_refresh_secs, state, bookings, and the tables \
                      admitted, environment, forward and asset_classes"
                 ));
             }
@@ -1507,6 +1551,30 @@ orders_per_minute = 10
             assets_of(None).unwrap(),
             galata_book::assets::Assets::default()
         );
+    }
+
+    #[test]
+    fn the_accounts_on_bookings_are_named_one_by_one_or_by_venue() {
+        let bookings = |text: &str| {
+            let table: toml::Table = toml::from_str(text).unwrap();
+            settings_of(Some(&table)).map(|s| s.bookings)
+        };
+        let mut markets = Markets::over("tape".into());
+        assert!(!markets.on_bookings("paper", "alpha"), "none by default");
+        markets.bookings = bookings(r#"bookings = ["paper/*", "hyperliquid/acct"]"#).unwrap();
+        assert!(markets.on_bookings("paper", "alpha"));
+        assert!(markets.on_bookings("hyperliquid", "acct"));
+        assert!(!markets.on_bookings("hyperliquid", "acct2"));
+        assert!(!markets.on_bookings("derive-xyz", "acct"));
+        for wrong in [
+            r#"bookings = "paper/*""#,
+            r#"bookings = ["paper"]"#,
+            r#"bookings = ["*/acct"]"#,
+            r#"bookings = ["paper/"]"#,
+            r#"bookings = [1]"#,
+        ] {
+            assert!(bookings(wrong).is_err(), "{wrong}");
+        }
     }
 
     #[test]

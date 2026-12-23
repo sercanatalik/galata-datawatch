@@ -125,6 +125,7 @@ impl Harness {
                 dex: None,
                 read_at_micros: now(),
                 refresh_secs: 300,
+                quote: None,
                 instruments: vec![
                     perp("BTC", true),
                     perp("ETH", true),
@@ -141,6 +142,7 @@ impl Harness {
                 dex: Some("xyz".into()),
                 read_at_micros: now(),
                 refresh_secs: 300,
+                quote: None,
                 instruments: vec![Listed {
                     name: "xyz:TSLA".into(),
                     ..perp("TSLA", true)
@@ -511,6 +513,7 @@ async fn an_option_is_offered_by_expiry_and_strike() {
         dex: None,
         read_at_micros: now(),
         refresh_secs: 1_800,
+        quote: None,
         instruments: vec![
             option("BTC-20261225-60000-P", "60000", Right::Put),
             option("BTC-20261225-60000-C", "60000", Right::Call),
@@ -667,6 +670,7 @@ async fn a_derive_perpetual_is_added_from_its_main_listing() {
             dex: None,
             read_at_micros: now(),
             refresh_secs: 1_800,
+            quote: None,
             instruments: vec![option],
         },
         Listing {
@@ -675,6 +679,7 @@ async fn a_derive_perpetual_is_added_from_its_main_listing() {
             dex: None,
             read_at_micros: now(),
             refresh_secs: 1_800,
+            quote: None,
             instruments: vec![perp("BTC-PERP", true), perp("OLD-PERP", false)],
         },
     ] {
