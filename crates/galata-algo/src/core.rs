@@ -1866,6 +1866,11 @@ mod tests {
             135_500_000,
         )
         .unwrap();
+        core.handle(
+            Input::WithdrawalReleased(client_order_id.clone()),
+            135_550_000,
+        )
+        .unwrap();
         assert!(!core.registry.owned(client_order_id));
         let again = core.handle(tick(), 135_600_000).unwrap();
         assert!(

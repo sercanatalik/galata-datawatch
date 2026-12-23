@@ -1407,8 +1407,6 @@ pub async fn serve<V: Venue>(
     // in place of holding the loop (`run::Metered`).
     venue.serving();
     loop {
-        // Whatever blocked an account in the last turn.
-        crate::worker::release(&js, venue_name, &mut exec).await;
         let took = polled.back(std::time::Instant::now());
         if took >= HELD_LONG {
             tracing::warn!(
@@ -1675,8 +1673,9 @@ pub async fn serve<V: Venue>(
                     publish_twaps(&js, &mut exec, venue_name, twap_records.as_ref()).await;
                     write(&exec);
                 }
-                _ = withdrawal_tick.tick(), if !exec.sessions.is_empty() => {
+                _ = withdrawal_tick.tick(), if !exec.sessions.is_empty() || !exec.released.is_empty() => {
                     crate::worker::retry_due(&js, venue_name, &mut exec, async |_, _| Ok(())).await;
+                    crate::worker::release(&js, venue_name, &mut exec).await;
                 }
                 _ = heartbeat.tick() => {
                     // A difference that has lasted is a mismatch from now.

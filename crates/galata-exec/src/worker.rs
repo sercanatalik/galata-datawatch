@@ -4,6 +4,7 @@ use crate::{
     bus::send,
     checkpoint::{Claim, withdrawals::Admission},
     exec::{Outcome, too_old},
+    live_checkpoint::Released,
     venue::now_ms,
     window::Window,
 };
@@ -190,24 +191,68 @@ pub(crate) async fn release<A: crate::adapter::LiveAdapter>(
     venue: &str,
     adapter: &mut A,
 ) {
-    for r in std::mem::take(adapter.released()) {
-        tracing::warn!(
-            alias = r.alias,
-            strategy = r.strategy,
-            cloid = r.cloid,
-            "withdrawal returned to its strategy"
-        );
+    flush_releases(adapter.released(), |r| {
+        let subject = strategy_subject(venue, &r.alias, &r.strategy, "order_updates");
         let notice = serde_json::json!({
             "by":"exec", "status":"withdrawal_released",
             "cloid":r.cloid, "at_ms":now_ms()
         });
-        send(
-            js,
-            strategy_subject(venue, &r.alias, &r.strategy, "order_updates"),
-            &notice,
-        )
-        .await;
+        let payload = serde_json::to_vec(&notice).expect("serialises");
+        async move {
+            match js.publish(subject, payload.into()).await {
+                Ok(ack) => ack.await.is_ok(),
+                Err(_) => false,
+            }
+        }
+    })
+    .await;
+}
+
+// Keep ownership notices until JetStream confirms storage. Bound the whole
+// batch, including queueing, so a stalled broker cannot starve heartbeats.
+async fn flush_releases<F: Future<Output = bool>>(
+    pending: &mut Vec<Released>,
+    publish: impl Fn(&Released) -> F,
+) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(250);
+    while let Some(r) = pending.last() {
+        if !matches!(
+            tokio::time::timeout_at(deadline, publish(r)).await,
+            Ok(true)
+        ) {
+            tracing::warn!(
+                alias = r.alias,
+                strategy = r.strategy,
+                cloid = r.cloid,
+                "withdrawal release unconfirmed, retrying next tick"
+            );
+            // A single bad subject must not permanently block other owners.
+            pending.rotate_right(1);
+            break;
+        }
+        pending.pop();
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
     }
+}
+
+#[tokio::test]
+async fn release_retries_only_unconfirmed_notices_without_starving_another_owner() {
+    let notice = |id: &str| Released {
+        alias: "acct".into(),
+        strategy: id.into(),
+        cloid: id.into(),
+    };
+    let mut pending = vec![notice("a"), notice("b")];
+    flush_releases(&mut pending, |_| std::future::ready(false)).await;
+    assert_eq!(pending, [notice("b"), notice("a")]);
+    flush_releases(&mut pending, |r| std::future::ready(r.cloid == "a")).await;
+    assert_eq!(pending, [notice("b")]);
+    flush_releases(&mut pending, |_| std::future::pending()).await;
+    assert_eq!(pending, [notice("b")]);
+    flush_releases(&mut pending, |_| std::future::ready(true)).await;
+    assert!(pending.is_empty());
 }
 
 /// At most one withdrawal per tick. No placement can enter this path.

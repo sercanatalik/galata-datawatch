@@ -605,8 +605,6 @@ pub async fn serve<V: DeriveVenue>(
     tokio::pin!(stop);
     let mut polled = crate::bus::Polled::new(std::time::Instant::now());
     loop {
-        // Whatever blocked an account in the last turn.
-        crate::worker::release(&js, VENUE, &mut exec).await;
         let took = polled.back(std::time::Instant::now());
         if took >= crate::bus::HELD_LONG {
             tracing::warn!(
@@ -741,13 +739,14 @@ pub async fn serve<V: DeriveVenue>(
                 exec.refresh_report();
                 write(&exec);
             }
-            _ = withdrawal_tick.tick(), if !exec.sessions.is_empty() => {
+            _ = withdrawal_tick.tick(), if !exec.sessions.is_empty() || !exec.released.is_empty() => {
                 crate::worker::retry_due(&js, VENUE, &mut exec, async |adapter, command| {
                     let (kind, instrument) = paced(&command.command);
                     let renewed = turn(&mut pacer, adapter, kind, &instrument, now_ms).await.map_err(|why|Outcome::Refused(why.to_string()))?;
                     learn_renewed(&mut windows, adapter, &renewed);
                     Ok(())
                 }).await;
+                crate::worker::release(&js, VENUE, &mut exec).await;
             }
             _ = heartbeat.tick() => {
                 for window in windows.values_mut() {
