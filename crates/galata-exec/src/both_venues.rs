@@ -519,6 +519,49 @@ mod derive_alone {
     use super::*;
     use crate::derive::KeyRefusal;
 
+    #[tokio::test]
+    async fn advertised_limit_policies_reach_each_signed_product() {
+        use super::hyperliquid::Hl;
+        for (policy, hl, dx) in [
+            (TimeInForce::Gtc, "Gtc", "gtc"),
+            (TimeInForce::Ioc, "Ioc", "ioc"),
+            (TimeInForce::Alo, "Alo", "post_only"),
+        ] {
+            let mut h = Hl::new().await;
+            let mut m = Hl::message(Hl::ALIAS, "s1", Hl::place(&cloid(7, 1)));
+            let Command::Place(p) = &mut m.command else {
+                unreachable!()
+            };
+            p.time_in_force = policy;
+            let result = h.handle(&m, false).await;
+            assert!(matches!(result, Outcome::Sent(_)), "{result:?}");
+            assert_eq!(
+                h.v.with(
+                    |s| s.sent.last().unwrap()["action"]["orders"][0]["t"]["limit"]["tif"].clone()
+                ),
+                hl
+            );
+            for mut command in [Dx::place(&cloid(7, 1)), option_order(&cloid(7, 2))] {
+                let mut d = Dx::new().await;
+                let Command::Place(p) = &mut command else {
+                    unreachable!()
+                };
+                if p.ticker.as_str() == CALL {
+                    d.set_limits(BTreeMap::from([("s1".into(), with_greeks())]));
+                    priced(&d, T0 - 1000);
+                }
+                p.time_in_force = policy;
+                let ticker = p.ticker.clone();
+                let m = Dx::message(Dx::ALIAS, "s1", command);
+                let result = d.handle(&m, false).await;
+                assert!(matches!(result, Outcome::Sent(_)), "{result:?}");
+                let placed = d.v.with(|s| s.orders.last().unwrap().clone());
+                assert_eq!(placed["time_in_force"], dx);
+                assert_eq!(placed["instrument_name"], ticker.as_str());
+            }
+        }
+    }
+
     fn option_order(c: &str) -> Command {
         Command::Place(Place {
             cloid: c.into(),

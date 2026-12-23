@@ -987,3 +987,41 @@ async fn a_clients_twap_is_recorded_told_attributed_and_taken_back_after_a_resta
     .await;
     let _ = stop.send(());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn advertised_shared_client_limits_preserve_policy_and_account() {
+    let broker = Broker::start();
+    let admin = as_identity(&broker, BUS_ADMIN, BUS_ADMIN_INBOX).await;
+    streams::apply(&admin).await;
+    let markets = as_identity(&broker, GALATA_MARKETS, GALATA_MARKETS_INBOX).await;
+    let status = tempfile::tempdir().unwrap();
+    let venue = Standin::default();
+    let stop = start(&broker, &venue, status.path()).await;
+    until("shared ready", || {
+        std::fs::read(status.path().join("exec-hyperliquid.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .is_some_and(|r| r["accounts"]["acct"]["window_rebuilt"] == true)
+    })
+    .await;
+    for (i, (policy, word)) in [
+        (TimeInForce::Gtc, "Gtc"),
+        (TimeInForce::Ioc, "Ioc"),
+        (TimeInForce::Alo, "Alo"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut m = from_client(word, "0.001");
+        let Command::Place(p) = &mut m.command else {
+            unreachable!()
+        };
+        p.time_in_force = policy;
+        publish(&markets, &m, word).await;
+        until("client limit", || orders_sent(&venue).len() == i + 1).await;
+        let orders = orders_sent(&venue);
+        assert!(orders[i]["vaultAddress"].is_null());
+        assert_eq!(orders[i]["action"]["orders"][0]["t"]["limit"]["tif"], word);
+    }
+    let _ = stop.send(());
+}

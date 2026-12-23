@@ -1521,3 +1521,38 @@ fn linked_exit_race_reconciles_and_withdrawal_or_expiry_precedes_matching() {
         }
     }
 }
+
+#[test]
+fn advertised_paper_policies_match_across_products() {
+    for (venue, ticker, bid, ask) in [
+        ("rh-crypto", "ETH", "2999", "3001"),
+        ("hyperliquid", "BTC", "90000", "90010"),
+        ("derive-xyz", "BTC-20261225-60000-P", "1200", "1210"),
+    ] {
+        let mut r = Rig::new();
+        match venue {
+            "derive-xyz" => {
+                let end = r.clock + 30 * 24 * HOUR;
+                r.market(venue, ticker, Event::Instrument(put("60000", end)));
+                r.mark(venue, ticker, bid, Some("90000"));
+            }
+            "hyperliquid" => r.btc(),
+            _ => {}
+        }
+        r.quote(venue, ticker, bid, ask, "10");
+        for (id, policy) in [("gtc", TimeInForce::Gtc), ("ioc", TimeInForce::Ioc)] {
+            let mut p = linked_leg(id, Side::Bid, bid);
+            p.venue = Venue::new(venue).unwrap();
+            p.ticker = Ticker::new(ticker).unwrap();
+            p.time_in_force = policy;
+            let result = r.command(Command::Place(p));
+            assert!(fills(&result).is_empty());
+        }
+        assert!(state(&r).open.contains_key("gtc"), "{venue}");
+        assert_eq!(state(&r).closed["ioc"].status, "cancelled");
+        assert_eq!(
+            fills(&r.place("market", venue, ticker, Side::Bid, "1", None))[0].price,
+            n(ask)
+        );
+    }
+}
