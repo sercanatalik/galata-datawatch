@@ -83,6 +83,43 @@ impl Markets {
             .bearer_auth(&self.token)
     }
 
+    /// Read this token's last verified controller recovery. A missing snapshot
+    /// does not authorize submitting a replacement order.
+    pub async fn recovered_controllers(
+        &self,
+        venue: &str,
+        alias: &str,
+    ) -> Result<Option<galata_wire::execution::RecoveredControllers>, String> {
+        let venue = galata_wire::Venue::new(venue).map_err(|e| e.to_string())?;
+        let alias = galata_wire::Account::new(alias).map_err(|e| e.to_string())?;
+        let answer = self
+            .request(
+                reqwest::Method::GET,
+                &format!("/v1/exec/{venue}/{alias}/recovered-controllers"),
+            )
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if answer.status() == StatusCode::NO_CONTENT {
+            return Ok(None);
+        }
+        let report = answer
+            .error_for_status()
+            .map_err(|e| e.to_string())?
+            .json::<galata_wire::execution::RecoveredControllers>()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !report.matches_assignment(
+            venue.as_str(),
+            alias.as_str(),
+            &report.strategy,
+            report.number,
+        ) {
+            return Err("invalid recovered controller scope".into());
+        }
+        Ok(Some(report))
+    }
+
     /// **Ask galata-markets to follow an option for the algo `name`**
     /// (`add-derive-algo-execution`): `Ok` once it is on the watchlist,
     /// added now or already; else galata-markets' reason.
@@ -458,6 +495,51 @@ mod tests {
         let answer = markets.send("paper", "p1", "s1", &intent).await.unwrap();
         assert_eq!(answer, Answer::Accepted { duplicate: true });
         assert_eq!(seen.lock().unwrap().ids, vec!["a1-x-1", "a1-x-1"]);
+    }
+
+    #[tokio::test]
+    async fn recovery_reports_use_the_runner_bearer_and_bound_account() {
+        async fn snapshot(headers: axum::http::HeaderMap) -> axum::Json<serde_json::Value> {
+            assert_eq!(headers["authorization"], "Bearer test-only");
+            axum::Json(json!({
+                "venue":"hyperliquid", "alias":"acct", "number":7,
+                "strategy":"maker", "controllers":{"goal":[]}, "revision":42
+            }))
+        }
+        let app = Router::new()
+            .route(
+                "/v1/exec/hyperliquid/acct/recovered-controllers",
+                axum::routing::get(snapshot),
+            )
+            .route(
+                "/v1/exec/hyperliquid/absent/recovered-controllers",
+                axum::routing::get(|| async { StatusCode::NO_CONTENT }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let markets = Markets::new(&format!("http://{addr}"), "test-only").unwrap();
+        let report = markets
+            .recovered_controllers("hyperliquid", "acct")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.revision, 42);
+        assert!(
+            markets
+                .recovered_controllers("hyperliquid", "unknown")
+                .await
+                .is_err()
+        );
+        assert!(
+            markets
+                .recovered_controllers("hyperliquid", "absent")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// A stand-in galata-markets listing HYPE with terms and BTC with none,

@@ -1455,7 +1455,7 @@ async fn derive_renewal_keeps_predecessors_and_stops_on_a_stale_revision() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn managed_recovery_restores_scoped_controllers_and_counts_each_fill_once() {
+async fn managed_recovery_reports_restore_scoped_controllers_and_count_each_fill_once() {
     use galata_exec::checkpoint::Checkpoint;
     use galata_exec_core::{
         Child, Event, Operation,
@@ -1499,10 +1499,22 @@ async fn managed_recovery_restores_scoped_controllers_and_counts_each_fill_once(
             value,
         }
     }
+    let a = AlgoId {
+        number: 7,
+        run: 1,
+        seq: 1,
+    }
+    .to_cloid();
+    let b = AlgoId {
+        number: 8,
+        run: 1,
+        seq: 1,
+    }
+    .to_cloid();
     let mut slot = Slot::new(instrument.clone(), Side::Bid, Default::default());
     for (id, client, oid, who) in [
-        ("quote", "client-a", "41", &owner),
-        ("single", "client-b", "42", &other),
+        ("quote", a.as_str(), "41", &owner),
+        ("single", b.as_str(), "42", &other),
     ] {
         let order: galata_wire::Order = serde_json::from_value(serde_json::json!({
             "market":"BTC","side":"bid","order_id":oid,"client_id":client,"order_type":"Limit",
@@ -1543,6 +1555,7 @@ async fn managed_recovery_restores_scoped_controllers_and_counts_each_fill_once(
                 id,
                 who,
                 Binding {
+                    algo_number: Some(if id == "quote" { 7 } else { 8 }),
                     kind,
                     children: [(
                         client.into(),
@@ -1573,6 +1586,7 @@ async fn managed_recovery_restores_scoped_controllers_and_counts_each_fill_once(
             "goal",
             &owner,
             Binding {
+                algo_number: Some(7),
                 kind: Kind::Target,
                 children: Default::default(),
             },
@@ -1584,8 +1598,8 @@ async fn managed_recovery_restores_scoped_controllers_and_counts_each_fill_once(
         alias: m.alias.clone(),
         managed: roster,
         open: [
-            ("client-a".into(), "41".into()),
-            ("client-b".into(), "42".into()),
+            (a.as_str().into(), "41".into()),
+            (b.as_str().into(), "42".into()),
         ]
         .into(),
         positions: [("BTC".into(), Num::new(4, 1))].into(),
@@ -1597,7 +1611,15 @@ async fn managed_recovery_restores_scoped_controllers_and_counts_each_fill_once(
         .restore_controllers(rev, &inventory, &[fill(), fill()])
         .await
         .unwrap();
+    let report_key = streams::recovery_report_key("hyperliquid", "acct_s1", 7);
+    let raw = kv.get(&report_key).await.unwrap().unwrap();
+    let galata_wire::execution::Envelope::V1(recovered): galata_wire::execution::Envelope<
+        galata_wire::execution::RecoveredControllers,
+    > = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(recovered.revision, next);
+    assert!(recovered.matches_assignment("hyperliquid", "acct_s1", "s1", 7));
     let reports = partial.controller_reports(&owner);
+    assert_eq!(reports, recovered.controllers);
     assert_eq!(reports.len(), 2);
     assert!(reports["goal"].is_empty());
     assert_eq!(reports["quote"][0].value.state, State::Partial);
@@ -1625,7 +1647,7 @@ async fn managed_recovery_restores_scoped_controllers_and_counts_each_fill_once(
             .is_err()
     );
     let quote = inventory.managed.get_mut("quote").unwrap();
-    quote.value.children.get_mut("client-a").unwrap().price = Some(Num::ONE);
+    quote.value.children.get_mut(a.as_str()).unwrap().price = Some(Num::ONE);
     assert!(
         key.restore_controllers(next, &inventory, &[])
             .await
@@ -1637,7 +1659,7 @@ async fn managed_recovery_restores_scoped_controllers_and_counts_each_fill_once(
         .unwrap()
         .value
         .children
-        .get_mut("client-a")
+        .get_mut(a.as_str())
         .unwrap()
         .price = Some(41000.into());
     let mut conflict = fill();
@@ -1649,7 +1671,7 @@ async fn managed_recovery_restores_scoped_controllers_and_counts_each_fill_once(
             .await
             .is_err()
     );
-    let mut cancel = order_event("41", "client-a");
+    let mut cancel = order_event("41", a.as_str());
     if let galata_wire::Event::OrderUpdate(ref mut o) = cancel {
         o.status = Some("cancelled".into());
     }
@@ -1659,7 +1681,7 @@ async fn managed_recovery_restores_scoped_controllers_and_counts_each_fill_once(
             .is_err()
     );
     assert_eq!(key.read::<Controllers>().await.unwrap().unwrap().0, next);
-    inventory.open.remove(&("client-a".into(), "41".into()));
+    inventory.open.remove(&(a.as_str().into(), "41".into()));
     let mut overflow = frame(cancel.clone());
     overflow.at_micros = Some(i64::MAX);
     assert!(
@@ -1688,10 +1710,19 @@ async fn managed_recovery_restores_scoped_controllers_and_counts_each_fill_once(
     assert_eq!(again.managed, restored.managed);
     inventory.positions.insert("BTC".into(), Num::new(5, 1));
     let late = || frame(fill_event("41", "late", "bid", "0.1"));
+    // A delayed publisher observes a newer report and must leave it alone.
+    let mut later = recovered.clone();
+    later.revision = revision + 100;
+    let newer = serde_json::to_vec(&galata_wire::execution::Envelope::V1(later)).unwrap();
+    kv.put(&report_key, newer.clone().into()).await.unwrap();
     let (_, after) = restarted
         .restore_controllers(revision, &inventory, &[late(), late()])
         .await
         .unwrap();
+    assert_eq!(
+        kv.get(&report_key).await.unwrap().unwrap().as_ref(),
+        newer.as_slice()
+    );
     let Controller::Slot(slot) = &after.managed.entries["quote"].value else {
         panic!()
     };

@@ -313,6 +313,10 @@ pub fn table(venues: &[&str], ledgers: &[&str]) -> Grants {
     // purge. Nobody else writes either. And a strategy's newest set of each
     // kind, read as an account's is.
     markets.push("exec.orders.>".into());
+    // Exact depth keeps account snapshots and placement claims private.
+    markets.push(crate::streams::recovery_report_subject(
+        "v1.reports.account.*.*.*",
+    ));
     markets.push(format!(
         "$JS.API.DIRECT.GET.{}.>",
         crate::streams::EXEC_STREAM
@@ -919,6 +923,8 @@ mod tests {
                     || subject == "$JS.FC.KV_EXEC.>"
                     || subject == "$KV.EXEC.>"
                     || subject == "$JS.API.DIRECT.GET.KV_EXEC_TWAPS.>"
+                    || subject
+                        == "$JS.API.DIRECT.GET.KV_PLACEMENTS.$KV.PLACEMENTS.v1.reports.account.*.*.*"
                     || gets.contains(subject),
                 "it administers no stream and publishes no data: {subject}"
             );

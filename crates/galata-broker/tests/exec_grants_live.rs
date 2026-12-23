@@ -271,3 +271,36 @@ async fn executor_alone_claims_placements_under_the_versioned_namespace() {
         );
     }
 }
+
+#[tokio::test]
+async fn recovery_reports_allow_only_markets_to_read_the_projection() {
+    let broker = Broker::start();
+    ready(&broker).await;
+    let exec = as_identity(&broker, GALATA_EXEC, GALATA_EXEC_INBOX).await;
+    let kv = async_nats::jetstream::new(exec)
+        .get_key_value(streams::PLACEMENTS_BUCKET)
+        .await
+        .unwrap();
+    let key = streams::recovery_report_key("hyperliquid", "acct", 7);
+    kv.put(&key, "report".into()).await.unwrap();
+    let private = "v1.11.hyperliquid.acct";
+    kv.put(private, "private".into()).await.unwrap();
+    let markets = as_identity(&broker, GALATA_MARKETS, GALATA_MARKETS_INBOX).await;
+    let algos = as_identity(&broker, GALATA_ALGOS, GALATA_ALGOS_INBOX).await;
+    let read = streams::recovery_report_subject(&key);
+    let report = markets
+        .request(read.clone(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(&report.payload[..], b"report");
+    let subject = format!("$KV.PLACEMENTS.{key}");
+    let (raw, direct, write) = tokio::join!(
+        markets.request(
+            streams::recovery_report_subject(private),
+            Default::default()
+        ),
+        algos.request(read, Default::default()),
+        stored(markets.clone(), &subject, None)
+    );
+    assert!(raw.is_err() && direct.is_err() && !write);
+}

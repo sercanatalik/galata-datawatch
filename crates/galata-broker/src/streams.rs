@@ -401,6 +401,16 @@ pub const PLACEMENTS_BUCKET: &str = "PLACEMENTS";
 /// Persistent store behind [`PLACEMENTS_BUCKET`].
 pub const PLACEMENTS_STREAM: &str = "KV_PLACEMENTS";
 
+/// Separate from placement claims and executor-only account snapshots.
+pub fn recovery_report_key(venue: &str, alias: &str, number: u16) -> String {
+    format!("v1.reports.account.{venue}.{alias}.{number}")
+}
+
+/// NATS direct lookup for a single strategy recovery record.
+pub fn recovery_report_subject(key: &str) -> String {
+    format!("$JS.API.DIRECT.GET.{PLACEMENTS_STREAM}.$KV.{PLACEMENTS_BUCKET}.{key}")
+}
+
 /// The stream behind [`EXEC_TWAPS_BUCKET`].
 pub const EXEC_TWAPS_STREAM: &str = "KV_EXEC_TWAPS";
 

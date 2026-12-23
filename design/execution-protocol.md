@@ -68,6 +68,12 @@ Use `Snapshot<Controllers>` for a dedicated managed account. The executor checkp
 3. Call `Checkpoint::restore_controllers` with the initial revision, inventory and events. The executor checks the roster and child state before and after replay. A conflicting event or revision aborts the write. Re-read after an uncertain write acknowledgement.
 4. Use `controller_reports` with the authenticated owner to read normalized child reports. An idle target returns an empty list. Retry deadlines, desired quotes, targets and retained orders remain in the executor snapshot.
 
+After committing the checkpoint, the executor publishes each strategy’s normalized reports under its permanent algo number. Publication is separate for each owner. A delayed write cannot replace a newer revision. On publication failure, the error identifies the committed checkpoint. Re-read it before taking further action. Other owners may already have received their reports.
+
+An enabled algo can read its latest published recovery with its bearer token at `GET /v1/exec/{venue}/{alias}/recovered-controllers`. Markets resolves the strategy and number from the assignment and checks every child before returning data. HTTP 204 means no published report. Real-account algos that enable `reads_recovered_controllers` receive `on_recovered_controllers` before each `on_start`, including after re-enable. An empty read delivers `None`. A failed read stops that startup. Paper accounts skip this read.
+
+The revision identifies historical evidence. The book and report are read separately and can differ. Neither a report nor its absence authorizes retry, replacement or controller takeover.
+
 This API requires a complete managed account, with no pending requests, ambiguous outcomes, unverified amendments or Derive predecessor chains. Mixed native and managed accounts, independent roster collection and live scheduling are still outside the serving path. The legacy workers continue to block managed snapshots. Keep automatic controller takeover disabled.
 
 ### Local executor ownership

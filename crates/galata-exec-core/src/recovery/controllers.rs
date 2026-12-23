@@ -60,6 +60,8 @@ pub struct ChildBinding {
 /// Expected child relationships from the authenticated intent records.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Binding {
+    /// Permanent number from the trusted strategy registry, absent for clients.
+    pub algo_number: Option<u16>,
     /// Controller kind.
     pub kind: Kind,
     /// Client ID to durable child terms, including retained children.
@@ -156,9 +158,28 @@ impl Snapshot<Controllers> {
         let mut claimed = BTreeSet::new();
         let mut clients = BTreeSet::new();
         let mut intents = BTreeSet::new();
+        let mut numbers = BTreeMap::new();
+        let mut strategies = BTreeMap::new();
         for (key, scope) in &self.managed.entries {
             let expected = roster.get(key).ok_or(Error::Invalid)?;
             let (kind, instrument) = scope.value.identity();
+            match (&scope.owner, expected.value.algo_number) {
+                (Owner::Strategy(name), Some(number)) if number != 0 => {
+                    if numbers.insert(number, name).is_some_and(|old| old != name)
+                        || strategies
+                            .insert(name, number)
+                            .is_some_and(|old| old != number)
+                        || expected.value.children.keys().any(|client| {
+                            galata_wire::algo_id::AlgoId::decode(client)
+                                .is_none_or(|id| id.number != number)
+                        })
+                    {
+                        return Err(Error::Unauthorized);
+                    }
+                }
+                (Owner::Client(_), None) => {}
+                _ => return Err(Error::Unauthorized),
+            }
             if key.is_empty()
                 || scope.logical_id != *key
                 || scope.intent_id.is_empty()

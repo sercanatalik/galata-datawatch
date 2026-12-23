@@ -251,6 +251,7 @@ impl Claim {
 }
 
 use galata_exec_core::recovery::controllers::{Controllers, Roster};
+use galata_wire::execution::{Owner, RecoveredControllers};
 
 impl Checkpoint<'_> {
     /// Restore an already fenced controller set from an independently checked
@@ -273,6 +274,69 @@ impl Checkpoint<'_> {
             .restore_controllers(inventory, frames)
             .map_err(|_| "unreconciled managed account")?;
         let claimed = self.commit(expected, &candidate).await?;
+        let mut published = std::collections::BTreeSet::new();
+        for scope in inventory.managed.values() {
+            let (Owner::Strategy(strategy), Some(number)) = (&scope.owner, scope.value.algo_number)
+            else {
+                continue;
+            };
+            if !published.insert(number) {
+                continue;
+            }
+            let report = RecoveredControllers {
+                venue: self.venue.clone(),
+                alias: self.alias.clone(),
+                strategy: strategy.clone(),
+                number,
+                revision: claimed,
+                controllers: candidate.controller_reports(&scope.owner),
+            };
+            self.publish_recovery(&report).await.map_err(|why| {
+                format!("managed checkpoint {claimed} committed, report publication failed: {why}")
+            })?;
+        }
         Ok((claimed, candidate))
+    }
+}
+
+impl Checkpoint<'_> {
+    // A slow publisher must never replace a newer recovery with an earlier one.
+    async fn publish_recovery(&self, report: &RecoveredControllers) -> Result<(), String> {
+        let key = galata_broker::streams::recovery_report_key(
+            self.venue.as_str(),
+            self.alias.as_str(),
+            report.number,
+        );
+        if !report.matches_assignment(
+            self.venue.as_str(),
+            self.alias.as_str(),
+            &report.strategy,
+            report.number,
+        ) {
+            return Err("invalid report scope".into());
+        }
+        let bytes = serde_json::to_vec(&Envelope::V1(report)).map_err(|e| e.to_string())?;
+        for _ in 0..3 {
+            let expected = match self.bucket.entry(&key).await.map_err(|e| e.to_string())? {
+                None => 0,
+                Some(e) => {
+                    let Envelope::V1(old): Envelope<RecoveredControllers> =
+                        serde_json::from_slice(&e.value).map_err(|e| e.to_string())?;
+                    if old.revision >= report.revision {
+                        return Ok(());
+                    }
+                    e.revision
+                }
+            };
+            if self
+                .bucket
+                .update(&key, bytes.clone().into(), expected)
+                .await
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        Err("report could not be stored".into())
     }
 }

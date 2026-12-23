@@ -230,6 +230,8 @@ pub struct Core {
     /// Its account as it stands: the book it started from, with each
     /// complete set handed since in its place. What a reset is handed.
     book: Book,
+    // Outer None skips delivery. Inner None signals a successful empty read.
+    pub(crate) recovery: Option<Option<galata_wire::execution::RecoveredControllers>>,
 }
 
 impl std::fmt::Debug for Core {
@@ -267,6 +269,7 @@ impl Core {
             resynced: BTreeMap::new(),
             last_reset: None,
             book: Book::default(),
+            recovery: None,
         }
     }
 
@@ -432,7 +435,11 @@ impl Core {
                 // What was resynced before this start is in these positions.
                 self.resynced = book.resynced.clone();
                 self.book = book.clone();
+                let recovery = self.recovery.take();
                 self.call("on_start", now_micros, |algo, ctx| {
+                    if let Some(snapshot) = recovery {
+                        algo.on_recovered_controllers(snapshot.as_ref());
+                    }
                     algo.on_start(ctx, &book)
                 })
             }

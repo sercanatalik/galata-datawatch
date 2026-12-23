@@ -52,6 +52,19 @@ pub trait Algo: Send {
     /// runner's start; a change of scope restarts the runner.
     fn declare(&self, scope: &Scope) -> Declared;
 
+    /// Opt in to a Markets read before each real-account start.
+    fn reads_recovered_controllers(&self) -> bool {
+        false
+    }
+
+    /// Historical evidence only. None means no published recovery. This
+    /// callback has no order context and grants no retry authority.
+    fn on_recovered_controllers(
+        &mut self,
+        _report: Option<&galata_wire::execution::RecoveredControllers>,
+    ) {
+    }
+
     /// Started, or started again after being enabled, with its account as it
     /// stands: its positions, open orders, balances and margin.
     fn on_start(&mut self, ctx: &mut Ctx, book: &Book);

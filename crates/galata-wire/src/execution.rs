@@ -207,6 +207,56 @@ pub struct Report {
     pub error: Option<Error>,
 }
 
+/// Historical observations from one completed account recovery. Never a
+/// dispatch permission, live order list or source of retry instructions.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveredControllers {
+    /// Account venue.
+    pub venue: crate::Venue,
+    /// Account alias.
+    pub alias: crate::Account,
+    /// Strategy on its authenticated record.
+    pub strategy: String,
+    /// Permanent registry number, never reused.
+    pub number: u16,
+    /// Account revision that produced this report.
+    pub revision: u64,
+    /// Normalized children by controller, empty for an idle controller.
+    pub controllers: std::collections::BTreeMap<String, Vec<Scoped<Report>>>,
+}
+
+impl RecoveredControllers {
+    /// Reject the entire response if any child crosses an ownership boundary.
+    pub fn matches_assignment(
+        &self,
+        venue: &str,
+        alias: &str,
+        strategy: &str,
+        number: u16,
+    ) -> bool {
+        self.venue.as_str() == venue
+            && self.alias.as_str() == alias
+            && self.strategy == strategy
+            && !strategy.is_empty()
+            && self.number == number
+            && number != 0
+            && self.revision != 0
+            && self.controllers.iter().all(|(key, children)| {
+                !key.is_empty()
+                    && children.iter().all(|r| {
+                        r.venue == self.venue
+                            && r.alias == self.alias
+                            && matches!(&r.owner, Owner::Strategy(name) if name==strategy)
+                            && r.permission == Permission::AllowManaged
+                            && r.value.mode == Mode::Managed
+                            && crate::algo_id::AlgoId::decode(&r.value.client_id)
+                                .is_some_and(|id| id.number == number)
+                    })
+            })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

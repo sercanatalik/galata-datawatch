@@ -77,6 +77,10 @@ pub fn routes(markets: Shared) -> Router {
     Router::new()
         .route("/v1/exec/accounts", get(accounts_route))
         .route(
+            "/v1/exec/{venue}/{alias}/recovered-controllers",
+            get(recovered_controllers),
+        )
+        .route(
             "/v1/exec/{venue}/{alias}/orders",
             post(place_route)
                 .delete(cancel_all_route)
@@ -178,6 +182,69 @@ fn admitted(
         ));
     }
     Ok((name.to_string(), record))
+}
+
+/// Historical reports only. The URL never selects a strategy or algo number.
+async fn recovered_controllers(
+    State(markets): State<Shared>,
+    Extension(who): Extension<Client>,
+    Path((venue, alias)): Path<(String, String)>,
+) -> Response {
+    use galata_broker::streams::{recovery_report_key, recovery_report_subject};
+    use galata_wire::execution::{Envelope, RecoveredControllers};
+    let (_, record) = match admitted(&markets, &who, &venue, &alias) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    let number = record
+        .number
+        .expect("admitted record has a permanent number");
+    let unavailable = || {
+        refuse(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "recovered controller reports unavailable",
+        )
+    };
+    let Some(bus) = markets.bus.as_ref() else {
+        return unavailable();
+    };
+    let key = recovery_report_key(&record.venue, &record.alias, number);
+    let Ok(reply) = bus
+        .request(recovery_report_subject(&key), Default::default())
+        .await
+    else {
+        return unavailable();
+    };
+    if reply.status.is_some_and(|s| s.as_u16() == 404) {
+        return (
+            StatusCode::NO_CONTENT,
+            [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+        )
+            .into_response();
+    }
+    let Ok(Envelope::V1(report)) =
+        serde_json::from_slice::<Envelope<RecoveredControllers>>(&reply.payload)
+    else {
+        return unavailable();
+    };
+    if !report.matches_assignment(&venue, &alias, &record.strategy, number) {
+        return unavailable();
+    }
+    // The token or account may have been reassigned while the request waited.
+    let Ok((_, current)) = admitted(&markets, &who, &venue, &alias) else {
+        return refuse(StatusCode::FORBIDDEN, "algo assignment changed");
+    };
+    if current.number != record.number
+        || current.strategy != record.strategy
+        || current.token_sha256 != record.token_sha256
+    {
+        return refuse(StatusCode::FORBIDDEN, "algo assignment changed");
+    }
+    (
+        [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+        Json(report),
+    )
+        .into_response()
 }
 
 /// The newest message on one strategy window subject.

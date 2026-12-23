@@ -61,6 +61,8 @@ fn n(s: &str) -> Num {
 /// Places one post-only buy far below the market at its first quote, and
 /// keeps every fill it is handed.
 struct Poster {
+    expected_revision: Option<u64>,
+    observed: bool,
     placed: bool,
     fills: Arc<Mutex<Vec<String>>>,
     /// Each position set and each reset, in the order handed
@@ -72,7 +74,19 @@ impl Algo for Poster {
     fn declare(&self, _scope: &Scope) -> Declared {
         Declared::market([Instrument::new("hyperliquid", "BTC")], [Kind::Quotes])
     }
-    fn on_start(&mut self, _ctx: &mut Ctx, _book: &Book) {}
+    fn reads_recovered_controllers(&self) -> bool {
+        true
+    }
+    fn on_recovered_controllers(
+        &mut self,
+        snapshot: Option<&galata_wire::execution::RecoveredControllers>,
+    ) {
+        assert_eq!(snapshot.map(|r| r.revision), self.expected_revision);
+        self.observed = true;
+    }
+    fn on_start(&mut self, _ctx: &mut Ctx, _book: &Book) {
+        assert!(std::mem::take(&mut self.observed));
+    }
     fn on_market(&mut self, ctx: &mut Ctx, _envelope: &Envelope) {
         if self.placed {
             return;
@@ -287,6 +301,16 @@ async fn two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone() {
         async_nats::ConnectOptions::new().custom_inbox_prefix(GALATA_EXEC_INBOX),
     )
     .await;
+    let reports = async_nats::jetstream::new(client.clone())
+        .get_key_value(galata_broker::streams::PLACEMENTS_BUCKET)
+        .await
+        .unwrap();
+    let key = galata_broker::streams::recovery_report_key("hyperliquid", "acct_s1", 1);
+    let snapshot = serde_json::json!({"protocol":"1","body":{"venue":"hyperliquid","alias":"acct_s1","strategy":"s1","number":1,"revision":42,"controllers":{"goal":[]}}});
+    reports
+        .put(key, serde_json::to_vec(&snapshot).unwrap().into())
+        .await
+        .unwrap();
     {
         let (venue, status) = (venue.clone(), status.clone());
         tokio::spawn(async move {
@@ -328,6 +352,8 @@ async fn two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone() {
         handed.insert(name, sets.clone());
         let registry = Registry::new().register(name, move || {
             Box::new(Poster {
+                expected_revision: (name == "a1").then_some(42),
+                observed: false,
                 placed: false,
                 fills: seen.clone(),
                 handed: sets.clone(),

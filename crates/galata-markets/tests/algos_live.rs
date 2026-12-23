@@ -3539,3 +3539,102 @@ async fn the_telegram_app_stops_an_algo_for_its_login_and_never_starts_one() {
         "{changes}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn recovery_reports_are_bound_to_the_enabled_algo_and_every_child() {
+    let rig = rig().await;
+    rig.account("p1").await;
+    reports(&rig, &[], now_ms());
+    let limits = json!({"order_usd": "1000", "instrument_usd": "5000", "gross_usd": "8000"});
+    for (name, strategy, token) in [("a1", "s1", A1), ("a2", "s2", A2)] {
+        let (status, body) = rig
+            .op(
+                "PUT",
+                &format!("/v1/algos/{name}"),
+                Some(json!({
+                    "strategy": strategy, "venue": "hyperliquid", "alias": "acct_s2",
+                    "token_sha256": digest(token.as_bytes()),
+                    "scope": [{"venue": "hyperliquid", "ticker": "BTC"}],
+                    "limits": limits,
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let (status, body) = rig.switch(name, true, Who::Client("controlboard")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    let path = "/v1/exec/hyperliquid/acct_s2/recovered-controllers";
+    let (status, missing) = rig.ask("GET", path, Who::Token(A1), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{missing}");
+    let exec = connect_with(
+        &rig._broker,
+        galata_broker::GALATA_EXEC,
+        async_nats::ConnectOptions::new().custom_inbox_prefix(galata_broker::GALATA_EXEC_INBOX),
+    )
+    .await;
+    let kv = async_nats::jetstream::new(exec)
+        .get_key_value(streams::PLACEMENTS_BUCKET)
+        .await
+        .unwrap();
+    let key = streams::recovery_report_key("hyperliquid", "acct_s2", 1);
+    let report = |number: u16| {
+        let client = galata_wire::algo_id::AlgoId {
+            number,
+            run: 1,
+            seq: 2,
+        }
+        .to_cloid();
+        json!({"protocol":"1","body":{"venue":"hyperliquid","alias":"acct_s2","number":1,
+        "strategy":"s1","revision":99,"controllers":{"quote":[{
+            "venue":"hyperliquid","alias":"acct_s2","ticker":"BTC","owner":{"strategy":"s1"},
+            "intent_id":"intent","logical_id":"quote","permission":"allow_managed",
+            "value":{"child_id":"child","client_id":client,"venue_id":"42","mode":"managed",
+                "state":"open","filled":"0","error":null}
+        }]}}})
+    };
+    kv.put(&key, serde_json::to_vec(&report(1)).unwrap().into())
+        .await
+        .unwrap();
+    let (status, body) = rig.ask("GET", path, Who::Token(A1), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, report(1)["body"]);
+    let (status, other) = rig
+        .ask(
+            "GET",
+            &format!("{path}?strategy=s1&number=1"),
+            Who::Token(A2),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{other}");
+    assert!(other.get("controllers").is_none());
+    assert_eq!(rig.op("GET", path, None).await.0, StatusCode::FORBIDDEN);
+    assert!(
+        !rig.ask(
+            "GET",
+            "/v1/exec/hyperliquid/acct_s1/recovered-controllers",
+            Who::Token(A1),
+            None
+        )
+        .await
+        .0
+        .is_success()
+    );
+    for bad in [report(2), json!({"private":"wrong"})] {
+        kv.put(&key, serde_json::to_vec(&bad).unwrap().into())
+            .await
+            .unwrap();
+        let (status, body) = rig.ask("GET", path, Who::Token(A1), None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert!(body.get("controllers").is_none());
+    }
+    assert_eq!(
+        rig.switch("a1", false, Who::Client("controlboard")).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        rig.ask("GET", path, Who::Token(A1), None).await.0,
+        StatusCode::FORBIDDEN
+    );
+}

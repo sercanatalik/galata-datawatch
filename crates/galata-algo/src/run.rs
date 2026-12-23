@@ -302,6 +302,7 @@ pub async fn run(
     let scope = record.scope.clone();
 
     let ids = Ids::new(&name, now_micros()).map_err(|e| e.to_string())?;
+    let read_recovery = real.is_some() && algo.reads_recovered_controllers();
     let mut core = Core::new(algo, ids, scope.clone());
     let declared = core.declared().clone();
     counters_ok(&name, &declared.counters)?;
@@ -426,7 +427,7 @@ pub async fn run(
     let mut queue: VecDeque<Input> = VecDeque::new();
     let mut flush = tokio::time::interval(crate::report::EVERY);
     tokio::pin!(stop);
-    let outcome = loop {
+    let outcome = 'runner: loop {
         let input = match queue.pop_front() {
             Some(input) => input,
             None => tokio::select! {
@@ -492,7 +493,27 @@ pub async fn run(
                     Some(account) => crate::bus::real_book(&js, account).await,
                     None => crate::bus::book(&js, &alias).await,
                 } {
-                    Ok(book) => queue.push_back(Input::Book(book)),
+                    Ok(book) => {
+                        if read_recovery {
+                            let snapshot = match markets.recovered_controllers(&venue, &alias).await
+                            {
+                                Ok(snapshot) => snapshot,
+                                Err(error) => {
+                                    break 'runner Err(format!(
+                                        "controller recovery read failed: {error}"
+                                    ));
+                                }
+                            };
+                            if snapshot
+                                .as_ref()
+                                .is_some_and(|r| r.strategy != strategy_at_start)
+                            {
+                                break 'runner Err("controller recovery strategy changed".into());
+                            }
+                            core.recovery = Some(snapshot);
+                        }
+                        queue.push_back(Input::Book(book));
+                    }
                     Err(error) => break_book(&mut report, now, &error),
                 },
                 Out::Follow(instrument) => {
