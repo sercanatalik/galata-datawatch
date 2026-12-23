@@ -489,6 +489,8 @@ pub async fn serve<V: DeriveVenue>(
         );
     }
 
+    let mut withdrawal_tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    withdrawal_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
     let mut renewals = tokio::time::interval(RENEW_EVERY);
     let mut open_reads = tokio::time::interval(OPEN_EVERY);
@@ -631,6 +633,14 @@ pub async fn serve<V: DeriveVenue>(
                 exec.halted_by(&alias, by, at);
                 exec.refresh_report();
                 write(&exec);
+            }
+            _ = withdrawal_tick.tick(), if !exec.sessions.is_empty() => {
+                crate::worker::retry_due(&js, VENUE, &mut exec, async |adapter, command| {
+                    let (kind, instrument) = paced(&command.command);
+                    let renewed = turn(&mut pacer, adapter, kind, &instrument, now_ms).await.map_err(|why|Outcome::Refused(why.to_string()))?;
+                    learn_renewed(&mut windows, adapter, &renewed);
+                    Ok(())
+                }).await;
             }
             _ = heartbeat.tick() => {
                 for window in windows.values_mut() {

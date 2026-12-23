@@ -2056,3 +2056,98 @@ async fn rollback_requires_fresh_evidence_even_when_orders_are_unchanged() {
     assert!(candidate.commit(claimed, &snapshot).await.is_err());
     assert_eq!(prior.read::<()>().await.unwrap().unwrap().0, rollback);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn enrolled_withdrawals_survive_runner_loss_and_fence_stale_retries() {
+    use galata_exec::checkpoint::{
+        Checkpoint,
+        withdrawals::{AccountState, Withdrawals},
+    };
+    let broker = Broker::start();
+    let admin = as_identity(&broker, BUS_ADMIN, BUS_ADMIN_INBOX).await;
+    streams::apply(&admin).await;
+    let markets = as_identity(&broker, GALATA_MARKETS, GALATA_MARKETS_INBOX).await;
+    record(&markets, "a1", "s1", 7).await;
+    let exec = as_identity(&broker, GALATA_EXEC, GALATA_EXEC_INBOX).await;
+    let kv = async_nats::jetstream::new(exec)
+        .get_key_value(streams::PLACEMENTS_BUCKET)
+        .await
+        .unwrap();
+    let m = place(1);
+    let key = Checkpoint::new(&kv, m.venue.clone(), m.alias.clone());
+    let start = key
+        .commit(
+            0,
+            &AccountState::new(m.venue, m.alias, Some(Withdrawals::default())),
+        )
+        .await
+        .unwrap();
+    assert!(
+        key.read::<()>().await.is_err(),
+        "legacy readers cannot silently take over"
+    );
+    let venue = Standin::default();
+    let status = tempfile::tempdir().unwrap();
+    let stop = start_through(&broker, &venue, venue.clone(), status.path(), true).await;
+    let read = || async { key.read::<Option<Withdrawals>>().await.unwrap().unwrap() };
+    until_async("verified", || async { read().await.0 > start }).await;
+    for seq in 1..=2 {
+        let mut m = place(seq);
+        let id = m.command.cloid().unwrap().to_owned();
+        publish(&markets, &m, &format!("withdraw-place-{seq}")).await;
+        until_async("mapped", || async {
+            read()
+                .await
+                .1
+                .child(&id)
+                .is_some_and(|c| c.report().value.venue_id.is_some())
+        })
+        .await;
+        let oid = venue.open_on(SUB)[0].oid.to_string();
+        m.command = Command::Cancel {
+            cloid: id.clone(),
+            ticker: Ticker::new("BTC").unwrap(),
+            dex: None,
+        };
+        venue.with(|s| s.silent.push("cancelByCloid".into()));
+        publish(&markets, &m, &format!("withdraw-{seq}")).await;
+        until_async("durable withdrawal", || async {
+            read().await.1.managed.unwrap().attempts(&id) == Some(1)
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(venue.open_on(SUB).len(), 1);
+        let (rev, state) = read().await;
+        if seq == 2 {
+            let successor = key.commit(rev, &state).await.unwrap();
+            venue.with(|s| s.silent.clear());
+            until("stale timer blocked", || {
+                std::fs::read(status.path().join("exec-hyperliquid.json"))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                    .is_some_and(|r| r["accounts"]["acct_s1"]["recovery_blocked"] == true)
+            })
+            .await;
+            assert_eq!(read().await.0, successor);
+            assert_eq!(venue.open_on(SUB).len(), 1);
+            break;
+        }
+        venue.with(|s| s.silent.clear());
+        until("executor cancelled without another command", || {
+            venue.open_on(SUB).is_empty()
+        })
+        .await;
+        assert_eq!(read().await.1.managed.unwrap().attempts(&id), Some(2));
+        let mut end = order_event(&oid, &id);
+        if let galata_wire::Event::OrderUpdate(ref mut o) = end {
+            o.status = Some("cancelled".into())
+        }
+        ledger(&broker, end).await;
+        until_async("timer cleared on ledger confirmation", || async {
+            read().await.1.managed.unwrap().attempts(&id).is_none()
+        })
+        .await;
+    }
+    assert_eq!(placed(&venue), 2);
+    let _ = stop.send(());
+}

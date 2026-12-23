@@ -2,7 +2,7 @@
 use crate::{
     adapter::Delivery,
     bus::send,
-    checkpoint::Claim,
+    checkpoint::{Claim, withdrawals::Admission},
     exec::{Outcome, too_old},
     venue::now_ms,
     window::Window,
@@ -61,6 +61,10 @@ pub(crate) async fn process<A: crate::adapter::LiveAdapter>(
     }
     let durable =
         journal_placements && matches!(command.command, Command::Place(_) | Command::PlaceTwap(_));
+    let track = matches!(command.command, Command::Cancel { .. })
+        && adapter
+            .session(alias)
+            .is_some_and(|s| s.state.managed.is_some());
     let claim = if durable {
         if let Err(why) = command.schema_read() {
             let _ = message.ack().await;
@@ -81,7 +85,9 @@ pub(crate) async fn process<A: crate::adapter::LiveAdapter>(
             }
         }
     } else {
-        let _ = message.ack().await;
+        if !track {
+            let _ = message.ack().await;
+        }
         None
     };
     if enrolled
@@ -95,6 +101,7 @@ pub(crate) async fn process<A: crate::adapter::LiveAdapter>(
         let _ = message.ack().await;
         return Some((command, outcome, name, Vec::new()));
     }
+    let mut tracked = false;
     let outcome = if let Some(why) = too_old(&command, micros()) {
         why
     } else if let Err(why) = prepare(adapter, &command).await {
@@ -103,6 +110,17 @@ pub(crate) async fn process<A: crate::adapter::LiveAdapter>(
         // The pacer may have attempted a renewal while preparing this command.
         Outcome::Refused("account checkpoint blocked during preparation".into())
     } else {
+        if track && let Some(session) = adapter.session(alias) {
+            match session.track_cancel(&command, now_ms()).await {
+                Ok(Admission::Registered) => tracked = true,
+                Ok(Admission::Direct) => (),
+                Ok(Admission::Outstanding) => {
+                    let _ = message.ack().await;
+                    return None;
+                }
+                Err(why) => adapter.block(alias, why),
+            }
+        }
         dispatch(
             adapter,
             Delivery {
@@ -113,6 +131,17 @@ pub(crate) async fn process<A: crate::adapter::LiveAdapter>(
         )
         .await
     };
+    if tracked
+        && let Some(session) = adapter.session(alias)
+        && let Err(why) = session
+            .cancel_result(command.command.cloid().expect("tracked cancel"), &outcome)
+            .await
+    {
+        adapter.block(alias, why);
+    }
+    if track {
+        let _ = message.ack().await;
+    }
     let learned = adapter.mappings();
     if enrolled
         && let Some(session) = adapter.session(alias)
@@ -136,6 +165,59 @@ pub(crate) async fn process<A: crate::adapter::LiveAdapter>(
     }
     let name = publish(js, venue, &command, &outcome).await;
     Some((command, outcome, name, learned))
+}
+
+/// At most one withdrawal per tick. No placement can enter this path.
+pub(crate) async fn retry_due<A: crate::adapter::LiveAdapter>(
+    js: &jetstream::Context,
+    venue: &str,
+    adapter: &mut A,
+    prepare: impl AsyncFnOnce(&mut A, &Message) -> Result<(), Outcome>,
+) {
+    let now = now_ms();
+    let Some((_, alias, id)) = adapter
+        .sessions_and_report()
+        .0
+        .iter()
+        .filter_map(|(alias, s)| s.due().map(|(at, id)| (at, alias.clone(), id)))
+        .filter(|(at, _, _)| *at <= now)
+        .min()
+    else {
+        return;
+    };
+    let command = match adapter
+        .session(&alias)
+        .expect("selected session")
+        .reserve_retry(&id, now)
+        .await
+    {
+        Ok(m) => m,
+        Err(why) => {
+            adapter.block(&alias, why);
+            return;
+        }
+    };
+    let outcome = match prepare(adapter, &command).await {
+        Err(reason) => reason,
+        Ok(()) if adapter.recovery_blocked(&alias) => return,
+        Ok(()) => {
+            dispatch(
+                adapter,
+                Delivery {
+                    message: command.clone(),
+                    redelivered: false,
+                },
+                micros(),
+            )
+            .await
+        }
+    };
+    if let Some(session) = adapter.session(&alias)
+        && let Err(why) = session.cancel_result(&id, &outcome).await
+    {
+        adapter.block(&alias, why);
+    }
+    publish(js, venue, &command, &outcome).await;
 }
 
 pub(crate) async fn dispatch<A: Adapter<Input = Delivery, Output = Outcome>>(

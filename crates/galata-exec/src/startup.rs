@@ -34,7 +34,7 @@ pub(crate) async fn verify(
             .map_err(|_| "checkpoint store unavailable")?;
         let key = Checkpoint::new(&bucket, venue.clone(), alias.clone());
         let Some(previous) = key
-            .read::<()>()
+            .read::<Option<crate::checkpoint::withdrawals::Withdrawals>>()
             .await
             .map_err(|_| "unreadable or managed checkpoint")?
         else {
@@ -69,7 +69,7 @@ pub(crate) async fn verify(
             alias,
             positions: evidence.positions,
             open: Default::default(),
-            managed: (),
+            managed: previous.1.managed.as_ref().map(|_| Default::default()),
         };
         let (revision, state) = key
             .recover(previous, &inventory, facts)

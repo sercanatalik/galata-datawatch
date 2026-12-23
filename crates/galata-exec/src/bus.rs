@@ -1308,6 +1308,8 @@ pub async fn serve<V: Venue>(
         );
     }
 
+    let mut withdrawal_tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    withdrawal_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
     let mut renew = tokio::time::interval(DEADLINE_RENEW);
     let mut daily = tokio::time::interval(DAILY);
@@ -1586,6 +1588,9 @@ pub async fn serve<V: Venue>(
                     // The TWAPs a halt cancelled, told to their clients.
                     publish_twaps(&js, &mut exec, venue_name, twap_records.as_ref()).await;
                     write(&exec);
+                }
+                _ = withdrawal_tick.tick(), if !exec.sessions.is_empty() => {
+                    crate::worker::retry_due(&js, venue_name, &mut exec, async |_, _| Ok(())).await;
                 }
                 _ = heartbeat.tick() => {
                     // A difference that has lasted is a mismatch from now.

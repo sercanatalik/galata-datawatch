@@ -1,9 +1,15 @@
-//! One already verified, unmanaged account. Never refresh the revision on conflict.
-use crate::{checkpoint::Checkpoint, exec::Outcome};
+//! One already verified account. Never refresh the revision on conflict.
+use crate::{
+    checkpoint::{
+        Checkpoint,
+        withdrawals::{AccountState, Withdrawals},
+    },
+    exec::Outcome,
+};
 use async_nats::jetstream::kv;
 use galata_exec_core::{
     Child, Effect, Event, Operation,
-    recovery::{Fact, Observation, Snapshot},
+    recovery::{Fact, Observation},
 };
 use galata_wire::{
     Envelope, Ticker,
@@ -15,11 +21,12 @@ use std::time::Duration;
 pub(crate) struct Session {
     pub bucket: kv::Store,
     pub revision: u64,
-    pub state: Snapshot<()>,
+    pub state: AccountState,
 }
 
 impl Session {
-    async fn save(&mut self, candidate: Snapshot<()>) -> Result<(), &'static str> {
+    pub(crate) async fn save(&mut self, mut candidate: AccountState) -> Result<(), &'static str> {
+        Withdrawals::reconcile(&mut candidate);
         let key = Checkpoint::new(
             &self.bucket,
             self.state.venue.clone(),
