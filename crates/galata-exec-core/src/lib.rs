@@ -56,6 +56,8 @@ pub struct Child {
     fills: BTreeMap<String, Num>,
     revision: u64,
     pending: Option<Operation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receipt: Option<(Operation, bool)>,
     updated: i64,
 }
 impl Child {
@@ -108,6 +110,7 @@ impl Child {
             fills: BTreeMap::new(),
             revision: 0,
             pending: None,
+            receipt: None,
             updated: 0,
         })
     }
@@ -135,6 +138,7 @@ impl Child {
                     return Err(Error::Invalid);
                 }
                 self.revision = v;
+                self.receipt = None;
                 self.pending = Some(op.clone());
                 Effect::Send(v, op)
             }
@@ -190,11 +194,23 @@ impl Child {
                 Effect::Reconcile
             }
             Event::Accepted(v, _) | Event::Refused(v) => {
-                if self.revision != v || self.pending.is_none() {
+                if self.revision != v {
+                    return Ok(Effect::Ignore);
+                }
+                let positive = matches!(&event, Event::Accepted(..));
+                if self.pending.is_none() {
+                    if self.receipt.as_ref().is_some_and(|(_, ok)| *ok != positive)
+                        || matches!(&event,Event::Accepted(_,id) if r.venue_id.as_ref().is_some_and(|old|old!=id))
+                    {
+                        return Err(Error::Invalid);
+                    }
                     return Ok(Effect::Ignore);
                 }
                 let accepted = if let Event::Accepted(_, id) = event {
-                    if id.is_empty() {
+                    if id.is_empty()
+                        || (self.pending == Some(Operation::Cancel)
+                            && r.venue_id.as_ref() != Some(&id))
+                    {
                         return Err(Error::Invalid);
                     }
                     r.venue_id = Some(id);
@@ -203,6 +219,7 @@ impl Child {
                     false
                 };
                 let op = self.pending.take().unwrap();
+                self.receipt = Some((op.clone(), accepted));
                 if let (true, Operation::Amend(q)) = (accepted, &op) {
                     self.total = *q
                 }

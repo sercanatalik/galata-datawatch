@@ -157,6 +157,15 @@ pub struct Observation {
 pub enum Fact {
     /// Confirmation of the original placement, with its revision.
     Placed(u64),
+    /// Definitive result for a same-ID size change. Renewals use confirm_renewal.
+    Amendment {
+        /// Outstanding request revision.
+        revision: u64,
+        /// Requested new total, including previous executions.
+        total: Num,
+        /// Venue accepted the adjustment.
+        accepted: bool,
+    },
     /// Venue execution identifier, side and positive incremental quantity.
     Trade(String, galata_wire::Side, Num),
     /// Explicit cancellation, including confirmed startup cleanup.
@@ -322,6 +331,30 @@ impl<T: PartialEq> Snapshot<T> {
                 return Err(Error::Invalid);
             }
             match fact {
+                Fact::Amendment {
+                    revision,
+                    total,
+                    accepted,
+                } => {
+                    if revision != child.revision || retired {
+                        return Err(Error::Invalid);
+                    }
+                    let op = Operation::Amend(total);
+                    if child.pending.is_none() && child.receipt == Some((op.clone(), accepted)) {
+                        continue;
+                    }
+                    if child.pending.as_ref() != Some(&op) || total == child.total {
+                        return Err(Error::Invalid);
+                    }
+                    let event = if accepted {
+                        Event::Accepted(revision, order)
+                    } else {
+                        Event::Refused(revision)
+                    };
+                    if self.stage(id, at, event)? != Effect::Report {
+                        return Err(Error::Invalid);
+                    }
+                }
                 Fact::Trade(trade, side, qty) => {
                     if self
                         .fill_sides
@@ -341,9 +374,14 @@ impl<T: PartialEq> Snapshot<T> {
                         trade
                     };
                     let ticker = child.report.ticker.to_string();
+                    let changing_size =
+                        matches!(child.pending,Some(Operation::Amend(q)) if q!=child.total);
                     match self.stage(id, at, Event::Fill(trade, qty))? {
                         Effect::Ignore => continue,
                         Effect::Report => {}
+                        // Account for a racing execution, keeping the outbox
+                        // unresolved until a definitive size receipt.
+                        Effect::Reconcile if changing_size => {}
                         _ => return Err(Error::Invalid),
                     }
                     self.renewal_race |= retired;
