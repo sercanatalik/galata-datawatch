@@ -36,6 +36,8 @@ reconciliation. The [execution guide](design/execution-protocol.md)
 describes the shared worker, managed controllers and rollout limits.
 When an account is blocked, each cancellation its executor was retrying goes
 back to the strategy that asked for it, as `withdrawal_released`.
+`/v1/health` states a blocked account as a `recovery-blocked` finding, which
+galata-watcher alerts.
 
 **The owner's clients act on any order no algo placed** (`add-telegram-app`).
 `PATCH` and `DELETE /v1/exec/{venue}/{alias}/venue-orders/{oid}` let `desk`
