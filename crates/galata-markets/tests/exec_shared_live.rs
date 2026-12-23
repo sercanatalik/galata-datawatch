@@ -2834,3 +2834,39 @@ async fn an_owners_amendment_keeps_the_client_checks_and_a_cancel_passes_them_al
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(rig.commands().await.len(), 1);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn versioned_twap_requires_its_grant_and_keeps_the_native_schema() {
+    let request = json!({"protocol":"1","body":{
+        "venue":"hyperliquid","alias":"acct","ticker":"BTC","owner":{"client":"mcp"},
+        "intent_id":"scheduled","logical_id":"scheduled","permission":"native_only",
+        "value":{"submit":{"side":"bid","size":"2","instruction":{"twap":60},"reduce_only":false}}
+    }});
+    let path = "/v1/exec/hyperliquid/acct/intents";
+    for limit in [None, Some("10000")] {
+        let rig = rig_with(shared(twap_table(limit))).await;
+        let (code, _) = rig
+            .ask(
+                "POST",
+                path,
+                Who::Client("controlboard"),
+                Some(request.clone()),
+            )
+            .await;
+        assert_eq!(code, StatusCode::FORBIDDEN);
+        let (code, body) = rig.ask("POST", path, MCP, Some(request.clone())).await;
+        assert_eq!(body["protocol"], "1");
+        let commands = rig.commands().await;
+        if limit.is_none() {
+            assert!(code.is_client_error(), "{body}");
+            assert!(commands.is_empty());
+        } else {
+            assert_eq!(code, StatusCode::ACCEPTED, "{body}");
+            assert_eq!(commands.len(), 1);
+            assert_eq!(commands[0]["schema"], 3);
+            assert_eq!(commands[0]["command"], "place_twap");
+            assert_eq!(commands[0]["minutes"], 60);
+            assert_eq!(commands[0]["cloid"], mine("scheduled"));
+        }
+    }
+}

@@ -699,3 +699,65 @@ async fn a_clients_order_is_signed_for_the_shared_master_filled_attributed_and_r
         "{text}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scoped_intent_reuses_client_grants_and_reads_the_same_native_order() {
+    let rig = rig(Standin::default()).await;
+    until("account ready", || {
+        rig.report()["accounts"]["acct"]["window_rebuilt"] == true
+    })
+    .await;
+    ledger(&rig.broker, held(None)).await;
+    let path = "/v1/exec/hyperliquid/acct/intents";
+    let request = json!({"protocol":"1","body":{
+        "venue":"hyperliquid","alias":"acct","ticker":"BTC","owner":{"client":"mcp"},
+        "intent_id":"intent-1","logical_id":"intent-1","permission":"native_only",
+        "value":{"submit":{"side":"bid","size":"1","instruction":{"limit":"100"},"policy":"post_only","reduce_only":false}}
+    }});
+    for (field, value) in [
+        ("owner", json!({"client":"desk"})),
+        ("alias", json!("other")),
+    ] {
+        let mut bad = request.clone();
+        bad["body"][field] = value;
+        assert_eq!(
+            rig.as_client("mcp", "POST", path, Some(bad)).await.0,
+            StatusCode::FORBIDDEN
+        );
+    }
+    for (field, value) in [
+        ("policy", json!("fok")),
+        ("instruction", json!("vwap")),
+        ("instruction", json!("iceberg")),
+        ("trigger", json!(["stop_loss", "90"])),
+    ] {
+        let mut bad = request.clone();
+        bad["body"]["value"]["submit"][field] = value;
+        assert_eq!(
+            rig.as_client("mcp", "POST", path, Some(bad)).await.0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    assert!(rig.orders_sent().is_empty());
+    let (status, ack) = rig
+        .as_client("mcp", "POST", path, Some(request.clone()))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{ack}");
+    assert_eq!(ack["protocol"], "1");
+    assert_eq!(ack["body"]["cloid"], mine("intent-1"));
+    let report = rig
+        .until(
+            "intent open",
+            "mcp",
+            &format!("{ORDERS}/intent-1"),
+            |_, v| v["status"] == "open",
+        )
+        .await;
+    assert_eq!(report["execution"]["mode"], "native");
+    assert_eq!(report["execution"]["owner"], "mcp");
+    let (_, repeat) = rig.as_client("mcp", "POST", path, Some(request)).await;
+    assert_eq!(repeat["body"]["repeat"], true);
+    let orders = rig.orders_sent();
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[0]["action"]["orders"][0]["t"]["limit"]["tif"], "Alo");
+}

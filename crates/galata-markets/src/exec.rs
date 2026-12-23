@@ -76,6 +76,7 @@ pub const HALT_ONLY_CLIENTS: [&str; 2] = ["desk", "telegram"];
 pub fn routes(markets: Shared) -> Router {
     Router::new()
         .route("/v1/exec/accounts", get(accounts_route))
+        .route("/v1/exec/{venue}/{alias}/intents", post(intent_route))
         .route(
             "/v1/exec/{venue}/{alias}/recovered-controllers",
             get(recovered_controllers),
@@ -616,6 +617,98 @@ pub struct PlaceBody {
     /// (`twap-orders`). Stated by a TWAP alone.
     #[serde(default)]
     pub minutes: Option<u32>,
+}
+
+type ClientIntent = galata_wire::execution::Envelope<
+    galata_wire::execution::Scoped<galata_wire::execution::Intent>,
+>;
+
+/// Narrow bridge to existing client admission. Never infer a market price,
+/// substitute a policy, discard a trigger or accept a caller-supplied owner.
+async fn intent_route(
+    State(markets): State<Shared>,
+    Extension(who): Extension<Client>,
+    Path((venue, alias)): Path<(String, String)>,
+    request: Result<Json<ClientIntent>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    use galata_wire::execution::{Envelope, Instruction, Intent, Owner, Policy, Product, Route};
+    let result = async {
+        let grant = crate::exec_client::admitted(&markets, &who, &venue, &alias)?;
+        let Json(Envelope::V1(scope)) =
+            request.map_err(|_| invalid("invalid versioned execution intent"))?;
+        if scope.owner != Owner::Client(grant.client.into())
+            || scope.venue.as_str() != venue
+            || scope.alias.as_str() != alias
+        {
+            return Err(refuse(
+                StatusCode::FORBIDDEN,
+                "intent scope does not match grant",
+            ));
+        }
+        if venue != "hyperliquid" || scope.intent_id != scope.logical_id {
+            return Err(invalid("unsupported venue or multi-order identity"));
+        }
+        let Intent::Submit(order) = scope.value else {
+            return Err(invalid("unsupported intent"));
+        };
+        if order.trigger.is_some() {
+            return Err(invalid("unsupported conditional intent"));
+        }
+        order
+            .resolve(
+                &Route::HyperliquidClient,
+                &Product::Perpetual,
+                scope.permission,
+            )
+            .map_err(|e| invalid(format!("execution intent: {e:?}")))?;
+        let (price, time_in_force, minutes) = match (order.instruction, order.policy) {
+            (Instruction::Limit(price), Some(policy)) => {
+                let tif = match policy {
+                    Policy::Gtc => "gtc",
+                    Policy::Ioc => "ioc",
+                    Policy::PostOnly => "alo",
+                    Policy::Fok => return Err(invalid("unsupported FOK")),
+                };
+                (price.to_string(), Some(tif.into()), None)
+            }
+            (Instruction::Twap(m), None) => (String::new(), None, Some(m)),
+            _ => return Err(invalid("unsupported instruction or policy")),
+        };
+        let body = PlaceBody {
+            client_order_id: scope.intent_id,
+            ticker: scope.ticker.to_string(),
+            dex: None,
+            side: order.side.as_str().into(),
+            size: order.size.to_string(),
+            price,
+            time_in_force,
+            reduce_only: order.reduce_only,
+            strategy: None,
+            order_type: minutes.map(|_| "twap".into()),
+            trigger_price: None,
+            take_profit: None,
+            stop_loss: None,
+            minutes,
+        };
+        crate::exec_client::place(&markets, &who, &venue, &alias, body).await
+    }
+    .await;
+    // Preserve the existing status and audit marker on idempotent repeats.
+    let response = match result {
+        Ok(r) | Err(r) => r,
+    };
+    let (mut parts, body) = response.into_parts();
+    let payload = axum::body::to_bytes(body, 64 * 1024)
+        .await
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .unwrap_or_else(|| {
+            parts.status = StatusCode::SERVICE_UNAVAILABLE;
+            json!({"error":"unknown outcome, reconcile before retry"})
+        });
+    let mut reply = (parts.status, Json(Envelope::V1(payload))).into_response();
+    reply.extensions_mut().extend(parts.extensions);
+    reply
 }
 
 /// `POST /v1/exec/{venue}/{alias}/orders`.

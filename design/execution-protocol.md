@@ -131,3 +131,17 @@ These are in-process simulation calls. They do not add a Markets endpoint or cha
 `Engine::link` accepts a managed relationship and GTC limit templates for one strategy, instrument and account. Each template must carry the full size. Parent-dependent exits must oppose the entry and be reduce-only. Use OTOCO for two alternative limits. Linkage alone supplies no trigger. A stop requires a separate conditional instruction and cannot be expressed by passing a plain limit.
 
 The paper engine applies a matching batch before withdrawing siblings. Concurrent winners produce a reconciliation refusal in the step and cancel remaining group orders. A member cancellation withdraws the entire group. Individual amendments are refused. Expiry precedes matching at the deadline. Snapshot after admission. This simulation does not promise venue-atomic grouping.
+
+## Versioned shared-client submission
+
+POST `/v1/exec/hyperliquid/acct/intents` with the shared client's bearer token and JSON such as the following stand-in request.
+
+```json
+{"protocol":"1","body":{
+  "venue":"hyperliquid","alias":"acct","ticker":"BTC","owner":{"client":"mcp"},
+  "intent_id":"intent-1","logical_id":"intent-1","permission":"native_only",
+  "value":{"submit":{"side":"bid","size":"1","instruction":{"limit":"100"},"policy":"post_only","reduce_only":false}}
+}}
+```
+
+The owner and account must match the authenticated grant and path. Both IDs must equal the client order ID. The route uses the existing default market and strategy selection, risk checks and duplicate handling. It accepts plain GTC, IOC and post-only limits and separately granted native TWAPs without a time policy. Conditional orders, FOK, VWAP, iceberg and multi-order identities are rejected. Successful responses wrap the existing order result in a protocol 1 envelope. After a lost reply, query `GET /v1/exec/hyperliquid/acct/orders/intent-1` with the same credential before taking further action. An unknown outcome gives no permission to submit a replacement.
