@@ -69,16 +69,36 @@ async fn start(venue: &str) -> Result<(), String> {
         .and_then(|source| Config::load(&source, &Resolver))
         .map_err(|e| e.to_string())?;
     let _executor_lock = galata_exec::run::executor_lock(&config.paths.status, venue)?;
+    let settings =
+        galata_exec::config::ExecVenue::from_config(&config, venue).map_err(|e| e.to_string())?;
+    if !settings.journal_placements {
+        return serve_configured(&config, venue).await;
+    }
+    let broker = config
+        .broker
+        .as_ref()
+        .ok_or("missing broker for journaled executor")?;
+    let password = EnvSecrets
+        .secret(&password_var(galata_broker::GALATA_EXEC))
+        .map_err(|e| e.to_string())?;
+    let client = bus::connect(&broker.url, password.expose()).await?;
+    let claim = galata_exec::checkpoint::SignerClaim::acquire(client, venue).await?;
+    // Only successful shutdown releases. Errors may leave unresolved operations.
+    serve_configured(&config, venue).await?;
+    claim.release().await
+}
+
+async fn serve_configured(config: &Config, venue: &str) -> Result<(), String> {
     let secrets = EnvSecrets;
     // Derive's module (`add-derive-algo-execution`): its own start checks and
     // serving; nothing of Hyperliquid's below is started for it.
     if venue == galata_exec::config::DERIVE {
-        return galata_exec::derive_serve::start(&config, &secrets, async {
+        return galata_exec::derive_serve::start(config, &secrets, async {
             let _ = tokio::signal::ctrl_c().await;
         })
         .await;
     }
-    let started = Started::read(&config, venue, &secrets)?;
+    let started = Started::read(config, venue, &secrets)?;
     let network = match started.exec.network {
         Network::Mainnet => sign::Network::Mainnet,
         Network::Testnet => sign::Network::Testnet,

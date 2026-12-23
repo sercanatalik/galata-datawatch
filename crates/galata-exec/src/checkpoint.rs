@@ -340,3 +340,66 @@ impl Checkpoint<'_> {
         Err("report could not be stored".into())
     }
 }
+
+/// Non-expiring interlock for cooperating journaled signers on one broker.
+/// Drop deliberately retains the claim. Only a stopped signer may release.
+#[must_use]
+pub struct SignerClaim {
+    bucket: kv::Store,
+    key: String,
+    revision: u64,
+}
+
+impl SignerClaim {
+    /// Acquire before reading key material. Never steal on timeout.
+    pub async fn acquire(client: async_nats::Client, venue: &str) -> Result<Self, String> {
+        use async_nats::jetstream::stream::{DiscardPolicy, RetentionPolicy, StorageType};
+        let venue = Venue::new(venue).map_err(|e| e.to_string())?;
+        let bucket = async_nats::jetstream::new(client)
+            .get_key_value(galata_broker::streams::PLACEMENTS_BUCKET)
+            .await
+            .map_err(|e| e.to_string())?;
+        let config = bucket
+            .status()
+            .await
+            .map_err(|e| e.to_string())?
+            .info
+            .config;
+        if config.storage != StorageType::File
+            || config.discard != DiscardPolicy::New
+            || config.retention != RetentionPolicy::Limits
+            || !config.max_age.is_zero()
+        {
+            return Err("unsafe placement store for signer ownership".into());
+        }
+        let key = format!("v1.signer.{venue}");
+        let note = format!(
+            "pid={} started_ms={}",
+            std::process::id(),
+            crate::venue::now_ms()
+        );
+        let revision = bucket
+            .create(&key, note.into())
+            .await
+            .map_err(|e| format!("cannot claim {key}, verify prior signer shutdown: {e}"))?;
+        tracing::info!(%key, revision, "acquired executor signer claim");
+        Ok(Self {
+            bucket,
+            key,
+            revision,
+        })
+    }
+
+    /// Refuse to remove any successor's claim.
+    pub async fn release(self) -> Result<(), String> {
+        self.bucket
+            .delete_expect_revision(&self.key, Some(self.revision))
+            .await
+            .map_err(|e| {
+                format!(
+                    "cannot release {} revision {}: {e}",
+                    self.key, self.revision
+                )
+            })
+    }
+}

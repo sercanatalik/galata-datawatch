@@ -1733,3 +1733,39 @@ async fn managed_recovery_reports_restore_scoped_controllers_and_count_each_fill
         State::Cancelled
     );
 }
+
+#[tokio::test]
+async fn signer_claim_excludes_competitors_and_survives_crash() {
+    use galata_exec::checkpoint::SignerClaim;
+    let broker = Broker::start();
+    let admin = as_identity(&broker, BUS_ADMIN, BUS_ADMIN_INBOX).await;
+    streams::apply(&admin).await;
+    let first = as_identity(&broker, GALATA_EXEC, GALATA_EXEC_INBOX).await;
+    let second = as_identity(&broker, GALATA_EXEC, GALATA_EXEC_INBOX).await;
+    let venue = "hyperliquid";
+    let (a, b) = tokio::join!(
+        SignerClaim::acquire(first.clone(), venue),
+        SignerClaim::acquire(second.clone(), venue)
+    );
+    assert_ne!(a.is_ok(), b.is_ok());
+    let owner = a.or(b).unwrap();
+    SignerClaim::acquire(second.clone(), "derive-xyz")
+        .await
+        .unwrap()
+        .release()
+        .await
+        .unwrap();
+    owner.release().await.unwrap();
+    let stale = SignerClaim::acquire(first.clone(), venue).await.unwrap();
+    let kv = async_nats::jetstream::new(first)
+        .get_key_value(streams::PLACEMENTS_BUCKET)
+        .await
+        .unwrap();
+    let key = "v1.signer.hyperliquid";
+    // Simulate an administrative takeover. An old release cannot remove it.
+    kv.delete(key).await.unwrap();
+    let successor = SignerClaim::acquire(second.clone(), venue).await.unwrap();
+    assert!(stale.release().await.is_err());
+    drop(successor);
+    assert!(SignerClaim::acquire(second, venue).await.is_err());
+}

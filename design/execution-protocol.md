@@ -80,6 +80,12 @@ This API requires a complete managed account, with no pending requests, ambiguou
 
 The binary holds an exclusive OS lock on `.exec-<venue>.lock` in the configured status directory before loading signing credentials. Leave the file in place across restarts. The operating system releases the lock on process exit. The independent guard remains separate. Other hosts, other status directories and older binaries can still use credentials. Fence the previous signer independently before any transfer of authority.
 
+### Journaled signer ownership across hosts
+
+With `journal_placements = true`, both executor binaries also require an exclusive `PLACEMENTS` claim at `v1.signer.<venue>` before reading signing keys. Use one persistent broker cluster for all contenders. The store must retain entries indefinitely and reject new writes when full. Never reset or replace it under a running signer. The claim has no expiry and only a successful shutdown releases its own revision. A failed start, service error, full store or crash can require manual recovery.
+
+On a blocked start, stop automatic restarts. Confirm the previous process is stopped and cannot sign again, revoking its venue credential if uncertain. Keep independent guards running. Inspect the recorded revision and reconcile pending sends, positions and protection with venue history. Only after fencing and reconciliation may an administrator delete that exact revision. If the revision changes, restart verification. Never clear ownership based on age or heartbeat alone. This interlock cannot revoke a copied key or exclude legacy or unjournaled processes.
+
 ## Conditional protection
 
 Fixed stop loss and take profit use inclusive thresholds against the selected mark or closing touch. Trailing stop loss can start immediately. Trailing take profit requires a favorable activation level. Both follow the best close after activation and fire on a fractional retracement. Like the runner’s Exits rule, long positions use the bid and shorts the ask for touch pricing. The evaluator also records the last observation, best price and latched trigger across restarts.
