@@ -45,7 +45,7 @@ pub fn runner_id(name: &str, cloid: &str) -> Option<String> {
 }
 
 fn envelope(venue: &str, alias: &str, at_ms: u64, event: Event) -> Option<Envelope> {
-    let at = at_ms as i64 * 1_000;
+    let at = i64::try_from(at_ms).ok()?.checked_mul(1_000)?;
     Some(Envelope::for_account(
         Venue::new(venue).ok()?,
         Account::new(alias).ok()?,

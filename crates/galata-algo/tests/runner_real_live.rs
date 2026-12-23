@@ -823,4 +823,28 @@ async fn two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone() {
         before
     );
     assert_eq!(venue.open_on(SUB).len(), resting.len());
+
+    // An unreadable book must not permit a new process to assume it is flat.
+    let row = json!({"cloid":order.cloid,"order_id":order.oid.to_string(),"coin":"BTC","side":"bid","remaining":"0.001","price":"700"});
+    for bad in [
+        json!({"as_of_ms":1,"orders":[row,row]}),
+        json!({"as_of_ms":1,"orders":[{"cloid":"broken","order_id":"1","coin":"BTC","side":"bid"}]}),
+        json!({"as_of_ms":1,"orders":"broken"}),
+        json!({"as_of_ms":u64::MAX,"orders":[row]}),
+    ] {
+        updates
+            .publish(
+                streams::strategy_subject("hyperliquid", "acct_s1", "s2", "open_orders"),
+                serde_json::to_vec(&bad).unwrap().into(),
+            )
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+        assert!(
+            galata_algo::bus::real_book(&reader, &account)
+                .await
+                .is_err()
+        );
+    }
 }

@@ -553,6 +553,23 @@ pub async fn real_account(
     }
 }
 
+// A strategy with no publication yet has no previous projection. Transport,
+// authorization and decoding failures cannot be treated as an empty set.
+async fn projection<T: serde::de::DeserializeOwned>(
+    window: &jetstream::stream::Stream,
+    subject: String,
+) -> Result<Option<T>, String> {
+    match window.get_last_raw_message_by_subject(&subject).await {
+        Ok(message) => serde_json::from_slice(&message.payload)
+            .map(Some)
+            .map_err(|_| format!("invalid strategy projection {subject}")),
+        Err(e) if e.kind() == jetstream::stream::LastRawMessageErrorKind::NoMessageFound => {
+            Ok(None)
+        }
+        Err(e) => Err(format!("unavailable strategy projection {subject}: {e}")),
+    }
+}
+
 /// **Its book on a real account**: its strategy's positions and open orders
 /// from the window, and the account's shared balances and margin.
 pub async fn real_book(js: &jetstream::Context, account: &RealAccount) -> Result<Book, String> {
@@ -570,26 +587,53 @@ pub async fn real_book(js: &jetstream::Context, account: &RealAccount) -> Result
         _ => Vec::new(),
     };
     let mut book = Book::default();
-    let stated = window
-        .get_last_raw_message_by_subject(&account.window("positions"))
-        .await
-        .ok()
-        .and_then(|m| serde_json::from_slice::<Positions>(&m.payload).ok());
-    // What these positions already hold of each resync: none of them is
-    // handed to the algo again after it starts from this book.
-    book.resynced = stated
-        .iter()
-        .flat_map(|p| crate::real::resynced(&account.venue, p))
-        .collect();
-    let positions = stated.and_then(|p| crate::real::positions(&account.venue, &account.alias, &p));
-    book.sets.insert(Kind::Positions, rows_of(positions));
-    let orders = window
-        .get_last_raw_message_by_subject(&account.window("open_orders"))
-        .await
-        .ok()
-        .and_then(|m| serde_json::from_slice::<OpenOrders>(&m.payload).ok())
-        .and_then(|o| crate::real::open_orders(&account.venue, &account.alias, &account.name, &o));
-    book.sets.insert(Kind::Orders, rows_of(orders));
+    if let Some(p) = projection::<Positions>(&window, account.window("positions")).await? {
+        let mut coins = std::collections::BTreeSet::new();
+        if p.positions.iter().any(|r| !coins.insert(&r.coin)) {
+            return Err("duplicate strategy position".into());
+        }
+        book.resynced = crate::real::resynced(&account.venue, &p)
+            .into_iter()
+            .collect();
+        let rows = rows_of(crate::real::positions(&account.venue, &account.alias, &p));
+        if rows.len() != p.positions.len() {
+            return Err("incomplete strategy positions".into());
+        }
+        book.sets.insert(Kind::Positions, rows);
+    } else {
+        book.sets.insert(Kind::Positions, Vec::new());
+    }
+    if let Some(o) = projection::<OpenOrders>(&window, account.window("open_orders")).await? {
+        let mut clients = std::collections::BTreeSet::new();
+        let mut venues = std::collections::BTreeSet::new();
+        for r in &o.orders {
+            let id =
+                crate::real::runner_id(&account.name, &r.cloid).ok_or("unowned strategy order")?;
+            if !clients.insert(id)
+                || !venues.insert(&r.order_id)
+                || r.coin.trim().is_empty()
+                || r.order_id.trim().is_empty()
+                || r.price.is_none_or(|x| x <= galata_wire::Num::ZERO)
+                || r.remaining.is_none_or(|x| x <= galata_wire::Num::ZERO)
+                || r.trigger.is_some()
+                || r.twap
+            {
+                return Err("incomplete or conflicting strategy orders".into());
+            }
+        }
+        let rows = rows_of(crate::real::open_orders(
+            &account.venue,
+            &account.alias,
+            &account.name,
+            &o,
+        ));
+        if rows.len() != o.orders.len() {
+            return Err("incomplete strategy orders".into());
+        }
+        book.sets.insert(Kind::Orders, rows);
+    } else {
+        book.sets.insert(Kind::Orders, Vec::new());
+    }
     for kind in crate::real::SHARED_KINDS {
         let shared = accounts
             .get_last_raw_message_by_subject(&account.shared(kind))
