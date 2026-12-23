@@ -489,6 +489,7 @@ pub enum Intent {
 /// **The algo's handle in a callback**: the time, and what it asks to send.
 #[derive(Debug)]
 pub struct Ctx<'a> {
+    pub(crate) registry: &'a mut crate::managed::Registry,
     pub(crate) now_micros: i64,
     pub(crate) ids: &'a mut crate::ids::Ids,
     pub(crate) intents: Vec<Intent>,

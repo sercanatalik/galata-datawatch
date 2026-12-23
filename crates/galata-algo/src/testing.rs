@@ -31,6 +31,7 @@ pub(crate) fn instrument() -> Instrument {
 
 /// Everything a [`Ctx`] borrows, and every intent sent through one.
 pub(crate) struct Rig {
+    registry: crate::managed::Registry,
     ids: Ids,
     chain_options: BTreeMap<(String, String), Vec<ListedOption>>,
     terms: BTreeMap<Instrument, galata_wire::Instrument>,
@@ -54,6 +55,7 @@ impl Rig {
 
     pub(crate) fn with(terms: galata_wire::Instrument) -> Rig {
         Rig {
+            registry: Default::default(),
             ids: Ids::new("a1", 1_795_900_000_000_000).unwrap(),
             chain_options: BTreeMap::new(),
             terms: BTreeMap::from([(instrument(), terms)]),
@@ -72,6 +74,7 @@ impl Rig {
     /// Run `f` with a context at the rig's time; what it sent, also kept.
     pub(crate) fn run<T>(&mut self, f: impl FnOnce(&mut Ctx) -> T) -> (T, Vec<Intent>) {
         let mut ctx = Ctx {
+            registry: &mut self.registry,
             now_micros: self.now,
             ids: &mut self.ids,
             intents: Vec::new(),

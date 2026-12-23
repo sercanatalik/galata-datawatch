@@ -212,6 +212,7 @@ pub struct Core {
     /// **Each chain's options as last listed**, by `(venue, underlying)`.
     chain_options: BTreeMap<(String, String), Vec<crate::algo::ListedOption>>,
     placed_order: VecDeque<String>,
+    registry: crate::managed::Registry,
     ids: Ids,
     record: Option<Record>,
     phase: Phase,
@@ -253,6 +254,7 @@ impl Core {
         let declared = algo.declare(&scope);
         let counts = declared.counters.iter().map(|c| (c.clone(), 0)).collect();
         Core {
+            registry: Default::default(),
             algo,
             declared,
             scope,
@@ -423,6 +425,7 @@ impl Core {
                 if self.phase != Phase::Starting {
                     return Ok(Vec::new());
                 }
+                self.registry = Default::default();
                 self.phase = Phase::Running;
                 self.params_at_start = self
                     .record
@@ -458,6 +461,7 @@ impl Core {
                 if let galata_wire::Event::StateSet(set) = &envelope.event {
                     self.book.sets.insert(set.kind, set.rows.clone());
                 }
+                self.registry.account(&envelope, now_micros);
                 self.call("on_account", now_micros, |algo, ctx| {
                     algo.on_account(ctx, &envelope)
                 })
@@ -512,13 +516,51 @@ impl Core {
                 client_order_id,
                 reason,
             } => self.call("on_refused", now_micros, |algo, ctx| {
+                ctx.registry.refused(&client_order_id, now_micros);
                 algo.on_refused(ctx, &client_order_id, &reason)
             }),
         }
     }
 
-    /// Call the algo, catching a panic; what it asked to send, under the
-    /// record's account and strategy.
+    /// Replace only the strategy object in a running core. The runner retains
+    /// all managed orders, clocks, subscriptions and order ID allocation.
+    pub fn restart_strategy(
+        &mut self,
+        replacement: Box<dyn Algo>,
+        now: i64,
+    ) -> Result<Vec<Out>, Failure> {
+        if self.phase != Phase::Running
+            || replacement.declare(&self.scope) != self.declared
+            || replacement.reads_recovered_controllers() != self.algo.reads_recovered_controllers()
+        {
+            return Err(Failure {
+                callback: "restart",
+                message: "inactive core or incompatible declaration".into(),
+            });
+        }
+        let book = self.book.clone();
+        let original = std::mem::replace(&mut self.algo, replacement);
+        let saved = self.registry.clone();
+        let mut sends = false;
+        let mut result = self.call("on_start", now, |algo, ctx| {
+            algo.on_start(ctx, &book);
+            sends = !ctx.intents.is_empty();
+            ctx.intents.clear();
+        });
+        if sends {
+            result = Err(Failure {
+                callback: "restart",
+                message: "a reconnect cannot initiate order changes".into(),
+            });
+        }
+        if result.is_err() {
+            self.algo = original;
+            self.registry = saved;
+        }
+        result
+    }
+
+    /// Catch callback failures and bind effects to the account and strategy.
     fn call(
         &mut self,
         callback: &'static str,
@@ -526,6 +568,7 @@ impl Core {
         f: impl FnOnce(&mut dyn Algo, &mut Ctx),
     ) -> Result<Vec<Out>, Failure> {
         let mut ctx = Ctx {
+            registry: &mut self.registry,
             now_micros,
             ids: &mut self.ids,
             intents: Vec::new(),
@@ -1717,6 +1760,81 @@ mod tests {
                 (limits("10", "50"), limits("10", "30")),
             ]
         );
+    }
+
+    #[test]
+    fn strategy_replacement_observes_the_existing_quote_once() {
+        use crate::{managed::Handle, slot::Want};
+        struct Maker(Option<Handle>, Arc<Mutex<Vec<String>>>);
+        impl Algo for Maker {
+            fn declare(&self, _: &Scope) -> Declared {
+                Declared::market([Instrument::new("hyperliquid", "BTC")], [Kind::Quotes])
+            }
+            fn on_start(&mut self, ctx: &mut Ctx, _: &Book) {
+                let key = ctx.managed_quote(
+                    &Instrument::new("hyperliquid", "BTC"),
+                    galata_wire::Side::Bid,
+                    Default::default(),
+                );
+                self.0 = Some(key);
+                if let Some(order) = key.resting(ctx, galata_wire::Side::Bid) {
+                    self.1.lock().unwrap().push(order.id().into());
+                }
+            }
+            fn on_market(&mut self, ctx: &mut Ctx, _: &Envelope) {
+                self.0.unwrap().quote(
+                    ctx,
+                    galata_wire::Side::Bid,
+                    Some(Want::at(n("1000"), n("1"))),
+                    None,
+                    Num::ZERO,
+                    None,
+                );
+            }
+        }
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let make = || Box::new(Maker(None, observed.clone()));
+        let mut core = Core::new(
+            make(),
+            Ids::new("a1", 1_795_900_000_000_000).unwrap(),
+            btc(),
+        );
+        core.handle(Input::Record(Some(record(true))), 0).unwrap();
+        core.handle(
+            Input::Terms(Instrument::new("hyperliquid", "BTC"), terms("0.01")),
+            0,
+        )
+        .unwrap();
+        core.handle(Input::Book(Book::default()), 0).unwrap();
+        let tick = || Input::Market(quote("hyperliquid", "BTC"));
+        let first = core.handle(tick(), 1).unwrap();
+        let [
+            Out::Send {
+                intent: Intent::Place {
+                    client_order_id, ..
+                },
+                ..
+            },
+        ] = first.as_slice()
+        else {
+            panic!("{first:?}")
+        };
+        struct Other;
+        impl Algo for Other {
+            fn declare(&self, _: &Scope) -> Declared {
+                Declared::default()
+            }
+            fn on_start(&mut self, _: &mut Ctx, _: &Book) {
+                unreachable!()
+            }
+        }
+        assert!(core.restart_strategy(Box::new(Other), 2).is_err());
+        assert!(core.restart_strategy(make(), 2).unwrap().is_empty());
+        assert_eq!(
+            observed.lock().unwrap().as_slice(),
+            std::slice::from_ref(client_order_id)
+        );
+        assert!(core.handle(tick(), 3).unwrap().is_empty());
     }
 
     fn btc() -> Scope {
