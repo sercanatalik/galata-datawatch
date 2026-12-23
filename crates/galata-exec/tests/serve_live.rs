@@ -2046,32 +2046,36 @@ async fn signer_claim_excludes_competitors_and_survives_crash() {
 }
 
 #[tokio::test]
+#[ignore = "child process supplied with a disposable broker on stdin"]
+async fn signer_crash_child() {
+    use galata_exec::checkpoint::SignerClaim;
+    let url: String = serde_json::from_reader(std::io::stdin()).unwrap();
+    assert!(url.starts_with("nats://127.0.0.1:"));
+    let client = galata_exec::bus::connect(&url, &support::password(GALATA_EXEC))
+        .await
+        .unwrap();
+    let _held = SignerClaim::acquire(client, "hyperliquid").await.unwrap();
+    // Skip shutdown and all destructors. No key material is involved.
+    std::process::exit(73);
+}
+
+#[tokio::test]
 async fn process_exit_leaves_signer_claim_until_fenced_release() {
     use galata_exec::checkpoint::SignerClaim;
     const VENUE: &str = "hyperliquid";
     const KEY: &str = "v1.signer.hyperliquid";
-    const BUS: &str = "GALATA_TEST_SIGNER_BUS";
-    if let Ok(url) = std::env::var(BUS) {
-        assert!(url.starts_with("nats://127.0.0.1:"));
-        let client = galata_exec::bus::connect(&url, &support::password(GALATA_EXEC))
-            .await
-            .unwrap();
-        let _held = SignerClaim::acquire(client, VENUE).await.unwrap();
-        // Skip shutdown and all destructors. No key material is involved.
-        std::process::exit(73);
-    }
-
     let broker = Broker::start();
     let admin = as_identity(&broker, BUS_ADMIN, BUS_ADMIN_INBOX).await;
     streams::apply(&admin).await;
-    let child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "process_exit_leaves_signer_claim_until_fenced_release",
-        ])
-        .env(BUS, broker.url())
-        .output()
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "signer_crash_child"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .unwrap();
+    serde_json::to_writer(child.stdin.take().unwrap(), &broker.url()).unwrap();
+    let child = child.wait_with_output().unwrap();
     assert_eq!(child.status.code(), Some(73), "{child:?}");
     let client = as_identity(&broker, GALATA_EXEC, GALATA_EXEC_INBOX).await;
     let kv = async_nats::jetstream::new(client.clone())

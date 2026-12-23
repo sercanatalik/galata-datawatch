@@ -23,7 +23,7 @@ The local cutover run passed 1,183 tests and Clippy with warnings denied. Separa
 
 ## Reproduce the review
 
-With sibling checkouts, dependency caches and the repository's nats-server on PATH, run `scripts/check-execution-cutover.sh` from galata-datawatch. It compares consumer fixtures, runs the selected library and integration tests offline and checks all targets of the seven selected packages with Clippy. See [verification](execution-protocol.md#verification) for the consumer and strategy suites. From galata-algos run `python3 scripts/compare-decisions.py` with both Git histories available. The comparison uses isolated copies and the pre-handle strategy revision 8b90177.
+With sibling checkouts, dependency caches and the repository's nats-server on PATH, run `scripts/run-execution-cutover.sh` from galata-datawatch. It compares consumer fixtures, runs the selected library and integration tests offline and checks all targets of the seven selected packages with Clippy. See [verification](execution-protocol.md#verification) for the consumer and strategy suites. From galata-algos run `python3 scripts/compare-decisions.py` with both Git histories available. The comparison uses isolated copies and the pre-handle strategy revision 8b90177.
 
 ## Remaining release evidence
 

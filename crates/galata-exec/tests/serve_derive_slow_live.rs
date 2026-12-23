@@ -112,6 +112,7 @@ async fn a_venue_that_answers_no_read_for_forty_seconds_never_lets_the_heartbeat
 
     let status = tempfile::tempdir().unwrap();
     let serving = DeriveServing {
+        journal_placements: false,
         status: status.path().to_path_buf(),
         books_from_ms: None,
         adopt_after_ms: 0,
