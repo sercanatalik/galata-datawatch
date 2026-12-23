@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/galata-exec-core",
     "crates/galata-wire",
     "crates/galata-broker",
     "crates/galata-segments",
