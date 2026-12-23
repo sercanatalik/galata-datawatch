@@ -48,6 +48,7 @@ use crate::derive_mmp::{MmpGate, read_mmp, traded_currencies};
 use crate::derive_pace::{Kind as Paced, Pacer, RateLimited};
 use crate::derive_renew::{Gone, Renewal};
 use crate::exec::Outcome;
+use crate::round::{Cursor, Read, Round};
 use crate::run::{exec_status, write_status};
 use crate::venue::now_ms;
 use crate::window::{FillIn, Owner, Window, account_fill, strategy_by_number};
@@ -327,6 +328,110 @@ fn paced(command: &Command) -> (Paced, String) {
     }
 }
 
+/// **One round of the open-orders read** (`execution-gateway`, "A round of
+/// routine reads stops when its time is used"). Each account is asked in the
+/// cursor's order, through one [`Round`]: the first read that fails, is
+/// abandoned, or finds the round spent or the budget's read part used ends
+/// it, and the next round starts with the accounts not asked. Returns each
+/// answered account's open orders and how many reads were abandoned. An
+/// account not answered is left out, so what galata-exec holds of it stays
+/// as last read and no order is taken for gone.
+pub async fn open_round<V: DeriveVenue>(
+    exec: &DeriveExec<V>,
+    pacer: &mut Pacer<Item>,
+    cursor: &mut Cursor,
+    aliases: &[String],
+) -> (Vec<(String, Vec<Value>)>, u64) {
+    let order = cursor.order(aliases);
+    let mut round = Round::start();
+    let mut answered = Vec::new();
+    let mut asked = 0;
+    let mut got = 0;
+    for alias in &order {
+        if pacer.read(now_ms()).is_err() {
+            break;
+        }
+        let sub = exec.subaccounts().0[alias];
+        let read = round
+            .read(
+                exec.venue()
+                    .private("private/get_open_orders", json!({ "subaccount_id": sub })),
+            )
+            .await;
+        match read {
+            Read::Answered(answer) => {
+                asked += 1;
+                got += 1;
+                answered.push((
+                    alias.clone(),
+                    answer["orders"].as_array().cloned().unwrap_or_default(),
+                ));
+            }
+            Read::Failed(e) => {
+                asked += 1;
+                tracing::warn!(alias = alias.as_str(), error = %e, "the open orders could not be read: the round stops");
+                break;
+            }
+            Read::Abandoned => {
+                asked += 1;
+                tracing::warn!(
+                    alias = alias.as_str(),
+                    read = "open orders",
+                    "a routine read was abandoned: the venue did not answer in time; the round stops"
+                );
+                break;
+            }
+            Read::Spent => break,
+        }
+    }
+    cursor.done(got, asked, order.len());
+    (answered, round.abandoned())
+}
+
+/// **One round of the key and MMP checks**, through one [`Round`]. A check
+/// answered is recorded as before; a failed one is recorded as before and
+/// ends the round; an abandoned one records nothing, so the last check's
+/// result stands. Returns how many reads were abandoned.
+pub async fn checks_round<V: DeriveVenue>(
+    venue: &V,
+    subaccounts: &crate::derive::Subaccounts,
+    (key, mmp, warn_days): (&KeyGate, &MmpGate, u32),
+    traded: &BTreeMap<String, BTreeSet<String>>,
+    now_ms: u64,
+) -> u64 {
+    let mut round = Round::start();
+    match round
+        .read(check_key(venue, subaccounts, now_ms, warn_days))
+        .await
+    {
+        Read::Answered(standing) => key.record(Ok(standing)),
+        Read::Failed(refusal) => {
+            key.record(Err(refusal));
+            return round.abandoned();
+        }
+        Read::Abandoned => {
+            tracing::warn!(
+                read = "key check",
+                "a routine read was abandoned: the venue did not answer in time; the round stops"
+            );
+            return round.abandoned();
+        }
+        Read::Spent => return round.abandoned(),
+    }
+    match round.read(read_mmp(venue, subaccounts, traded)).await {
+        Read::Answered(states) => mmp.record(Ok(states)),
+        Read::Failed(why) => mmp.record(Err(why)),
+        Read::Abandoned => {
+            tracing::warn!(
+                read = "MMP",
+                "a routine read was abandoned: the venue did not answer in time"
+            );
+        }
+        Read::Spent => {}
+    }
+    round.abandoned()
+}
+
 /// **Serve Derive's subaccounts until `stop`**, or until something it cannot
 /// trade through: a subaccount it cannot clear at start.
 pub async fn serve<V: DeriveVenue>(
@@ -480,6 +585,7 @@ pub async fn serve<V: DeriveVenue>(
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
     let mut renewals = tokio::time::interval(RENEW_EVERY);
     let mut open_reads = tokio::time::interval(OPEN_EVERY);
+    let mut open_cursor = Cursor::default();
     let mut checks = tokio::time::interval(serving.key_check);
     checks.tick().await;
     tokio::pin!(stop);
@@ -554,18 +660,13 @@ pub async fn serve<V: DeriveVenue>(
             }
             _ = open_reads.tick() => {
                 let now = now_ms();
-                for alias in &aliases {
-                    if pacer.read(now).is_err() {
-                        break;
-                    }
-                    let sub = exec.subaccounts().0[alias];
-                    let open = match exec.venue().private("private/get_open_orders", json!({ "subaccount_id": sub })).await {
-                        Ok(answer) => answer["orders"].as_array().cloned().unwrap_or_default(),
-                        Err(e) => {
-                            tracing::warn!(alias, error = %e, "the open orders could not be read");
-                            continue;
-                        }
-                    };
+                let (answered, abandoned) = open_round(&exec, &mut pacer, &mut open_cursor, &aliases).await;
+                exec.report.abandoned(abandoned, now_ms());
+                // The loop turned: a round ends with a heartbeat, so rounds
+                // that win the loop turn after turn never starve it.
+                exec.beat();
+                for (alias, open) in answered {
+                    let alias = alias.as_str();
                     let ids: BTreeSet<String> = open.iter().filter_map(|o| o["order_id"].as_str().map(str::to_string)).collect();
                     let gone = exec.lifetimes.settle(alias, &ids, now, now);
                     report_gone(&gone);
@@ -576,12 +677,16 @@ pub async fn serve<V: DeriveVenue>(
                     }
                 }
                 report_gone(&exec.lifetimes.lapse_expired(now));
+                exec.refresh_report();
+                write(&exec);
             }
             _ = checks.tick() => {
-                let now = now_ms();
-                serving.key.record(check_key(exec.venue(), exec.subaccounts(), now, serving.warn_days).await);
                 let traded = traded_currencies(&held, &aliases);
-                serving.mmp.record(read_mmp(exec.venue(), exec.subaccounts(), &traded).await);
+                let abandoned = checks_round(exec.venue(), exec.subaccounts(), (&serving.key, &serving.mmp, serving.warn_days), &traded, now_ms()).await;
+                exec.report.abandoned(abandoned, now_ms());
+                exec.beat();
+                exec.refresh_report();
+                write(&exec);
             }
             Some(frame) = account_frames.next() => {
                 let frame = frame.map_err(|e| format!("the account window ended: {e}"))?;
@@ -909,6 +1014,199 @@ mod tests {
     }
 
     use crate::derive::Subaccounts;
+
+    const S5: u64 = 125_904;
+    const S6: u64 = 125_905;
+
+    /// An exec trading `accounts`, every one on universe 1 and ETH.
+    async fn exec_of(v: &DeriveStandin, accounts: &[(&str, u64)]) -> DeriveExec<DeriveStandin> {
+        v.with(|s| {
+            s.now_s = T0 / 1000;
+            s.instruments = [("ETH-PERP".to_string(), 1)].into();
+            for (_, id) in accounts {
+                s.universes.insert(*id, 1);
+                s.set_mmp(*id, "ETH", false);
+            }
+        });
+        let subs = Subaccounts(
+            accounts
+                .iter()
+                .map(|(a, id)| (a.to_string(), *id))
+                .collect(),
+        );
+        let declared = accounts
+            .iter()
+            .map(|(a, _)| (a.to_string(), "PRIME".to_string()))
+            .collect();
+        let universes = check_universes(v, &subs, &declared).await.unwrap();
+        let traded = accounts
+            .iter()
+            .map(|(a, _)| (a.to_string(), ["ETH".to_string()].into()))
+            .collect();
+        let mmp = Arc::new(MmpGate::passed(check_mmp(v, &subs, &traded).await.unwrap()));
+        let key = Arc::new(KeyGate::passed(KeyStanding {
+            expiry_ms: Some(T0 + 86_400_000),
+            days_left: Some(1),
+            warn: false,
+        }));
+        let signer = Signer::new(
+            OrderKey::from_hex(&format!("0x{}", "11".repeat(32))).unwrap(),
+            Chain::Mainnet,
+            [0x22; 20],
+        );
+        let mut e = DeriveExec::new(v.clone(), signer, subs, universes, key, mmp, 120)
+            .with_clock(Box::new(|| T0));
+        e.set_numbers(numbers());
+        e
+    }
+
+    fn slow(v: &DeriveStandin, method: &'static str, secs: f64) {
+        v.with(|s| {
+            s.delays.insert(method, Duration::from_secs_f64(secs));
+        });
+    }
+
+    fn opens_asked(v: &DeriveStandin) -> usize {
+        v.with(|s| {
+            s.asked
+                .iter()
+                .filter(|m| **m == "private/get_open_orders")
+                .count()
+        })
+    }
+
+    fn names(answered: &[(String, Vec<Value>)]) -> Vec<&str> {
+        answered.iter().map(|(a, _)| a.as_str()).collect()
+    }
+
+    /// *Derive does not answer the open-orders read*, then *The next round
+    /// starts where the last stopped*.
+    #[tokio::test(start_paused = true)]
+    async fn an_unanswered_open_orders_read_is_abandoned_and_the_next_round_starts_after_it() {
+        let v = DeriveStandin::default();
+        let e = exec_of(&v, &[("acct_s4", S4), ("acct_s5", S5)]).await;
+        let aliases: Vec<String> = e.subaccounts().0.keys().cloned().collect();
+        let mut pacer: Pacer<Item> = Pacer::new(1.0, 1.0, 5, now_ms());
+        let mut cursor = Cursor::default();
+        slow(&v, "private/get_open_orders", 3_600.0);
+        let began = tokio::time::Instant::now();
+        let (answered, abandoned) = open_round(&e, &mut pacer, &mut cursor, &aliases).await;
+        assert_eq!(began.elapsed(), crate::round::READ_DEADLINE);
+        assert!(answered.is_empty());
+        assert_eq!(abandoned, 1);
+        // The second account was not asked in that round.
+        let asked = v.with(|s| s.asked.len());
+        assert_eq!(opens_asked(&v), 1);
+        // The venue answers again: the second account is read first.
+        v.with(|s| s.delays.clear());
+        let (answered, abandoned) = open_round(&e, &mut pacer, &mut cursor, &aliases).await;
+        assert_eq!(names(&answered), ["acct_s5", "acct_s4"]);
+        assert_eq!(abandoned, 0);
+        assert_eq!(v.with(|s| s.asked.len()), asked + 2);
+        // Every account read: the order is back to the start.
+        let (answered, _) = open_round(&e, &mut pacer, &mut cursor, &aliases).await;
+        assert_eq!(names(&answered), ["acct_s5", "acct_s4"]);
+    }
+
+    /// *Slow answers within the deadline*.
+    #[tokio::test(start_paused = true)]
+    async fn answers_after_three_seconds_read_both_accounts() {
+        let v = DeriveStandin::default();
+        let e = exec_of(&v, &[("acct_s4", S4), ("acct_s5", S5)]).await;
+        let aliases: Vec<String> = e.subaccounts().0.keys().cloned().collect();
+        let mut pacer: Pacer<Item> = Pacer::new(1.0, 1.0, 5, now_ms());
+        slow(&v, "private/get_open_orders", 3.0);
+        let (answered, abandoned) =
+            open_round(&e, &mut pacer, &mut Cursor::default(), &aliases).await;
+        assert_eq!(names(&answered), ["acct_s4", "acct_s5"]);
+        assert_eq!(abandoned, 0);
+    }
+
+    /// *A round that runs out of time*.
+    #[tokio::test(start_paused = true)]
+    async fn a_round_of_three_slow_reads_reads_two_and_starts_the_next_with_the_third() {
+        let v = DeriveStandin::default();
+        let e = exec_of(&v, &[("acct_s4", S4), ("acct_s5", S5), ("acct_s6", S6)]).await;
+        let aliases: Vec<String> = e.subaccounts().0.keys().cloned().collect();
+        let mut pacer: Pacer<Item> = Pacer::new(1.0, 1.0, 5, now_ms());
+        let mut cursor = Cursor::default();
+        slow(&v, "private/get_open_orders", 3.5);
+        let began = tokio::time::Instant::now();
+        let (answered, abandoned) = open_round(&e, &mut pacer, &mut cursor, &aliases).await;
+        assert_eq!(began.elapsed(), crate::round::ROUND_LIMIT);
+        assert_eq!(names(&answered), ["acct_s4", "acct_s5"]);
+        assert_eq!(abandoned, 1);
+        v.with(|s| s.delays.clear());
+        // A fresh share: the budget's burst is not what is tested here.
+        let mut pacer: Pacer<Item> = Pacer::new(1.0, 1.0, 5, now_ms());
+        let (answered, _) = open_round(&e, &mut pacer, &mut cursor, &aliases).await;
+        assert_eq!(names(&answered), ["acct_s6", "acct_s4", "acct_s5"]);
+    }
+
+    /// A failed read ends the round as an abandoned one does, and is not
+    /// counted as abandoned.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_open_orders_read_ends_the_round_without_counting_as_abandoned() {
+        let v = DeriveStandin::default();
+        let e = exec_of(&v, &[("acct_s4", S4), ("acct_s5", S5)]).await;
+        let aliases: Vec<String> = e.subaccounts().0.keys().cloned().collect();
+        let mut pacer: Pacer<Item> = Pacer::new(1.0, 1.0, 5, now_ms());
+        v.with(|s| s.unanswered = true);
+        let (answered, abandoned) =
+            open_round(&e, &mut pacer, &mut Cursor::default(), &aliases).await;
+        assert!(answered.is_empty());
+        assert_eq!(abandoned, 0);
+        assert_eq!(opens_asked(&v), 1);
+    }
+
+    /// *What an abandoned read leaves*: an account not answered is left out
+    /// of the round's answers, so the arm changes nothing it holds of it, and
+    /// its resting order is not taken for gone.
+    #[tokio::test(start_paused = true)]
+    async fn an_abandoned_read_leaves_the_accounts_open_orders_as_last_read() {
+        let v = DeriveStandin::default();
+        let mut e = exec_of(&v, &[("acct_s4", S4)]).await;
+        let aliases: Vec<String> = e.subaccounts().0.keys().cloned().collect();
+        let mut pacer: Pacer<Item> = Pacer::new(1.0, 1.0, 5, now_ms());
+        let held = BTreeMap::from([("s1".to_string(), vec![])]);
+        e.book_mut("acct_s4").open_orders = held.clone();
+        slow(&v, "private/get_open_orders", 3_600.0);
+        let (answered, abandoned) =
+            open_round(&e, &mut pacer, &mut Cursor::default(), &aliases).await;
+        assert!(answered.is_empty());
+        assert_eq!(abandoned, 1);
+        assert_eq!(e.book_mut("acct_s4").open_orders, held);
+    }
+
+    /// Task 3.2: an abandoned key check neither refuses trading nor clears
+    /// an earlier refusal.
+    #[tokio::test(start_paused = true)]
+    async fn an_abandoned_key_check_leaves_the_last_checks_result_standing() {
+        let v = DeriveStandin::default();
+        let e = exec_of(&v, &[("acct_s4", S4)]).await;
+        let key = KeyGate::passed(KeyStanding {
+            expiry_ms: Some(T0 + 86_400_000),
+            days_left: Some(1),
+            warn: false,
+        });
+        let mmp = MmpGate::passed(BTreeMap::new());
+        let traded = BTreeMap::new();
+        v.with(|s| s.key_on_wallet = true);
+        slow(&v, "private/session_keys", 3_600.0);
+        let abandoned = checks_round(&v, e.subaccounts(), (&key, &mmp, 7), &traded, T0).await;
+        assert_eq!(abandoned, 1);
+        assert!(key.new_order(T0).is_ok());
+        assert_eq!(key.report().2, None);
+        // An earlier refusal stands through an abandoned check.
+        key.record(Err(crate::derive::KeyRefusal::NotRegistered));
+        let abandoned = checks_round(&v, e.subaccounts(), (&key, &mmp, 7), &traded, T0).await;
+        assert_eq!(abandoned, 1);
+        assert!(key.new_order(T0).is_err());
+        // The MMP read was not made after the abandoned key check.
+        assert!(
+            !v.with(|s| s.asked.contains(&"private/get_mmp_config")) || mmp.report().1.is_none()
+        );
+    }
 
     #[tokio::test]
     async fn the_window_is_rebuilt_from_every_page_of_the_trade_history_by_label() {

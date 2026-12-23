@@ -1264,6 +1264,14 @@ take tens of seconds.
 
 ### Fixed
 
+**A venue slow to answer a routine read no longer makes the exec guard
+cancel** (`galata-exec`, `bound-exec-routine-reads`). On both venues each
+read galata-exec makes on its own timer has 4 s and a round of them 8 s, and
+a round stops at its first failed or abandoned read. The next round starts
+with what it did not reach, and each round ends with a heartbeat. Commands
+keep their limits. The exec report gains `routine_reads_abandoned` and
+`last_routine_read_abandoned_ms`.
+
 **An exec guard no longer cancels on one failed read of galata-exec's
 report** (`galata-exec`, `guard-keeps-last-heartbeat`). The report is
 replaced by a rename every 5 s, and from the guard's container the file can be

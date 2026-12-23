@@ -625,6 +625,7 @@ pub(crate) async fn take_account_fill<V: Venue>(
 /// that are due, at most `most` of them, after giving up on those the venue
 /// has been silent on for too long. Each strategy with the fills that moved
 /// to it, and how many asks were made.
+#[cfg(test)]
 async fn ask_again<V: Venue>(
     venue: &V,
     sub: Address,
@@ -634,6 +635,38 @@ async fn ask_again<V: Venue>(
     now_ms: u64,
     most: usize,
 ) -> (Vec<(String, Vec<StrategyFill>)>, usize) {
+    let mut round = crate::round::Round::start();
+    ask_again_in(
+        venue,
+        sub,
+        alias,
+        window,
+        strategy_of,
+        now_ms,
+        most,
+        &mut round,
+    )
+    .await
+}
+
+/// [`ask_again`], each ask made through `round` (`execution-gateway`, "A
+/// routine read is abandoned when the venue is slow to answer"). An ask the
+/// venue does not answer in time is taken as unanswered, asked again later,
+/// and ends the asks; one asked with the round spent is not made. Only each
+/// single ask is cut short, never the loop around it, so a fill already
+/// moved to its algo is always returned.
+#[allow(clippy::too_many_arguments)]
+async fn ask_again_in<V: Venue>(
+    venue: &V,
+    sub: Address,
+    alias: &str,
+    window: &mut Window,
+    strategy_of: impl Fn(&str) -> Option<String>,
+    now_ms: u64,
+    most: usize,
+    round: &mut crate::round::Round,
+) -> (Vec<(String, Vec<StrategyFill>)>, usize) {
+    use crate::round::Read;
     for order_id in window.expire(now_ms) {
         tracing::warn!(
             alias,
@@ -644,8 +677,23 @@ async fn ask_again<V: Venue>(
     let mut moved = Vec::new();
     let mut asked = 0;
     for order_id in window.due(now_ms).into_iter().take(most) {
+        let owner = match round
+            .read(async {
+                Ok::<_, std::convert::Infallible>(owner_from_venue(venue, sub, &order_id).await)
+            })
+            .await
+        {
+            Read::Answered(owner) => owner,
+            Read::Spent => break,
+            Read::Abandoned | Read::Failed(_) => {
+                asked += 1;
+                crate::exec::abandoned_note::<(), ()>(&Read::Abandoned, "ask again", alias);
+                window.asked(&order_id, now_ms);
+                break;
+            }
+        };
         asked += 1;
-        match owner_from_venue(venue, sub, &order_id).await {
+        match owner {
             Owner::Cloid(cloid) => {
                 tracing::info!(
                     alias,
@@ -665,6 +713,39 @@ async fn ask_again<V: Venue>(
         }
     }
     (moved, asked)
+}
+
+/// **The daily wallet check, through a round** (`execution-gateway`, "A
+/// routine read is abandoned when the venue is slow to answer"). An
+/// abandoned check is taken as the venue not answering, so it is asked again
+/// shortly ([`wallet_retry`]) and never ends galata-exec. Returns the check
+/// and how many reads were abandoned.
+async fn wallet_in<V: Venue>(
+    venue: &V,
+    wallet: &WalletCheck,
+) -> (Result<accounts::Wallet, StartRefusal>, u64) {
+    let mut round = crate::round::Round::start();
+    let read = match round
+        .read(accounts::wallet(
+            venue,
+            wallet.master,
+            wallet.agent,
+            now_ms(),
+            wallet.warn_days,
+        ))
+        .await
+    {
+        crate::round::Read::Answered(w) => Ok(w),
+        crate::round::Read::Failed(e) => Err(e),
+        other => {
+            crate::exec::abandoned_note(&other, "wallet check", "wallet");
+            Err(StartRefusal::Unasked(crate::venue::VenueError {
+                what: "the wallet check".into(),
+                why: "abandoned: the venue did not answer in time".into(),
+            }))
+        }
+    };
+    (read, round.abandoned())
 }
 
 /// **Publish fills that moved to their algo**: each fill, then the
@@ -1321,6 +1402,9 @@ pub async fn serve<V: Venue>(
     let mut daily = tokio::time::interval(DAILY);
     let mut minute = tokio::time::interval(Duration::from_secs(60));
     let mut minutes: u64 = 0;
+    let mut protective_due = false;
+    let mut margin_cursor = crate::round::Cursor::default();
+    let mut protective_cursor = crate::round::Cursor::default();
     let mut asks = tokio::time::interval(ASK_EVERY);
     asks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tokio::pin!(stop);
@@ -1659,59 +1743,89 @@ pub async fn serve<V: Venue>(
                     // heartbeat are never held for long.
                     let mut left = ASKS_A_TICK;
                     let now = now_ms();
+                    let mut round = crate::round::Round::start();
                     for (alias, window) in windows.iter_mut() {
                         if window.next_ask_ms().is_none() {
                             continue;
                         }
+                        if round.left().is_zero() {
+                            break;
+                        }
                         let Some(sub) = exec.sub_of(alias) else { continue };
                         let of = strategy_by_number(exec.numbers());
-                        let (moved, asked) = ask_again(venue, sub, alias, window, of, now, left).await;
+                        let (moved, asked) = ask_again_in(venue, sub, alias, window, of, now, left, &mut round).await;
                         left = left.saturating_sub(asked);
                         publish_moved(&js, &mut exec, venue_name, alias, window, moved).await;
                         publish_changed(&js, &mut exec, venue_name, alias, window, None).await;
                         let unbuilt = exec.report.accounts.get(alias).and_then(|a| a.window_unbuilt.clone());
                         exec.set_window(alias, window, unbuilt);
                     }
+                    exec.report.abandoned(round.abandoned(), now_ms());
+                    // The loop turned: a round ends with a heartbeat.
+                    exec.beat();
                     write(&exec);
                 }
                 _ = renew.tick(), if exec.deadline_set() => {
                     exec.deadline().await;
                 }
                 _ = minute.tick() => {
-                    exec.margins().await;
+                    // One round for the minute's reads (`execution-gateway`,
+                    // "A round of routine reads stops when its time is
+                    // used"): what it does not reach waits for the next
+                    // minute, which starts with it.
+                    let mut round = crate::round::Round::start();
+                    let mut stopped = exec.margins_in(&mut round, &mut margin_cursor).await;
                     // Each shared account's protective orders, for the
                     // report: one read of the listing per dex, every
-                    // `PROTECTIVE_EVERY_MINUTES`.
+                    // `PROTECTIVE_EVERY_MINUTES`, and every minute after
+                    // one that did not finish it.
                     // (The first tick is the start, which has just read it.)
                     minutes += 1;
                     if minutes.is_multiple_of(PROTECTIVE_EVERY_MINUTES) {
-                        exec.read_protective().await;
+                        protective_due = true;
+                    }
+                    if protective_due && !stopped {
+                        protective_due = !exec.read_protective_in(&mut round, &mut protective_cursor).await;
+                        stopped = protective_due;
                     }
                     // A shared account whose position could not be recorded
                     // at start is asked again: until it is, it takes no order.
                     for (alias, window) in windows.iter_mut() {
+                        if stopped {
+                            break;
+                        }
                         if !window.is_shared() || window.rebuilt {
                             continue;
                         }
                         let Some(address) = exec.sub_of(alias) else { continue };
-                        match record_shared(venue, address, exec.assets()).await {
-                            Ok((held, at_ms, open)) => {
+                        match round.read(record_shared(venue, address, exec.assets())).await {
+                            crate::round::Read::Answered((held, at_ms, open)) => {
                                 window.record(held, at_ms);
                                 exec.book_mut(alias).open_orders = open;
                                 exec.book_mut(alias).account = window.account_positions();
                                 exec.set_window(alias, window, None);
                                 tracing::info!(alias, "the shared account's position is recorded");
                             }
-                            Err(why) => exec.set_window(alias, window, Some(why)),
+                            crate::round::Read::Failed(why) => {
+                                exec.set_window(alias, window, Some(why));
+                                stopped = true;
+                            }
+                            other => {
+                                crate::exec::abandoned_note(&other, "shared account record", alias);
+                                stopped = true;
+                            }
                         }
                     }
+                    exec.report.abandoned(round.abandoned(), now_ms());
+                    exec.beat();
                     write(&exec);
                 }
                 _ = daily.tick() => {
                     if !exec.deadline_set() {
                         exec.deadline().await;
                     }
-                    let read = accounts::wallet(venue, wallet.master, wallet.agent, now_ms(), wallet.warn_days).await;
+                    let (read, abandoned) = wallet_in(venue, &wallet).await;
+                    exec.report.abandoned(abandoned, now_ms());
                     let retry = wallet_retry(&read);
                     match read {
                         Ok(w) => exec.set_wallet(&w),
@@ -1728,6 +1842,7 @@ pub async fn serve<V: Venue>(
                     if let Some(after) = retry {
                         daily.reset_after(after);
                     }
+                    exec.beat();
                     write(&exec);
                 }
             }
@@ -2030,6 +2145,55 @@ mod tests {
             1,
             "s1's set is published again, marked"
         );
+    }
+
+    /// Task 4.2: an ask cut short by its round is taken as unanswered, so
+    /// the window asks it again later.
+    #[tokio::test(start_paused = true)]
+    async fn an_abandoned_ask_leaves_the_windows_next_ask_in_place() {
+        let v = Standin::default();
+        let oid = v.rest(SUB, None);
+        v.with(|s| s.silent.push("orderStatus".into()));
+        let mut w = Window::adopting(60_000);
+        w.set_owners(BTreeMap::from([("BTC".to_string(), "s1".to_string())]), 0);
+        w.rebuilt = true;
+        take_account_fill(&v, sub(), &mut w, fill("1", oid, 10_000), of()).await;
+        v.with(|s| {
+            s.silent.clear();
+            s.delays
+                .insert("orderStatus".into(), Duration::from_secs(3_600));
+        });
+        // Each ask has its own 2 s bound (`ASK_TIMEOUT`); what the round adds
+        // is the tick's bound: here 1 s is left of it.
+        let mut round =
+            crate::round::Round::with(Duration::from_secs(1), crate::round::READ_DEADLINE);
+        let (moved, asked) =
+            ask_again_in(&v, sub(), "acct_s1", &mut w, of(), 12_000, 4, &mut round).await;
+        assert!(moved.is_empty());
+        assert_eq!(asked, 1);
+        assert_eq!(round.abandoned(), 1);
+        assert!(w.is_undetermined(&oid.to_string()));
+        assert!(w.next_ask_ms().is_some());
+    }
+
+    /// Task 4.2: an abandoned wallet check is the venue not answering, asked
+    /// again shortly, and never ends galata-exec.
+    #[tokio::test(start_paused = true)]
+    async fn an_abandoned_wallet_check_is_asked_again_shortly() {
+        let v = Standin::default();
+        v.with(|s| {
+            s.delays
+                .insert("extraAgents".into(), Duration::from_secs(3_600));
+        });
+        let check = WalletCheck {
+            master: sub(),
+            agent: sub(),
+            warn_days: 7,
+        };
+        let (read, abandoned) = wallet_in(&v, &check).await;
+        assert_eq!(abandoned, 1);
+        assert!(matches!(read, Err(StartRefusal::Unasked(_))));
+        assert_eq!(wallet_retry(&read), Some(WALLET_RETRY));
     }
 
     #[tokio::test]

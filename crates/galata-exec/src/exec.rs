@@ -756,6 +756,16 @@ pub struct Report {
     /// share of the venue budget was spent.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub budget_refused: u64,
+    /// **How many routine reads it abandoned for time**, since it started
+    /// (`execution-gateway`, "Abandoned routine reads are reported"): reads
+    /// on its own timer the venue did not answer within
+    /// [`crate::round::READ_DEADLINE`]. Stated when 0, so a report says the
+    /// venue was never too slow, not that nothing is known.
+    #[serde(default)]
+    pub routine_reads_abandoned: u64,
+    /// When the last one was abandoned, ms; none while none was.
+    #[serde(default)]
+    pub last_routine_read_abandoned_ms: Option<u64>,
     /// **Derive's alone**: when the session key expires, ms.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_expiry_ms: Option<u64>,
@@ -775,6 +785,28 @@ pub struct Report {
     /// Why galata-exec refused to start, where it did: written as it stops.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_refused: Option<String>,
+}
+
+/// Log a routine read that was abandoned for time, naming the read and the
+/// account. A failed or spent read is said elsewhere, or not at all.
+pub fn abandoned_note<T, E>(read: &crate::round::Read<T, E>, what: &str, alias: &str) {
+    if matches!(read, crate::round::Read::Abandoned) {
+        tracing::warn!(
+            alias,
+            read = what,
+            "a routine read was abandoned: the venue did not answer in time; the round stops"
+        );
+    }
+}
+
+impl Report {
+    /// Count `n` routine reads abandoned at `now_ms`.
+    pub fn abandoned(&mut self, n: u64, now_ms: u64) {
+        if n > 0 {
+            self.routine_reads_abandoned += n;
+            self.last_routine_read_abandoned_ms = Some(now_ms);
+        }
+    }
 }
 
 /// What galata-exec holds of one account for the checks.
@@ -2044,6 +2076,115 @@ impl<V: Venue> Exec<V> {
         out
     }
 
+    /// **The minute's margins read through a round** (`execution-gateway`,
+    /// "A routine read is abandoned when the venue is slow to answer"): each
+    /// account in the cursor's order, its mode then its margin. The first
+    /// read that fails, is abandoned or finds the round spent ends it, and
+    /// leaves that account's mode as last read. Returns whether the round
+    /// ended before every account was read.
+    pub async fn margins_in(
+        &mut self,
+        round: &mut crate::round::Round,
+        cursor: &mut crate::round::Cursor,
+    ) -> bool {
+        use crate::round::Read;
+        let aliases: Vec<(String, Address)> = self
+            .accounts
+            .0
+            .iter()
+            .map(|(a, s)| (a.clone(), *s))
+            .collect();
+        let order = cursor.order(&aliases);
+        let (mut asked, mut answered) = (0, 0);
+        let mut stopped = false;
+        for (alias, sub) in &order {
+            asked += 1;
+            let mode = match round
+                .read(
+                    self.venue
+                        .info(json!({"type": "userAbstraction", "user": sub.text()})),
+                )
+                .await
+            {
+                Read::Answered(v) => v.as_str().map(str::to_string),
+                other => {
+                    stopped = true;
+                    if matches!(other, Read::Spent) {
+                        asked -= 1;
+                    }
+                    abandoned_note(&other, "margins", alias);
+                    break;
+                }
+            };
+            let pooled = matches!(mode.as_deref(), Some("unifiedAccount" | "portfolioMargin"));
+            let kind = if pooled {
+                "spotClearinghouseState"
+            } else {
+                "clearinghouseState"
+            };
+            if let other @ (Read::Failed(_) | Read::Abandoned | Read::Spent) = round
+                .read(self.venue.info(json!({"type": kind, "user": sub.text()})))
+                .await
+            {
+                stopped = true;
+                abandoned_note(&other, "margins", alias);
+                break;
+            }
+            answered += 1;
+            let a = self.account(alias);
+            a.mode = mode;
+            a.daily_cap = pooled.then_some(UNIFIED_DAILY_ACTIONS);
+        }
+        cursor.done(answered, asked, order.len());
+        stopped
+    }
+
+    /// **Each shared account's protective orders, read through a round.** The
+    /// first read that fails, is abandoned or finds the round spent ends it;
+    /// an account not read keeps its last count. Returns whether every
+    /// shared account was read.
+    pub async fn read_protective_in(
+        &mut self,
+        round: &mut crate::round::Round,
+        cursor: &mut crate::round::Cursor,
+    ) -> bool {
+        use crate::round::Read;
+        let shared: Vec<(String, Address)> = self
+            .accounts
+            .0
+            .iter()
+            .filter(|(a, _)| self.shared.is_shared(a))
+            .map(|(a, s)| (a.clone(), *s))
+            .collect();
+        let order = cursor.order(&shared);
+        let (mut asked, mut answered) = (0, 0);
+        for (alias, sub) in &order {
+            let read = round
+                .read(open_orders(&self.venue, *sub, &self.assets))
+                .await;
+            match read {
+                Read::Answered(open) => {
+                    asked += 1;
+                    answered += 1;
+                    self.note_protective(alias, &open);
+                }
+                Read::Failed(why) => {
+                    asked += 1;
+                    self.fail(format!("{alias}: its open orders were not read: {why}"));
+                    break;
+                }
+                Read::Abandoned => {
+                    asked += 1;
+                    abandoned_note::<(), String>(&Read::Abandoned, "protective orders", alias);
+                    break;
+                }
+                Read::Spent => break,
+            }
+        }
+        cursor.done(answered, asked, order.len());
+        answered == order.len()
+    }
+
     /// **A halt or a resume** (`execution-gateway`): a halt cancels every open
     /// order on an algo account, on a shared account each one bearing a
     /// galata mark, except a protective one, and no other, and refuses new
@@ -2160,6 +2301,23 @@ mod tests {
         ]));
         e.report.accounts.get_mut("acct_s1").unwrap().window_rebuilt = true;
         e
+    }
+
+    /// *Three reads abandoned* and *None abandoned* (`execution-gateway`,
+    /// "Abandoned routine reads are reported"): the count is stated when 0.
+    #[test]
+    fn the_report_states_the_routine_reads_abandoned_and_when_the_last_was() {
+        let mut report = Report::default();
+        let none = serde_json::to_value(&report).unwrap();
+        assert_eq!(none["routine_reads_abandoned"], 0);
+        assert!(none["last_routine_read_abandoned_ms"].is_null());
+        report.abandoned(0, 1_000);
+        assert_eq!(report.last_routine_read_abandoned_ms, None);
+        report.abandoned(2, 1_000);
+        report.abandoned(1, 2_000);
+        let three = serde_json::to_value(&report).unwrap();
+        assert_eq!(three["routine_reads_abandoned"], 3);
+        assert_eq!(three["last_routine_read_abandoned_ms"], 2_000);
     }
 
     fn cloid(number: u16, seq: u64) -> String {
@@ -3340,6 +3498,67 @@ mod tests {
 
         async fn exec(v: &Standin) -> Exec<Standin> {
             exec_with(v, rules(&["acct"])).await
+        }
+
+        fn slow(v: &Standin, kind: &str, secs: u64) {
+            v.with(|s| {
+                s.delays
+                    .insert(kind.to_string(), std::time::Duration::from_secs(secs));
+            });
+        }
+
+        /// *Hyperliquid's minute reads*: the first read is abandoned after
+        /// 4 s, the rest wait for the next minute, which starts with them;
+        /// what the abandoned read would have set is left as it was.
+        #[tokio::test(start_paused = true)]
+        async fn an_unanswered_margins_read_is_abandoned_and_the_next_minute_starts_after_it() {
+            let v = Standin::default();
+            let mut e = exec(&v).await;
+            e.account("acct").mode = Some("before".into());
+            slow(&v, "userAbstraction", 3_600);
+            let mut cursor = crate::round::Cursor::default();
+            let mut round = crate::round::Round::start();
+            let began = tokio::time::Instant::now();
+            assert!(e.margins_in(&mut round, &mut cursor).await);
+            assert_eq!(began.elapsed(), crate::round::READ_DEADLINE);
+            assert_eq!(round.abandoned(), 1);
+            assert_eq!(e.report.accounts["acct"].mode.as_deref(), Some("before"));
+            let asked = |v: &Standin| {
+                v.with(|s| s.asked.iter().filter(|k| *k == "userAbstraction").count())
+            };
+            assert_eq!(asked(&v), 1);
+            // The venue answers again: the next minute starts with `acct_s1`.
+            v.with(|s| s.delays.clear());
+            let before = v.with(|s| s.asked.len());
+            let mut round = crate::round::Round::start();
+            assert!(!e.margins_in(&mut round, &mut cursor).await);
+            let order: Vec<String> = v.with(|s| s.asked[before..].to_vec());
+            assert_eq!(order[0], "userAbstraction");
+            assert_eq!(round.abandoned(), 0);
+            // Both read in the next minute: the mode left is replaced.
+            for alias in ["acct", "acct_s1"] {
+                assert_eq!(e.report.accounts[alias].mode.as_deref(), Some("default"));
+            }
+        }
+
+        /// An abandoned protective read keeps the account's last count, and
+        /// says the read was not finished.
+        #[tokio::test(start_paused = true)]
+        async fn an_abandoned_protective_read_keeps_the_last_count() {
+            let v = Standin::default();
+            let mut e = exec(&v).await;
+            let mut cursor = crate::round::Cursor::default();
+            assert!(
+                e.read_protective_in(&mut crate::round::Round::start(), &mut cursor)
+                    .await
+            );
+            let last = e.report.accounts["acct"].protective;
+            assert!(last.is_some());
+            slow(&v, OPEN_ORDERS, 3_600);
+            let mut round = crate::round::Round::start();
+            assert!(!e.read_protective_in(&mut round, &mut cursor).await);
+            assert_eq!(round.abandoned(), 1);
+            assert_eq!(e.report.accounts["acct"].protective, last);
         }
 
         /// The venue client id of `mcp`'s order `order`.

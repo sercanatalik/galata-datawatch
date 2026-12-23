@@ -62,6 +62,10 @@ pub struct State {
     pub trades: Vec<Value>,
     /// The subaccounts whose `private/cancel_all` is refused, and why.
     pub refuse_cancel_all: BTreeMap<u64, String>,
+    /// **How long the venue takes to answer**, by method, where it is slow:
+    /// the answer comes after the delay, as a slow venue's does
+    /// (`bound-exec-routine-reads`).
+    pub delays: BTreeMap<&'static str, std::time::Duration>,
 }
 
 impl State {
@@ -263,8 +267,15 @@ impl DeriveVenue for DeriveStandin {
     }
 
     async fn private(&self, method: &'static str, params: Value) -> Result<Value, VenueError> {
-        self.with(|s| {
+        // Asked as it is sent: a read abandoned while the venue is slow was
+        // still asked.
+        if let Some(delay) = self.with(|s| {
             s.asked.push(method);
+            s.delays.get(method).copied()
+        }) {
+            tokio::time::sleep(delay).await;
+        }
+        self.with(|s| {
             s.lapse();
             if s.unanswered {
                 return Err(VenueError {
@@ -498,6 +509,25 @@ mod tests {
     const S4: u64 = 125_903;
     const S5: u64 = 125_904;
     const NOW: u64 = 1_796_000_000;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_delayed_method_answers_after_its_delay_and_the_others_at_once() {
+        let v = DeriveStandin::default();
+        v.with(|s| {
+            s.subaccounts = vec![S4];
+            s.delays
+                .insert("private/get_open_orders", std::time::Duration::from_secs(6));
+        });
+        let began = tokio::time::Instant::now();
+        v.private("private/get_subaccounts", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(began.elapsed(), std::time::Duration::ZERO);
+        v.private("private/get_open_orders", json!({"subaccount_id": S4}))
+            .await
+            .unwrap();
+        assert_eq!(began.elapsed(), std::time::Duration::from_secs(6));
+    }
 
     fn order(sub: u64, nonce: Value) -> Value {
         json!({
