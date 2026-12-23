@@ -1,3 +1,4 @@
+//! Recovery across account snapshot boundaries.
 use galata_exec_core::{Child, Event, Operation, recovery::Snapshot};
 use galata_wire::execution::{Mode, Owner, Permission, Scoped};
 use std::collections::{BTreeMap, BTreeSet};
