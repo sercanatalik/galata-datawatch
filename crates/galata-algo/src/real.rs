@@ -6,6 +6,7 @@
 //!   strategies.<venue>.<alias>.<strategy>.fills        --> Event::Fill
 //!   strategies.<venue>.<alias>.<strategy>.positions    --> its positions' complete set
 //!   strategies.<venue>.<alias>.<strategy>.open_orders  --> its orders' complete set
+//!   strategies.<venue>.<alias>.<strategy>.order_updates --> on_uncertain (unknown placements)
 //!   strategies.<venue>.<alias>.<strategy>.refusals     --> on_refused
 //!   accounts.<venue>.<alias>.{balances,margin}         --> as they are: the account's, shared
 //! ```
@@ -19,7 +20,13 @@ use galata_wire::{Account, Envelope, Event, Kind, StateSet, Venue};
 use serde_json::json;
 
 /// The window kinds a runner reads.
-pub const WINDOW_KINDS: [&str; 4] = ["fills", "positions", "open_orders", "refusals"];
+pub const WINDOW_KINDS: [&str; 5] = [
+    "fills",
+    "positions",
+    "open_orders",
+    "refusals",
+    "order_updates",
+];
 
 /// The account window kinds it reads as they are: the account's own, shared.
 pub const SHARED_KINDS: [Kind; 2] = [Kind::Balances, Kind::Margin];

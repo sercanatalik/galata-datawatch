@@ -96,6 +96,9 @@ impl Algo for Poster {
         order.time_in_force = galata_algo::TimeInForce::Alo;
         ctx.place(order);
     }
+    fn on_uncertain(&mut self, id: &str) {
+        self.handed.lock().unwrap().push(format!("uncertain:{id}"));
+    }
     fn on_account(&mut self, _ctx: &mut Ctx, envelope: &Envelope) {
         if let Event::Fill(f) = &envelope.event {
             self.fills.lock().unwrap().push(f.trade_id.clone());
@@ -301,6 +304,7 @@ async fn two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone() {
         async_nats::ConnectOptions::new().custom_inbox_prefix(GALATA_EXEC_INBOX),
     )
     .await;
+    let updates = async_nats::jetstream::new(client.clone());
     let reports = async_nats::jetstream::new(client.clone())
         .get_key_value(galata_broker::streams::PLACEMENTS_BUCKET)
         .await
@@ -438,6 +442,37 @@ async fn two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone() {
         .as_str()
         .unwrap()
         .to_string();
+
+    let uncertain = json!({"by":"exec","status":"unknown","at_ms":now_ms(),"cloid":a1_cloid});
+    updates
+        .publish(
+            galata_broker::streams::strategy_subject(
+                "hyperliquid",
+                "acct_s1",
+                "s1",
+                "order_updates",
+            ),
+            serde_json::to_vec(&uncertain).unwrap().into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let expected = format!(
+        "uncertain:{}",
+        AlgoId::decode(&a1_cloid).unwrap().runner_id("a1")
+    );
+    until("a1 learns its placement is uncertain", || async {
+        handed["a1"].lock().unwrap().contains(&expected)
+    })
+    .await;
+    assert!(
+        !handed["a2"]
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.starts_with("uncertain:"))
+    );
 
     // The ledger reports a1's order filled: a1 hears it, a2 does not.
     let ledger = async_nats::jetstream::new(support::connect(&broker, support::TEST_LEDGER).await);

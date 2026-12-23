@@ -976,6 +976,10 @@ async fn durable_placements_survive_restart_and_store_failure_does_not_hold_a_ca
     assert_eq!(placed(&venue), 2);
     assert_eq!(venue.open_on(SUB).len(), 1);
 
+    let update = newest(&broker, "s1", "order_updates").await.unwrap();
+    assert_eq!(update["status"], "unknown");
+    assert_eq!(update["cloid"], place(3).command.cloid().unwrap());
+    assert!(newest(&broker, "s2", "order_updates").await.is_none());
     // Make the disposable bucket refuse new writes without breaking reads.
     let mut config = streams::table()
         .into_iter()
@@ -1227,6 +1231,15 @@ async fn enrolled_account_keeps_live_fills_and_yields_to_a_new_revision() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn derive_renewal_keeps_predecessors_and_stops_on_a_stale_revision() {
+    derive_journal(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn derive_reports_uncertain_placement_without_signing_again() {
+    derive_journal(true).await;
+}
+
+async fn derive_journal(uncertain: bool) {
     use galata_exec::{
         checkpoint::Checkpoint,
         derive::{KeyGate, KeyStanding, Subaccounts, check_universes},
@@ -1345,6 +1358,15 @@ async fn derive_renewal_keeps_predecessors_and_stops_on_a_stale_revision() {
     })
     .await;
     m.received_micros = (now_ms() * 1000) as i64;
+    if uncertain {
+        let entry = json!({"protocol":"1","body":{"command":m,"state":"unknown"}});
+        kv.create(
+            format!("v1.{DX}.{ALIAS}.{label}"),
+            serde_json::to_vec(&entry).unwrap().into(),
+        )
+        .await
+        .unwrap();
+    }
     bus.publish(
         exec_orders_subject(DX, ALIAS),
         serde_json::to_vec(&m).unwrap().into(),
@@ -1353,6 +1375,38 @@ async fn derive_renewal_keeps_predecessors_and_stops_on_a_stale_revision() {
     .unwrap()
     .await
     .unwrap();
+    if uncertain {
+        let algos = as_identity(
+            &broker,
+            galata_broker::GALATA_ALGOS,
+            galata_broker::GALATA_ALGOS_INBOX,
+        )
+        .await;
+        let stream = async_nats::jetstream::new(algos)
+            .get_stream(streams::STRATEGY_WINDOW_STREAM)
+            .await
+            .unwrap();
+        let subject = streams::strategy_subject(DX, ALIAS, "s1", "order_updates");
+        until_async("unknown strategy placement", || async {
+            stream
+                .get_last_raw_message_by_subject(&subject)
+                .await
+                .is_ok()
+        })
+        .await;
+        let raw = stream
+            .get_last_raw_message_by_subject(&subject)
+            .await
+            .unwrap();
+        let u: galata_wire::exec::window::OrderUpdate =
+            serde_json::from_slice(&raw.payload).unwrap();
+        assert_eq!(u.cloid, label);
+        assert_eq!(u.status, "unknown");
+        assert_eq!(v.with(|s| s.signed()), 0);
+        let _ = stop.send(());
+        task.await.unwrap().unwrap();
+        return;
+    }
     until_async("durable renewal", || async {
         checkpoint
             .read::<()>()

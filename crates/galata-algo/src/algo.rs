@@ -82,6 +82,10 @@ pub trait Algo: Send {
     /// The declared timer.
     fn on_timer(&mut self, _ctx: &mut Ctx) {}
 
+    /// A placement lost its confirmation. Wait for reconciliation before retrying.
+    /// Does not change the book or indicate refusal.
+    fn on_uncertain(&mut self, _client_order_id: &str) {}
+
     /// An order, amendment or cancellation it asked for was refused by
     /// galata-markets, with the reason it gave.
     fn on_refused(&mut self, _ctx: &mut Ctx, _client_order_id: &str, _reason: &str) {}

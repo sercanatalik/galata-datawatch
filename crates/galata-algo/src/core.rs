@@ -108,6 +108,8 @@ pub enum Input {
     Terms(Instrument, galata_wire::Instrument),
     /// Its timer.
     Timer,
+    /// Placement confirmation unavailable. The runner ID remains outstanding.
+    Uncertain(String),
     /// galata-markets refused what was sent under this client id.
     Refused {
         /// The order's client id, or `cancel_all`.
@@ -502,6 +504,9 @@ impl Core {
                 self.call("on_listing", now_micros, |algo, ctx| {
                     algo.on_listing(ctx, &listing)
                 })
+            }
+            Input::Uncertain(id) => {
+                self.call("on_uncertain", now_micros, |algo, _| algo.on_uncertain(&id))
             }
             Input::Refused {
                 client_order_id,

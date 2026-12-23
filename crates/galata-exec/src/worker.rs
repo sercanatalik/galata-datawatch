@@ -169,6 +169,17 @@ pub(crate) async fn publish(
         .map(client_id::window_name)
         .unwrap_or_else(|| m.strategy.clone());
     if let Outcome::Failed(reason) = outcome {
+        // Shared-account clients already receive the adapter's enriched update.
+        if m.client.is_none()
+            && let Some(update) = crate::bus::exec_update(&m.command, outcome)
+        {
+            send(
+                js,
+                strategy_subject(venue, m.alias.as_str(), &name, "order_updates"),
+                &update,
+            )
+            .await;
+        }
         tracing::warn!(
             id = m.message_id(),
             reason,

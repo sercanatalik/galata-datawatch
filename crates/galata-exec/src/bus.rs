@@ -760,7 +760,7 @@ pub const PROTECTIVE_EVERY_MINUTES: u64 = 5;
 
 /// What galata-exec did with a client's command, as an order update; `None`
 /// where it named no order or was refused, which a refusal states instead.
-fn exec_update(command: &Command, outcome: &Outcome) -> Option<OrderUpdate> {
+pub(crate) fn exec_update(command: &Command, outcome: &Outcome) -> Option<OrderUpdate> {
     let word = match outcome {
         Outcome::Sent(word) => word.as_str(),
         Outcome::Failed(_) if matches!(command, Command::Place(_)) => "unknown",

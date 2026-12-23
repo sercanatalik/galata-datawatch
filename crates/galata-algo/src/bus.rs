@@ -506,6 +506,13 @@ pub async fn real_account(
                         told = lifecycle.orders(&set, crate::real::now_ms());
                         Input::Account(set)
                     }),
+                "order_updates" => {
+                    serde_json::from_slice::<galata_wire::exec::window::OrderUpdate>(p)
+                        .ok()
+                        .filter(|u| u.by == "exec" && u.status == "unknown")
+                        .and_then(|u| crate::real::runner_id(name, &u.cloid))
+                        .map(Input::Uncertain)
+                }
                 "refusals" => serde_json::from_slice::<Refusal>(p).ok().map(|r| {
                     let (client_order_id, reason) = crate::real::refused(name, &r);
                     Input::Refused {
