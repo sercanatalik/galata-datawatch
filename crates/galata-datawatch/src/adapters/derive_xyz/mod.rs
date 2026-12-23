@@ -810,6 +810,7 @@ pub fn listing_of_pages(pages: &[Payload]) -> Option<galata_wire::watchlist::Lis
         dex: None,
         read_at_micros: pages.iter().map(|p| p.recv_micros).max()?,
         refresh_secs: u64::try_from(LISTING_INTERVAL_MICROS / 1_000_000).unwrap_or(1_800),
+        quote: None,
         instruments,
     })
 }

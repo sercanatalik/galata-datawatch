@@ -126,6 +126,7 @@ async fn list(broker: &Broker) {
         dex: None,
         read_at_micros: galata_markets::now_micros(),
         refresh_secs: 300,
+        quote: None,
         instruments: vec![perp("BTC"), perp("ETH"), perp("SOL")],
     };
     async_nats::jetstream::new(client)

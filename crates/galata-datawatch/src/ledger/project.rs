@@ -69,7 +69,7 @@ use crate::ledger::accounts::LedgerError;
 /// account's state read beside them — its balances, its borrowing and the
 /// margin figures the venue states with them, and its open orders. The fold
 /// pass reads all of these and folds only its own.
-pub const PROJECTED: [Kind; 14] = [
+pub const PROJECTED: [Kind; 15] = [
     Kind::Fills,
     Kind::FundingPayments,
     Kind::Margin,
@@ -84,13 +84,14 @@ pub const PROJECTED: [Kind; 14] = [
     Kind::OrderUpdates,
     Kind::PnlHistory,
     Kind::Liquidations,
+    Kind::FillRevisions,
 ];
 
 /// The kinds projected for a venue read by wallet (Derive): each subaccount's
 /// margin, positions, collateral and open orders, as the venue states them,
 /// and its order updates, fills, funding and value history, its deposits,
-/// withdrawals and transfers, and its liquidations.
-pub const WALLET_PROJECTED: [Kind; 10] = [
+/// withdrawals and transfers, its liquidations and its options' settlements.
+pub const WALLET_PROJECTED: [Kind; 12] = [
     Kind::MarginState,
     Kind::PositionState,
     Kind::Collateral,
@@ -101,6 +102,8 @@ pub const WALLET_PROJECTED: [Kind; 10] = [
     Kind::PnlHistory,
     Kind::LedgerUpdates,
     Kind::Liquidations,
+    Kind::OptionSettlements,
+    Kind::FillRevisions,
 ];
 
 /// An account's newest rows of one kind, and the time they were stated: the
@@ -797,7 +800,7 @@ fn common() -> Vec<Field> {
 pub fn schema_for(kind: Kind) -> Option<SchemaRef> {
     let mut fields = common();
     match kind {
-        Kind::Fills => fields.extend([
+        Kind::Fills | Kind::FillRevisions => fields.extend([
             // `bid` bought, `ask` sold.
             Field::new("side", DataType::Utf8, false),
             Field::new("price", MONEY, false),
@@ -828,6 +831,12 @@ pub fn schema_for(kind: Kind) -> Option<SchemaRef> {
             // takes its order's maker"); null where no order with its id is
             // held, and in a file projected before the column.
             Field::new("client_id", DataType::Utf8, true),
+            // The RFQ a fill was a leg of, and whether the venue records it as
+            // a position moved between accounts (`add-normalized-trade-model`):
+            // null where the venue says neither, and in a file projected
+            // before the columns.
+            Field::new("package", DataType::Utf8, true),
+            Field::new("is_transfer", DataType::Boolean, true),
         ]),
         Kind::FundingPayments => fields.extend([
             // As the venue signs it: negative when the position paid.
@@ -892,12 +901,25 @@ pub fn schema_for(kind: Kind) -> Option<SchemaRef> {
             // which; null where it does not, and in files written before the
             // column (`capture-liquidations-and-transfers`, design D4).
             Field::new("direction", DataType::Utf8, true),
+            // The token of the fee, where the venue names one.
+            Field::new("fee_token", DataType::Utf8, true),
         ]),
         // **One part of a liquidation per balance it changed**: a taking of
         // four positions and the cash with them is five rows that share its
         // `id`, and a part that changed none (an opening) is one. `ticker`
         // above is the instrument or asset, `amount` the signed change in
         // the account's balance. Every figure is as the venue stated it.
+        // An option held to expiry and what it paid, as the venue states it.
+        Kind::OptionSettlements => fields.extend([
+            Field::new("expiry_micros", DataType::Int64, false),
+            // Signed as the position was held.
+            Field::new("amount", MONEY, false),
+            // The underlying's.
+            Field::new("settlement_price", MONEY, true),
+            // Received, negative where paid.
+            Field::new("value", MONEY, false),
+            Field::new("realised_pnl", MONEY, true),
+        ]),
         Kind::Liquidations => fields.extend([
             // `opened` or `taken`.
             Field::new("phase", DataType::Utf8, false),
@@ -1078,7 +1100,7 @@ fn order_fields() -> [Field; 19] {
 // some thirteen times a row, on every pass over the account's history.
 fn fill_of(e: &Envelope) -> Option<&Fill> {
     match &e.event {
-        Event::Fill(f) => Some(f),
+        Event::Fill(f) | Event::FillRevision(f) => Some(f),
         _ => None,
     }
 }
@@ -1164,7 +1186,7 @@ fn u32s(rows: &[&Envelope], f: impl Fn(&Envelope) -> Option<u32>) -> ArrayRef {
 
 fn dex_of(e: &Envelope) -> Option<&str> {
     match &e.event {
-        Event::Fill(f) => f.dex.as_deref(),
+        Event::Fill(f) | Event::FillRevision(f) => f.dex.as_deref(),
         Event::FundingPayment(p) => p.dex.as_deref(),
         Event::Margin(m) => m.dex.as_deref(),
         Event::Position(p) => p.dex.as_deref(),
@@ -1191,6 +1213,13 @@ fn entry_of(
         .or_else(|| l.collateral.first().map(|e| ("collateral", e)))
 }
 
+fn settlement_of(e: &Envelope) -> Option<&galata_wire::OptionSettlement> {
+    match &e.event {
+        Event::OptionSettlement(s) => Some(s),
+        _ => None,
+    }
+}
+
 fn liquidation_of(e: &Envelope) -> Option<&galata_wire::Liquidation> {
     match &e.event {
         Event::Liquidation(l) => Some(l),
@@ -1202,12 +1231,13 @@ fn liquidation_of(e: &Envelope) -> Option<&galata_wire::Liquidation> {
 /// instrument address of its own.
 fn ticker_of(e: &Envelope) -> Option<&str> {
     match &e.event {
-        Event::Fill(f) => Some(f.market.as_str()),
+        Event::Fill(f) | Event::FillRevision(f) => Some(f.market.as_str()),
         Event::FundingPayment(p) => Some(p.ticker.as_str()),
         Event::Position(p) => Some(p.ticker.as_str()),
         Event::PositionState(p) => Some(p.instrument.as_str()),
         Event::Order(o) | Event::OrderUpdate(o) => Some(o.market.as_str()),
         Event::Liquidation(l) => entry_of(l).map(|(_, e)| e.market.as_str()),
+        Event::OptionSettlement(s) => Some(s.instrument.as_str()),
         _ => None,
     }
 }
@@ -1285,7 +1315,7 @@ fn batch_stamped(
         },
     ];
     match kind {
-        Kind::Fills => {
+        Kind::Fills | Kind::FillRevisions => {
             let each = |g: fn(&Fill) -> Option<Num>| move |e: &Envelope| fill_of(e).and_then(g);
             columns.push(text(rows, |e| fill_of(e).map(|x| x.side.as_str())));
             columns.push(dec(rows, each(|x| Some(x.price)))?);
@@ -1325,6 +1355,10 @@ fn batch_stamped(
                 }
                 Arc::new(b.finish())
             });
+            columns.push(text(rows, |e| {
+                fill_of(e).and_then(|x| x.package.as_deref())
+            }));
+            columns.push(bools(rows, |e| fill_of(e).and_then(|x| x.is_transfer)));
         }
         Kind::FundingPayments => {
             let each = |g: fn(&FundingPayment) -> Option<Num>| {
@@ -1440,6 +1474,9 @@ fn batch_stamped(
             columns.push(dec(rows, |e| update_of(e).and_then(|x| x.fee))?);
             columns.push(text(rows, |e| {
                 update_of(e).and_then(|x| x.direction).map(|d| d.as_str())
+            }));
+            columns.push(text(rows, |e| {
+                update_of(e).and_then(|x| x.fee_token.as_deref())
             }));
         }
         Kind::Balances => {
@@ -1648,6 +1685,21 @@ fn batch_stamped(
                 Arc::new(b.finish())
             });
         }
+        Kind::OptionSettlements => {
+            let each = |g: fn(&galata_wire::OptionSettlement) -> Option<Num>| {
+                move |e: &Envelope| settlement_of(e).and_then(g)
+            };
+            columns.push({
+                let mut b = Int64Builder::with_capacity(rows.len());
+                rows.iter()
+                    .for_each(|e| b.append_option(settlement_of(e).map(|x| x.expiry_micros)));
+                Arc::new(b.finish())
+            });
+            columns.push(dec(rows, each(|x| Some(x.amount)))?);
+            columns.push(dec(rows, each(|x| x.settlement_price))?);
+            columns.push(dec(rows, each(|x| Some(x.value)))?);
+            columns.push(dec(rows, each(|x| x.realised_pnl))?);
+        }
         _ => unreachable!("only projected kinds are built"),
     }
     RecordBatch::try_new(schema, columns).map_err(|e| ProjectError::Arrow {
@@ -1808,6 +1860,8 @@ mod tests {
                 twap_id: None,
                 liquidated: None,
                 fill_model: None,
+                package: None,
+                is_transfer: None,
             }),
         )
     }
@@ -2047,7 +2101,7 @@ mod tests {
     /// `account-transfers`: the direction is a nullable column at the end of
     /// ledger updates, and a file written before it still reads.
     #[test]
-    fn a_ledger_updates_direction_is_projected_and_an_older_file_reads_without_it() {
+    fn a_ledger_updates_direction_and_fee_token_are_projected_and_an_older_file_reads_without_it() {
         let update = |direction: Option<galata_wire::Direction>, at: i64| {
             Envelope::for_account(
                 Venue::new("hyperliquid").unwrap(),
@@ -2062,6 +2116,7 @@ mod tests {
                     amount: Some(Num::from_str("5").unwrap()),
                     fee: None,
                     direction,
+                    fee_token: direction.map(|d| d.as_str().to_uppercase()),
                 }),
             )
         };
@@ -2086,15 +2141,22 @@ mod tests {
         );
         let schema = schema_for(Kind::LedgerUpdates).unwrap();
         assert_eq!(
-            schema.fields().last().unwrap().name(),
-            "direction",
+            schema.fields()[schema.fields().len() - 2..]
+                .iter()
+                .map(|f| f.name().as_str())
+                .collect::<Vec<_>>(),
+            ["direction", "fee_token"],
             "added at the end, so an older file is a prefix of it"
         );
+        assert_eq!(
+            strings(&rows, "fee_token"),
+            [Some("OUT".to_string()), Some("IN".to_string()), None]
+        );
 
-        // A file as a build before the column wrote it: the same batch less
-        // its last column.
+        // A file as a build before the columns wrote it: the same batch less
+        // them.
         let older = rows
-            .project(&(0..rows.num_columns() - 1).collect::<Vec<_>>())
+            .project(&(0..rows.num_columns() - 2).collect::<Vec<_>>())
             .unwrap();
         let read = to_schema(&schema, Kind::LedgerUpdates, vec![older]).unwrap();
         assert_eq!(strings(&read[0], "direction"), [None, None, None]);
@@ -2320,6 +2382,7 @@ mod tests {
                 amount: Some(Num::from_str("10").unwrap()),
                 fee: None,
                 direction: None,
+                fee_token: None,
             }),
             7,
         )
@@ -2552,9 +2615,27 @@ mod tests {
     }
 
     #[test]
+    fn a_leg_of_an_rfq_and_a_transfer_are_columns() {
+        let mut leg = fill(1, 1, 10);
+        if let Event::Fill(f) = &mut leg.event {
+            f.package = Some("rfq-1".into());
+            f.is_transfer = Some(false);
+        }
+        let b = batch(Kind::Fills, "derive-xyz", "acct", &[leg, fill(2, 2, 20)]).unwrap();
+        let said = |name: &str, row: usize| {
+            let column = b.column_by_name(name).unwrap();
+            (!column.is_null(row))
+                .then(|| arrow::util::display::array_value_to_string(column, row).unwrap())
+        };
+        assert_eq!(said("package", 0).as_deref(), Some("rfq-1"));
+        assert_eq!(said("is_transfer", 0).as_deref(), Some("false"));
+        assert_eq!((said("package", 1), said("is_transfer", 1)), (None, None));
+    }
+
+    #[test]
     fn a_file_written_before_a_column_was_added_reads_with_it_null() {
-        // A fills file as an older ledger wrote it: no `fill_model` column,
-        // and no `instrument_venue` after it.
+        // A fills file as an older ledger wrote it: none of the columns
+        // added since.
         let dir = tempfile::tempdir().unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -2563,7 +2644,12 @@ mod tests {
             full.schema()
                 .fields()
                 .iter()
-                .filter(|f| !matches!(f.name().as_str(), "fill_model" | "instrument_venue"))
+                .filter(|f| {
+                    !matches!(
+                        f.name().as_str(),
+                        "fill_model" | "instrument_venue" | "package" | "is_transfer"
+                    )
+                })
                 .cloned()
                 .collect::<Vec<_>>(),
         ));
@@ -2571,7 +2657,7 @@ mod tests {
             .filter(|&i| {
                 !matches!(
                     full.schema().field(i).name().as_str(),
-                    "fill_model" | "instrument_venue"
+                    "fill_model" | "instrument_venue" | "package" | "is_transfer"
                 )
             })
             .collect();
@@ -2586,6 +2672,8 @@ mod tests {
         assert_eq!(read.num_rows(), 1);
         assert!(read.column_by_name("fill_model").unwrap().is_null(0));
         assert!(read.column_by_name("instrument_venue").unwrap().is_null(0));
+        assert!(read.column_by_name("package").unwrap().is_null(0));
+        assert!(read.column_by_name("is_transfer").unwrap().is_null(0));
         assert!(
             newest(dir.path(), "hyperliquid", "acct", Kind::Fills)
                 .unwrap()

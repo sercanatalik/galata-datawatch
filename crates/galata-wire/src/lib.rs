@@ -17,6 +17,7 @@
 //!
 //! ```text
 //!   algo_id    AlgoId                       a real algo order's client id
+//!   booking    Booking · Terms · Attribution   what happened on an account, one form for every venue
 //!   client_id  ClientId · Placed            a client order's client id, and who placed an order
 //!   exec       Message · Command           a real algo order, for galata-exec
 //!   identity   Venue · Ticker · Market · Account   validated once, at construction
@@ -24,6 +25,7 @@
 //!   dataset    Series · Kind · Addressing   what may be declared, what is written
 //!   event      Envelope · Event · Gap       two clocks, and a stream position
 //!   shared     Shared · ClientRules         shared accounts, and the clients that place on them
+//!   snapshot   Snapshot · Position · Booked   a book between two times, for a calculator
 //!   token      Token · Num                  numbers as the venue spelled them
 //!   watchlist  Entry · Listing · key        what is watched, and what could be
 //! ```
@@ -33,6 +35,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod algo_id;
+pub mod booking;
 pub mod client_id;
 pub mod costs;
 pub mod dataset;
@@ -43,6 +46,7 @@ pub mod ownership;
 pub mod paper;
 pub mod params;
 pub mod shared;
+pub mod snapshot;
 pub mod token;
 pub mod watchlist;
 
@@ -52,9 +56,9 @@ pub use event::{
     AccountMode, AccountSeen, Address, Balance, Book, BookLevel, BorrowLend, Candle, Clipped,
     Collateral, Counterparty, DexEffect, Direction, Effect, Envelope, Event, EventsReach, Fill,
     Funding, FundingPayment, Gap, GapCause, Instrument, LedgerUpdate, LendHealth, Liquidation,
-    LiquidationEntry, LiquidationPhase, Margin, MarginState, Mark, Mint, OptionPricing, Order,
-    Origin, PnlPoint, PortfolioMargin, Position, PositionState, Quote, Reach, Reorg, Session,
-    SessionKind, Side, StateSet, TokenMargin, Trade, Transfer, Unparsed,
+    LiquidationEntry, LiquidationPhase, Margin, MarginState, Mark, Mint, OptionPricing,
+    OptionSettlement, Order, Origin, PnlPoint, PortfolioMargin, Position, PositionState, Quote,
+    Reach, Reorg, Session, SessionKind, Side, StateSet, TokenMargin, Trade, Transfer, Unparsed,
 };
 pub use identity::{Account, MAX_TOKEN, Market, Ticker, TokenError, Venue};
 pub use token::{Num, NumError, Token, require};
@@ -79,6 +83,11 @@ pub fn millis_to_micros(ms: i64) -> i64 {
 pub fn secs_to_micros(s: i64) -> i64 {
     s.saturating_mul(1_000_000)
 }
+
+/// The README's examples, compiled as the crate's own.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeExamples;
 
 #[cfg(test)]
 mod tests {

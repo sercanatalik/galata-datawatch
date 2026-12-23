@@ -269,6 +269,12 @@ pub enum Event {
     PnlPoint(PnlPoint),
     /// A liquidation of the account, or one part of one, as the venue states it.
     Liquidation(Liquidation),
+    /// What an option the account held to expiry paid.
+    OptionSettlement(OptionSettlement),
+    /// **A fill the venue stated again with another figure**: the fill as it
+    /// reads now, received when it was restated. The first statement stays the
+    /// account's [`Event::Fill`], so a reader of fills alone counts it once.
+    FillRevision(Fill),
     /// **One read's whole set** of an account's state of one kind, as the bus
     /// carries it: the newest message on a subject is the account's state of
     /// that kind, and an empty set says it holds none.
@@ -311,6 +317,8 @@ impl Event {
             Event::OrderUpdate(_) => Kind::OrderUpdates,
             Event::PnlPoint(_) => Kind::PnlHistory,
             Event::Liquidation(_) => Kind::Liquidations,
+            Event::OptionSettlement(_) => Kind::OptionSettlements,
+            Event::FillRevision(_) => Kind::FillRevisions,
             Event::StateSet(set) => set.kind,
         }
     }
@@ -1116,6 +1124,17 @@ pub struct Fill {
     /// envelope published before it existed.
     #[serde(default)]
     pub fill_model: Option<String>,
+    /// **The RFQ this fill was a leg of**, by the venue's id, where the venue
+    /// states one: Derive's `rfq_id`. Every leg of one RFQ states the same.
+    /// Absent on a fill of the book, on a venue with no RFQs, and from an
+    /// envelope published before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    /// Whether the venue records this as a position moved between accounts of
+    /// one owner and not a trade: Derive's `is_transfer`. Absent where the
+    /// venue does not say, and from an envelope published before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_transfer: Option<bool>,
 }
 
 /// Funding one position paid or received in one settlement.
@@ -1191,6 +1210,10 @@ pub struct LedgerUpdate {
     /// (`capture-liquidations-and-transfers`, design D4).
     #[serde(default)]
     pub direction: Option<Direction>,
+    /// The token `fee` was charged in, where the venue states it. Absent from
+    /// an envelope published before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fee_token: Option<String>,
 }
 
 /// Which way a ledger update moved its token, seen from the account.
@@ -1296,6 +1319,25 @@ pub struct Liquidation {
     /// fold applies them once, as fills.
     #[serde(default)]
     pub trade_ids: Vec<String>,
+}
+
+/// An option held to expiry, settled **as the venue states it**. Its time is
+/// the envelope's `at_micros`, which is its expiry: no settlement time is
+/// stated.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct OptionSettlement {
+    /// The option, as the venue names it.
+    pub instrument: String,
+    /// The expiry it settled at.
+    pub expiry_micros: i64,
+    /// The position settled, signed as it was held: negative is short.
+    pub amount: Num,
+    /// The underlying's settlement price.
+    pub settlement_price: Option<Num>,
+    /// What the account received, negative where it paid.
+    pub value: Num,
+    /// The position's realised P&L, where the venue states it.
+    pub realised_pnl: Option<Num>,
 }
 
 /// What the record says about how much of a kind's history it holds.
@@ -2122,6 +2164,8 @@ mod tests {
                 twap_id: None,
                 liquidated: None,
                 fill_model: None,
+                package: None,
+                is_transfer: None,
             }),
             Event::FundingPayment(FundingPayment {
                 dex: None,
@@ -2148,6 +2192,7 @@ mod tests {
                 amount: None,
                 fee: None,
                 direction: None,
+                fee_token: None,
             }),
             Event::Order(stop_order(None)),
             Event::OrderUpdate(stop_order(Some("triggered"))),
@@ -2608,6 +2653,8 @@ mod tests {
             twap_id: None,
             liquidated: None,
             fill_model: Some("trade_through".into()),
+            package: None,
+            is_transfer: None,
         };
         let json = serde_json::to_string(&Event::Fill(fill.clone())).unwrap();
         assert!(

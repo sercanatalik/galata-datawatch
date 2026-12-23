@@ -31,7 +31,8 @@
 //! Also here, pure: the reach judged by evidence, and the check that says a
 //! page after a break starts beyond what the venue still holds.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 
 use galata_wire::{Account, Counterparty, Envelope, Event, Kind, Reach};
@@ -107,6 +108,21 @@ pub fn identity(envelope: &Envelope) -> String {
             envelope.account().map(|a| a.as_str()).unwrap_or_default(),
             l.phase.as_str(),
             l.id,
+        ),
+        // **An option settles once** on an account: the venue states the whole
+        // history on every read, with no settlement id.
+        Event::OptionSettlement(s) => format!(
+            "{}:{}:{}:{}",
+            envelope.kind(),
+            envelope.account().map(|a| a.as_str()).unwrap_or_default(),
+            s.instrument,
+            s.expiry_micros,
+        ),
+        // A restatement of a fill, told from another by what it says.
+        Event::FillRevision(f) => format!(
+            "{}:{}",
+            envelope.kind(),
+            serde_json::to_string(f).unwrap_or_default()
         ),
         other => format!(
             "{}:{}:{}",
@@ -271,6 +287,9 @@ impl Settling {
 pub struct History {
     rows: Vec<Envelope>,
     seen: HashSet<String>,
+    /// What each fill last said, and when: a later answer saying otherwise is
+    /// a revision of it.
+    said: HashMap<String, (i64, u64)>,
     /// Identities of state rows, by venue time, for the last
     /// [`STATE_IDENTITY_MICROS`] of it: a snapshot reached twice (streamed and
     /// read, or re-read at the inclusive boundary) arrives within minutes of
@@ -371,6 +390,7 @@ impl History {
     pub fn held(&self) -> usize {
         self.rows.len()
             + self.seen.len()
+            + self.said.len()
             + self.unsettled()
             + self.unprojected.len()
             + self
@@ -379,6 +399,16 @@ impl History {
                 .map(|(_, rows)| rows.len())
                 .sum::<usize>()
             + self.recent_ids.len()
+    }
+
+    /// Whether a fold holds an option that expired after `since_micros` and
+    /// whose settlement has not been read.
+    pub fn awaits_settlement(&self, since_micros: i64) -> bool {
+        self.settling.as_ref().is_some_and(|s| {
+            s.folders
+                .values()
+                .any(|f| f.awaits_settlement(since_micros))
+        })
     }
 
     /// The rows the fold has not yet taken: how far the settling lags.
@@ -533,6 +563,28 @@ impl History {
                         }
                     }
                 }
+            } else if let Event::Fill(fill) = &row.event {
+                let says = digest(fill);
+                match self.said.get_mut(&id) {
+                    None => {
+                        self.said.insert(id.clone(), (recv, says));
+                        self.seen.insert(id);
+                    }
+                    // Read again: the same fill, or one the venue has since
+                    // restated. An answer no newer than the last says nothing
+                    // new, and is only reached twice.
+                    Some(last) if recv > last.0 && says != last.1 => {
+                        *last = (recv, says);
+                        if !wanted.contains(Kind::FillRevisions.as_str()) {
+                            continue;
+                        }
+                        row.event = Event::FillRevision(fill.clone());
+                        added += 1;
+                        self.rows.push(row);
+                        continue;
+                    }
+                    Some(_) => continue,
+                }
             } else if !self.seen.insert(id) {
                 continue;
             }
@@ -586,9 +638,12 @@ impl History {
         if !crate::ledger::fold::FOLD_KINDS.contains(&kind) {
             return;
         }
-        if settling
-            .checked_through
-            .is_some_and(|c| row.at_micros.unwrap_or(row.recv_micros) <= c)
+        // A settlement is dated by its expiry and stated after it, so it is
+        // never early enough for the check it belongs to.
+        if kind != Kind::OptionSettlements
+            && settling
+                .checked_through
+                .is_some_and(|c| row.at_micros.unwrap_or(row.recv_micros) <= c)
             && self.replayed_through.is_some_and(|r| row.recv_micros > r)
         {
             *self.late.entry(kind).or_default() += 1;
@@ -603,6 +658,25 @@ impl History {
             settling.settle(recv - settling.allowance_micros);
         }
     }
+}
+
+/// What a fill says that an account is booked by, to compare with what it
+/// said before. **Not the whole row**: a stream and a history describe one
+/// fill in different words, which is no revision of it.
+fn digest(fill: &galata_wire::Fill) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (
+        &fill.dex,
+        &fill.market,
+        fill.side == galata_wire::Side::Bid,
+        fill.price.normalize().to_string(),
+        fill.size.normalize().to_string(),
+        fill.fee.map(|fee| fee.normalize().to_string()),
+        &fill.fee_token,
+        fill.is_transfer,
+    )
+        .hash(&mut hasher);
+    hasher.finish()
 }
 
 /// The newest venue time recorded for one account and kind: where the next
@@ -829,6 +903,8 @@ mod tests {
                     twap_id: None,
                     liquidated: None,
                     fill_model: None,
+                    package: None,
+                    is_transfer: None,
                 }),
             )
         }

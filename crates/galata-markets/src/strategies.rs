@@ -5,6 +5,7 @@
 //!   GET    /v1/strategies/{venue}/{alias}[?epoch&period]                   strategies, with totals
 //!   GET    /v1/strategies/{venue}/{alias}/{strategy}[?epoch&period]        its instruments
 //!   GET    /v1/strategies/{venue}/{alias}/{strategy}/fills[?ticker&from&to&epoch]
+//!   GET    /v1/strategies/{venue}/{alias}/bookings[?epoch]                 by bookings, beside today's
 //!   GET    /v1/strategies/{venue}/{alias}/orders/{order_id}/history        its label's changes
 //!   PUT    /v1/strategies/{venue}/{alias}/orders/{order_id}   {strategy}   move one order
 //!   DELETE /v1/strategies/{venue}/{alias}/orders/{order_id}                clear its override
@@ -79,6 +80,8 @@ use galata_wire::{Event, Kind, Num};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+pub mod booked;
+
 use crate::Shared;
 use crate::access::{
     AccountGrant, Client, PNL_START_CLIENTS, STRATEGY_CLIENTS, require_account_grant,
@@ -117,7 +120,14 @@ fn leg_of(ticker: &str) -> Leg {
 pub const UNATTRIBUTED: &str = "unattributed";
 
 /// Words the routes use where a strategy's name would go: never a name.
-const RESERVED: [&str; 5] = ["orders", "move", "rename", "openings", "client-ids"];
+const RESERVED: [&str; 6] = [
+    "orders",
+    "move",
+    "rename",
+    "openings",
+    "client-ids",
+    "bookings",
+];
 
 /// The strategy an opening holding is under until it is moved: cleared, it
 /// returns here, so nothing is moved *to* it.
@@ -162,6 +172,10 @@ pub fn routes(markets: Shared, grant: AccountGrant) -> Router {
         // behind the account grant as every route here is.
         .route("/v1/pnl/rolling", get(rolling_route))
         .route("/v1/strategies/{venue}/{alias}", get(list_route))
+        .route(
+            "/v1/strategies/{venue}/{alias}/bookings",
+            get(booked::compare_route),
+        )
         .route(
             "/v1/strategies/{venue}/{alias}/orders/{order_id}/history",
             get(history_route),
@@ -1452,13 +1466,15 @@ struct Figures {
     unrealised: Option<Num>,
     fees: Num,
     funding: Num,
+    /// A fee or payment was not stated: the two above are not known.
+    costs_unknown: bool,
 }
 
 impl Figures {
     /// Their total: with the unrealised PnL over all of the history, without
     /// it over a period (design D4). `None` where a part is unknown or stale.
     fn total(&self, all: bool) -> Option<Num> {
-        let realised = self.realised?;
+        let realised = self.realised.filter(|_| !self.costs_unknown)?;
         let unrealised = if all { self.unrealised? } else { Num::ZERO };
         Some(money(realised + unrealised - self.fees + self.funding))
     }
@@ -1468,6 +1484,12 @@ impl Figures {
         self.unrealised = self.unrealised.zip(other.unrealised).map(|(a, b)| a + b);
         self.fees += other.fees;
         self.funding += other.funding;
+        self.costs_unknown |= other.costs_unknown;
+    }
+
+    /// A fee or funding figure as text, where the two are known.
+    fn cost(&self, n: Num) -> Option<String> {
+        (!self.costs_unknown).then(|| n.normalize().to_string())
     }
 }
 
@@ -1509,6 +1531,7 @@ fn instrument_json(
         unrealised: unrealised.or(book.size.is_zero().then_some(Num::ZERO)),
         fees,
         funding,
+        costs_unknown: !book.costs_known_since(earlier.map(|b| &b.ledger)),
     };
     (
         json!({
@@ -1520,8 +1543,8 @@ fn instrument_json(
             "mark": mark.map(|m| m.normalize().to_string()),
             "realised": realised.map(|r| r.normalize().to_string()),
             "unrealised": unrealised.map(|u| u.to_string()),
-            "fees": fees.normalize().to_string(),
-            "funding": funding.normalize().to_string(),
+            "fees": figures.cost(fees),
+            "funding": figures.cost(funding),
             "total": figures.total(all).map(|t| t.to_string()),
             "stale": mark.is_none() && !book.size.is_zero() && !unknown,
         }),
@@ -1605,6 +1628,22 @@ async fn first_entries(markets: &Shared, venue: &str, alias: &str) -> BTreeMap<S
     entries
 }
 
+/// [`first_entries`], read once.
+async fn entries(markets: &Shared, venue: &str, alias: &str) -> Entries {
+    let key = (venue.to_string(), alias.to_string());
+    let held = markets.strategies.entries.lock().ok();
+    if let Some(entries) = held.and_then(|c| c.get(&key).cloned()) {
+        return entries;
+    }
+    let entries = first_entries(markets, venue, alias).await;
+    if !entries.is_empty()
+        && let Ok(mut c) = markets.strategies.entries.lock()
+    {
+        c.insert(key, entries.clone());
+    }
+    entries
+}
+
 // ---- the drill-down, cached -------------------------------------------------------
 
 /// The drill-down's inputs per account and epoch, and each real account's
@@ -1614,6 +1653,7 @@ pub struct Cache {
     folds: Arc<Mutex<HashMap<CacheKey, Cached>>>,
     entries: Arc<Mutex<HashMap<(String, String), Entries>>>,
     reads: Arc<std::sync::atomic::AtomicU64>,
+    kept: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Cache {
@@ -1622,13 +1662,19 @@ impl Cache {
     pub fn reads(&self) -> u64 {
         self.reads.load(std::sync::atomic::Ordering::Relaxed)
     }
+
+    /// How many of those were an account switched to bookings that was
+    /// answered by today's fold, its bookings not being complete.
+    pub fn kept_today(&self) -> u64 {
+        self.kept.load(std::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 /// Each instrument's first stated entry.
 type Entries = BTreeMap<String, Num>;
 
 /// Inputs and the version they were read at.
-type Cached = (Version, Arc<Folded>);
+type Cached = (Version, std::time::Instant, Arc<Folded>);
 
 /// A venue, an alias and an epoch: 0 for a real account.
 type CacheKey = (String, String, u32);
@@ -1639,7 +1685,7 @@ type Version = Vec<u64>;
 
 /// The kinds whose new messages change an account's drill-down: what it
 /// folds, how its orders are named, its epochs, and what it holds now.
-const VERSIONED: [Kind; 8] = [
+const VERSIONED: [Kind; 10] = [
     Kind::Fills,
     Kind::FundingPayments,
     Kind::OrderUpdates,
@@ -1648,6 +1694,8 @@ const VERSIONED: [Kind; 8] = [
     Kind::Balances,
     Kind::PositionState,
     Kind::Collateral,
+    Kind::Liquidations,
+    Kind::OptionSettlements,
 ];
 
 /// One account's drill-down inputs: its rows in their span, its opening
@@ -1680,9 +1728,16 @@ pub struct Folded {
     unresolved: BTreeSet<String>,
     /// The newest account stream position it reflects.
     position: u64,
+    /// Its bookings, where it is answered from them.
+    booked: Option<Arc<booked::Booked>>,
 }
 
 impl Folded {
+    /// Whether its books are its bookings'.
+    fn serves_bookings(&self) -> bool {
+        self.booked.is_some()
+    }
+
     fn strategy_of(&self, order_id: &str) -> String {
         match order_id.strip_prefix(OPENING_ORDER) {
             Some(ticker) => match self.owner_of(ticker) {
@@ -1720,13 +1775,16 @@ impl Folded {
         since: Option<i64>,
         starts: &BTreeMap<String, Start>,
     ) -> (Books, Option<Books>, Vec<Attributed>) {
-        fold_until(
-            &self.fills,
-            &self.funding,
-            |id| self.strategy_of(id),
-            since,
-            starts,
-        )
+        let strategy_of = |id: &str| self.strategy_of(id);
+        let today = fold_until(&self.fills, &self.funding, strategy_of, since, starts);
+        // The fills listed are the account's rows either way.
+        match &self.booked {
+            Some(booked) => {
+                let (books, earlier) = booked.run(&strategy_of, since, starts);
+                (books, earlier, today.2)
+            }
+            None => today,
+        }
     }
 
     /// The fold as `lifetime` asks.
@@ -1876,8 +1934,10 @@ async fn folded(
         span.map_or(0, |s| s.number),
     );
     if let Ok(cache) = markets.strategies.folds.lock()
-        && let Some((v, f)) = cache.get(&cache_key)
+        && let Some((v, read, f)) = cache.get(&cache_key)
         && *v == version
+        && (!markets.on_bookings(venue, alias)
+            || booked::lasts(f.serves_bookings(), read.elapsed()))
     {
         return Ok(f.clone());
     }
@@ -1957,25 +2017,7 @@ async fn folded(
         }
         let now = accounts_now(markets, venue, alias).await?;
         let held = held_now(&now, &markets.assets);
-        let key = (venue.to_string(), alias.to_string());
-        let cached = markets
-            .strategies
-            .entries
-            .lock()
-            .ok()
-            .and_then(|c| c.get(&key).cloned());
-        let entries = match cached {
-            Some(entries) => entries,
-            None => {
-                let entries = first_entries(markets, venue, alias).await;
-                if !entries.is_empty()
-                    && let Ok(mut c) = markets.strategies.entries.lock()
-                {
-                    c.insert(key, entries.clone());
-                }
-                entries
-            }
-        };
+        let entries = entries(markets, venue, alias).await;
         let (opening_rows, unknown) = openings(&held, &rows.fills, &entries, from, &unresolved);
         for row in &opening_rows {
             let (signed, _) = effect(row);
@@ -2006,7 +2048,7 @@ async fn folded(
         .copied()
         .max()
         .unwrap_or(0);
-    let f = Arc::new(Folded {
+    let mut f = Folded {
         venue: venue.to_string(),
         epoch: span.map(|s| s.number),
         from,
@@ -2023,9 +2065,27 @@ async fn folded(
         openings_unknown,
         unresolved,
         position,
-    });
+        booked: None,
+    };
+    if markets.on_bookings(venue, alias) {
+        let made = booked::of(markets, &f, alias).await;
+        match made.and_then(|b| b.incomplete().map_or(Ok(b), Err)) {
+            Ok(booked) => f.booked = Some(Arc::new(booked)),
+            Err(why) => {
+                let kept = &markets.strategies.kept;
+                kept.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(
+                    venue,
+                    alias,
+                    why,
+                    "answered by today's fold: its bookings are not complete"
+                );
+            }
+        }
+    }
+    let f = Arc::new(f);
     if let Ok(mut cache) = markets.strategies.folds.lock() {
-        cache.insert(cache_key, (version, f.clone()));
+        cache.insert(cache_key, (version, std::time::Instant::now(), f.clone()));
     }
     Ok(f)
 }
@@ -2127,8 +2187,8 @@ pub async fn list_route(
                 "strategy": strategy,
                 "realised": sum.realised.map(|r| r.normalize().to_string()),
                 "unrealised": sum.unrealised.map(|u| u.normalize().to_string()),
-                "fees": sum.fees.normalize().to_string(),
-                "funding": sum.funding.normalize().to_string(),
+                "fees": sum.cost(sum.fees),
+                "funding": sum.cost(sum.funding),
                 "total": sum.total(all).map(|t| t.to_string()),
                 "exposure": legs,
                 "unvalued": unvalued,
@@ -3078,6 +3138,9 @@ pub fn position_pnl(
 ) -> Result<Num, String> {
     let (realised, fees, funding) = now.since(start);
     let realised = realised.ok_or("a close in the window has no known entry")?;
+    if !now.costs_known_since(start) {
+        return Err("a fee in the window is not stated".into());
+    }
     let unrealised = |l: &Ledger, mark: Option<Num>, when: &str| -> Result<Num, String> {
         if l.size.is_zero() {
             return Ok(Num::ZERO);

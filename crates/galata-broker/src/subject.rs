@@ -212,6 +212,7 @@ mod tests {
             (Kind::OrderUpdates, "order_updates"),
             (Kind::PnlHistory, "pnl_history"),
             (Kind::Liquidations, "liquidations"),
+            (Kind::OptionSettlements, "option_settlements"),
         ] {
             let subject = Subject::account(&derive, &alias, kind).unwrap();
             assert_eq!(

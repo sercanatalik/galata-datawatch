@@ -147,6 +147,7 @@ async fn market(broker: &Broker) {
         dex: None,
         read_at_micros: at,
         refresh_secs: 300,
+        quote: None,
         instruments: vec![Listed {
             name: "BTC".into(),
             ticker: "BTC".into(),

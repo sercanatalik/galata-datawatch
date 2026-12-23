@@ -116,6 +116,10 @@ pub struct Listing {
     /// The dex, where the part is one that is not the main dex.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dex: Option<String>,
+    /// What every perpetual of the part is quoted and settled in, where the
+    /// venue states a currency known here. Absent from an older listing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
     /// When the venue was read, in microseconds since the epoch.
     pub read_at_micros: i64,
     /// How often it is read again, in seconds.
@@ -365,6 +369,7 @@ mod tests {
             dex: None,
             read_at_micros: 0,
             refresh_secs: 300,
+            quote: None,
             instruments: Vec::new(),
         };
         assert!(!listing.is_stale(600_000_000));

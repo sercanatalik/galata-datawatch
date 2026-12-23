@@ -144,7 +144,9 @@ Three paths cross the system:
   into the tape. galata-markets serves the window of the bus and the history
   of the tape together, so a client never connects to the bus.
 - **Accounts.** `galata-ledger` records the operator's own accounts the same
-  way: verbatim, gaps stated, nothing computed. galata-paper publishes paper
+  way: verbatim, gaps stated, nothing computed. That covers fills, funding,
+  transfers, liquidations and, on Derive, what each expired option paid.
+  galata-paper publishes paper
   accounts in the same vocabulary, so every screen shows a paper account as it
   would a real one.
 - **Orders.** An algo places through galata-markets, which checks the order
@@ -316,6 +318,7 @@ service's start, see [`docs/operations.md`](docs/operations.md).
 | [The account ledger](docs/account-ledger.md) | recording the operator's own accounts, Derive's session keys |
 | [galata-markets](docs/galata-markets.md) | every route: tape, candles, prices, risk, the watchlist, accounts, paper orders, strategies, the algos' records |
 | [Real orders](docs/execution.md) | algos on real accounts, galata-exec and its guard, setting up a sub-account; on Derive, the session keys, MMP, the shares and the order lifetime |
+| [The position snapshot](docs/position-snapshot.md) | a book between two times, for a calculator: positions, bookings, prices and what is missing |
 | [Paper trading](docs/paper-trading.md) | galata-paper's fills, fees and accounts |
 | [Margin advice](docs/margin-advice.md) | placing an option's hedge, costed against the book |
 | [Signals](docs/signals.md) | reading the newest computed signals |

@@ -67,6 +67,7 @@ mod tests {
             dex: None,
             read_at_micros: 5,
             refresh_secs: 300,
+            quote: None,
             instruments: vec![Listed {
                 name: "BTC".into(),
                 ticker: "BTC".into(),

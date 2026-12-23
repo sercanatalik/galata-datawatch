@@ -45,6 +45,9 @@ pub const GET_DEPOSIT_HISTORY: &str = "private/get_deposit_history";
 pub const GET_WITHDRAWAL_HISTORY: &str = "private/get_withdrawal_history";
 /// A wallet's transfers between subaccounts over a window.
 pub const GET_TRANSFER_HISTORY: &str = "private/get_erc20_transfer_history";
+/// What a wallet's expired options paid. Wallet-wide, one answer of the whole
+/// history (measured 2026-12-23).
+pub const GET_SETTLEMENT_HISTORY: &str = super::ledger::SETTLEMENT_HISTORY_CHANNEL;
 /// One subaccount's liquidation auctions, by page. Unsigned.
 pub const GET_LIQUIDATION_HISTORY: &str = super::ledger::LIQUIDATION_HISTORY_CHANNEL;
 

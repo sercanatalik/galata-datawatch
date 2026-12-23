@@ -13,9 +13,9 @@ use galata_wire::{Account, Kind, Series, Venue};
 
 use super::ledger::{self, LedgerNormaliser};
 use super::private::{
-    GET_DEPOSIT_HISTORY, GET_FUNDING_HISTORY, GET_ORDER_HISTORY, GET_TRADE_HISTORY,
-    GET_TRANSFER_HISTORY, GET_VALUE_HISTORY, GET_WITHDRAWAL_HISTORY, PrivateClient, PrivateError,
-    RATE_REFUSED, answer_error, refused, retry_after_ms,
+    GET_DEPOSIT_HISTORY, GET_FUNDING_HISTORY, GET_ORDER_HISTORY, GET_SETTLEMENT_HISTORY,
+    GET_TRADE_HISTORY, GET_TRANSFER_HISTORY, GET_VALUE_HISTORY, GET_WITHDRAWAL_HISTORY,
+    PrivateClient, PrivateError, RATE_REFUSED, answer_error, refused, retry_after_ms,
 };
 use super::sign::SessionKey;
 use crate::capture::Refusal;
@@ -111,6 +111,16 @@ const HISTORY_MAX_PAGES: u32 = 20;
 /// The period a value history is asked at, in seconds: hourly.
 const VALUE_PERIOD_SECS: i64 = 3_600;
 
+/// Whether the settlement history is read: where the last read, at `last`, was
+/// before the newest 08:00 UTC, the hour every option expires at, or where an
+/// expired option's settlement is `awaited`.
+fn settlements_due(last: Option<i64>, now_micros: i64, awaited: bool) -> bool {
+    const DAY: i64 = 86_400_000_000;
+    const EXPIRY_HOUR: i64 = 8 * 3_600_000_000;
+    let expiry = (now_micros - EXPIRY_HOUR).div_euclid(DAY) * DAY + EXPIRY_HOUR;
+    awaited || last.is_none_or(|read| read < expiry)
+}
+
 impl DeriveAccounts {
     /// Every page of every bound subaccount's liquidation history, as one
     /// window. **One unsigned read a subaccount**, since the venue states the
@@ -157,6 +167,7 @@ impl AccountVenue for DeriveAccounts {
             Ask::ValueHistory => ledger::VALUE_HISTORY_CHANNEL,
             Ask::TransferHistory => ledger::TRANSFERS_CHANNEL,
             Ask::LiquidationHistory => ledger::LIQUIDATION_HISTORY_CHANNEL,
+            Ask::SettlementHistory => ledger::SETTLEMENT_HISTORY_CHANNEL,
             _ => NOT_ASKED,
         }
     }
@@ -276,7 +287,9 @@ impl AccountVenue for DeriveAccounts {
     /// Deposits, withdrawals and transfers are one read, from the newest
     /// movement held. The liquidation history is read whole each time: an
     /// auction gains takings after it opens, and the venue's answer takes no
-    /// bound that was measured (`capture-liquidations-and-transfers`).
+    /// bound that was measured (`capture-liquidations-and-transfers`). The
+    /// settlement history takes no bound at all, and is read when
+    /// [`AccountVenue::wallet_history_due`] says.
     fn wallet_history_asks(&self) -> &'static [(Ask, Series, bool)] {
         &[
             (Ask::OrderHistory, Series::OrderUpdates, false),
@@ -284,8 +297,21 @@ impl AccountVenue for DeriveAccounts {
             (Ask::FundingHistory, Series::FundingPayments, true),
             (Ask::ValueHistory, Series::PnlHistory, true),
             (Ask::TransferHistory, Series::LedgerUpdates, true),
+            (Ask::SettlementHistory, Series::OptionSettlements, false),
             (Ask::LiquidationHistory, Series::Liquidations, false),
         ]
+    }
+
+    /// The settlement history once a day, after the hour options expire at,
+    /// and at every pass while one that expired in the last day is not in it.
+    fn wallet_history_due(
+        &self,
+        ask: Ask,
+        last: Option<i64>,
+        now_micros: i64,
+        awaited: bool,
+    ) -> bool {
+        ask != Ask::SettlementHistory || settlements_due(last, now_micros, awaited)
     }
 
     fn wallet_states_liquidation(&self, composed: &[u8]) -> bool {
@@ -312,6 +338,20 @@ impl AccountVenue for DeriveAccounts {
             return self.liquidation_history(subs).await;
         }
         let key = signer(master)?;
+        if ask == Ask::SettlementHistory {
+            // Whole, whatever is asked: it takes no window and has no pages.
+            return answered(
+                self.client
+                    .history(
+                        GET_SETTLEMENT_HISTORY,
+                        &key,
+                        master.address(),
+                        now_micros,
+                        serde_json::Map::new(),
+                    )
+                    .await,
+            );
+        }
         if ask == Ask::TransferHistory {
             // Three wallet-wide answers, none paged (measured 2026-12-05),
             // recorded as one: all three, or nothing.
@@ -528,7 +568,8 @@ pub async fn check_key(
 mod tests {
     use super::super::local_server::{header, serve_routes};
     use super::super::private::{
-        GET_ALL_PORTFOLIOS, GET_LIQUIDATION_HISTORY, GET_SUBACCOUNTS, SESSION_KEYS, WALLETS_OF_KEY,
+        GET_ALL_PORTFOLIOS, GET_LIQUIDATION_HISTORY, GET_SETTLEMENT_HISTORY, GET_SUBACCOUNTS,
+        SESSION_KEYS, WALLETS_OF_KEY,
     };
     use super::*;
     use crate::config::{ConfigError, Ledger, LedgerAccount, Secret, SecretSource};
@@ -829,6 +870,23 @@ mod tests {
             answer.to_string()
         }
 
+        /// A settlement history: an instrument, its subaccount and its value.
+        fn settlements(rows: &[(&str, u64, &str)]) -> String {
+            let rows: Vec<_> = rows
+                .iter()
+                .map(|(instrument, id, value)| {
+                    serde_json::json!({
+                        "subaccount_id": id, "expiry": 1_795_766_400,
+                        "instrument_name": instrument, "amount": "-2",
+                        "settlement_price": "4100.5", "settlement_value": value,
+                        "option_settlement_pnl": "-3",
+                        "option_settlement_pnl_excl_fees": "-2",
+                    })
+                })
+                .collect();
+            serde_json::json!({"id": "x", "result": {"settlements": rows}}).to_string()
+        }
+
         fn listing(ids: &[u64]) -> String {
             format!(r#"{{"id":"x","result":{{"subaccount_ids":{ids:?},"wallet":"{WALLET}"}}}}"#)
         }
@@ -892,6 +950,7 @@ mod tests {
                         "../../../tests/fixtures/derive_xyz/ledger/get_erc20_transfer_history.json"
                     )),
                 ),
+                (GET_SETTLEMENT_HISTORY, 200, settlements(&[])),
                 // The venue states one subaccount's auctions at a time; the
                 // fixture's are the first's, whichever is asked.
                 (
@@ -965,13 +1024,13 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_wallets_history_is_six_windows_each_bound_to_its_subaccount() {
+        async fn a_wallets_history_is_seven_reads_each_bound_to_its_subaccount() {
             let dir = tempfile::tempdir().unwrap();
             let (run, asked, _) = ledger_over(dir.path(), &IDS[..2]).await;
             let mut run = folding(run, dir.path());
             run.boot().await.unwrap();
             let pass = run.events_all().await.unwrap();
-            assert_eq!((pass.reads, pass.missed), (6, 0));
+            assert_eq!((pass.reads, pass.missed), (7, 0));
             run.fold_all().unwrap();
 
             // Every window starts thirty days back: nothing is held yet.
@@ -1167,6 +1226,135 @@ mod tests {
                 1_796_300_000_000_i64,
                 "the newest movement held"
             );
+        }
+
+        /// `trade-bookings`: the settlement history is stated whole, so it is
+        /// read once a day and each settlement is recorded once.
+        #[tokio::test]
+        async fn a_settlement_is_recorded_once_when_it_appears() {
+            let dir = tempfile::tempdir().unwrap();
+            let (run, asked, routes) = ledger_over(dir.path(), &IDS[..2]).await;
+            let mut run = folding(run, dir.path());
+            run.boot().await.unwrap();
+            let reads = |asked: &Mutex<Vec<String>>| {
+                let asked = asked.lock().unwrap();
+                asked
+                    .iter()
+                    .filter(|r| r.contains(GET_SETTLEMENT_HISTORY))
+                    .count()
+            };
+            let tape = dir.path().join("ledger-tape");
+            let held = |alias: &str| projected(&tape, alias, Kind::OptionSettlements);
+
+            // None yet, which is an answer; and not asked at every pass.
+            run.events_all().await.unwrap();
+            run.fold_all().unwrap();
+            assert_eq!((reads(&asked), held("purse_s1")), (1, 0));
+            assert_eq!(
+                last_body(&asked, GET_SETTLEMENT_HISTORY),
+                serde_json::json!({ "wallet": WALLET })
+            );
+            run.clock().advance_secs(300);
+            run.events_all().await.unwrap();
+            assert_eq!(reads(&asked), 1);
+
+            // Two settle, and one of a subaccount the ledger has not bound.
+            const CALL: &str = "ETH-20261127-4000-C";
+            const PUT: &str = "ETH-20261127-3000-P";
+            set(
+                &routes,
+                GET_SETTLEMENT_HISTORY,
+                settlements(&[
+                    (CALL, IDS[0], "-201"),
+                    (PUT, IDS[1], "0"),
+                    (PUT, IDS[2], "0"),
+                ]),
+            );
+            for day in 2..4 {
+                run.clock().advance_secs(86_400);
+                run.events_all().await.unwrap();
+                run.fold_all().unwrap();
+                assert_eq!(reads(&asked), day);
+                assert_eq!((held("purse_s1"), held("purse_s2")), (1, 1), "day {day}");
+            }
+        }
+
+        /// Production, 2026-12-23: a wallet's subaccount left the venue's
+        /// listing before its option settled.
+        #[tokio::test]
+        async fn a_settlement_of_a_subaccount_no_longer_listed_is_recorded() {
+            let dir = tempfile::tempdir().unwrap();
+            let tape = dir.path().join("ledger-tape");
+            {
+                let (mut run, _, _) = ledger_over(dir.path(), &IDS[..2]).await;
+                run.boot().await.unwrap();
+            }
+            // Started again, with only the first listed.
+            let (run, _, routes) = ledger_over(dir.path(), &IDS[..1]).await;
+            let mut run = folding(run, dir.path());
+            run.boot().await.unwrap();
+            assert!(!run.status().accounts["purse_s2"].polled);
+            set(
+                &routes,
+                GET_SETTLEMENT_HISTORY,
+                settlements(&[("ETH-20261127-4000-C", IDS[1], "-201")]),
+            );
+            run.events_all().await.unwrap();
+            run.fold_all().unwrap();
+            assert_eq!(projected(&tape, "purse_s2", Kind::OptionSettlements), 1);
+            assert_eq!(projected(&tape, "purse_s1", Kind::OptionSettlements), 0);
+        }
+
+        #[test]
+        fn settlements_are_due_after_each_expiry_hour_and_while_one_is_awaited() {
+            const HOUR: i64 = 3_600_000_000;
+            let eight = 20_000 * 24 * HOUR + 8 * HOUR;
+            let due = settlements_due;
+            assert!(due(None, eight, false));
+            assert!(!due(Some(eight - 23 * HOUR), eight - 1, false));
+            assert!(due(Some(eight - 1), eight, false));
+            assert!(!due(Some(eight), eight + 23 * HOUR, false));
+            assert!(due(Some(eight), eight + 1, true));
+        }
+
+        /// A fill the venue states again with another fee is a revision
+        /// beside the fill, which stays as it was first read.
+        #[tokio::test]
+        async fn a_restated_fill_is_recorded_beside_the_first_and_once() {
+            let dir = tempfile::tempdir().unwrap();
+            let (run, _, routes) = ledger_over(dir.path(), &IDS[..2]).await;
+            let mut run = folding(run, dir.path());
+            run.boot().await.unwrap();
+            let good = history(include_bytes!(
+                "../../../tests/fixtures/derive_xyz/ledger/get_trade_history.json"
+            ));
+            let tape = dir.path().join("ledger-tape");
+            let counts = || {
+                ["purse_s1", "purse_s2"].map(|alias| {
+                    (
+                        projected(&tape, alias, Kind::Fills),
+                        projected(&tape, alias, Kind::FillRevisions),
+                    )
+                })
+            };
+            run.events_all().await.unwrap();
+            run.fold_all().unwrap();
+            let [first, second] = counts();
+            assert!(first.0 > 0 && first.1 == 0 && second.1 == 0);
+
+            let mut restated: serde_json::Value = serde_json::from_str(&good).unwrap();
+            restated["result"]["trades"][0]["trade_fee"] = "1".into();
+            // Not what a booking is made of.
+            restated["result"]["trades"][1]["realized_pnl"] = "1".into();
+            set(&routes, GET_TRADE_HISTORY, restated.to_string());
+            for _ in 0..2 {
+                run.clock().advance_secs(300);
+                run.events_all().await.unwrap();
+                run.fold_all().unwrap();
+                let [a, b] = counts();
+                assert_eq!((a.0, b.0), (first.0, second.0));
+                assert_eq!(a.1 + b.1, 1);
+            }
         }
 
         /// `account-liquidations`: a snapshot stating a subaccount under

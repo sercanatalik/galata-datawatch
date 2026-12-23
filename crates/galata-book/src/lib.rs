@@ -11,7 +11,9 @@
 //! - [`spot`]: a Hyperliquid spot pair named by its token;
 //! - [`accounting`]: fills into positions by average cost, in exact decimals,
 //!   with unknown entries carried; a payment split by signed share; a
-//!   period's difference.
+//!   period's difference;
+//! - [`bookings`]: every venue's record in one form, with what could not be
+//!   converted and why.
 //!
 //! The arithmetic of value (exposure, greeks, stress losses) is galata-quant's
 //! (`valuation`); the rules here say what it is applied to. galata-risk,
@@ -20,5 +22,6 @@
 
 pub mod accounting;
 pub mod assets;
+pub mod bookings;
 pub mod holdings;
 pub mod spot;

@@ -208,6 +208,9 @@ pub enum Ask {
     /// The liquidations of each of a wallet's subaccounts, recorded as one
     /// answer.
     LiquidationHistory,
+    /// What a wallet's expired options paid: its whole history, read by
+    /// wallet (`add-normalized-trade-model`).
+    SettlementHistory,
 }
 
 /// A read that did not answer: why, and how long the venue said to wait
@@ -393,6 +396,19 @@ pub trait AccountVenue: Send + Sync {
     /// (`capture-liquidations-and-transfers`, design D8).
     fn wallet_states_liquidation(&self, _composed: &[u8]) -> bool {
         false
+    }
+    /// Whether a wallet's history for `ask` is read this events pass, where
+    /// the record's newest answer to it was received at `last` and `awaited`
+    /// is whether an option expired within the last day has no settlement yet.
+    /// A history the venue only states whole is not read at every pass.
+    fn wallet_history_due(
+        &self,
+        _ask: Ask,
+        _last: Option<i64>,
+        _now_micros: i64,
+        _awaited: bool,
+    ) -> bool {
+        true
     }
     /// Whether a history read from its cursor starts **at the beginning**
     /// where the record holds none of it, and not the first reach back: a
@@ -1053,6 +1069,34 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
                     )
                     .map(|_| ())
                 };
+                // A settlement can come after its subaccount is no longer
+                // listed, which a start does not hold among its subaccounts.
+                let written = written.and_then(|()| {
+                    if !by_wallet || !whole.contains(&Kind::OptionSettlements) {
+                        return Ok(());
+                    }
+                    for alias in self.bindings.aliases(&account.alias) {
+                        if subs.iter().any(|s| s == alias.as_str()) {
+                            continue;
+                        }
+                        let own: Vec<Envelope> = rows
+                            .iter()
+                            .filter(|e| {
+                                e.kind() == Kind::OptionSettlements && e.account() == Some(&alias)
+                            })
+                            .cloned()
+                            .collect();
+                        crate::ledger::project::write_kinds(
+                            root,
+                            account.venue.as_str(),
+                            alias.as_str(),
+                            &own,
+                            &[Kind::OptionSettlements],
+                            None,
+                        )?;
+                    }
+                    Ok(())
+                });
                 // The accounts these rows are written under: a wallet's
                 // subaccounts, or the account itself.
                 let accounts: BTreeSet<String> = if by_wallet {
@@ -1289,6 +1333,7 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
             Ask::FundingHistory => Series::FundingPayments.kind(),
             Ask::TransferHistory => Series::LedgerUpdates.kind(),
             Ask::LiquidationHistory => Series::Liquidations.kind(),
+            Ask::SettlementHistory => Series::OptionSettlements.kind(),
         };
         let payload = Payload {
             seq: 0,
@@ -1976,6 +2021,18 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
         .into_iter()
         .filter_map(|k| crate::ledger::events::newest(history.rows(), k).map(|at| (k, at)))
         .collect();
+        let now = self.clock.now_micros();
+        let awaited = history.awaits_settlement(now - DAY_MICROS);
+        let due: Vec<(Ask, Series, bool)> = self
+            .venue
+            .wallet_history_asks()
+            .iter()
+            .copied()
+            .filter(|(ask, _, _)| {
+                let last = history.read_at(self.venue.channel(*ask));
+                self.venue.wallet_history_due(*ask, last, now, awaited)
+            })
+            .collect();
         let subs: Vec<ResolvedAccount> = self
             .subs
             .iter()
@@ -1988,7 +2045,7 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
             .iter()
             .map(|sub| (sub.fingerprint.clone(), sub.alias.clone()))
             .collect();
-        for &(ask, series, from_cursor) in self.venue.wallet_history_asks() {
+        for (ask, series, from_cursor) in due {
             let asked = self.clock.now_micros();
             let reach = asked - FIRST_REACH_MICROS;
             let from = match newest.get(&series.kind()) {
@@ -1996,7 +2053,17 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
                 None if from_cursor && self.venue.wallet_history_from_start(ask) => 0,
                 _ => reach,
             };
-            self.wallet_history_read(master, &subs, &aliases, (ask, series), from, pass)
+            // **An option expires whether or not its subaccount is listed
+            // still**, and the venue settles it in the same answer: every
+            // subaccount ever bound is named, not only those polled now.
+            let bound;
+            let named = if ask == Ask::SettlementHistory {
+                bound = self.bindings.bound(&master.alias);
+                &bound
+            } else {
+                &aliases
+            };
+            self.wallet_history_read(master, &subs, named, (ask, series), from, pass)
                 .await?;
         }
         if self
@@ -2907,6 +2974,8 @@ impl<V: AccountVenue, C: Clock> LedgerRun<V, C> {
     }
 }
 
+const DAY_MICROS: i64 = 86_400_000_000;
+
 /// How far back a wallet's history is read where the record holds none of
 /// it, and how far back every window of a kind whose rows change reaches:
 /// thirty days, the window measured on 2026-11-27.
@@ -3060,7 +3129,8 @@ mod tests {
                 | Ask::FundingHistory
                 | Ask::ValueHistory
                 | Ask::TransferHistory
-                | Ask::LiquidationHistory => "not-asked",
+                | Ask::LiquidationHistory
+                | Ask::SettlementHistory => "not-asked",
             }
         }
         fn account_wide_asks(&self) -> &'static [(Ask, Series)] {

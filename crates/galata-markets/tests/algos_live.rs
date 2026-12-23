@@ -126,6 +126,7 @@ async fn list(broker: &Broker) {
         dex: None,
         read_at_micros: galata_markets::now_micros(),
         refresh_secs: 300,
+        quote: None,
         instruments: vec![perp("BTC"), perp("SOL")],
     };
     async_nats::jetstream::new(client)
@@ -2868,6 +2869,7 @@ async fn derive_prices(broker: &Broker) {
         dex: None,
         read_at_micros: galata_markets::now_micros(),
         refresh_secs: 1_800,
+        quote: None,
         // Expiring 10 and 100 days from now, so a 30-day chain admits one
         // whatever the day the test runs: the names' dates are only names.
         instruments: [(CALL, 10), (FAR, 100)]
@@ -2895,6 +2897,7 @@ async fn derive_prices(broker: &Broker) {
         dex: None,
         read_at_micros: galata_markets::now_micros(),
         refresh_secs: 1_800,
+        quote: None,
         instruments: vec![perp("BTC-PERP")],
     };
     for (subject, listing) in [
