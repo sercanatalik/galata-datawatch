@@ -11,24 +11,130 @@ pub enum Envelope<T> {
     V1(T),
 }
 
-macro_rules! vocabulary {
-    ($($name:ident { $($variant:ident $(($t:ty))? => $doc:literal),* $(,)? })*) => {$(
-        #[doc=concat!("Execution ",stringify!($name),".")]
-        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-        #[serde(rename_all="snake_case",deny_unknown_fields)]
-        pub enum $name { $(#[doc=$doc] $variant $(($t))?),* }
-    )*};
+/// Execution owner.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Owner {
+    /// Strategy record.
+    Strategy(String),
+    /// Authenticated client.
+    Client(String),
 }
-vocabulary! {
- Owner { Strategy(String)=>"Strategy record.", Client(String)=>"Authenticated client." }
- Permission { NativeOnly=>"Require venue enforcement.", AllowManaged=>"Permit executor enforcement." }
- Mode { Native=>"Venue enforced.", Managed=>"Executor enforced.", Unsupported=>"No such guarantee." }
- Policy { Gtc=>"Good until cancelled.", Ioc=>"Immediate or cancel.", PostOnly=>"Never cross.", Fok=>"Fill or kill." }
- Instruction { Market=>"Market order.", Limit(Num)=>"Explicit price limit.", Twap(u32)=>"Duration in minutes.", Vwap=>"Reserved.", Iceberg=>"Reserved." }
- Intent { Submit(Order)=>"Place one order.", Withdraw=>"Remove desired quote.", Quote(Order)=>"Desired quote.", Target(Num)=>"Signed desired exposure.", Close=>"Reduce to zero." }
- Command { Submit(Order)=>"Dispatch one child.", Amend(Order)=>"Replace terms.", Cancel=>"Cancel a child." }
- State { Pending=>"Awaiting confirmation.", Open=>"Working.", Partial=>"Partially filled.", Filled=>"Completely filled.", Cancelled=>"Remainder cancelled.", Refused=>"Definitive refusal.", Unknown=>"Reconciliation required.", Expired=>"Lifetime ended." }
- Error { Unsupported=>"Guarantee unavailable.", Unauthorized=>"Owner lacks permission.", Invalid=>"Invalid request.", Unknown=>"Outcome uncertain." }
+
+/// Execution permission.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Permission {
+    /// Require venue enforcement.
+    NativeOnly,
+    /// Permit executor enforcement.
+    AllowManaged,
+}
+
+/// Execution mode.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Mode {
+    /// Venue enforced.
+    Native,
+    /// Executor enforced.
+    Managed,
+    /// No such guarantee.
+    Unsupported,
+}
+
+/// Execution policy.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Policy {
+    /// Good until cancelled.
+    Gtc,
+    /// Immediate or cancel.
+    Ioc,
+    /// Never cross.
+    PostOnly,
+    /// Fill or kill.
+    Fok,
+}
+
+/// Execution instruction.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Instruction {
+    /// Market order.
+    Market,
+    /// Explicit price limit.
+    Limit(Num),
+    /// Duration in minutes.
+    Twap(u32),
+    /// Reserved.
+    Vwap,
+    /// Reserved.
+    Iceberg,
+}
+
+/// Execution intent.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Intent {
+    /// Place one order.
+    Submit(Order),
+    /// Remove desired quote.
+    Withdraw,
+    /// Desired quote.
+    Quote(Order),
+    /// Signed desired exposure.
+    Target(Num),
+    /// Reduce to zero.
+    Close,
+}
+
+/// Execution command.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Command {
+    /// Dispatch one child.
+    Submit(Order),
+    /// Replace terms.
+    Amend(Order),
+    /// Cancel a child.
+    Cancel,
+}
+
+/// Execution state.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum State {
+    /// Awaiting confirmation.
+    Pending,
+    /// Working.
+    Open,
+    /// Partially filled.
+    Partial,
+    /// Completely filled.
+    Filled,
+    /// Remainder cancelled.
+    Cancelled,
+    /// Definitive refusal.
+    Refused,
+    /// Reconciliation required.
+    Unknown,
+    /// Lifetime ended.
+    Expired,
+}
+
+/// Execution error.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Error {
+    /// Guarantee unavailable.
+    Unsupported,
+    /// Owner lacks permission.
+    Unauthorized,
+    /// Invalid request.
+    Invalid,
+    /// Outcome uncertain.
+    Unknown,
 }
 
 impl Mode {
@@ -132,10 +238,32 @@ mod tests {
     }
 }
 
-vocabulary! {
- Route { HyperliquidAlgo=>"Dedicated or strategy window.", HyperliquidClient=>"Granted shared account client.", DeriveAlgo=>"Dedicated subaccount.", Paper=>"Simulator." }
- Product { Perpetual=>"Perpetual future.", Option=>"Listed option.", Spot=>"Cash instrument." }
+/// Execution route.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Route {
+    /// Dedicated or strategy window.
+    HyperliquidAlgo,
+    /// Granted shared account client.
+    HyperliquidClient,
+    /// Dedicated subaccount.
+    DeriveAlgo,
+    /// Simulator.
+    Paper,
 }
+
+/// Execution product.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Product {
+    /// Perpetual future.
+    Perpetual,
+    /// Listed option.
+    Option,
+    /// Cash instrument.
+    Spot,
+}
+
 impl Route {
     /// Protocol support only. Instrument listing, precision, grants and risk
     /// must still be checked at admission. Market-like IOC has a limit price.
@@ -166,4 +294,67 @@ impl Route {
             _ => Mode::Unsupported,
         }
     }
+}
+
+impl Order {
+    /// Resolve every part of a single order together. A supported base
+    /// instruction must never authorize dropping a trigger or policy.
+    pub fn resolve(
+        &self,
+        route: &Route,
+        product: &Product,
+        permission: Permission,
+    ) -> Result<Mode, Error> {
+        if let Some((_, price)) = self.trigger {
+            if price <= Num::ZERO || !self.reduce_only {
+                return Err(Error::Invalid);
+            }
+            if self.policy.is_some() {
+                return Err(Error::Unsupported);
+            }
+            return match (route, product, &self.instruction) {
+                (Route::HyperliquidClient, Product::Perpetual, Instruction::Market)
+                    if self.size.is_zero() =>
+                {
+                    Ok(Mode::Native)
+                }
+                _ => Err(Error::Unsupported),
+            };
+        }
+        if self.size <= Num::ZERO
+            || matches!(self.instruction,Instruction::Limit(p) if p<=Num::ZERO)
+            || matches!(self.instruction,Instruction::Twap(m) if !crate::exec::checks::TWAP_MINUTES.contains(&m))
+        {
+            return Err(Error::Invalid);
+        }
+        route
+            .support(product, &self.instruction, self.policy.as_ref())
+            .require(permission)
+    }
+}
+
+#[test]
+fn unsupported_trigger_is_never_resolved_as_a_plain_limit() {
+    let mut order = Order {
+        side: Side::Ask,
+        size: Num::ONE,
+        instruction: Instruction::Limit(99.into()),
+        policy: Some(Policy::Gtc),
+        reduce_only: true,
+        trigger: Some((TriggerKind::StopLoss, 100.into())),
+    };
+    let resolve = |o: &Order| {
+        o.resolve(
+            &Route::HyperliquidClient,
+            &Product::Perpetual,
+            Permission::NativeOnly,
+        )
+    };
+    assert_eq!(resolve(&order), Err(Error::Unsupported));
+    order.instruction = Instruction::Market;
+    order.size = Num::ZERO;
+    order.policy = None;
+    assert_eq!(resolve(&order), Ok(Mode::Native));
+    order.reduce_only = false;
+    assert_eq!(resolve(&order), Err(Error::Invalid));
 }

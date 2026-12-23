@@ -776,3 +776,29 @@ fn capability_contract_is_specific_to_product_and_principal() {
         }
     }
 }
+
+#[tokio::test]
+async fn another_adapter_needs_no_strategy_or_signer() {
+    use crate::{adapter::Delivery, worker::dispatch};
+    struct Recorder(Vec<String>);
+    impl galata_exec_core::Adapter for Recorder {
+        type Input = Delivery;
+        type Output = Outcome;
+        async fn dispatch(&mut self, d: Delivery) -> Outcome {
+            self.0.push(d.message.message_id());
+            Outcome::Sent("recorded".into())
+        }
+    }
+    let mut adapter = Recorder(Vec::new());
+    let message = hyperliquid::Hl::message("acct", "s1", hyperliquid::Hl::place(&cloid(7, 1)));
+    let id = message.message_id();
+    let d = Delivery {
+        message,
+        redelivered: false,
+    };
+    assert!(matches!(
+        dispatch(&mut adapter, d, 1).await,
+        Outcome::Sent(_)
+    ));
+    assert_eq!(adapter.0, [id]);
+}

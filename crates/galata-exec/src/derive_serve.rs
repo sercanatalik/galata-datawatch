@@ -496,29 +496,19 @@ pub async fn serve<V: DeriveVenue>(
             () = &mut stop => return Ok(()),
             Some(message) = orders.next() => {
                 let Some(message) = crate::bus::order_read(&mut polled, message)? else { continue };
-                match crate::worker::receive(message).await {
-                    Ok(delivery) => {
-                        let command = delivery.message.clone();
-                        let now_micros = i64::try_from(now_ms()).unwrap_or(i64::MAX).saturating_mul(1000);
+                let result = crate::worker::process(
+                    &js, VENUE, &mut exec, message, async |adapter, command| {
                         let (kind, instrument) = paced(&command.command);
-                        let outcome = match crate::exec::too_old(&command, now_micros) {
-                            // Before its turn is waited for: a command that
-                            // will not be sent holds nobody up.
-                            Some(refused) => refused,
-                            None => match turn(&mut pacer, &mut exec, kind, &instrument, now_ms).await {
-                                Ok(renewed) => {
-                                    learn_renewed(&mut windows, &exec, &renewed);
-                                    crate::worker::dispatch(&mut exec, delivery, now_micros).await
-                                }
-                                Err(why) => Outcome::Refused(why.to_string()),
-                            },
-                        };
-                        crate::worker::publish(&js, VENUE, &command, &outcome).await;
-                        if let Some(window) = windows.get_mut(command.alias.as_str()) {
-                            crate::worker::learn(window, &exec.take_learned());
-                        }
-                    }
-                    Err(e) => tracing::warn!(error = %e, "a command that is not one was acknowledged and dropped"),
+                        let renewed = turn(&mut pacer, adapter, kind, &instrument, now_ms)
+                            .await.map_err(|why| Outcome::Refused(why.to_string()))?;
+                        learn_renewed(&mut windows, adapter, &renewed);
+                        Ok(())
+                    },
+                ).await;
+                if let Some((command, _, _)) = result
+                    && let Some(window) = windows.get_mut(command.alias.as_str())
+                {
+                    crate::worker::learn(window, &exec.take_learned());
                 }
                 exec.refresh_report();
                 write(&exec);

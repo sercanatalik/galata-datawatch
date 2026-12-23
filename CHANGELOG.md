@@ -26,6 +26,15 @@ break. `galata_broker::grants::Grant` gains `leaf_only`, the same again.
 
 ### Added
 
+**Execution contracts and account handover** (GAL-171 through GAL-182).
+`galata_wire::execution` defines versioned intents, commands and reports.
+Existing `galata_wire::exec` command schemas 1–4 retain their encodings.
+Named clients can read execution capabilities on their shared accounts.
+Order reports include ownership, lifecycle, enforcement mode and outage
+behavior. A placement with an unreadable venue response requires
+reconciliation. The [execution guide](design/execution-protocol.md)
+describes the shared worker, managed controllers and rollout limits.
+
 **The owner's clients act on any order no algo placed** (`add-telegram-app`).
 `PATCH` and `DELETE /v1/exec/{venue}/{alias}/venue-orders/{oid}` let `desk`
 and `telegram` amend and cancel, by the venue's id, any open order on a

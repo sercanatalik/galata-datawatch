@@ -128,6 +128,7 @@ impl Child {
                     return Ok(Effect::Ignore);
                 }
                 if self.pending.is_some()
+                    || r.state == State::Unknown
                     || (self.revision == 0) != matches!(op, Operation::Place)
                     || matches!(op,Operation::Amend(q) if q<=r.filled)
                 {
@@ -178,6 +179,9 @@ impl Child {
                 Effect::Report
             }
             Event::Lost(v) => {
+                if self.revision == v && terminal {
+                    self.pending = None;
+                }
                 if self.revision != v || self.pending.is_none() || terminal {
                     return Ok(Effect::Ignore);
                 }

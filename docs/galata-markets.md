@@ -886,6 +886,8 @@ other client is `403`.
 ```json
 { "client": "mcp", "client_order_id": "o-2", "cloid": "0x6763…",
   "status": "filled", "order_id": "502", "coin": "BTC", "side": "ask",
+  "execution": { "version": 1, "mode": "native", "owner": "mcp",
+                 "lifecycle": "filled", "outage": "reconcile_before_retry" },
   "size": "2", "price": "101", "remaining": null, "reduce_only": false,
   "type": "limit", "trigger_price": null, "minutes": null,
   "filled": "2", "average_price": "102",
@@ -893,7 +895,13 @@ other client is `403`.
   "refused_by": null, "reason": null, "last_refusal": null, "updated_ms": 14 }
 ```
 
+- `execution` identifies the owning client and enforcement mode. Version 1
+  mirrors the status in `lifecycle` and uses `partial` for a working order
+  with fills. A native order may survive a lost connection. Read its status
+  and reconcile the order and fills before retrying. Older servers omit
+  this object.
 - `status` is `submitted` (stored, and galata-exec has not said yet), `open`,
+  `unknown` (the outcome is uncertain),
   `filled`, `cancelled`, `rejected`, or `refused`; a word of the venue's that
   is none of these is passed on as it is.
   galata-exec states a placement, an amendment and a single cancel itself;
@@ -961,6 +969,12 @@ DELETE /v1/exec/{venue}/{alias}/venue-orders/{oid}    cancel
 - `/v1/grants` states it as `execution.owner_orders`.
 
 ### Where and within what a client may trade
+
+A named shared account includes `capabilities` version 1. Each of
+`limit`, `protection`, `twap`, `managed` and `fok` reports its enforcement
+mode or `unsupported`. Only a client with a TWAP limit sees native TWAP.
+Missing metadata on an older server conveys no additional guarantee.
+Limits, instrument checks, grants and halts still apply to each request.
 
 `GET /v1/exec/accounts` answers a client granted real orders with every
 execution account the deployment declares:

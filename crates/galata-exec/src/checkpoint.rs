@@ -57,3 +57,36 @@ impl<'a> Checkpoint<'a> {
             .map_err(|e| e.to_string())
     }
 }
+
+impl Checkpoint<'_> {
+    /// Atomically claim an already fenced account. A stale read cannot win
+    /// against a writer that has advanced the revision. This is not signer fencing.
+    pub async fn handover<T: Serialize + DeserializeOwned + PartialEq>(
+        &self,
+        observed: &galata_exec_core::recovery::Inventory<T>,
+    ) -> Result<(u64, Snapshot<T>), String> {
+        let (rev, s) = self.read().await?.ok_or("missing execution checkpoint")?;
+        if !s.ready_for_handover(Some(observed)) {
+            return Err("unreconciled account".into());
+        }
+        let claimed = self.commit(rev, &s).await?;
+        Ok((claimed, s))
+    }
+
+    /// Consume the previous state to prevent accidental reuse on a CAS
+    /// failure. Only return send effects after the decision is durable.
+    pub async fn transition<T: Serialize>(
+        &self,
+        previous: (u64, Snapshot<T>),
+        id: &str,
+        at: i64,
+        event: galata_exec_core::Event,
+    ) -> Result<((u64, Snapshot<T>), galata_exec_core::Effect), String> {
+        let (rev, mut snapshot) = previous;
+        let effect = snapshot
+            .stage(id, at, event)
+            .map_err(|e| format!("invalid transition {e:?}"))?;
+        let revision = self.commit(rev, &snapshot).await?;
+        Ok(((revision, snapshot), effect))
+    }
+}

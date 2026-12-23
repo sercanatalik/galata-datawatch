@@ -1324,52 +1324,48 @@ pub async fn serve<V: Venue>(
                 () = &mut stop => return Ok(()),
                 Some(message) = orders.next() => {
                     let Some(message) = order_read(&mut polled, message)? else { continue };
-                    match crate::worker::receive(message).await {
-                        Ok(delivery) => {
-                            let command = delivery.message.clone();
-                            let now_micros = i64::try_from(now_ms()).unwrap_or(i64::MAX).saturating_mul(1000);
-                            let shared = exec.is_shared(command.alias.as_str());
-                            let unsent = crate::exec::before_start(&command, started_micros, shared);
-                            let outcome = match unsent {
-                                Some(unsent) => unsent,
-                                None => crate::worker::dispatch(&mut exec, delivery, now_micros).await,
-                            };
-                            let name = crate::worker::publish(&js, venue_name, &command, &outcome).await;
-                            // The venue's id of an order just placed, an
-                            // algo's or a client's: a fill names its order
-                            // by that id alone, and one that fills at once
-                            // is never in an order set.
-                            let learned = exec.take_learned();
-                            if let Some(window) = windows.get_mut(command.alias.as_str()) {
-                                let of = strategy_by_number(exec.numbers());
-                                let mut moved = Vec::new();
-                                if window.is_shared() {
-                                    crate::worker::learn(window, &learned);
-                                } else {
-                                    for (order_id, cloid) in &learned {
-                                        moved.extend(window.settle(order_id, cloid, &of));
-                                    }
+                    if let Some((command, outcome, name)) = crate::worker::process(
+                        &js, venue_name, &mut exec, message, async move |adapter, command| {
+                            let shared = adapter.is_shared(command.alias.as_str());
+                            match crate::exec::before_start(command, started_micros, shared) {
+                                Some(refusal) => Err(refusal),
+                                None => Ok(()),
+                            }
+                        },
+                    ).await {
+                        // The venue's id of an order just placed, an
+                        // algo's or a client's: a fill names its order
+                        // by that id alone, and one that fills at once
+                        // is never in an order set.
+                        let learned = exec.take_learned();
+                        if let Some(window) = windows.get_mut(command.alias.as_str()) {
+                            let of = strategy_by_number(exec.numbers());
+                            let mut moved = Vec::new();
+                            if window.is_shared() {
+                                crate::worker::learn(window, &learned);
+                            } else {
+                                for (order_id, cloid) in &learned {
+                                    moved.extend(window.settle(order_id, cloid, &of));
                                 }
-                                publish_moved(&js, &mut exec, venue_name, command.alias.as_str(), window, moved).await;
-                                publish_changed(&js, &mut exec, venue_name, command.alias.as_str(), window, None).await;
                             }
-                            if command.client.is_some()
-                                && let Some(mut update) = exec_update(&command.command, &outcome)
-                            {
-                                update.order_id = learned
-                                    .iter()
-                                    .find(|(_, c)| *c == update.cloid)
-                                    .map(|(order_id, _)| order_id.clone());
-                                let subject = strategy_subject(
-                                    venue_name,
-                                    command.alias.as_str(),
-                                    &name,
-                                    "order_updates",
-                                );
-                                send(&js, subject, &update).await;
-                            }
+                            publish_moved(&js, &mut exec, venue_name, command.alias.as_str(), window, moved).await;
+                            publish_changed(&js, &mut exec, venue_name, command.alias.as_str(), window, None).await;
                         }
-                        Err(e) => tracing::warn!(error = %e, "a command that is not one was acknowledged and dropped"),
+                        if command.client.is_some()
+                            && let Some(mut update) = exec_update(&command.command, &outcome)
+                        {
+                            update.order_id = learned
+                                .iter()
+                                .find(|(_, c)| *c == update.cloid)
+                                .map(|(order_id, _)| order_id.clone());
+                            let subject = strategy_subject(
+                                venue_name,
+                                command.alias.as_str(),
+                                &name,
+                                "order_updates",
+                            );
+                            send(&js, subject, &update).await;
+                        }
                     }
                     publish_twaps(&js, &mut exec, venue_name, twap_records.as_ref()).await;
                     write(&exec);

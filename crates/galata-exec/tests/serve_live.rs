@@ -763,4 +763,59 @@ async fn checkpoint_rejects_a_stale_writer() {
     assert!(key.commit(revision, &state).await.is_err());
     let (actual, restored) = key.read::<u64>().await.unwrap().unwrap();
     assert_eq!((actual, restored.managed), (next, 2));
+
+    use galata_exec_core::{Child, Effect, Event, Operation, recovery::Inventory};
+    use galata_wire::execution::{Mode, Owner, Permission, Scoped};
+    let mut view = Inventory {
+        venue: restored.venue.clone(),
+        alias: restored.alias.clone(),
+        positions: BTreeMap::new(),
+        open: Default::default(),
+        managed: 3_u64,
+    };
+    assert!(key.handover(&view).await.is_err(), "protection changed");
+    view.managed = 2;
+    let (claim, mut snapshot) = key.handover(&view).await.unwrap();
+    assert!(key.commit(actual, &restored).await.is_err());
+    let child = Child::new(
+        Scoped {
+            venue: view.venue.clone(),
+            alias: view.alias.clone(),
+            ticker: Ticker::new("BTC").unwrap(),
+            owner: Owner::Strategy("s1".into()),
+            intent_id: "entry".into(),
+            logical_id: "logical".into(),
+            permission: Permission::NativeOnly,
+            value: 1.into(),
+        },
+        "child".into(),
+        "client".into(),
+        Mode::Native,
+    )
+    .unwrap();
+    snapshot.reserve(child).unwrap();
+    let (staged, effect) = key
+        .transition(
+            (claim, snapshot),
+            "child",
+            1,
+            Event::Request(1, Operation::Place),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(effect, Effect::Send(..)));
+    // Crash after write but before observing any response. Never replay the send.
+    assert!(key.handover(&view).await.is_err());
+    let (lost, effect) = key
+        .transition(staged, "child", 2, Event::Lost(1))
+        .await
+        .unwrap();
+    assert_eq!(effect, Effect::Reconcile);
+    assert!(key.handover(&view).await.is_err());
+    key.transition(lost, "child", 3, Event::Accepted(1, "venue".into()))
+        .await
+        .unwrap();
+    assert!(key.handover(&view).await.is_err());
+    view.open.insert(("client".into(), "venue".into()));
+    assert!(key.handover(&view).await.is_ok());
 }

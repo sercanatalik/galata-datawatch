@@ -92,3 +92,36 @@ impl<T> Snapshot<T> {
         &expected == open
     }
 }
+
+/// One complete read for a handover. The observer must supply the full
+/// protection inventory, including trigger parameters and schedule ownership.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Inventory<T> {
+    /// Venue read from the account session.
+    pub venue: Venue,
+    /// Account read from the account session.
+    pub alias: Account,
+    /// Position by instrument.
+    pub positions: BTreeMap<String, Num>,
+    /// Client and venue identifiers of all working orders.
+    pub open: BTreeSet<(String, String)>,
+    /// Independently reconstructed protection and schedules.
+    pub managed: T,
+}
+
+impl<T: PartialEq> Snapshot<T> {
+    /// Fail closed on a missing read, pending submission, unknown outcome,
+    /// extra venue order, position drift or changed protection.
+    pub fn ready_for_handover(&self, read: Option<&Inventory<T>>) -> bool {
+        read.is_some_and(|i| {
+            i.venue == self.venue
+                && i.alias == self.alias
+                && i.managed == self.managed
+                && self.reconciled(&i.positions, &i.open)
+                && self
+                    .children
+                    .values()
+                    .all(|c| c.report.value.state != State::Pending)
+        })
+    }
+}

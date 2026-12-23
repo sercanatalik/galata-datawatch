@@ -215,6 +215,7 @@ and the rules they share.
 | **Signals** | [`galata-signals`](crates/galata-signals) | the signals computed in Rust over the tape with galata-quant, written through one checked commit | no |
 | **Trading** | [`galata-paper`](crates/galata-paper) | paper orders executed against the bus's market data, published as accounts; it reaches no venue | no |
 | | [`galata-algo`](crates/galata-algo) | the algo runner: one privately written algo per process, every order through galata-markets | no |
+| | [`galata-exec-core`](crates/galata-exec-core) | deterministic order transitions, quote and target controllers, recovery and [execution guarantees](design/execution-protocol.md) | no |
 | | [`galata-exec`](crates/galata-exec) | the one process that signs real orders, for sub-accounts only, and the guard that cancels when it goes quiet | no |
 
 A process that only needs to *hear* market data takes the first two crates,

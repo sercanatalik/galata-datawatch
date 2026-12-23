@@ -7,21 +7,60 @@ use crate::{
     window::Window,
 };
 use async_nats::jetstream;
-use galata_broker::streams::strategy_subject;
+use galata_broker::streams::{exec_orders_subject, strategy_subject};
 use galata_exec_core::Adapter;
 use galata_wire::{
     client_id,
     exec::{Message, window::Refusal},
 };
 
-pub(crate) async fn receive(message: jetstream::Message) -> Result<Delivery, serde_json::Error> {
+fn micros() -> i64 {
+    i64::try_from(now_ms())
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1000)
+}
+
+/// Both venues consume, validate the subject binding, prepare and publish
+/// through this path. Recheck age after any venue-specific pacing delay.
+pub(crate) async fn process<A: Adapter<Input = Delivery, Output = Outcome>>(
+    js: &jetstream::Context,
+    venue: &str,
+    adapter: &mut A,
+    message: jetstream::Message,
+    prepare: impl AsyncFnOnce(&mut A, &Message) -> Result<(), Outcome>,
+) -> Option<(Message, Outcome, String)> {
     let redelivered = message.info().map(|i| i.delivered > 1).unwrap_or(false);
-    // Preserve legacy at-most-once timing pending durable cutover.
+    // Keep legacy acknowledgement timing until an account has been fenced.
     let _ = message.ack().await;
-    Ok(Delivery {
-        message: serde_json::from_slice(&message.payload)?,
-        redelivered,
-    })
+    let command = match serde_json::from_slice::<Message>(&message.payload) {
+        Ok(m)
+            if m.venue.as_str() == venue
+                && message.subject.as_str() == exec_orders_subject(venue, m.alias.as_str()) =>
+        {
+            m
+        }
+        _ => {
+            tracing::warn!("discarded invalid execution delivery or account mismatch");
+            return None;
+        }
+    };
+    let outcome = if let Some(why) = too_old(&command, micros()) {
+        why
+    } else if let Err(why) = prepare(adapter, &command).await {
+        why
+    } else {
+        dispatch(
+            adapter,
+            Delivery {
+                message: command.clone(),
+                redelivered,
+            },
+            micros(),
+        )
+        .await
+    };
+    let name = publish(js, venue, &command, &outcome).await;
+    Some((command, outcome, name))
 }
 
 pub(crate) async fn dispatch<A: Adapter<Input = Delivery, Output = Outcome>>(
