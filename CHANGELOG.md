@@ -98,6 +98,8 @@ reconciliation. The [execution guide](design/execution-protocol.md)
 describes the shared worker, managed controllers and rollout limits.
 When an account is blocked, each cancellation its executor was retrying goes
 back to the strategy that asked for it, as `withdrawal_released`.
+`/v1/health` states a blocked account as a `recovery-blocked` finding, which
+galata-watcher alerts.
 
 **The owner's clients act on any order no algo placed** (`add-telegram-app`).
 `PATCH` and `DELETE /v1/exec/{venue}/{alias}/venue-orders/{oid}` let `desk`
@@ -1336,6 +1338,11 @@ take tens of seconds.
   through galata-markets' STATUS consumer.
 
 ### Fixed
+
+**Paper trading resumes both readers after a broker restart** (GAL-182).
+The service reopens the market and order streams from their next unapplied
+sequences. It pauses commands while the market reader catches up. An idle
+market can resume without waiting for a new quote.
 
 **A venue slow to answer a routine read no longer makes the exec guard
 cancel** (`galata-exec`, `bound-exec-routine-reads`). On both venues each

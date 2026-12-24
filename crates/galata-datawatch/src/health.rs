@@ -974,6 +974,20 @@ fn exec(reports: &ExecReports, now: i64) -> (String, Judged) {
                 at,
             );
         }
+        if a["recovery_blocked"] == true {
+            judged.say(
+                State::Warning,
+                format!("{service}/recovery-blocked/{alias}"),
+                "recovery-blocked",
+                format!(
+                    "{alias} is blocked: its saved execution state could not be verified or \
+                     written, so its new orders are refused and galata-exec no longer retries \
+                     its cancels"
+                ),
+                "its state reconciled with the venue; until then, check its open orders".into(),
+                None,
+            );
+        }
         if let Some(until) = ms(&a["deadline_until_ms"])
             && until < now
         {
@@ -2282,6 +2296,26 @@ mod tests {
         let text = serde_json::to_string(halted).unwrap();
         assert!(text.contains("by operator"), "{text}");
         assert!(findings_of(&j, "exec-guard:hyperliquid").is_empty());
+    }
+
+    #[test]
+    fn a_blocked_account_is_said_until_it_is_reconciled() {
+        let now_ms = T / 1_000;
+        let judged = |account: serde_json::Value| {
+            let reports = exec_reports(
+                json!({"heartbeat_ms": now_ms - 3_000,
+                       "accounts": {"acct_s1": account, "acct_s2": {"window_rebuilt": true}}}),
+                json!({"checked_ms": now_ms - 2_000, "last_cancelled": null}),
+            );
+            findings_of(&judge(&reports, T), "exec:hyperliquid")
+        };
+        assert_eq!(
+            judged(json!({"window_rebuilt": true, "recovery_blocked": true})),
+            ["exec:hyperliquid/recovery-blocked/acct_s1"],
+            "the blocked account alone"
+        );
+        // The field is left out of a report while nothing is blocked.
+        assert!(judged(json!({"window_rebuilt": true})).is_empty());
     }
 
     #[test]

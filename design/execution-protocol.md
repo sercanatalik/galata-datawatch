@@ -158,7 +158,7 @@ On a dedicated, fenced and independently reconciled account with placement journ
 
 The worker records a requested cancellation against the original account, strategy, instrument and child before dispatch. It reserves at most three attempts, at least five seconds apart, after transport failure. Each venue loop selects at most one due retry per second. Derive retains its pacer and refuses a queued renewal while the label has an outstanding withdrawal. A matching outstanding request does not start another timer. A confirmed venue response stops the timer. Only a matching terminal ledger fact retires an accepted cancellation. A definitive refusal returns control to the caller. A revision conflict or exhausted retry budget blocks additions and requires reconciliation. Direct cancellation remains available if persistence fails.
 
-Blocking an account for any reason ends the worker's retries there. It publishes `withdrawal_released` with the client ID for each outstanding withdrawal, including one the venue accepted that the ledger has not closed. The runner resumes its own cancellation timer. This is not a refusal, which a strategy reads as an order that is gone: a released order may still rest. The worker retries unacknowledged notices on its one-second withdrawal tick, spending at most 250 ms per batch. Repeated releases for the same delegation are harmless. Broker acknowledgement confirms storage only. The retry queue is in memory, so reconcile pending withdrawals after a worker restart or a disconnected runner. A runner from before this status ignores it and keeps waiting, so update runners before enrolling an account.
+Blocking an account for any reason ends the worker's retries there. It publishes `withdrawal_released` with the client ID for each outstanding withdrawal, including one the venue accepted that the ledger has not closed. The runner resumes its own cancellation timer. This is not a refusal, which a strategy reads as an order that is gone: a released order may still rest. The worker retries unacknowledged notices on its one-second withdrawal tick, spending at most 250 ms per batch. Repeated releases for the same delegation are harmless. Broker acknowledgement confirms storage only. The retry queue is in memory, so reconcile pending withdrawals after a worker restart or a disconnected runner. A runner from before this status ignores it and keeps waiting, so update runners before enrolling an account. `/v1/health` states the account as a `recovery-blocked` warning until it is reconciled and the worker restarted.
 
 A worker restart still performs venue cleanup. Startup compares against an empty pending set and refuses unresolved withdrawals. Fence the old signer, obtain explicit fills and cancellation evidence, fold them against the original checkpoint, call `Withdrawals::reconcile` to prune terminal obligations and verify independent inventory before any conditional handover. Never drop a pending record to make the comparison pass.
 
@@ -176,3 +176,17 @@ The strategy window carries an executor update with status `withdrawal_owned` an
 A fresh real runner reads its strategy's positions and open orders. A broker response indicating there is no publication retains the existing empty default. Other read errors, malformed projections, incomplete rows and duplicate identities prevent startup. The strategy window can lag the venue. A clean read cannot substitute for independent reconciliation during a transfer.
 
 The chain probe follows and adopts a single eligible existing bid. If competing bids or invalid terms prevent a unique choice, it pauses new option bids until the operator reconciles the book and restarts or re-enables the strategy. Position-based hedging continues independently. Punter uses the existing open-order book to recover each side as its instrument becomes active.
+
+### Paper broker recovery
+
+After initial catch-up, a reader disconnect or an ordered consumer error causes
+the paper service to reopen both consumers. The service marks `caught_up` false
+when it enters recovery. A pending account publication can delay this transition
+until it is acknowledged. Check report freshness as well as the flag.
+
+The replacement consumers start at the runner's next market and order sequences.
+A pending market backlog holds new commands until the reader reports no more
+pending messages. An empty backlog requires no new quote. The existing journal,
+output numbers and publication cursor stay in use. This procedure assumes the
+broker retained its streams and sequence history. It cannot reconstruct events
+that have already expired or recover from a replacement store with reset sequences.
