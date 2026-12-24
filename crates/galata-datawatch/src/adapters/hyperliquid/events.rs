@@ -183,6 +183,8 @@ pub fn fill_rows(
                         (Some(_), None) => None,
                     },
                     fill_model: None,
+                    package: None,
+                    is_transfer: None,
                 }),
             ))
         })
@@ -396,7 +398,12 @@ fn update_row(
 ) -> Result<LedgerUpdate, NormaliseError> {
     let kind = text(delta, "type").unwrap_or("").to_string();
     let usdc = || number(delta, "usdc");
-    let fee = number(delta, "fee")?;
+    // A second fee beside it, whose token the venue does not document: the two
+    // are not one amount in one token, so no fee is stated.
+    let fee = match number(delta, "nativeTokenFee")? {
+        Some(native) if !native.is_zero() => None,
+        _ => number(delta, "fee")?,
+    };
     let mut row = LedgerUpdate {
         kind: kind.clone(),
         effect: Effect::Unknown,
@@ -405,6 +412,10 @@ fn update_row(
         amount: None,
         fee,
         direction: None,
+        // Only a send names one.
+        fee_token: text(delta, "feeToken")
+            .filter(|t| !t.is_empty())
+            .map(str::to_string),
     };
     // Which way a movement between two named parties went, seen from this
     // account. **Both sides ours, or neither, is no direction**: a move
@@ -786,6 +797,24 @@ mod tests {
             ])
         );
         assert_eq!(u.counterparty, None, "a send to itself has no other side");
+    }
+
+    #[test]
+    fn a_sends_fee_keeps_its_token_and_a_second_fee_leaves_it_unstated() {
+        let send = |fees: &str| {
+            update(&format!(
+                r#"{{"type":"send","user":"{OURS}","destination":"{THEIRS}","sourceDex":"spot","destinationDex":"","token":"USDC","amount":"5","usdcValue":"5",{fees}}}"#
+            ))
+        };
+        let u = send(r#""fee":"1.0","nativeTokenFee":"0.0","feeToken":"TKNA""#);
+        assert_eq!(
+            (u.fee, u.fee_token.as_deref()),
+            (Some(n("1.0")), Some("TKNA"))
+        );
+        let u = send(r#""fee":"0.0","nativeTokenFee":"0.0","feeToken":"""#);
+        assert_eq!((u.fee, u.fee_token), (Some(n("0.0")), None));
+        let u = send(r#""fee":"0.0","nativeTokenFee":"0.1","feeToken":"""#);
+        assert_eq!(u.fee, None);
     }
 
     #[test]

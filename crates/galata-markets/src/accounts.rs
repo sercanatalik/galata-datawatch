@@ -314,6 +314,13 @@ pub fn identity(kind: Kind, row: &Row) -> String {
             field("window"),
             field("at_micros")
         ),
+        // An option settles once.
+        Kind::OptionSettlements => format!(
+            "{}|{}|{}",
+            field("account"),
+            field("ticker"),
+            field("expiry_micros")
+        ),
         // One part of a liquidation is a row per balance it changed, all
         // sharing its `id`: the balance is part of the row's identity.
         Kind::Liquidations => format!(
@@ -329,6 +336,9 @@ pub fn identity(kind: Kind, row: &Row) -> String {
             // other event by its time and its whole content.
             let mut whole = row.clone();
             whole.remove("schema_version");
+            // Not on an update published before the token was kept, which the
+            // projection now states with it.
+            whole.remove("fee_token");
             if !kind.is_state() {
                 whole.remove("recv_micros");
             }
@@ -1589,6 +1599,8 @@ mod tests {
                 twap_id: None,
                 liquidated: None,
                 fill_model: None,
+                package: None,
+                is_transfer: None,
             }),
         )
     }

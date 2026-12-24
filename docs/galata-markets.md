@@ -524,6 +524,7 @@ executions are grouped here.
 GET    /v1/strategies/{venue}/{alias}[?epoch=n&period=p&lifetime=true]   every strategy, totals
 GET    /v1/strategies/{venue}/{alias}/{strategy}[?epoch=n&period=p&lifetime=true]  its instruments
 GET    /v1/strategies/{venue}/{alias}/{strategy}/fills[?ticker&from&to&epoch]   newest first
+GET    /v1/strategies/{venue}/{alias}/bookings[?epoch=n]                 by its bookings, beside today's fold
 GET    /v1/strategies/{venue}/{alias}/orders/{order_id}/history          each move: strategy, from, by, at
 PUT    /v1/strategies/{venue}/{alias}/orders/{order_id}  {strategy}      move one order
 DELETE /v1/strategies/{venue}/{alias}/orders/{order_id}                  clear its override
@@ -557,7 +558,8 @@ GET    /v1/strategies/{venue}/{alias}/{strategy}/pnl-from/history        each st
   (`controlboard`, `operator`). **Writes** need the strategy grant
   (`controlboard`, `operator`); any other client is refused (403) and nothing
   is stored. A strategy's name is a token, and never `orders`, `move`,
-  `rename`, `openings`, `client-ids`, `opening` or `unattributed` (422).
+  `rename`, `openings`, `client-ids`, `bookings`, `opening` or `unattributed`
+  (422).
 - **A paper account** answers one epoch: the newest, or `?epoch=n`. **A real
   account** answers its whole history, from its oldest fill or funding
   payment (`history_from`); `?epoch` is refused (400).
@@ -645,6 +647,39 @@ GET    /v1/strategies/{venue}/{alias}/{strategy}/pnl-from/history        each st
 That is 0.05 BTC bought at 1,001 under `trend`, marked at the 1,000/1,001
 mid, from galata-markets' own test (`tests/strategies_live.rs`); the figures
 are synthetic.
+
+### From bookings
+
+An account's strategies can be computed two ways: by today's fold of its fills
+and funding, or from its [bookings](../crates/galata-wire/README.md), which
+also hold settlements, liquidations, transfers and restated fills, under one
+rule for every venue (`add-normalized-trade-model`).
+
+`GET /v1/strategies/{venue}/{alias}/bookings` computes both over the whole
+history, with no PnL start, and changes nothing. It answers:
+
+- `differences`: each strategy, instrument and part (`size`, `entry`,
+  `realised`, `fees`, `funding`) that differs by more than 0.000001, with both
+  figures, `null` where unknown. `causes` names what the record holds that the
+  two read apart: `settlement`, `fee_not_stated`, `transfer`, `liquidation`,
+  `token_moved`, `account_fee`, `restated`. A cause is that instrument's, not
+  proof of the whole difference. It is `accepted` where every cause is one of
+  the first three.
+- `unexplained`: how many are not accepted. It must be zero before a switch.
+- `unconverted` and `openings_unknown`: events that made no booking, counted by
+  reason, and holdings with no known opening.
+- `serving`: `today` or `bookings`, what every other strategy route and rolling
+  PnL answer this account from; `switched`, whether the setting names it.
+
+`[markets] bookings = ["paper/*", "hyperliquid/acct"]` switches accounts, by
+name or by venue; none is switched by default. Taking a name out switches it
+back, and nothing is stored either way. **An account with anything under
+`unconverted` or `openings_unknown` keeps today's fold**, whatever the setting
+says, with a warning in the log, and is tried again after 30 seconds. A
+restated fill is read within ten minutes. On bookings, a fee the venue did not state
+makes `fees`, `funding` and the total `null`, where today it counts as zero,
+and a cost on no instrument is listed under `account`. Fills are listed as
+before either way.
 
 ## Rolling PnL
 

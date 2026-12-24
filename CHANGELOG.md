@@ -26,6 +26,68 @@ break. `galata_broker::grants::Grant` gains `leaf_only`, the same again.
 
 ### Added
 
+**One form for what happens on an account** (`add-normalized-trade-model`).
+`galata_wire::booking` defines `Booking`: a fill, funding, a fee, an option's
+settlement, a transfer, an opening balance or a correction, with the same signs
+and identity rule for every venue. `Terms` states what an instrument is, so
+nothing is read from its name, and `Attribution` holds the owning strategy
+apart from the booking.
+
+**An account's strategies from its bookings, beside today's figures**
+(`add-normalized-trade-model`). `GET /v1/strategies/{venue}/{alias}/bookings`
+computes both and lists where they differ, by strategy, instrument and part,
+with the possible causes, and every event that made no booking. `[markets]
+bookings` names the accounts to answer from bookings, none by default; an
+account that does not convert whole keeps today's figures. `bookings` can no
+longer be a strategy's name. `galata_wire::watchlist::Listing` gains `quote`,
+the currency of a dex's perpetuals, a new public field.
+
+**Positions and P&L by one rule, whatever the venue**
+(`add-normalized-trade-model`). `galata_book::bookings::books` folds bookings
+into each strategy's positions, in dollars, and `pnl` states a window's P&L
+from two of them and the prices given for each: realised, the change in
+unrealised, fees, funding and their total, by account, venue, strategy,
+underlying or instrument. Venue marks give official P&L and a calculator's fair
+values model P&L; the two ends of one window cannot mix them. A price that is
+missing or over 60 seconds old, an unknown amount, a currency with no price or
+an option awaiting settlement leaves the total out and is named. A fill the
+venue took from the whole account, `Fill::forced`, falls on each strategy by
+signed share.
+
+**A book between two times, for a calculator** (`add-normalized-trade-model`).
+`galata_wire::snapshot::Snapshot` holds a UTC window's opening and closing
+positions, the bookings between them with what each changed, instrument terms,
+and both ends' prices. It names what is missing and where a venue's position
+differs. `galata_book::bookings::snapshot` builds one and `Snapshot::read`
+refuses a version it does not know. [Its format](docs/position-snapshot.md) is
+documented with an example. No service serves one yet.
+
+**A fill states its RFQ and whether it was a transfer**
+(`add-normalized-trade-model`). `galata_wire::Fill` gains `package`, Derive's
+`rfq_id`, and `is_transfer`, set where Derive records a position moved between
+subaccounts rather than a trade. The projected fills gain a column for each,
+null for other venues and in older files. A row that states neither is
+published byte for byte as before. New public fields break a struct literal,
+which 0.2.0 allows.
+
+**Derive option settlements are recorded** (`add-normalized-trade-model`).
+The Derive ledger reads `private/get_option_settlement_history` once a day
+after options expire, and more often while one is awaited. Each settlement is
+an `Event::OptionSettlement`, in the new dataset `option_settlements`. In the
+fold report an expired option now states its `basis` and `settlement`; its
+`at_micros` is its expiry, not the snapshot that no longer held it. Until the
+settlement is read it is awaiting settlement, and what it realised is unknown.
+
+**A fill the venue restates is kept beside the first**
+(`add-normalized-trade-model`). It is an `Event::FillRevision`, in the new
+dataset `fill_revisions`; `fills` still holds each fill once, as first stated.
+
+**A Hyperliquid send's fee names its token** (`add-normalized-trade-model`).
+`galata_wire::LedgerUpdate` and the projected ledger updates gain `fee_token`.
+A send stating a second fee, in a token the venue does not document, now
+records no fee. `Event`, `Kind` and `Series` gain variants, which breaks an
+exhaustive `match` and 0.2.0 allows.
+
 **Execution contracts and account handover** (GAL-171 through GAL-182).
 `galata_wire::execution` defines versioned intents, commands and reports.
 Existing `galata_wire::exec` command schemas 1–4 retain their encodings.

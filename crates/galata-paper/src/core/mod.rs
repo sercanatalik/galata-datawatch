@@ -439,6 +439,8 @@ impl Engine {
                 twap_id: None,
                 liquidated: None,
                 fill_model: Some("settlement".into()),
+                package: None,
+                is_transfer: None,
             }),
         ));
         out.touched.insert(alias.clone());
@@ -756,6 +758,7 @@ impl Engine {
                 // An epoch's starting cash is the engine's own entry, not a
                 // movement a venue stated: no direction.
                 direction: None,
+                fee_token: None,
             }),
         ));
         out.touched.insert(alias.clone());
@@ -1160,6 +1163,8 @@ impl Engine {
                 twap_id: None,
                 liquidated: None,
                 fill_model: Some(model.to_string()),
+                package: None,
+                is_transfer: None,
             }),
         ));
         out.touched.insert(alias.clone());

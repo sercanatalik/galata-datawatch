@@ -97,6 +97,9 @@ pub struct Ledger {
     pub fees: Num,
     /// Funding, received positive.
     pub funding: Num,
+    /// How many fees or payments were not stated, and so are not in `fees`
+    /// or `funding`.
+    pub unknown_costs: u32,
 }
 
 impl Ledger {
@@ -116,6 +119,11 @@ impl Ledger {
         self.size = a.size;
         self.entry_unknown = a.entry.is_none();
         self.entry = a.entry.unwrap_or(Num::ZERO);
+    }
+
+    /// Whether every fee and payment since an earlier ledger was stated.
+    pub fn costs_known_since(&self, earlier: Option<&Ledger>) -> bool {
+        self.unknown_costs == earlier.map_or(0, |e| e.unknown_costs)
     }
 
     /// This ledger less an earlier one of the same position: the realised

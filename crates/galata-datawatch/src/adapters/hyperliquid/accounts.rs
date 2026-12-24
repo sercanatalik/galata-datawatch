@@ -128,7 +128,8 @@ impl AccountVenue for HyperliquidAccounts {
             | Ask::FundingHistory
             | Ask::ValueHistory
             | Ask::TransferHistory
-            | Ask::LiquidationHistory => "not-asked",
+            | Ask::LiquidationHistory
+            | Ask::SettlementHistory => "not-asked",
         }
     }
 
