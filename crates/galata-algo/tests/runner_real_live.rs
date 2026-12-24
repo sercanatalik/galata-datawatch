@@ -842,4 +842,37 @@ async fn two_algos_trade_one_real_account_and_each_hears_its_own_fills_alone() {
                 .is_err()
         );
     }
+
+    // A strategy that never published starts flat with no orders.
+    let unpublished = galata_algo::bus::RealAccount {
+        strategy: "s-never".into(),
+        name: "a-never".into(),
+        ..account.clone()
+    };
+    let book = galata_algo::bus::real_book(&reader, &unpublished)
+        .await
+        .unwrap();
+    assert!(book.open_orders().is_empty());
+
+    // Unreadable positions stop a start as unreadable orders do.
+    let position = json!({"coin":"BTC","size":"0.001","entry_price":"700"});
+    for bad in [
+        json!({"as_of_ms":1,"positions":[position,position]}),
+        json!({"as_of_ms":1,"positions":"broken"}),
+    ] {
+        updates
+            .publish(
+                streams::strategy_subject("hyperliquid", "acct_s1", "s2", "positions"),
+                serde_json::to_vec(&bad).unwrap().into(),
+            )
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+        assert!(
+            galata_algo::bus::real_book(&reader, &account)
+                .await
+                .is_err()
+        );
+    }
 }

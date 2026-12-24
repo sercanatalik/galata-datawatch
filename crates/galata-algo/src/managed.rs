@@ -450,3 +450,31 @@ impl Ctx<'_> {
         h
     }
 }
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::Registry;
+    use crate::testing::named;
+
+    /// The executor owns a cancel until the order ends, the cancel is
+    /// refused, or the executor releases it; an open update keeps it.
+    #[test]
+    fn a_terminal_update_hands_an_owned_cancel_back() {
+        for status in ["cancelled", "canceled", "filled", "expired", "rejected"] {
+            let mut registry = Registry::default();
+            registry.delegate("a".into());
+            registry.account(&named("a", "v-a", "open"), 0);
+            assert!(registry.owned("a"), "{status}");
+            registry.account(&named("a", "v-a", status), 0);
+            assert!(!registry.owned("a"), "{status}");
+        }
+        let mut registry = Registry::default();
+        registry.delegate("a".into());
+        registry.refused("a", 0);
+        assert!(!registry.owned("a"));
+        registry.delegate("a".into());
+        registry.reclaim("a");
+        registry.reclaim("a");
+        assert!(!registry.owned("a"));
+    }
+}
