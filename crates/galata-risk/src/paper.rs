@@ -112,6 +112,7 @@ mod tests {
         Holding {
             venue: "hyperliquid".into(),
             account: "algo-mm".into(),
+            underlying: Some("ETH".into()),
             instrument: "ETH".into(),
             leg: Leg::Perp,
             amount,
@@ -171,6 +172,7 @@ mod tests {
         let call = Holding {
             venue: "derive-xyz".into(),
             account: "algo-mm".into(),
+            underlying: Some("ETH".into()),
             instrument: "ETH-20261225-2000-C".into(),
             leg: Leg::Option,
             amount: -3.0,

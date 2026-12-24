@@ -576,8 +576,10 @@ mod tests {
 
     fn option(name: &str, amount: f64, greeks: [f64; 4]) -> Holding {
         Holding {
+            option: None,
             venue: "derive-xyz".into(),
             account: "sub1".into(),
+            underlying: Some("ETH".into()),
             instrument: name.into(),
             leg: Leg::Option,
             amount,
@@ -592,6 +594,7 @@ mod tests {
         Holding {
             venue: "derive-xyz".into(),
             account: "sub1".into(),
+            underlying: Some("ETH".into()),
             instrument: name.into(),
             leg: Leg::Perp,
             amount,
@@ -842,7 +845,10 @@ mod tests {
     fn one_option_not_yet_captured_spares_the_other_underlying() {
         let mut b = straddle();
         b.captured(
-            option("BTC-20261225-60000-P", -1.0, [-0.4, 0.00004, 90.0, -40.0]),
+            Holding {
+                underlying: Some("BTC".into()),
+                ..option("BTC-20261225-60000-P", -1.0, [-0.4, 0.00004, 90.0, -40.0])
+            },
             reference(60_000.0, false, 26),
             0.5,
             60_200.0,

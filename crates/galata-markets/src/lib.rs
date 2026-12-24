@@ -105,9 +105,6 @@ pub struct Markets {
     /// What instruments are, for bookings, as last read
     /// (`add-normalized-trade-model`).
     pub references: strategies::booked::References,
-    /// The accounts whose strategies are answered from bookings
-    /// (`[markets] bookings`): `<venue>/<alias>`, or `<venue>/*`.
-    pub bookings: BTreeSet<String>,
     /// How assets are named, from the committed `[risk_assets]`, as
     /// galata-risk names them (`consolidate-valuation`).
     pub assets: galata_book::assets::Assets,
@@ -189,7 +186,6 @@ impl Markets {
             strategies: strategies::Cache::default(),
             assets: galata_book::assets::Assets::default(),
             references: strategies::booked::References::default(),
-            bookings: BTreeSet::new(),
             algos: algos::Registry::default(),
             algo_orders_per_minute: algos::ORDERS_PER_MINUTE,
             algo_report_allowance_secs: algo_status::ALLOWANCE_SECS,
@@ -207,12 +203,6 @@ impl Markets {
             state_sync: None,
             status_files: status_file::Kept::default(),
         }
-    }
-
-    /// Whether an account's strategies are to be answered from bookings.
-    pub fn on_bookings(&self, venue: &str, alias: &str) -> bool {
-        self.bookings.contains(&format!("{venue}/{alias}"))
-            || self.bookings.contains(&format!("{venue}/*"))
     }
 
     /// Whether galata-exec trades `venue`/`alias`.
@@ -386,9 +376,7 @@ pub struct Settings {
     /// where absent. Declared here, not in `[paths]`, which the capture and
     /// ledger images refuse a key of they do not know.
     pub state: std::path::PathBuf,
-    /// The accounts answered from bookings (`add-normalized-trade-model`):
-    /// `<venue>/<alias>`, or `<venue>/*` for a venue's every account. None
-    /// where absent.
+    /// Accepted for compatibility with existing configurations. All accounts use bookings.
     pub bookings: BTreeSet<String>,
 }
 
@@ -1554,18 +1542,12 @@ orders_per_minute = 10
     }
 
     #[test]
-    fn the_accounts_on_bookings_are_named_one_by_one_or_by_venue() {
+    fn the_retired_bookings_setting_is_accepted() {
         let bookings = |text: &str| {
             let table: toml::Table = toml::from_str(text).unwrap();
             settings_of(Some(&table)).map(|s| s.bookings)
         };
-        let mut markets = Markets::over("tape".into());
-        assert!(!markets.on_bookings("paper", "alpha"), "none by default");
-        markets.bookings = bookings(r#"bookings = ["paper/*", "hyperliquid/acct"]"#).unwrap();
-        assert!(markets.on_bookings("paper", "alpha"));
-        assert!(markets.on_bookings("hyperliquid", "acct"));
-        assert!(!markets.on_bookings("hyperliquid", "acct2"));
-        assert!(!markets.on_bookings("derive-xyz", "acct"));
+        assert!(bookings(r#"bookings = ["paper/*", "hyperliquid/acct"]"#).is_ok());
         for wrong in [
             r#"bookings = "paper/*""#,
             r#"bookings = ["paper"]"#,

@@ -1,14 +1,4 @@
-//! **The same account from bookings** (`add-normalized-trade-model`, group 7):
-//! its positions and P&L by galata-book's one rule, beside today's fold, and
-//! in its place on an account `[markets] bookings` names.
-//!
-//! ```text
-//!   GET /v1/strategies/{venue}/{alias}/bookings    both, and where they differ
-//! ```
-//!
-//! **An account that does not convert whole keeps today's figures**, whatever
-//! the setting says: the comparison names each event that was not converted.
-
+//! Booked strategy positions, conversion diagnostics and risk inputs.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path as FsPath;
 use std::sync::{Arc, Mutex};
@@ -32,13 +22,9 @@ const DAY: i64 = 86_400_000_000;
 /// How long reference data is kept before what is new is read.
 const REFERENCE_FOR: Duration = Duration::from_secs(600);
 
-/// **Whether an account on bookings is still answered from what was read**,
-/// where nothing on its subjects has changed. A restated fill and reference
-/// data are announced on none of them, so a complete answer lasts as long as
-/// reference data does, and one kept on today's fold is soon tried again: the
-/// listings may only have arrived after it.
-pub(super) fn lasts(on_bookings: bool, age: Duration) -> bool {
-    let limit = if on_bookings {
+/// Retry incomplete conversions sooner than complete views.
+pub(super) fn lasts(complete: bool, age: Duration) -> bool {
+    let limit = if complete {
         REFERENCE_FOR
     } else {
         Duration::from_secs(30)
@@ -48,9 +34,6 @@ pub(super) fn lasts(on_bookings: bool, age: Duration) -> bool {
 
 /// The instrument a cost on no instrument is shown under.
 pub const ACCOUNT_COSTS: &str = "account";
-
-/// Parts nearer than this are the same: the two round at different steps.
-const SAME: Num = Num::from_parts(1, 0, 0, false, 6);
 
 /// What instruments are, kept between requests.
 #[derive(Debug, Clone, Default)]
@@ -354,38 +337,89 @@ pub(super) struct Booked {
 }
 
 /// The rows of an account's history a [`Booked`] is made of.
-pub(super) async fn of(markets: &Shared, f: &Folded, alias: &str) -> Result<Booked, String> {
+pub(super) async fn of(
+    markets: &Shared,
+    name: &str,
+    alias: &str,
+    rows: &Epoch,
+    from: i64,
+    to: i64,
+) -> Result<Booked, String> {
     let refused = |r: Refused| r.to_string();
-    let known = known(markets).await?;
-    let (venue, account) = (
-        Venue::new(f.venue.as_str()).map_err(|e| e.to_string())?,
-        Alias::new(alias).map_err(|e| e.to_string())?,
-    );
-    let own: Vec<Row> = f
-        .fills
-        .iter()
-        .filter(|r| !text(r, "order_id").is_some_and(|id| id.starts_with(OPENING_ORDER)))
-        .cloned()
-        .collect();
-    let mut all = events(&venue, &account, Kind::Fills, &own)?;
-    all.extend(events(&venue, &account, Kind::FundingPayments, &f.funding)?);
+    let mut known = known(markets).await?;
+    let venue = Venue::new(name).map_err(|e| e.to_string())?;
+    let account = Alias::new(alias).map_err(|e| e.to_string())?;
+    let mut all = events(&venue, &account, Kind::Fills, &rows.fills)?;
+    all.extend(events(
+        &venue,
+        &account,
+        Kind::FundingPayments,
+        &rows.funding,
+    )?);
     for kind in MORE {
-        if accounts::kinds_of(&f.venue).contains(&kind) {
-            let rows = accounts::rows_between(markets, &f.venue, alias, kind, (f.from, f.to));
+        if accounts::kinds_of(name).contains(&kind) {
+            let rows = accounts::rows_between(markets, name, alias, kind, (from, to));
             let rows = rows.await.map_err(refused)?.rows;
             all.extend(events(&venue, &account, kind, &rows)?);
         }
     }
     let root = markets.tape.clone();
     let assets = markets.assets.clone();
-    let paper = f.venue == PAPER;
+    let paper = name == PAPER;
+    // A new instrument can reach the broker before the tape or listings.
+    // Only request valid, explicitly identified subjects, once per instrument.
+    let mut missing = BTreeSet::new();
+    for row in rows.fills.iter().chain(&rows.funding) {
+        let source = if paper {
+            text(row, "instrument_venue")
+        } else {
+            Some(name)
+        };
+        if let Some(source) = source {
+            missing.insert((
+                source.to_string(),
+                text(row, "dex").map(str::to_owned),
+                ticker_of(row),
+            ));
+        }
+    }
+    let now = if paper {
+        Value::Null
+    } else {
+        accounts::now(markets, name, alias)
+            .await
+            .map_err(|r| r.to_string())?
+    };
+    for kind in ["positions", "position_state"] {
+        for row in now["kinds"][kind]["rows"].as_array().into_iter().flatten() {
+            if let Some(t) = row["ticker"].as_str() {
+                missing.insert((
+                    name.into(),
+                    row["dex"].as_str().map(str::to_owned),
+                    t.into(),
+                ));
+            }
+        }
+    }
+    for (source, dex, ticker) in missing {
+        if let (Ok(v), Ok(t)) = (Venue::new(&source), Ticker::new(&ticker))
+            && known.reference.get(&v, dex.as_deref(), &ticker).is_err()
+            && let Some(e) = crate::paper::newest(
+                markets,
+                format!("markets.{v}.{t}.{}", Kind::Instruments.as_str()),
+            )
+            .await
+        {
+            Arc::make_mut(&mut known).reference.instrument(&e);
+        }
+    }
     let (known_there, table) = (known.clone(), assets.clone());
     let held = if paper {
         (Vec::new(), BTreeSet::new())
     } else {
-        holdings_now(markets, f, alias, &known).await?
+        holdings_now(markets, name, alias, &known, &now).await?
     };
-    let (start, unnamed) = (f.from, held.1);
+    let (start, unnamed) = (from, held.1);
     let holdings = held.0;
     let made = move || {
         let reference = &known_there.reference;
@@ -428,15 +462,13 @@ pub(super) async fn of(markets: &Shared, f: &Folded, alias: &str) -> Result<Book
 /// first states; and what it holds that no reference data names.
 async fn holdings_now(
     markets: &Shared,
-    f: &Folded,
+    name: &str,
     alias: &str,
     known: &Known,
+    now: &Value,
 ) -> Result<(Vec<Holding>, BTreeSet<String>), String> {
-    let now = accounts::now(markets, &f.venue, alias)
-        .await
-        .map_err(|r| r.to_string())?;
-    let entries = entries(markets, &f.venue, alias).await;
-    let venue = Venue::new(f.venue.as_str()).map_err(|e| e.to_string())?;
+    let entries = entries(markets, name, alias).await;
+    let venue = Venue::new(name).map_err(|e| e.to_string())?;
     let (mut held, mut unnamed) = (Vec::new(), BTreeSet::new());
     let mut take = |market: Option<String>, dex: Option<&str>, ticker: String, quantity: Num| {
         let named = market.and_then(|m| known.reference.get(&venue, dex, &m).ok());
@@ -478,8 +510,7 @@ async fn holdings_now(
 }
 
 impl Booked {
-    /// Why this account keeps today's figures, where it does: something in
-    /// its record is not in its bookings.
+    /// Explain why figures are unavailable.
     pub(super) fn incomplete(&self) -> Option<String> {
         let (events, unknown) = (
             self.converted.unconverted.len(),
@@ -507,13 +538,17 @@ impl Booked {
         base.map_or_else(|| id.market.clone(), |base| spot_instrument(base))
     }
 
-    fn attributions(&self, strategy_of: &dyn Fn(&str) -> String) -> Owners {
+    fn attributions(
+        &self,
+        strategy_of: &dyn Fn(&str) -> String,
+        opening_of: &dyn Fn(&str) -> String,
+    ) -> Owners {
         let mut subjects: BTreeMap<(Venue, Alias, Option<u32>, Subject), String> = BTreeMap::new();
         for (b, detail) in standing(&self.bookings) {
             let opening = |id: &InstrumentId| {
-                let order = format!("{OPENING_ORDER}{}", self.ticker(id));
+                let ticker = self.ticker(id);
                 let instrument = id.clone();
-                (Subject::OpeningBalance { instrument }, strategy_of(&order))
+                (Subject::OpeningBalance { instrument }, opening_of(&ticker))
             };
             let (subject, strategy) = match detail {
                 Detail::Fill(f) if !f.forced => {
@@ -544,11 +579,11 @@ impl Booked {
         Owners::of(&owned)
     }
 
-    /// **The books today's fold keeps, from the bookings**: as
-    /// [`fold_until`] states them, by strategy and ticker.
+    /// Strategy books at the requested times.
     pub(super) fn run(
         &self,
         strategy_of: &dyn Fn(&str) -> String,
+        opening_of: &dyn Fn(&str) -> String,
         since: Option<i64>,
         starts: &BTreeMap<String, Start>,
     ) -> (Books, Option<Books>) {
@@ -587,14 +622,14 @@ impl Booked {
             })
             .collect();
         let times: Vec<i64> = since.into_iter().chain([i64::MAX]).collect();
-        let owners = self.attributions(strategy_of);
+        let owners = self.attributions(strategy_of, opening_of);
         let made = books_from(&self.bookings, &owners, reference, dollars, &starts, &times);
-        let mut made = made.iter().map(|b| self.as_today(b));
+        let mut made = made.iter().map(|b| self.by_strategy(b));
         let earlier = since.and_then(|_| made.next());
         (made.next().unwrap_or_default(), earlier)
     }
 
-    fn as_today(&self, books: &bookings::Books) -> Books {
+    fn by_strategy(&self, books: &bookings::Books) -> Books {
         let mut out = Books::new();
         for (key, line) in &books.lines {
             let strategy = key.strategy.clone();
@@ -607,17 +642,24 @@ impl Booked {
                     (ticker, Some(Leg::Spot), Some(venue))
                 }
                 Some(Held::Position(id)) => {
-                    let terms = self.known.reference.of(id);
-                    let leg = match terms.map(|t| t.contract) {
-                        Ok(Contract::Option(_)) => Leg::Options,
-                        _ => Leg::Perp,
+                    // A position is formed only after resolving its terms.
+                    let terms = self
+                        .known
+                        .reference
+                        .of(id)
+                        .expect("booked position has terms");
+                    let leg = match terms.contract {
+                        Contract::Option(_) => Leg::Options,
+                        Contract::Perpetual => Leg::Perp,
+                        Contract::Spot => Leg::Spot,
                     };
                     (self.ticker(id), Some(leg), Some(&id.venue))
                 }
             };
             let book = Book {
                 leg,
-                venue: venue.filter(|_| self.paper).map(|v| v.to_string()),
+                venue: venue.map(|v| v.to_string()),
+                underlying: line.underlying.clone(),
                 ledger: line.ledger.clone(),
             };
             let held = out.entry(strategy).or_default().entry(ticker);
@@ -627,53 +669,108 @@ impl Booked {
         out
     }
 
-    /// Why a ticker's figures may differ from today's.
-    fn causes(&self) -> BTreeMap<String, BTreeSet<Cause>> {
-        let mut out: BTreeMap<String, BTreeSet<Cause>> = BTreeMap::new();
-        for b in &self.bookings {
-            let detail = match &b.detail {
-                Detail::Correction(c) => match (&c.revised, &c.replaces) {
-                    (Some(revised), _) => revised.as_ref(),
-                    _ => continue,
-                },
-                detail => detail,
-            };
-            let restated = matches!(b.detail, Detail::Correction(_)).then_some(Cause::Restated);
-            let (ticker, cause) = match detail {
-                Detail::Fill(f) => {
-                    let cause = if f.forced {
-                        Some(Cause::Liquidation)
-                    } else {
-                        f.fee.is_none().then_some(Cause::FeeNotStated)
-                    };
-                    (self.ticker(&f.instrument), cause)
+    pub(super) fn openings(&self) -> BTreeMap<String, Num> {
+        self.openings
+            .bookings
+            .iter()
+            .filter_map(|b| match &b.detail {
+                Detail::OpeningBalance(o) => Some((self.ticker(&o.instrument), o.quantity)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(super) fn orders(&self) -> BTreeMap<&str, String> {
+        standing(&self.bookings)
+            .into_iter()
+            .filter_map(|(_, detail)| match detail {
+                Detail::Fill(f) if !f.forced => {
+                    Some((f.order_id.as_str(), self.ticker(&f.instrument)))
                 }
-                Detail::Settlement(s) => {
-                    let cause = (!self.paper).then_some(Cause::Settlement);
-                    (self.ticker(&s.instrument), cause)
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(super) fn attributed(&self, f: &Folded) -> Vec<Attributed> {
+        let mut out = Vec::new();
+        for (b, detail) in standing(&self.bookings) {
+            match detail {
+                Detail::OpeningBalance(o) => {
+                    let ticker = self.ticker(&o.instrument);
+                    let row = json!({"ticker":ticker,"order_id":format!("opening:{ticker}"),"fill_model":OPENING,
+                        "side":if o.quantity.is_sign_negative(){"ask"}else{"bid"},"size":o.quantity.abs(),
+                        "price":o.entry,"fee":"0","at_micros":f.from.saturating_sub(1)});
+                    out.push(Attributed {
+                        opening: true,
+                        strategy: f.opening_strategy(&ticker),
+                        row: row.as_object().unwrap().clone(),
+                    });
                 }
-                Detail::Transfer(t) => match &t.moved {
-                    Moved::Position { instrument, .. } => {
-                        (self.ticker(instrument), Some(Cause::Transfer))
+                Detail::Fill(fill) if !fill.forced => {
+                    let mut row = f
+                        .fills
+                        .get(&(fill.order_id.clone(), fill.trade_id.clone()))
+                        .cloned()
+                        .unwrap_or_default();
+                    // Preserve context from the original row, applying any revision.
+                    let revised = json!({
+                        "ticker": self.ticker(&fill.instrument),
+                        "order_id": fill.order_id,
+                        "trade_id": fill.trade_id,
+                        "price": fill.price,
+                        "size": fill.quantity.abs(),
+                        "side": if fill.quantity.is_sign_negative() { "ask" } else { "bid" },
+                        "at_micros": b.at_micros,
+                        "fee": fill.fee.as_ref().map(|m| m.amount),
+                        "fee_token": fill.fee.as_ref().map(|m| &m.currency),
+                    });
+                    if let Value::Object(fields) = revised {
+                        row.extend(fields);
                     }
-                    Moved::Money(m) => match self.assets.kind(&m.currency) {
-                        AssetKind::Factor(_) => {
-                            (spot_instrument(&m.currency), Some(Cause::TokenMoved))
-                        }
-                        AssetKind::Stablecoin => continue,
-                    },
-                },
-                Detail::Fee(f) => {
-                    let id = f.instrument.as_ref();
-                    let ticker = id.map_or_else(|| ACCOUNT_COSTS.into(), |id| self.ticker(id));
-                    (ticker, Some(Cause::AccountFee))
+                    out.push(Attributed {
+                        opening: false,
+                        strategy: f.strategy_of(&fill.order_id),
+                        row,
+                    });
                 }
-                _ => continue,
-            };
-            let causes = restated.into_iter().chain(cause);
-            out.entry(ticker).or_default().extend(causes);
+                _ => {}
+            }
         }
         out
+    }
+
+    // Net before projecting to display tickers, preserving venue and dex.
+    // Token balances including collateral are read separately from account state.
+    fn risk_positions(&self) -> Result<Vec<galata_wire::booking::RiskPosition>, String> {
+        let rate = |asset: &str, at: i64| self.rates.get(&(asset.to_owned(), at)).copied();
+        let dollars = Dollars {
+            assets: &self.assets,
+            rate: &rate,
+        };
+        let views = bookings::books(
+            &self.bookings,
+            &Owners::default(),
+            &self.known.reference,
+            dollars,
+            &[i64::MAX],
+        );
+        let mut positions = BTreeMap::new();
+        for (key, line) in &views[0].lines {
+            if let Some(Held::Position(id)) = &key.held {
+                *positions.entry(id).or_insert(Num::ZERO) += line.ledger.size;
+            }
+        }
+        positions
+            .into_iter()
+            .filter(|(_, q)| !q.is_zero())
+            .map(|(id, quantity)| {
+                Ok(galata_wire::booking::RiskPosition {
+                    terms: self.known.reference.of(id)?,
+                    quantity,
+                })
+            })
+            .collect()
     }
 }
 
@@ -693,56 +790,6 @@ fn together(a: &mut Ledger, b: &Ledger) {
     a.unknown_costs += b.unknown_costs;
 }
 
-/// Something a record holds that today's fold and the bookings read apart.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Cause {
-    /// A real option settled: today's fold books nothing.
-    Settlement,
-    /// A fee not stated is unknown, and is nothing in today's fold.
-    FeeNotStated,
-    /// A position moved between subaccounts, a trade in today's fold.
-    Transfer,
-    /// What a liquidation took, with no fill of its own.
-    Liquidation,
-    /// A token moved in or out: in the opening holding in today's fold.
-    TokenMoved,
-    /// A fee charged on its own, which today's fold does not read.
-    AccountFee,
-    /// A fill the venue restated: today's fold keeps the first statement.
-    Restated,
-}
-
-impl Cause {
-    /// Whether it is on the design's list of accepted differences.
-    fn accepted(self) -> bool {
-        matches!(
-            self,
-            Cause::Settlement | Cause::FeeNotStated | Cause::Transfer
-        )
-    }
-}
-
-/// One part of one position that the two state apart.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
-pub struct Differs {
-    /// The strategy.
-    pub strategy: String,
-    /// The instrument.
-    pub ticker: String,
-    /// `size`, `entry`, `realised`, `fees` or `funding`.
-    pub part: &'static str,
-    /// Today's; `None` where unknown.
-    pub today: Option<Num>,
-    /// The bookings'; `None` where unknown.
-    pub bookings: Option<Num>,
-    /// What may explain it.
-    pub causes: BTreeSet<Cause>,
-    /// Every cause is an accepted one, and there is one.
-    pub accepted: bool,
-}
-
-/// The parts of a ledger the two are compared by.
 fn parts(l: &Ledger) -> [(&'static str, Option<Num>); 5] {
     let entry = match (l.size.is_zero(), l.entry_unknown) {
         (true, _) => Some(Num::ZERO),
@@ -758,49 +805,6 @@ fn parts(l: &Ledger) -> [(&'static str, Option<Num>); 5] {
     ]
 }
 
-/// **Where two sets of books differ**, by strategy, instrument and part.
-fn differences(
-    today: &Books,
-    bookings: &Books,
-    causes: &BTreeMap<String, BTreeSet<Cause>>,
-) -> Vec<Differs> {
-    let keys: BTreeSet<(&String, &String)> = [today, bookings]
-        .into_iter()
-        .flatten()
-        .flat_map(|(strategy, held)| held.keys().map(move |ticker| (strategy, ticker)))
-        .collect();
-    let none = Ledger::default();
-    let mut out = Vec::new();
-    for (strategy, ticker) in keys {
-        let ledger = |books: &Books| {
-            let book = books.get(strategy).and_then(|held| held.get(ticker));
-            book.map_or_else(|| none.clone(), |b| b.ledger.clone())
-        };
-        let (ours, theirs) = (ledger(today), ledger(bookings));
-        for ((part, a), (_, b)) in parts(&ours).into_iter().zip(parts(&theirs)) {
-            let same = match (a, b) {
-                (Some(a), Some(b)) => (a - b).abs() <= SAME,
-                (a, b) => a == b,
-            };
-            if same {
-                continue;
-            }
-            let causes = causes.get(ticker).cloned().unwrap_or_default();
-            out.push(Differs {
-                strategy: strategy.clone(),
-                ticker: ticker.clone(),
-                part,
-                today: a.map(|n| n.normalize()),
-                bookings: b.map(|n| n.normalize()),
-                accepted: !causes.is_empty() && causes.iter().all(|c| c.accepted()),
-                causes,
-            });
-        }
-    }
-    out
-}
-
-/// Each part summed over an account; `None` where one of them is unknown.
 fn totals(books: &Books) -> BTreeMap<&'static str, Option<Num>> {
     let mut out: BTreeMap<&'static str, Option<Num>> = BTreeMap::new();
     for book in books.values().flat_map(|held| held.values()) {
@@ -816,8 +820,8 @@ fn totals(books: &Books) -> BTreeMap<&'static str, Option<Num>> {
 }
 
 /// `GET /v1/strategies/{venue}/{alias}/bookings`: the account's whole history
-/// by today's fold and by its bookings, and where the two differ.
-pub async fn compare_route(
+/// as bookings, including conversion diagnostics.
+pub async fn bookings_route(
     State(markets): State<Shared>,
     Extension(Client(ref client)): Extension<Client>,
     Path((venue, alias)): Path<(String, String)>,
@@ -825,20 +829,17 @@ pub async fn compare_route(
 ) -> Response {
     let answer = async {
         attributed(&markets, client, &venue, &alias)?;
-        let f = folded(&markets, &venue, &alias, q.epoch).await?;
-        let made = match &f.booked {
-            Some(made) => made.clone(),
-            None => of(&markets, &f, &alias)
-                .await
-                .map(Arc::new)
-                .map_err(|e| refuse(StatusCode::SERVICE_UNAVAILABLE, e))?,
+        let f = inputs(&markets, &venue, &alias, q.epoch).await?;
+        let made = &f.booked;
+        let incomplete = made.incomplete();
+        let (risk_positions, summary) = if incomplete.is_none() {
+            let positions = made
+                .risk_positions()
+                .map_err(|e| refuse(StatusCode::SERVICE_UNAVAILABLE, e))?;
+            (Some(positions), Some(totals(&f.run_lifetime(None).0)))
+        } else {
+            (None, None)
         };
-        let none = BTreeMap::new();
-        let strategy_of = |id: &str| f.strategy_of(id);
-        let (today, _, _) = fold_until(&f.fills, &f.funding, strategy_of, None, &none);
-        let (from_bookings, _) = made.run(&strategy_of, None, &none);
-        let differs = differences(&today, &from_bookings, &made.causes());
-        let unexplained = differs.iter().filter(|d| !d.accepted).count();
         let mut unconverted: BTreeMap<(String, Option<String>, String), usize> = BTreeMap::new();
         for u in &made.converted.unconverted {
             let key = (u.kind.to_string(), u.market.clone(), u.why.clone());
@@ -860,16 +861,12 @@ pub async fn compare_route(
                 "history_from": f.from,
                 "computed_at": crate::now_micros(),
                 "position": f.position,
-                // What the other routes answer from, and what was asked for.
-                "serving": if f.serves_bookings() { "bookings" } else { "today" },
-                "switched": markets.on_bookings(&venue, &alias),
-                "incomplete": made.incomplete(),
+                "serving":if incomplete.is_none(){"bookings"}else{"unavailable"},
+                "incomplete":incomplete,"risk_positions":risk_positions,
                 "bookings": made.converted.bookings.len(),
                 "unconverted": unconverted,
                 "openings_unknown": unknown,
-                "totals": {"today": totals(&today), "bookings": totals(&from_bookings)},
-                "differences": differs,
-                "unexplained": unexplained,
+                "totals":{"bookings":summary},
             }))
             .into_response(),
         )
@@ -880,64 +877,61 @@ pub async fn compare_route(
 }
 
 #[cfg(test)]
+pub(super) fn fixture(fills: &[Row], funding: &[Row]) -> Booked {
+    let venue = Venue::new(HYPERLIQUID).unwrap();
+    let alias = Alias::new("acct").unwrap();
+    let mut known = Known::default();
+    for ticker in ["BTC", "ETH"] {
+        known.reference.terms(galata_wire::booking::Terms {
+            instrument: InstrumentId::new(venue.clone(), None, ticker),
+            contract: Contract::Perpetual,
+            underlying: ticker.into(),
+            quote: "USDC".into(),
+            settlement: "USDC".into(),
+            multiplier: Num::ONE,
+        });
+    }
+    let mut rows = fills.to_vec();
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.insert("trade_id".into(), json!(i.to_string()));
+        row.insert("fee_token".into(), json!("USDC"));
+    }
+    let mut all = events(&venue, &alias, Kind::Fills, &rows).unwrap();
+    all.extend(events(&venue, &alias, Kind::FundingPayments, funding).unwrap());
+    let converted = convert(
+        &all,
+        &known.reference,
+        &Marks::default(),
+        &Converters::default(),
+    );
+    assert!(
+        converted.unconverted.is_empty(),
+        "{:?}",
+        converted.unconverted
+    );
+    Booked {
+        paper: false,
+        known: Arc::new(known),
+        assets: Assets::default(),
+        bookings: converted.bookings.clone(),
+        converted,
+        openings: Openings::default(),
+        rates: BTreeMap::new(),
+        unnamed: BTreeSet::new(),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn n(s: &str) -> Num {
-        s.parse().unwrap()
-    }
-
-    fn books(fees: &str) -> Books {
-        let mut ledger = Ledger::default();
-        ledger.fill(n("2"), n("100"));
-        ledger.fees = n(fees);
-        let book = Book {
-            leg: Some(Leg::Perp),
-            venue: None,
-            ledger,
-        };
-        [("trend".to_string(), [("BTC".to_string(), book)].into())].into()
-    }
-
     #[test]
-    fn a_seeded_difference_is_reported_by_its_part_and_one_with_no_cause_is_unexplained() {
-        let none = BTreeMap::new();
-        assert_eq!(differences(&books("1"), &books("1"), &none), []);
-        assert_eq!(differences(&books("1"), &books("1.0000001"), &none), []);
-        let differs = differences(&books("1"), &books("1.5"), &none);
-        assert_eq!(differs.len(), 1);
-        assert_eq!((differs[0].part, differs[0].accepted), ("fees", false));
-        assert_eq!(differs[0].today, Some(n("1")));
-        assert_eq!(differs[0].bookings, Some(n("1.5")));
-
-        let mut unknown = books("1");
-        let book = unknown.get_mut("trend").unwrap().get_mut("BTC").unwrap();
-        book.ledger.unknown_costs = 1;
-        let causes = |c: &[Cause]| [("BTC".to_string(), c.iter().copied().collect())].into();
-        let differs = differences(&books("1"), &unknown, &causes(&[Cause::FeeNotStated]));
-        assert!(differs.iter().all(|d| d.accepted && d.bookings.is_none()));
-        assert_eq!(totals(&unknown)["fees"], None);
-        let both = causes(&[Cause::FeeNotStated, Cause::Liquidation]);
-        let differs = differences(&books("1"), &unknown, &both);
-        assert!(!differs.iter().any(|d| d.accepted), "one is not accepted");
-    }
-
-    #[test]
-    fn an_account_kept_on_todays_fold_is_soon_tried_again() {
+    fn an_incomplete_account_is_soon_tried_again() {
         let secs = Duration::from_secs;
         assert!(lasts(true, secs(599)) && !lasts(true, secs(600)));
         assert!(lasts(false, secs(29)) && !lasts(false, secs(30)));
     }
 
-    #[test]
-    fn a_position_only_one_of_them_holds_is_reported() {
-        let differs = differences(&books("0"), &Books::new(), &BTreeMap::new());
-        let parts: Vec<&str> = differs.iter().map(|d| d.part).collect();
-        assert_eq!(parts, ["size", "entry"]);
-    }
-
-    /// Every kind an account is booked from, through the projection's own
-    /// rows and back: it books the same.
     #[test]
     fn rows_are_the_events_they_were_projected_from() {
         let (venue, alias) = ("derive-xyz", "acct_s1");

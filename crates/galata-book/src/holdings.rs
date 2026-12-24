@@ -1,23 +1,4 @@
-//! **What a holding is a holding of** (`holding-factors`; moved from
-//! galata-risk's `book.rs` by `consolidate-valuation`).
-//!
-//! Every holding of every venue becomes units of its risk factor, its
-//! underlying:
-//!
-//! - **Hyperliquid**, a perpetual: the factor is its ticker, or the HIP-3 name
-//!   without its dex (`xyz:NVDA` is `NVDA`); its units are its signed size.
-//! - **Derive**, any instrument: the factor is the name's first field —
-//!   `BTC-PERP` and `BTC-20261225-60000-P` are both `BTC` — and its units are
-//!   its amount times the venue's stated delta, which Derive states **per
-//!   contract** (a perpetual states delta 1.0 whatever its amount).
-//! - **A spot balance or collateral asset**, on any venue: the factor is the
-//!   asset's name through [`Assets`] (an alias values `UBTC` as `BTC`; a
-//!   stablecoin has none).
-//!
-//! A holding that cannot be named — a factor that cannot be read from its
-//! name, a Derive position without a delta, a token borrowed — is not
-//! guessed: it is an [`Unmeasured`], naming it. [`to_quant`] is the one place
-//! a holding becomes galata-quant's input to value.
+//! Factor units from product terms and token balances.
 
 use galata_quant::valuation;
 
@@ -53,6 +34,10 @@ impl Leg {
 /// One holding, as galata-markets served it.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Holding {
+    /// Reference underlying for a contract. Token balances use the asset table.
+    pub underlying: Option<String>,
+    /// Required to request pricing for an option.
+    pub option: Option<galata_wire::booking::OptionTerms>,
     /// `hyperliquid`, `derive-xyz`, or any venue galata-markets serves.
     pub venue: String,
     /// The account's alias.
@@ -98,32 +83,19 @@ impl Unmeasured {
     }
 }
 
-/// The venues whose positions carry their units as greeks: an amount of the
-/// instrument is not an amount of the underlying.
-fn states_greeks(venue: &str) -> bool {
-    venue.starts_with("derive")
-}
-
-/// A holding's factor, `None` for a stablecoin, or why it has none.
+/// A token is identified by its asset. Derivatives require reference data.
 pub fn factor(h: &Holding, assets: &Assets) -> Result<Option<String>, Unmeasured> {
     let raw = match h.leg {
-        // A Derive spot instrument (`ETH-USDC`) is named as its positions are.
-        Leg::Spot if states_greeks(&h.venue) && h.instrument.contains('-') => {
-            h.instrument.split('-').next().unwrap_or("").to_string()
+        Leg::Spot | Leg::Borrow => {
+            match assets.kind(h.underlying.as_deref().unwrap_or(&h.instrument)) {
+                Kind::Stablecoin => return Ok(None),
+                Kind::Factor(f) => f,
+            }
         }
-        Leg::Spot | Leg::Borrow => match assets.kind(&h.instrument) {
-            Kind::Stablecoin => return Ok(None),
-            Kind::Factor(f) => f,
-        },
-        _ if states_greeks(&h.venue) => h.instrument.split('-').next().unwrap_or("").to_string(),
-        // A HIP-3 name may still carry its dex prefix: `xyz:NVDA` is NVDA.
-        _ => h.instrument.rsplit(':').next().unwrap_or("").to_string(),
+        Leg::Perp | Leg::Option => h.underlying.clone().unwrap_or_default(),
     };
-    if raw.is_empty() || !raw.chars().all(|c| c.is_ascii_alphanumeric()) {
-        return Err(Unmeasured::new(
-            h.name(),
-            "its risk factor cannot be read from its name",
-        ));
+    if raw.is_empty() {
+        return Err(Unmeasured::new(h.name(), "missing reference underlying"));
     }
     Ok(Some(raw))
 }
@@ -135,49 +107,15 @@ pub fn units(h: &Holding) -> Result<f64, Unmeasured> {
             h.name(),
             "a borrowed token: how the venue states a borrow is not yet measured",
         )),
-        Leg::Spot => Ok(h.amount),
-        _ if states_greeks(&h.venue) => match h.delta {
+        Leg::Spot | Leg::Perp => Ok(h.amount),
+        Leg::Option => match h.delta.filter(|d| d.is_finite()) {
             Some(d) => Ok(h.amount * d),
             None => Err(Unmeasured::new(
                 h.name(),
                 "its venue states no delta for it",
             )),
         },
-        _ => Ok(h.amount),
     }
-}
-
-/// **Whether an instrument's name is an option's**: Derive's
-/// `UNDERLYING-YYYYMMDD-STRIKE-C|P` (moved from galata-markets' valuation).
-pub fn is_option_name(name: &str) -> bool {
-    let parts: Vec<&str> = name.split('-').collect();
-    matches!(parts[..], [_, date, _, right]
-        if date.len() == 8
-            && date.chars().all(|c| c.is_ascii_digit())
-            && matches!(right, "C" | "P"))
-}
-
-/// **Where a paper account's instrument trades**: paper fills and positions
-/// name no instrument venue, so it is read from the name: an option or a
-/// `-PERP` is Derive's, spot is Robinhood Crypto's, anything else a
-/// Hyperliquid perpetual (`add-strategy-risk`, moved from galata-markets so
-/// galata-risk names a paper holding as the drill-down does).
-pub fn paper_venue(instrument: &str, leg: Leg) -> &'static str {
-    match leg {
-        Leg::Option => "derive-xyz",
-        Leg::Spot => "rh-crypto",
-        _ if instrument.ends_with("-PERP") || is_option_name(instrument) => "derive-xyz",
-        _ => "hyperliquid",
-    }
-}
-
-/// **Where a paper row's instrument trades**: the venue the row states
-/// (`instrument_venue`, `add-algo-scope`), or, for a row written before rows
-/// stated one, [`paper_venue`]'s reading of its name. The same ticker is on
-/// more than one venue (`BTC` on Hyperliquid and Robinhood Crypto), which
-/// the name alone cannot tell apart.
-pub fn stated_paper_venue<'a>(stated: Option<&'a str>, instrument: &str, leg: Leg) -> &'a str {
-    stated.unwrap_or_else(|| paper_venue(instrument, leg))
 }
 
 /// **A holding as galata-quant values it**: its factor, leg and units, or
@@ -209,6 +147,11 @@ mod tests {
             venue: venue.into(),
             account: "synthetic".into(),
             instrument: instrument.into(),
+            underlying: match instrument {
+                "BTC-PERP" | "BTC-20261225-60000-P" => Some("BTC".into()),
+                "xyz:NVDA" => Some("NVDA".into()),
+                _ => None,
+            },
             leg,
             amount,
             delta,
@@ -275,52 +218,11 @@ mod tests {
     }
 
     #[test]
-    fn an_option_is_known_by_its_name() {
-        assert!(is_option_name("ETH-20261225-2000-C"));
-        assert!(is_option_name("BTC-20261225-60000-P"));
-        for not in [
-            "BTC",
-            "BTC-PERP",
-            "xyz:NVDA",
-            "ETH-2026-2000-C",
-            "ETH-20261225-2000-X",
-        ] {
-            assert!(!is_option_name(not), "{not}");
-        }
-    }
-
-    #[test]
-    fn a_paper_instruments_venue_is_read_from_its_name() {
-        assert_eq!(
-            paper_venue("ETH-20261225-2000-C", Leg::Option),
-            "derive-xyz"
-        );
-        assert_eq!(paper_venue("BTC-PERP", Leg::Perp), "derive-xyz");
-        assert_eq!(
-            stated_paper_venue(Some("derive-xyz"), "BTC", Leg::Perp),
-            "derive-xyz",
-            "a stated venue over the name"
-        );
-        assert_eq!(
-            stated_paper_venue(Some("rh-crypto"), "BTC", Leg::Perp),
-            "rh-crypto"
-        );
-        assert_eq!(
-            stated_paper_venue(None, "BTC-PERP", Leg::Perp),
-            "derive-xyz",
-            "an older row, by its name"
-        );
-        assert_eq!(paper_venue("ETH", Leg::Spot), "rh-crypto");
-        assert_eq!(paper_venue("BTC", Leg::Perp), "hyperliquid");
-        assert_eq!(paper_venue("xyz:NVDA", Leg::Perp), "hyperliquid");
-    }
-
-    #[test]
     fn an_unreadable_name_is_named_as_unvalued() {
         let h = on("hyperliquid", "@107", Leg::Perp, 1.0, None);
         assert_eq!(
             to_quant(&h, &assets()).unwrap_err().why,
-            "its risk factor cannot be read from its name"
+            "missing reference underlying"
         );
         let borrowed = on("hyperliquid", "HYPE", Leg::Borrow, -5.0, None);
         assert!(to_quant(&borrowed, &assets()).is_err());

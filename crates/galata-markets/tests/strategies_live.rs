@@ -29,12 +29,6 @@ use serde_json::{Value, json};
 use support::{Broker, TEST_LEDGER, connect, connect_with};
 use tower::ServiceExt;
 
-/// Whether every account is answered from its bookings: these same tests, run
-/// as `strategies_on_bookings_live` (`add-normalized-trade-model`, task 7.2).
-fn on_bookings() -> bool {
-    module_path!().starts_with("strategies_on_bookings")
-}
-
 struct Stand;
 
 impl SecretSource for Stand {
@@ -123,8 +117,6 @@ struct Rig {
     markets: Arc<Markets>,
     _dir: tempfile::TempDir,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
-    /// A test whose account's bookings are meant not to be complete.
-    incomplete: bool,
 }
 
 async fn rig() -> Rig {
@@ -170,11 +162,6 @@ async fn rig_reading_paper(paper_clients: &'static [&'static str]) -> Rig {
     let mut markets = Markets::over(dir.path().join("tape"));
     markets.bus = Some(bus);
     markets.paper_clients = paper_clients;
-    if on_bookings() {
-        for venue in ["paper", "hyperliquid", "derive-xyz"] {
-            markets.bookings.insert(format!("{venue}/*"));
-        }
-    }
     tape(&markets.tape);
     let markets = Arc::new(markets);
     let app = app(
@@ -187,7 +174,6 @@ async fn rig_reading_paper(paper_clients: &'static [&'static str]) -> Rig {
         markets,
         _dir: dir,
         stop: Some(stop),
-        incomplete: false,
     }
 }
 
@@ -214,10 +200,6 @@ impl Drop for Rig {
     fn drop(&mut self) {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
-        }
-        // Or a test would pass on bookings without having read any.
-        if on_bookings() && !self.incomplete && !std::thread::panicking() {
-            assert_eq!(self.markets.strategies.kept_today(), 0);
         }
     }
 }
@@ -1836,22 +1818,21 @@ fn fill_with(order: &str, side: &str, changed: Value) -> Event {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_accounts_bookings_are_compared_with_todays_fold_and_a_seeded_difference_is_named() {
-    let mut rig = rig().await;
-    rig.incomplete = true;
+async fn risk_positions_follow_bookings_and_incomplete_conversions_withhold_figures() {
+    let rig = rig().await;
     let broker = &rig._broker;
     let path = "/v1/strategies/hyperliquid/acct/bookings";
-    let served = if on_bookings() { "bookings" } else { "today" };
+    let served = "bookings";
     let t = now();
     ledger(broker, t - 9, fill_with("801", "bid", json!({}))).await;
     ledger(broker, t - 8, btc_held("1")).await;
     let same = rig
         .until(path, "watcher", |s, b| {
-            s == StatusCode::OK && b["bookings"] == 1 && b["differences"] == json!([])
+            s == StatusCode::OK && b["bookings"] == 1 && b["risk_positions"][0]["quantity"] == "1"
         })
         .await;
     assert_eq!(same["serving"], served, "{same}");
-    assert_eq!(same["totals"]["today"], same["totals"]["bookings"]);
+    assert_eq!(same["risk_positions"][0]["terms"]["underlying"], "BTC");
     assert_eq!(same["totals"]["bookings"]["fees"], "2", "{same}");
 
     // Seeded: a fee the venue did not state, nothing today and unknown here.
@@ -1863,29 +1844,23 @@ async fn an_accounts_bookings_are_compared_with_todays_fold_and_a_seeded_differe
             b["bookings"] == 2 && b["openings_unknown"] == json!([])
         })
         .await;
-    let fees = differs["differences"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|d| d["part"] == "fees")
-        .unwrap();
-    assert_eq!(fees["ticker"], "BTC", "{differs}");
-    assert_eq!(
-        (&fees["today"], &fees["bookings"]),
-        (&json!("2"), &Value::Null)
-    );
-    assert_eq!(fees["causes"], json!(["fee_not_stated"]), "{differs}");
-    assert_eq!(differs["unexplained"], 0, "{differs}");
+    assert!(differs["totals"]["bookings"]["fees"].is_null());
+    assert_eq!(differs["risk_positions"], json!([]));
     assert_eq!(differs["totals"]["bookings"]["realised"], "1000");
 
-    // A market nothing describes is not booked: the account keeps today's.
+    // A market nothing describes is not booked: the account withholds figures.
     let unlisted = json!({"market": "NEWCOIN"});
     ledger(broker, t - 5, fill_with("803", "bid", unlisted)).await;
     let kept = rig
         .until(path, "watcher", |_, b| b["unconverted"][0]["count"] == 1)
         .await;
-    assert_eq!(kept["serving"], "today", "{kept}");
-    assert_eq!(kept["switched"], on_bookings());
+    assert_eq!(kept["serving"], "unavailable", "{kept}");
+    assert!(kept["risk_positions"].is_null());
     assert_eq!(kept["unconverted"][0]["market"], "NEWCOIN", "{kept}");
-    assert!(kept["unexplained"].as_u64().unwrap() > 0, "{kept}");
+    assert_eq!(
+        rig.ask("GET", "/v1/strategies/hyperliquid/acct", "watcher", None)
+            .await
+            .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
 }

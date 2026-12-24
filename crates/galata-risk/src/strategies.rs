@@ -217,6 +217,13 @@ mod tests {
         Holding {
             venue: venue.into(),
             account: "synthetic".into(),
+            underlying: Some(
+                match instrument {
+                    "BTC-PERP" => "BTC",
+                    other => other,
+                }
+                .into(),
+            ),
             instrument: instrument.into(),
             leg,
             amount,

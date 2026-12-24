@@ -2,11 +2,8 @@
 //! and their positions, prices, daily candles, and galata-risk's own last
 //! published states (`book-risk`: read from galata-markets alone).
 //!
-//! Holdings are read from every account's newest state, on whatever venue
-//! serves them: `positions` rows (a signed `size` of a ticker, Hyperliquid's
-//! shape), `position_state` rows (an `amount` of an instrument with the
-//! venue's greeks, Derive's), `balances` and `collateral` rows (a token held),
-//! and `borrow_lend` rows (a token borrowed, named and not counted).
+//! Contract quantities and terms come from bookings. Account state supplies
+//! the cross-check, option Greeks, balances, collateral and borrowing.
 
 use std::collections::BTreeMap;
 
@@ -25,8 +22,6 @@ pub struct Markets {
     base: String,
     token: String,
     http: reqwest::Client,
-    /// Options' reference data, kept once read.
-    references: std::sync::Mutex<BTreeMap<String, Reference>>,
 }
 
 /// An option's newest pricing and mark, as capture serves them.
@@ -74,62 +69,87 @@ fn greeks_read_micros(now: &Value) -> Option<i64> {
 /// Each strategy's units by factor, or why it cannot be measured.
 pub type StrategyUnits = BTreeMap<String, Result<BTreeMap<String, f64>, Vec<Unmeasured>>>;
 
-/// **A paper account's holdings**: paper states every position as a
-/// `positions` row and every spot token as a `balances` row, whatever the
-/// instrument's venue. A position is named under the venue its row states,
-/// or for an older row the venue its name implies (galata-book's
-/// `stated_paper_venue`), as the drill-down names it; a balance by its name. An option's
-/// delta is filled in from its pricing when it is measured.
-fn paper_holdings(alias: &str, now: &Value) -> Vec<Holding> {
-    let rows = |kind: &str| {
-        now["kinds"][kind]["rows"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-    };
+use galata_wire::booking::{Contract, RiskPosition};
+
+/// Join current Greeks to booked contracts. A stale or incomplete side of
+/// the join must never turn a missing exposure into zero.
+pub(crate) fn positions(
+    venue: &str,
+    alias: &str,
+    now: &Value,
+    mut booked: Vec<RiskPosition>,
+) -> Result<Vec<Holding>, String> {
     let mut out = Vec::new();
-    for row in rows("positions") {
-        if let (Some(ticker), Some(size)) = (row["ticker"].as_str(), number(&row["size"]))
-            && size != 0.0
-        {
-            let leg = if galata_book::holdings::is_option_name(ticker) {
-                Leg::Option
+    for (kind, field) in [("positions", "size"), ("position_state", "amount")] {
+        for row in now["kinds"][kind]["rows"].as_array().into_iter().flatten() {
+            let invalid = || format!("{venue}/{alias}: invalid {kind} row");
+            let size = &row[field];
+            let q: galata_wire::Num = size
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| size.to_string())
+                .parse()
+                .map_err(|_| invalid())?;
+            if q.is_zero() {
+                continue;
+            }
+            let ticker = row["ticker"].as_str().ok_or_else(invalid)?;
+            let stated = if venue == PAPER {
+                row["instrument_venue"].as_str()
             } else {
-                Leg::Perp
+                Some(venue)
             };
-            let venue = galata_book::holdings::stated_paper_venue(
-                row["instrument_venue"].as_str(),
-                ticker,
-                leg,
-            );
+            let mut matches = booked.iter().enumerate().filter(|(_, p)| {
+                let id = &p.terms.instrument;
+                id.market == ticker
+                    && stated.is_none_or(|v| v == id.venue.as_str())
+                    && id.dex.as_deref() == row["dex"].as_str()
+            });
+            let mismatch = || format!("{venue}/{alias}: bookings disagree with {ticker}");
+            let (i, p) = matches.next().ok_or_else(mismatch)?;
+            if matches.next().is_some()
+                || q != p.quantity
+                || p.terms.multiplier <= galata_wire::Num::ZERO
+                || p.terms.underlying.is_empty()
+            {
+                return Err(mismatch());
+            }
+            let RiskPosition { terms, quantity } = booked.swap_remove(i);
+            let (leg, option) = match terms.contract {
+                Contract::Perpetual => (Leg::Perp, None),
+                Contract::Option(o) => (Leg::Option, Some(o)),
+                Contract::Spot => (Leg::Spot, None),
+            };
             out.push(Holding {
-                venue: venue.into(),
+                venue: terms.instrument.venue.to_string(),
                 account: alias.into(),
                 instrument: ticker.into(),
+                underlying: Some(terms.underlying),
+                option,
                 leg,
-                amount: size,
-                // Derive states a perpetual's delta as 1 per contract.
-                delta: (venue == OPTIONS_VENUE && leg == Leg::Perp).then_some(1.0),
-                ..Default::default()
+                amount: quantity
+                    .checked_mul(terms.multiplier)
+                    .ok_or_else(invalid)?
+                    .to_string()
+                    .parse()
+                    .map_err(|_| invalid())?,
+                delta: if leg == Leg::Option {
+                    number(&row["delta"])
+                } else {
+                    Some(1.0)
+                },
+                gamma: number(&row["gamma"]),
+                vega: number(&row["vega"]),
+                theta: number(&row["theta"]),
             });
         }
     }
-    for row in rows("balances") {
-        if let (Some(asset), Some(amount)) = (row["asset"].as_str(), number(&row["total"]))
-            && amount != 0.0
-        {
-            out.push(Holding {
-                venue: galata_book::holdings::paper_venue(asset, Leg::Spot).into(),
-                account: alias.into(),
-                instrument: asset.into(),
-                leg: Leg::Spot,
-                amount,
-                ..Default::default()
-            });
-        }
+    if !booked.is_empty() {
+        return Err(format!(
+            "{venue}/{alias}: booked positions absent from current state"
+        ));
     }
-    out.sort_by(|a, b| (&a.venue, &a.instrument).cmp(&(&b.venue, &b.instrument)));
-    out
+    Ok(out)
 }
 
 /// `/v1/strategies/{venue}/{alias}`' answer as each strategy's units. A
@@ -203,47 +223,21 @@ fn option_quotes(answer: &Value) -> BTreeMap<String, OptionQuote> {
     out
 }
 
-/// `/v1/instruments/{venue}/{ticker}`'s answer as an option's terms; `None`
-/// unless it states a strike, a right and an expiry time.
-fn reference(view: &Value) -> Option<Reference> {
-    let r = &view["reference"];
-    Some(Reference {
-        strike: number(&r["strike"])?,
-        call: match r["right"].as_str()? {
-            "call" => true,
-            "put" => false,
-            _ => return None,
-        },
-        expiry_micros: r["expiry_micros"].as_i64()?,
-    })
+impl Reference {
+    /// The same recorded option terms as used for the position and watchlist.
+    pub fn of(h: &Holding) -> Option<Self> {
+        let option = h.option.as_ref()?;
+        Some(Self {
+            strike: option.strike.to_string().parse().ok()?,
+            call: option.right == galata_wire::booking::Right::Call,
+            expiry_micros: option.expiry_micros,
+        })
+    }
 }
 
 fn number(v: &Value) -> Option<f64> {
     v.as_f64()
         .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-}
-
-/// A `position_state` row (Derive's shape: an `amount` of an instrument with
-/// the venue's greeks) as a holding; `None` for a row with no amount.
-fn position_state(venue: &str, alias: &str, row: &Value) -> Option<Holding> {
-    let name = row["ticker"].as_str()?;
-    let amount = number(&row["amount"]).filter(|a| *a != 0.0)?;
-    let leg = match row["instrument_type"].as_str() {
-        Some("perp") => Leg::Perp,
-        Some("option") => Leg::Option,
-        _ => Leg::Spot,
-    };
-    Some(Holding {
-        venue: venue.into(),
-        account: alias.into(),
-        instrument: name.into(),
-        leg,
-        amount,
-        delta: number(&row["delta"]),
-        gamma: number(&row["gamma"]),
-        vega: number(&row["vega"]),
-        theta: number(&row["theta"]),
-    })
 }
 
 impl Markets {
@@ -260,7 +254,6 @@ impl Markets {
             base: base.trim_end_matches('/').to_string(),
             token,
             http,
-            references: std::sync::Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -291,31 +284,43 @@ impl Markets {
     /// paper account, marked paper or under the venue `paper`, never enters
     /// the real book.
     pub async fn books(&self) -> Result<Books, String> {
-        let listing = self.get("/v1/accounts").await?.unwrap_or(Value::Null);
+        let listing = self
+            .get("/v1/accounts")
+            .await?
+            .ok_or("missing account listing")?;
         let mut books = Books::default();
-        for account in listing["accounts"].as_array().cloned().unwrap_or_default() {
+        for account in listing["accounts"]
+            .as_array()
+            .ok_or("invalid account listing")?
+        {
             let (Some(venue), Some(alias)) = (account["venue"].as_str(), account["alias"].as_str())
             else {
-                continue;
+                return Err("account without venue or alias".into());
             };
-            if account["paper"] == true || venue == PAPER {
-                if let Some(now) = self
-                    .get(&format!("/v1/accounts/{venue}/{alias}/now"))
-                    .await?
-                {
-                    books
-                        .paper
-                        .insert(alias.to_string(), paper_holdings(alias, &now));
-                }
-                continue;
-            }
-            let out = &mut books.real;
-            let Some(now) = self
+            let paper = account["paper"] == true || venue == PAPER;
+            let missing = || format!("missing account data for {venue}/{alias}");
+            let now = self
                 .get(&format!("/v1/accounts/{venue}/{alias}/now"))
                 .await?
-            else {
-                continue;
+                .ok_or_else(missing)?;
+            let mut report = self
+                .get(&format!("/v1/strategies/{venue}/{alias}/bookings"))
+                .await?
+                .ok_or_else(missing)?;
+            if !now["kinds"].is_object() {
+                return Err(missing());
+            }
+            if !report["incomplete"].is_null() {
+                return Err(format!("{venue}/{alias}: {}", report["incomplete"]));
+            }
+            let booked = serde_json::from_value(report["risk_positions"].take())
+                .map_err(|e| format!("{venue}/{alias}: {e}"))?;
+            let out = if paper {
+                books.paper.entry(alias.into()).or_default()
+            } else {
+                &mut books.real
             };
+            out.extend(positions(venue, alias, &now, booked)?);
             let rows = |kind: &str| {
                 now["kinds"][kind]["rows"]
                     .as_array()
@@ -330,23 +335,11 @@ impl Markets {
                 amount,
                 ..Default::default()
             };
-            for row in rows("positions") {
-                if let (Some(ticker), Some(size)) = (row["ticker"].as_str(), number(&row["size"]))
-                    && size != 0.0
-                {
-                    out.push(held(ticker, Leg::Perp, size));
-                }
-            }
             if let Some(read) = greeks_read_micros(&now) {
                 books
                     .greeks_read
                     .insert((venue.to_string(), alias.to_string()), read);
             }
-            out.extend(
-                rows("position_state")
-                    .iter()
-                    .filter_map(|row| position_state(venue, alias, row)),
-            );
             // Spot balances (Hyperliquid) and collateral (Derive): the token
             // held, `total` including what is supplied to lending
             // (extend-book-risk D2, measured 2026-11-29).
@@ -455,29 +448,6 @@ impl Markets {
         Ok(option_quotes(&answer))
     }
 
-    /// An option's strike, right and expiry time, as its reference data
-    /// states them; read once per instrument per process (they do not
-    /// change). `None` while capture has recorded no reference for it.
-    pub async fn reference(&self, ticker: &str) -> Result<Option<Reference>, String> {
-        if let Some(r) = self.references.lock().expect("unpoisoned").get(ticker) {
-            return Ok(Some(r.clone()));
-        }
-        let Some(view) = self
-            .get(&format!("/v1/instruments/{OPTIONS_VENUE}/{ticker}"))
-            .await?
-        else {
-            return Ok(None);
-        };
-        let found = reference(&view);
-        if let Some(r) = &found {
-            self.references
-                .lock()
-                .expect("unpoisoned")
-                .insert(ticker.to_string(), r.clone());
-        }
-        Ok(found)
-    }
-
     /// Add an option to the shared watchlist (`option-risk`, design D7).
     pub async fn watch(&self, ask: Value) -> Result<crate::follow::Added, String> {
         let response = self
@@ -512,32 +482,78 @@ impl Markets {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
+    pub(crate) fn position(v: &str, t: &str, u: &str, q: &str, option: bool) -> RiskPosition {
+        use galata_wire::booking::*;
+        let contract = if option {
+            Contract::Option(OptionTerms {
+                strike: 2200.into(),
+                right: Right::Call,
+                expiry_micros: 1798185600000000,
+            })
+        } else {
+            Contract::Perpetual
+        };
+        RiskPosition {
+            quantity: q.parse().unwrap(),
+            terms: Terms {
+                instrument: InstrumentId::new(galata_wire::Venue::new(v).unwrap(), None, t),
+                contract,
+                underlying: u.into(),
+                quote: "USD".into(),
+                settlement: "USDC".into(),
+                multiplier: 1.into(),
+            },
+        }
+    }
+
     #[test]
-    fn a_paper_position_is_named_by_the_venue_its_row_states() {
-        let now = json!({"kinds": {"positions": {"rows": [
-            {"ticker": "BTC", "size": "0.5", "instrument_venue": "derive-xyz"},
-            {"ticker": "BTC-PERP", "size": "-0.5"},
-            {"ticker": "ETH", "size": "1"},
-        ]}}});
-        let held = paper_holdings("alpha", &now);
-        let venues: Vec<(&str, &str)> = held
-            .iter()
-            .map(|h| (h.instrument.as_str(), h.venue.as_str()))
-            .collect();
+    fn exact_quantities_and_instrument_identity_are_required() {
+        let mut p = position("hyperliquid", "BTC", "BTC", "1.0000000000000001", false);
+        let now = btc("1");
+        assert!(positions("hyperliquid", "acct", &now, vec![p.clone()]).is_err());
+        p.quantity = 1.into();
+        assert!(positions("derive-xyz", "acct", &now, vec![p.clone()]).is_err());
+        p.terms.instrument.dex = Some("xyz".into());
+        assert!(positions("hyperliquid", "acct", &now, vec![p]).is_err());
+    }
+
+    #[test]
+    fn require_exact_booking_and_match_opaque_contracts() {
+        let now = btc("1");
+        let mut p = position("derive-xyz", "BTC", "ETH", "1", true);
+        p.terms.multiplier = 2.into();
+        assert!(positions(PAPER, "a", &now, vec![]).is_err());
+        assert!(positions(PAPER, "a", &btc("2"), vec![p.clone()]).is_err());
+        assert!(positions(PAPER, "a", &btc("0"), vec![p.clone()]).is_err());
+        assert!(positions(PAPER, "a", &now, vec![p.clone(), p.clone()]).is_err());
+        let h = positions(PAPER, "a", &now, vec![p]).unwrap().pop().unwrap();
         assert_eq!(
-            venues,
-            vec![
-                ("BTC", "derive-xyz"),
-                ("BTC-PERP", "derive-xyz"),
-                ("ETH", "hyperliquid"),
-            ],
-            "stated first; an older row by its name"
+            (h.leg, h.amount, h.underlying.as_deref()),
+            (Leg::Option, 2., Some("ETH"))
         );
-        assert_eq!(held[0].delta, Some(1.0), "a Derive perpetual's delta");
+    }
+
+    fn state(row: Value, q: &str, option: bool) -> Holding {
+        let p = position(
+            "derive-xyz",
+            row["ticker"].as_str().unwrap(),
+            "ETH",
+            q,
+            option,
+        );
+        positions(
+            "derive-xyz",
+            "sub1",
+            &json!({"kinds":{"position_state":{"rows":[row]}}}),
+            vec![p],
+        )
+        .unwrap()
+        .pop()
+        .unwrap()
     }
 
     #[test]
@@ -547,7 +563,7 @@ mod tests {
             "amount": "-3", "delta": "0.41", "gamma": "0.0012",
             "vega": "2.1", "theta": "-1.75",
         });
-        let h = position_state("derive-xyz", "sub1", &row).unwrap();
+        let h = state(row, "-3", true);
         assert_eq!(h.leg, Leg::Option);
         assert_eq!(h.amount, -3.0);
         assert_eq!(h.theta, Some(-1.75));
@@ -561,7 +577,7 @@ mod tests {
     fn a_row_without_a_theta_leaves_it_absent() {
         let row =
             json!({"ticker": "ETH-PERP", "instrument_type": "perp", "amount": 1.5, "delta": 1});
-        let h = position_state("derive-xyz", "sub1", &row).unwrap();
+        let h = state(row, "1.5", false);
         assert_eq!(h.leg, Leg::Perp);
         assert_eq!(h.theta, None);
     }
@@ -601,26 +617,33 @@ mod tests {
 
     #[test]
     fn an_options_reference_is_its_strike_right_and_expiry() {
-        let view = json!({"venue": "derive-xyz", "ticker": "ETH-20261225-2200-P", "reference": {
-            "contract_type": "option", "strike": "2200", "right": "put",
-            "expiry_micros": 1_798_185_600_000_000_i64,
-        }});
+        let mut h = state(json!({"ticker":"opaque","amount":"1"}), "1", true);
+        h.option.as_mut().unwrap().right = galata_wire::booking::Right::Put;
         assert_eq!(
-            reference(&view),
+            Reference::of(&h),
             Some(Reference {
-                strike: 2200.0,
+                strike: 2200.,
                 call: false,
-                expiry_micros: 1_798_185_600_000_000
+                expiry_micros: 1798185600000000
             })
         );
-        let perp = json!({"reference": {"contract_type": "perpetual"}});
-        assert_eq!(reference(&perp), None);
+        h.option = None;
+        assert_eq!(Reference::of(&h), None);
     }
 
     #[test]
     fn a_row_with_no_amount_is_no_holding() {
         let row = json!({"ticker": "ETH-PERP", "instrument_type": "perp", "amount": "0"});
-        assert_eq!(position_state("derive-xyz", "sub1", &row), None);
+        assert!(
+            positions(
+                "derive-xyz",
+                "sub1",
+                &json!({"kinds":{"position_state":{"rows":[row]}}}),
+                vec![]
+            )
+            .unwrap()
+            .is_empty()
+        );
     }
 
     #[test]
@@ -679,6 +702,14 @@ mod tests {
                 {"venue": "hyperliquid", "alias": "acct", "paper": false},
                 {"venue": "paper", "alias": "alpha", "paper": true},
             ]})),
+            "/v1/strategies/hyperliquid/acct/bookings" => Some(json!({"risk_positions":[
+                position("hyperliquid","BTC","BTC","1",false)
+            ]})),
+            "/v1/strategies/paper/alpha/bookings" => Some(json!({"risk_positions":[
+                position("hyperliquid","BTC","BTC","2",false),
+                position("derive-xyz","ETH-20261225-2000-C","ETH","-3",true),
+                position("derive-xyz","BTC-PERP","BTC","0.5",false)
+            ]})),
             "/v1/accounts/hyperliquid/acct/now" => Some(btc("1")),
             "/v1/accounts/paper/alpha/now" => Some(json!({"kinds": {
                 "positions": {"rows": [
@@ -713,7 +744,7 @@ mod tests {
         assert_eq!((perp.venue.as_str(), perp.delta), ("derive-xyz", Some(1.0)));
         assert_eq!(
             (by("ETH").venue.as_str(), by("ETH").leg),
-            ("rh-crypto", Leg::Spot)
+            ("paper", Leg::Spot)
         );
         assert_eq!(
             by("USDC").leg,
@@ -776,6 +807,14 @@ mod tests {
         let perp = |instrument: &str, amount: f64| Holding {
             venue: "hyperliquid".into(),
             account: "acct".into(),
+            underlying: Some(
+                if instrument == "xyz:30Y" {
+                    "30Y"
+                } else {
+                    instrument
+                }
+                .into(),
+            ),
             instrument: instrument.into(),
             leg: Leg::Perp,
             amount,

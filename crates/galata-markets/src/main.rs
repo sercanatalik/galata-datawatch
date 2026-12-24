@@ -160,9 +160,6 @@ async fn serve(listen: &str) -> Result<(), String> {
     let settings = galata_markets::settings_of(config.markets.as_ref())?;
     markets.algo_orders_per_minute = settings.algo_orders_per_minute;
     markets.algo_report_allowance_secs = settings.algo_report_allowance_secs;
-    // The accounts whose strategies are answered from bookings
-    // (add-normalized-trade-model): none until one is named.
-    markets.bookings = settings.bookings.clone();
     // The real accounts galata-exec trades: the only ones an algo's record may
     // name (add-hyperliquid-algo-execution).
     markets.exec_accounts = galata_markets::exec_accounts_of(config.exec.as_ref())?;

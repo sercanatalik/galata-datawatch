@@ -250,6 +250,7 @@ mod tests {
         let held = [Holding {
             venue: "hyperliquid".into(),
             account: "acct".into(),
+            underlying: Some("ETH".into()),
             instrument: "ETH".into(),
             amount: -2.0,
             ..Default::default()
@@ -357,8 +358,16 @@ mod tests {
     #[test]
     fn schema_3_still_carries_the_breakdown_the_options_and_the_stablecoins() {
         let h = |instrument: &str, leg: Leg, amount: f64| Holding {
+            option: None,
             venue: "derive-xyz".into(),
             account: "sub1".into(),
+            underlying: Some(
+                match instrument {
+                    "ETH-20261225-2000-C" | "ETH-PERP" => "ETH",
+                    other => other,
+                }
+                .into(),
+            ),
             instrument: instrument.into(),
             leg,
             amount,

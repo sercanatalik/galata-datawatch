@@ -6,12 +6,7 @@
 //! holds that it has not yet seen accepted. It **never removes an entry**:
 //! expired ones stay for the user (`dynamic-watchlist-on-bus`).
 //!
-//! The add is built from the venue's name: `ETH-20261225-2200-C` is
-//! underlying `ETH`, expiry `2026-12-25`, strike `"2200"`, a call. A
-//! fractional strike spells its point `_` (`ADA-20261127-0_15-C`). It is the
-//! inverse of `galata_wire::watchlist::derive_option_name`, and
-//! galata-markets checks it against the venue's listing. Reference data cannot
-//! be used: galata-markets has none for an option capture does not yet follow.
+//! Watchlist requests use the reference attached to the booking.
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -29,35 +24,15 @@ pub enum Added {
     Already,
 }
 
-/// The watchlist add for a Derive option's name, or `None` for a name of
-/// another shape.
-pub fn ask(name: &str) -> Option<Value> {
-    let parts: Vec<&str> = name.split('-').collect();
-    let [underlying, date, strike, right] = parts.as_slice() else {
-        return None;
-    };
-    let underlying_ok =
-        !underlying.is_empty() && underlying.chars().all(|c| c.is_ascii_alphanumeric());
-    let date_ok = date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit());
-    let strike = strike.replace('_', ".");
-    let strike_ok = !strike.is_empty()
-        && strike.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-        && strike.matches('.').count() <= 1;
-    let right = match *right {
-        "C" => "call",
-        "P" => "put",
-        _ => return None,
-    };
-    if !(underlying_ok && date_ok && strike_ok) {
-        return None;
-    }
-    Some(json!({
-        "venue": OPTIONS_VENUE,
-        "underlying": underlying,
-        "expiry": format!("{}-{}-{}", &date[..4], &date[4..6], &date[6..]),
-        "strike": strike,
-        "right": right,
-    }))
+/// Request pricing using explicit terms, even for an opaque market identifier.
+pub fn ask(h: &Holding) -> Option<Value> {
+    let terms = h.option.as_ref()?;
+    let expiry = jiff::Timestamp::from_microsecond(terms.expiry_micros).ok()?;
+    Some(
+        json!({"venue": OPTIONS_VENUE, "underlying":h.underlying.as_ref()?,
+        "expiry":expiry.strftime("%Y-%m-%d").to_string(),
+        "strike":terms.strike.normalize().to_string(),"right":terms.right}),
+    )
 }
 
 /// galata-markets' answer to an add: 201 is new, 200 with
@@ -91,20 +66,17 @@ impl Follower {
         Fut: Future<Output = Result<Added, String>>,
     {
         let mut failed = Vec::new();
-        let held: BTreeSet<&str> = holdings
+        let held: std::collections::BTreeMap<&str, &Holding> = holdings
             .iter()
             .filter(|h| h.leg == Leg::Option && h.venue == OPTIONS_VENUE)
-            .map(|h| h.instrument.as_str())
+            .map(|h| (h.instrument.as_str(), h))
             .collect();
-        for name in held {
+        for (name, h) in held {
             if self.accepted.contains(name) {
                 continue;
             }
-            let Some(body) = ask(name) else {
-                failed.push((
-                    name.to_string(),
-                    "its name is not a Derive option's".to_string(),
-                ));
+            let Some(body) = ask(h) else {
+                failed.push((name.to_string(), "missing option terms".to_string()));
                 continue;
             };
             match add(body).await {
@@ -128,6 +100,15 @@ mod tests {
             venue: OPTIONS_VENUE.into(),
             account: "sub1".into(),
             instrument: name.into(),
+            underlying: Some("ETH".into()),
+            option: Some(galata_wire::booking::OptionTerms {
+                strike: 2200.into(),
+                right: galata_wire::booking::Right::Call,
+                expiry_micros: "2026-12-25T08:00:00Z"
+                    .parse::<jiff::Timestamp>()
+                    .unwrap()
+                    .as_microsecond(),
+            }),
             leg: Leg::Option,
             amount: -1.0,
             delta: Some(0.3),
@@ -136,22 +117,18 @@ mod tests {
     }
 
     #[test]
-    fn an_add_is_built_from_the_venues_name() {
+    fn an_add_uses_terms_even_with_an_opaque_name() {
         assert_eq!(
-            ask("ETH-20261225-2200-C"),
+            ask(&option("opaque")),
             Some(
                 json!({"venue": "derive-xyz", "underlying": "ETH", "expiry": "2026-12-25", "strike": "2200", "right": "call"})
             )
         );
-        assert_eq!(ask("ADA-20261127-0_15-P").unwrap()["strike"], "0.15");
-        for bad in [
-            "ETH-PERP",
-            "ETH-2026122-2200-C",
-            "ETH-20261225-2200-X",
-            "ETH-20261225--C",
-        ] {
-            assert_eq!(ask(bad), None, "{bad}");
-        }
+        let mut h = option("opaque");
+        h.option.as_mut().unwrap().strike = "0.15".parse().unwrap();
+        assert_eq!(ask(&h).unwrap()["strike"], "0.15");
+        h.option = None;
+        assert_eq!(ask(&h), None);
     }
 
     #[test]

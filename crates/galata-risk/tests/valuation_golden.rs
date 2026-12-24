@@ -29,6 +29,15 @@ fn holding(venue: &str, instrument: &str, leg: Leg, amount: f64) -> Holding {
     Holding {
         venue: venue.into(),
         account: "synthetic".into(),
+        underlying: Some(
+            match instrument {
+                "ETH-20270129-2500-P" | "ETH-20270129-3500-C" => "ETH",
+                "BTC-20261225-100000-C" | "BTC-20261225-60000-P" | "BTC-PERP" => "BTC",
+                "xyz:NVDA" => "NVDA",
+                other => other,
+            }
+            .into(),
+        ),
         instrument: instrument.into(),
         leg,
         amount,

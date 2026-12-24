@@ -428,12 +428,16 @@ async fn option_risk(
     names.sort();
     names.dedup();
     let quotes = markets.option_quotes(&names).await?;
-    let mut references = BTreeMap::new();
-    for name in &names {
-        if let Some(r) = markets.reference(name).await? {
-            references.insert(name.clone(), r);
-        }
-    }
+    let references = holdings
+        .iter()
+        .filter(|h| h.venue == OPTIONS_VENUE && h.leg == Leg::Option)
+        .filter_map(|h| {
+            Some((
+                h.instrument.clone(),
+                galata_risk::markets::Reference::of(h)?,
+            ))
+        })
+        .collect();
     let measured = nonlinear::measure(&nonlinear::Inputs {
         holdings,
         prices,

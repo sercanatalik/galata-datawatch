@@ -5,7 +5,7 @@
 //! - [`assets`]: how an asset is named, through the committed `[risk_assets]`
 //!   table: a stablecoin carries no factor, an alias values a wrapped token as
 //!   its underlying;
-//! - [`holdings`]: what a holding is a holding of, by venue: its factor, its
+//! - [`holdings`]: what a holding is a holding of, by product: its factor, its
 //!   leg and its units, and [`holdings::to_quant`], the one place a holding
 //!   becomes galata-quant's input to value;
 //! - [`spot`]: a Hyperliquid spot pair named by its token;

@@ -284,6 +284,7 @@ mod tests {
         let h = |i: &str, a: f64| Holding {
             venue: "hyperliquid".into(),
             account: "acct".into(),
+            underlying: Some(i.into()),
             instrument: i.into(),
             amount: a,
             ..Default::default()
@@ -298,6 +299,61 @@ mod tests {
             ("NVDA".into(), 180.0),
         ]
         .into()
+    }
+
+    #[test]
+    fn booking_risk_matches_pre_cutover_measurement() {
+        use crate::markets::{positions, tests::position};
+        use serde_json::json;
+        // Recorded with the pre-cutover reader on the same synthetic paths.
+        let state = json!({"kinds":{"positions":{"rows":[
+            {"ticker":"BTC","size":"1"}, {"ticker":"ETH","size":"-10"},
+            {"ticker":"NVDA","size":"50"}
+        ]}}});
+        let booked = vec![
+            position("hyperliquid", "BTC", "BTC", "1", false),
+            position("hyperliquid", "ETH", "ETH", "-10", false),
+            position("hyperliquid", "NVDA", "NVDA", "50", false),
+        ];
+        let mut held = positions("hyperliquid", "acct", &state, booked).unwrap();
+        let market = "ETH-20261225-2000-C";
+        held.extend(
+            positions(
+                "derive-xyz",
+                "sub1",
+                &json!({"kinds":{"position_state":{"rows":[
+                    {"ticker":market,"amount":"-10","delta":"0.3","gamma":"0.001","vega":"3"}
+                ]}}}),
+                vec![position("derive-xyz", market, "ETH", "-10", true)],
+            )
+            .unwrap(),
+        );
+        let history = [
+            ("BTC".into(), walk(200, 1, 90_000.0)),
+            ("ETH".into(), walk(200, 2, 1_600.0)),
+            ("NVDA".into(), walk(200, 3, 180.0)),
+        ]
+        .into();
+        let b = book(&held, &priced(), &Assets::default());
+        let r = risk(&b, &history).unwrap();
+        let o = options(&held, &priced(), &Assets::default(), Some(&r), 5.0);
+        assert_eq!(
+            b.exposures,
+            [
+                ("BTC".into(), 90000.),
+                ("ETH".into(), -20800.),
+                ("NVDA".into(), 9000.)
+            ]
+            .into()
+        );
+        assert_eq!((b.gross_usd, b.net_usd), (Some(119800.), Some(78200.)));
+        assert!((r.var_99_usd - 3593.0667548925744).abs() < 1e-9);
+        assert_eq!(
+            (o.underlyings[0].gamma, o.underlyings[0].vega),
+            (Some(-0.01), Some(-30.))
+        );
+        assert!((o.gamma_loss_99_usd.unwrap() - 10.792538737068215).abs() < 1e-10);
+        assert_eq!(o.vega_loss_usd, Some(150.));
     }
 
     #[test]
@@ -353,6 +409,8 @@ mod tests {
         Holding {
             venue: "derive-xyz".into(),
             account: "sub1".into(),
+            underlying: Some(factor.into()),
+            option: None,
             instrument: format!("{factor}-20261225-2000-C"),
             leg: Leg::Option,
             amount,
@@ -469,6 +527,7 @@ mod tests {
         let h = Holding {
             venue: "hyperliquid".into(),
             account: "acct".into(),
+            underlying: Some("BTC".into()),
             instrument: "BTC".into(),
             amount: 1.0,
             ..Default::default()

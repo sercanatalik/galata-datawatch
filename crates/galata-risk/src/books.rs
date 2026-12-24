@@ -360,6 +360,7 @@ mod tests {
         Holding {
             venue: venue.into(),
             account: account.into(),
+            underlying: Some(instrument.into()),
             instrument: instrument.into(),
             leg: Leg::Perp,
             amount,
@@ -521,6 +522,7 @@ mod tests {
         galata_book::holdings::Holding {
             venue: "derive-xyz".into(),
             account: account.into(),
+            underlying: Some("ETH".into()),
             instrument: "ETH-20261225-2000-C".into(),
             leg: galata_book::holdings::Leg::Option,
             amount,

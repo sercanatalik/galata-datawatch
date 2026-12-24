@@ -4,14 +4,7 @@
 //! Every holding of every venue galata-markets serves becomes units of its
 //! risk factor, its underlying:
 //!
-//! - **Hyperliquid**, a perpetual: the factor is its ticker, `BTC`, or the
-//!   HIP-3 name without its dex (`xyz:NVDA` is served as ticker `NVDA`, dex
-//!   `xyz`); its units are its signed size.
-//! - **Derive**, any instrument: the factor is the name's first field —
-//!   `BTC-PERP` and `BTC-20261225-60000-P` are both `BTC` — and its units are
-//!   its amount times the venue's stated delta, which Derive states **per
-//!   contract** (measured 2026-11-28: a perpetual states delta 1.0 whatever its
-//!   amount, a put the delta of one put; `design/measured.md`).
+//! - A derivative uses the booked underlying and the option delta where applicable.
 //! - **A spot balance or collateral asset**, on any venue: the factor is the
 //!   asset's name through [`Assets`] (an alias values `UBTC` as `BTC`; a
 //!   stablecoin has none and is listed apart); its units are its amount.
@@ -22,10 +15,7 @@
 //! hedged book still shows its size. The basis breakdown is the same fold by
 //! leg, so a factor's net is, by construction, the exposure the VaR uses.
 //!
-//! A holding that cannot be valued — a factor that cannot be read from its
-//! name, a Derive position without a delta, a factor with no price, a token
-//! borrowed — is not guessed: it is a reason the book is unmeasured, naming
-//! it.
+//! A missing underlying, option delta or price leaves the holding unmeasured.
 
 use std::collections::BTreeMap;
 
@@ -180,6 +170,7 @@ mod tests {
         Holding {
             venue: "hyperliquid".into(),
             account: "acct".into(),
+            underlying: Some(instrument.into()),
             instrument: instrument.into(),
             amount,
             ..Default::default()
@@ -190,6 +181,7 @@ mod tests {
         Holding {
             venue: venue.into(),
             account: "a".into(),
+
             instrument: asset.into(),
             leg: Leg::Spot,
             amount,
@@ -197,16 +189,19 @@ mod tests {
         }
     }
 
-    fn derive(instrument: &str, amount: f64, delta: Option<f64>) -> Holding {
+    fn derive(
+        underlying: &str,
+        leg: Leg,
+        instrument: &str,
+        amount: f64,
+        delta: Option<f64>,
+    ) -> Holding {
         Holding {
             venue: "derive-xyz".into(),
             account: "sub1".into(),
+            underlying: Some(underlying.into()),
             instrument: instrument.into(),
-            leg: if instrument.ends_with("-PERP") {
-                Leg::Perp
-            } else {
-                Leg::Option
-            },
+            leg,
             amount,
             delta,
             ..Default::default()
@@ -229,7 +224,10 @@ mod tests {
 
     #[test]
     fn a_hedge_across_venues_nets_and_gross_counts_both() {
-        let b = of(&[hl("BTC", 2.0), derive("BTC-PERP", -0.5, Some(1.0))]);
+        let b = of(&[
+            hl("BTC", 2.0),
+            derive("BTC", Leg::Perp, "BTC-PERP", -0.5, Some(1.0)),
+        ]);
         assert_eq!(b.exposures["BTC"], 1.5 * 90_000.0);
         assert_eq!(b.gross_usd, Some(2.5 * 90_000.0));
         assert!(b.unmeasured.is_empty());
@@ -258,14 +256,31 @@ mod tests {
     #[test]
     fn an_option_counts_by_its_delta_per_contract() {
         // Per contract: a short put of 10 contracts at delta −0.3 is long 3 ETH.
-        let b = of(&[derive("ETH-20261225-2000-P", -10.0, Some(-0.3))]);
+        let b = of(&[derive(
+            "ETH",
+            Leg::Option,
+            "ETH-20261225-2000-P",
+            -10.0,
+            Some(-0.3),
+        )]);
         assert!((b.exposures["ETH"] - 3.0 * 1_600.0).abs() < 1e-9);
     }
 
     #[test]
-    fn a_hip3_market_is_its_ticker_without_the_dex() {
+    fn a_hip3_market_uses_the_reference_underlying() {
         let a = Assets::default();
-        assert_eq!(factor(&hl("xyz:NVDA", 1.0), &a).unwrap().unwrap(), "NVDA");
+        assert_eq!(
+            factor(
+                &Holding {
+                    underlying: Some("NVDA".into()),
+                    ..hl("xyz:NVDA", 1.0)
+                },
+                &a
+            )
+            .unwrap()
+            .unwrap(),
+            "NVDA"
+        );
         assert_eq!(factor(&hl("NVDA", 1.0), &a).unwrap().unwrap(), "NVDA");
     }
 
@@ -273,7 +288,7 @@ mod tests {
     fn what_cannot_be_valued_is_named_and_withholds_the_gross() {
         let b = of(&[
             hl("BTC", 1.0),
-            derive("ETH-20261225-2000-P", -10.0, None),
+            derive("ETH", Leg::Option, "ETH-20261225-2000-P", -10.0, None),
             hl("SOL", 3.0),
         ]);
         assert_eq!(b.gross_usd, None);
@@ -298,6 +313,7 @@ mod tests {
         let other = Holding {
             venue: "someday-dex".into(),
             account: "a".into(),
+            underlying: Some("ETH".into()),
             instrument: "ETH".into(),
             amount: 1.0,
             ..Default::default()
@@ -332,8 +348,11 @@ mod tests {
     }
 
     #[test]
-    fn a_derive_spot_instrument_is_its_first_field() {
-        let b = of(&[spot("derive-xyz", "ETH-USDC", 1.5)]);
+    fn a_derive_spot_instrument_uses_the_stated_asset() {
+        let b = of(&[Holding {
+            underlying: Some("ETH".into()),
+            ..spot("derive-xyz", "opaque", 1.5)
+        }]);
         assert_eq!(b.breakdown["ETH"].spot_usd, 1.5 * 1_600.0);
     }
 
@@ -399,8 +418,8 @@ mod tests {
         p.insert("ETH".into(), 2_000.0);
         let b = book(
             &[
-                derive("ETH-PERP", 1.0, Some(1.0)),
-                derive("ETH-20261225-2000-P", -2.0, Some(0.4)),
+                derive("ETH", Leg::Perp, "ETH-PERP", 1.0, Some(1.0)),
+                derive("ETH", Leg::Option, "ETH-20261225-2000-P", -2.0, Some(0.4)),
             ],
             &p,
             &Assets::default(),
@@ -422,8 +441,8 @@ mod tests {
                     hl("BTC", x / 10.0),
                     spot("hyperliquid", "HYPE", x * 3.0),
                     hl("HYPE", -x),
-                    derive("ETH-PERP", x / 7.0, Some(1.0)),
-                    derive("ETH-20261225-2000-C", -x, Some(0.37)),
+                    derive("ETH", Leg::Perp, "ETH-PERP", x / 7.0, Some(1.0)),
+                    derive("ETH", Leg::Option, "ETH-20261225-2000-C", -x, Some(0.37)),
                     spot("derive-xyz", "ETH", (k % 3) as f64),
                     spot("derive-xyz", "USDC", 1_000.0),
                 ]

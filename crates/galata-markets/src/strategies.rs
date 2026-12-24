@@ -5,7 +5,7 @@
 //!   GET    /v1/strategies/{venue}/{alias}[?epoch&period]                   strategies, with totals
 //!   GET    /v1/strategies/{venue}/{alias}/{strategy}[?epoch&period]        its instruments
 //!   GET    /v1/strategies/{venue}/{alias}/{strategy}/fills[?ticker&from&to&epoch]
-//!   GET    /v1/strategies/{venue}/{alias}/bookings[?epoch]                 by bookings, beside today's
+//!   GET    /v1/strategies/{venue}/{alias}/bookings[?epoch]                 booking diagnostics and risk positions
 //!   GET    /v1/strategies/{venue}/{alias}/orders/{order_id}/history        its label's changes
 //!   PUT    /v1/strategies/{venue}/{alias}/orders/{order_id}   {strategy}   move one order
 //!   DELETE /v1/strategies/{venue}/{alias}/orders/{order_id}                clear its override
@@ -87,10 +87,10 @@ use crate::access::{
     AccountGrant, Client, PNL_START_CLIENTS, STRATEGY_CLIENTS, require_account_grant,
 };
 use crate::accounts::{self, PAPER, Refused, Row};
-use galata_book::accounting::{Ledger, Split, money, split_by_signed_share};
+use galata_book::accounting::{Ledger, money};
 use galata_book::assets::{Assets, Kind as AssetKind};
 use galata_book::holdings;
-pub use galata_book::spot::{spot_asset, spot_instrument};
+pub use galata_book::spot::spot_instrument;
 use galata_quant::valuation as qv;
 
 /// How a strategy holds an instrument, as the drill-down states it.
@@ -103,16 +103,6 @@ pub enum Leg {
     Perp,
     /// An option, by its delta.
     Options,
-}
-
-/// How an instrument is held, by its name: an option's, else a perpetual's
-/// (galata-book's option name).
-fn leg_of(ticker: &str) -> Leg {
-    if holdings::is_option_name(ticker) {
-        Leg::Options
-    } else {
-        Leg::Perp
-    }
 }
 
 /// Where funding paid with no net position is shown (design D3): no
@@ -174,7 +164,7 @@ pub fn routes(markets: Shared, grant: AccountGrant) -> Router {
         .route("/v1/strategies/{venue}/{alias}", get(list_route))
         .route(
             "/v1/strategies/{venue}/{alias}/bookings",
-            get(booked::compare_route),
+            get(booked::bookings_route),
         )
         .route(
             "/v1/strategies/{venue}/{alias}/orders/{order_id}/history",
@@ -692,13 +682,6 @@ fn time_of(row: &Row) -> i64 {
         .unwrap_or_default()
 }
 
-fn num(row: &Row, field: &str) -> Num {
-    row.get(field)
-        .and_then(Value::as_str)
-        .and_then(|s| Num::from_str(s).ok())
-        .unwrap_or(Num::ZERO)
-}
-
 fn text<'a>(row: &'a Row, field: &str) -> Option<&'a str> {
     row.get(field)
         .and_then(Value::as_str)
@@ -884,10 +867,11 @@ fn placed(updates: &[Row]) -> BTreeMap<String, String> {
 /// the paper engine keeps its positions by too.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Book {
+    /// Reference underlying or token held.
+    pub underlying: Option<String>,
     /// How it is held, from its fills.
     pub leg: Option<Leg>,
-    /// The venue a paper fill stated for it (`instrument_venue`), where one
-    /// did; a strategy's books are kept by ticker, so its newest.
+    /// Listing venue from the reference data.
     pub venue: Option<String>,
     /// Size, entry, realised PnL, fees and funding.
     pub ledger: Ledger,
@@ -920,295 +904,14 @@ pub type Books = BTreeMap<String, BTreeMap<String, Book>>;
 /// What one fill was attributed to, for the fills route.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Attributed {
+    opening: bool,
     /// The strategy.
     pub strategy: String,
     /// The fill, as the account stores it.
     pub row: Row,
 }
 
-/// **The fold** (design D3): fills and funding in time order, each strategy
-/// keeping its own book per instrument.
-pub fn fold(
-    fills: &[Row],
-    funding: &[Row],
-    strategy_of: impl Fn(&str) -> String,
-) -> (Books, Vec<Attributed>) {
-    let (books, _, attributed) = fold_until(fills, funding, strategy_of, None, &BTreeMap::new());
-    (books, attributed)
-}
-
-/// **A strategy's books from its PnL start on** (`strategy-pnl-start`): what
-/// it realised, paid and received before is dropped, and each position it
-/// holds is entered at its price then. Sizes are untouched. A position with
-/// no price stated has an unknown entry, so no unrealised PnL is stated.
-fn rebase(instruments: &mut BTreeMap<String, Book>, marks: &BTreeMap<String, Num>) {
-    for (ticker, book) in instruments.iter_mut() {
-        book.realised = Num::ZERO;
-        book.unknown_closes = 0;
-        book.fees = Num::ZERO;
-        book.funding = Num::ZERO;
-        if !book.size.is_zero() {
-            match marks.get(ticker) {
-                Some(mark) => {
-                    book.entry = *mark;
-                    book.entry_unknown = false;
-                }
-                None => book.entry_unknown = true,
-            }
-        }
-    }
-}
-
-/// A fill's effect on its instrument's holding, signed, and its fee in USD.
-/// A spot fill whose fee is paid in the token bought holds that much less of
-/// it, and the fee is worth its size at the fill's price.
-fn effect(row: &Row) -> (Num, Num) {
-    let sign = if text(row, "side") == Some("ask") {
-        -Num::ONE
-    } else {
-        Num::ONE
-    };
-    let (size, fee) = (num(row, "size"), num(row, "fee"));
-    let spot = matches!(text(row, "direction"), Some("Buy" | "Sell"));
-    let ticker = ticker_of(row);
-    // A fee in the token bought: a pair's base, never its stablecoin quote.
-    let in_token = spot && text(row, "fee_token").is_some_and(|t| t == spot_asset(&ticker));
-    if in_token {
-        (sign * size - fee, money(fee * num(row, "price")))
-    } else {
-        (sign * size, fee)
-    }
-}
-
-/// The fold of [`fold`], and the books as they stood when it reached
-/// `snapshot_at`: a period's start (design D4). With no time, no copy.
-///
-/// Each strategy in `starts` is rebased when the fold reaches its start
-/// (`strategy-pnl-start`): a period that begins before it begins at it.
-pub fn fold_until(
-    fills: &[Row],
-    funding: &[Row],
-    strategy_of: impl Fn(&str) -> String,
-    snapshot_at: Option<i64>,
-    starts: &BTreeMap<String, Start>,
-) -> (Books, Option<Books>, Vec<Attributed>) {
-    let mut pending: Vec<(&String, &Start)> = starts.iter().collect();
-    pending.sort_by_key(|(_, s)| std::cmp::Reverse(s.at));
-    // Rebase every strategy whose start is at or before `t`, in time order.
-    let mut rebase_until = |t: i64, books: &mut Books, snapshot: &mut Option<Books>| {
-        while let Some((strategy, start)) = pending.last().copied() {
-            if start.at > t {
-                break;
-            }
-            pending.pop();
-            let Some(instruments) = books.get_mut(strategy) else {
-                continue;
-            };
-            rebase(instruments, &start.marks);
-            // A period that began before the start begins at it.
-            if let Some(copy) = snapshot.as_mut() {
-                copy.insert(strategy.clone(), instruments.clone());
-            }
-        }
-    };
-    // Fills before funding at one time: a payment settles on the position
-    // as it stands after that moment's fills.
-    let mut events: Vec<(i64, u8, &Row)> = fills
-        .iter()
-        .map(|r| (time_of(r), 0, r))
-        .chain(funding.iter().map(|r| (time_of(r), 1, r)))
-        .collect();
-    events.sort_by_key(|(t, k, r)| (*t, *k, r.get("recv_micros").and_then(Value::as_i64)));
-    let mut books: Books = BTreeMap::new();
-    let mut snapshot = None;
-    let mut attributed = Vec::new();
-    for (t, kind, row) in events {
-        // The snapshot and the starts, in time order: a start at the
-        // snapshot's moment comes after it, and replaces its strategy there.
-        if let Some(at) = snapshot_at.filter(|at| *at <= t && snapshot.is_none()) {
-            rebase_until(at - 1, &mut books, &mut snapshot);
-            snapshot = Some(books.clone());
-        }
-        rebase_until(t, &mut books, &mut snapshot);
-        let ticker = ticker_of(row);
-        if kind == 1 {
-            split_funding(&mut books, &ticker, num(row, "usdc"));
-            continue;
-        }
-        let order_id = text(row, "order_id").unwrap_or_default();
-        let price = num(row, "price");
-        let spot = matches!(text(row, "direction"), Some("Buy" | "Sell"));
-        let leg = if spot { Leg::Spot } else { leg_of(&ticker) };
-        if order_id.starts_with("settlement-") {
-            // An option's settlement closes every strategy's own position.
-            for (strategy, instruments) in books.iter_mut() {
-                if let Some(book) = instruments.get_mut(&ticker)
-                    && !book.size.is_zero()
-                {
-                    let closing = -book.size;
-                    book.fill(closing, price);
-                    attributed.push(Attributed {
-                        strategy: strategy.clone(),
-                        row: row.clone(),
-                    });
-                }
-            }
-            continue;
-        }
-        let strategy = strategy_of(order_id);
-        let book = books
-            .entry(strategy.clone())
-            .or_default()
-            .entry(ticker)
-            .or_default();
-        book.leg = Some(leg);
-        if let Some(venue) = text(row, "instrument_venue") {
-            book.venue = Some(venue.to_string());
-        }
-        let (signed, fee) = effect(row);
-        // An opening holding's entry may be unknown: its row states none.
-        let known = row.get("price").is_some_and(|p| !p.is_null());
-        book.fill_at(signed, known.then_some(price));
-        book.fees += fee;
-        attributed.push(Attributed {
-            strategy,
-            row: row.clone(),
-        });
-    }
-    if let Some(at) = snapshot_at.filter(|_| snapshot.is_none()) {
-        rebase_until(at - 1, &mut books, &mut snapshot);
-        snapshot = Some(books.clone());
-    }
-    rebase_until(i64::MAX, &mut books, &mut snapshot);
-    (books, snapshot, attributed)
-}
-
-/// **Hyperliquid's spot pairs, named by their token**: galata-book's rule
-/// (`holding-factors`), its stablecoins the asset table's.
-pub fn resolve_spot(fills: &mut [Row], assets: &Assets) -> BTreeSet<String> {
-    galata_book::spot::resolve_pairs(fills, assets)
-}
-
-/// What an account holds now, by instrument: signed size and leg.
-pub type Held = BTreeMap<String, (Num, Leg)>;
-
-/// **The opening holdings** (design D3): for each instrument, held now less
-/// the signed fills since the history began, as a fill at `start` with the
-/// entry `entries` states, or none. A spot token's opening is not computed
-/// while a pair is unresolved: the fills it may hold are not known; those
-/// tokens are returned instead.
-pub fn openings(
-    held: &Held,
-    fills: &[Row],
-    entries: &BTreeMap<String, Num>,
-    start: i64,
-    unresolved: &BTreeSet<String>,
-) -> (Vec<Row>, BTreeSet<String>) {
-    let mut moved: BTreeMap<String, Num> = BTreeMap::new();
-    let mut legs: BTreeMap<String, Leg> = BTreeMap::new();
-    for row in fills {
-        let ticker = ticker_of(row);
-        if !unresolved.contains(&ticker) {
-            *moved.entry(ticker.clone()).or_default() += effect(row).0;
-            if matches!(text(row, "direction"), Some("Buy" | "Sell")) {
-                legs.insert(ticker, Leg::Spot);
-            }
-        }
-    }
-    let mut tickers: BTreeSet<String> = moved.keys().cloned().collect();
-    tickers.extend(held.keys().cloned());
-    let (mut rows, mut unknown) = (Vec::new(), BTreeSet::new());
-    for ticker in tickers {
-        let (now, leg) = held.get(&ticker).copied().unwrap_or_else(|| {
-            let leg = legs
-                .get(&ticker)
-                .copied()
-                .unwrap_or_else(|| leg_of(&ticker));
-            (Num::ZERO, leg)
-        });
-        if leg == Leg::Spot && !unresolved.is_empty() {
-            unknown.insert(ticker);
-            continue;
-        }
-        let opening = (now - moved.get(&ticker).copied().unwrap_or_default()).normalize();
-        if opening.is_zero() {
-            continue;
-        }
-        let spot = leg == Leg::Spot;
-        let side = if opening.is_sign_positive() {
-            "bid"
-        } else {
-            "ask"
-        };
-        let direction = match (spot, opening.is_sign_positive()) {
-            (true, true) => "Buy",
-            (true, false) => "Sell",
-            (false, true) => "Open Long",
-            (false, false) => "Open Short",
-        };
-        let mut row = Row::new();
-        row.insert("ticker".into(), json!(ticker));
-        row.insert("order_id".into(), json!(format!("{OPENING_ORDER}{ticker}")));
-        row.insert("side".into(), json!(side));
-        row.insert("size".into(), json!(opening.abs().to_string()));
-        row.insert(
-            "price".into(),
-            json!(entries.get(&ticker).map(|e| e.normalize().to_string())),
-        );
-        row.insert("fee".into(), json!("0"));
-        row.insert("direction".into(), json!(direction));
-        row.insert("fill_model".into(), json!(OPENING));
-        // Before every event of the history: the holding precedes it.
-        row.insert("at_micros".into(), json!(start - 1));
-        rows.push(row);
-    }
-    (rows, unknown)
-}
-
-/// **A funding payment split by signed share** (design D3): each strategy's
-/// part is the payment times its position over the net, rounded, the
-/// remainder to the largest position, so the parts sum exactly. With no net
-/// position it is `unattributed`.
-pub fn split_funding(books: &mut Books, ticker: &str, usdc: Num) {
-    let holders: Vec<(String, Num)> = books
-        .iter()
-        .filter_map(|(s, i)| {
-            i.get(ticker)
-                .filter(|b| !b.size.is_zero())
-                .map(|b| (s.clone(), b.size))
-        })
-        .collect();
-    match split_by_signed_share(&holders, usdc) {
-        Split::Unattributed => {
-            books
-                .entry(UNATTRIBUTED.into())
-                .or_default()
-                .entry(ticker.into())
-                .or_default()
-                .funding += usdc;
-        }
-        Split::Parts(parts) => {
-            for (strategy, part) in parts {
-                if let Some(book) = books.get_mut(&strategy).and_then(|i| i.get_mut(ticker)) {
-                    book.funding += part;
-                }
-            }
-        }
-    }
-}
-
 // ---- valuing ---------------------------------------------------------------------
-
-/// Where an instrument trades: the account's venue, or, for a paper account,
-/// the venue its rows stated, or for older rows by the instrument's name: an
-/// option or a `-PERP` is Derive's, spot is Robinhood Crypto's, anything else
-/// a Hyperliquid perpetual.
-fn instrument_venue(venue: &str, stated: Option<&str>, ticker: &str, leg: Leg) -> String {
-    if venue != PAPER {
-        return venue.to_string();
-    }
-    holdings::stated_paper_venue(stated, ticker, book_leg(leg)).to_string()
-}
 
 fn book_leg(leg: Leg) -> holdings::Leg {
     match leg {
@@ -1223,38 +926,27 @@ fn book_leg(leg: Leg) -> holdings::Leg {
 /// size and, on a venue that states greeks, its delta per contract (a
 /// perpetual's is 1).
 fn book_holding(
-    venue: &str,
-    stated: Option<&str>,
-    alias: &str,
+    account: Account,
     ticker: &str,
-    leg: Leg,
-    size: f64,
+    book: &Book,
     delta: Option<f64>,
 ) -> holdings::Holding {
-    let at = instrument_venue(venue, stated, ticker, leg);
-    let greeks_venue = at.starts_with("derive");
+    let leg = book.leg.expect("a nonzero position has a contract");
     holdings::Holding {
-        account: alias.to_string(),
-        instrument: match leg {
-            Leg::Spot => spot_asset(ticker).to_string(),
-            _ => ticker.to_string(),
-        },
+        venue: book.venue.as_deref().unwrap_or(account.venue).into(),
+        account: account.alias.into(),
+        instrument: if leg == Leg::Spot {
+            book.underlying.as_deref().unwrap_or(ticker)
+        } else {
+            ticker
+        }
+        .into(),
+        underlying: book.underlying.clone(),
         leg: book_leg(leg),
-        amount: size,
-        delta: delta.or((greeks_venue && leg == Leg::Perp).then_some(1.0)),
-        venue: at,
+        amount: as_f64(book.size),
+        delta: if leg == Leg::Options { delta } else { Some(1.) },
         ..Default::default()
     }
-}
-
-/// An instrument's risk factor, as the book's risk names it.
-fn factor_of(venue: &str, ticker: &str, leg: Leg, assets: &Assets) -> Option<String> {
-    holdings::factor(
-        &book_holding(venue, None, "", ticker, leg, 0.0, None),
-        assets,
-    )
-    .ok()
-    .flatten()
 }
 
 fn as_f64(n: Num) -> f64 {
@@ -1367,33 +1059,48 @@ async fn prices(markets: &Shared, venue: &str, alias: &str, books: &Books) -> Pr
             }
         }
     }
-    let held: BTreeSet<(String, Leg)> = books
+    let held: BTreeMap<String, &Book> = books
         .values()
-        .flat_map(|i| i.iter().filter_map(|(t, b)| b.leg.map(|l| (t.clone(), l))))
+        .flat_map(|i| {
+            i.iter()
+                .filter(|(_, b)| b.leg.is_some())
+                .map(|(t, b)| (t.clone(), b))
+        })
         .collect();
+    let factor_of = |t: &str, b: &Book| {
+        holdings::factor(
+            &book_holding(Account { venue, alias }, t, b, None),
+            &markets.assets,
+        )
+        .ok()
+        .flatten()
+    };
     // Each instrument's lookups are independent: asked all at once, as the
     // book's instruments are dozens and each is a round trip to the bus.
-    let lookups = held.iter().map(|(ticker, leg)| {
+    let lookups = held.iter().map(|(ticker, book)| {
+        let leg = book.leg.unwrap();
+        let source = book.venue.as_deref().unwrap_or(venue);
         let need_mark = !p.marks.contains_key(ticker);
-        let need_delta = *leg == Leg::Options && !p.deltas.contains_key(ticker);
+        let need_delta = leg == Leg::Options && !p.deltas.contains_key(ticker);
         async move {
             let mark = if need_mark {
-                let found = match leg {
-                    Leg::Spot => newest_event(markets, "rh-crypto", ticker, Kind::Quotes).await,
-                    Leg::Options => newest_event(markets, "derive-xyz", ticker, Kind::Marks).await,
-                    Leg::Perp => {
-                        match newest_event(markets, "hyperliquid", ticker, Kind::Marks).await {
-                            Some(e) => Some(e),
-                            None => newest_event(markets, "derive-xyz", ticker, Kind::Marks).await,
-                        }
-                    }
-                };
+                let found = newest_event(
+                    markets,
+                    source,
+                    ticker,
+                    if leg == Leg::Spot {
+                        Kind::Quotes
+                    } else {
+                        Kind::Marks
+                    },
+                )
+                .await;
                 found.and_then(mark_of)
             } else {
                 None
             };
             let delta = if need_delta {
-                match newest_event(markets, "derive-xyz", ticker, Kind::OptionPricing).await {
+                match newest_event(markets, source, ticker, Kind::OptionPricing).await {
                     Some(Event::OptionPricing(op)) => op.delta,
                     _ => None,
                 }
@@ -1413,10 +1120,7 @@ async fn prices(markets: &Shared, venue: &str, alias: &str, books: &Books) -> Pr
     }
     // Each factor's mark: its perpetual's or spot's, else the underlying's
     // index on Derive.
-    let factors: BTreeSet<String> = held
-        .iter()
-        .filter_map(|(t, l)| factor_of(venue, t, *l, &markets.assets))
-        .collect();
+    let factors: BTreeSet<String> = held.iter().filter_map(|(t, l)| factor_of(t, l)).collect();
     let lookups = factors.into_iter().map(|factor| {
         let known = p.marks.get(&factor).copied();
         async move {
@@ -1442,10 +1146,9 @@ async fn prices(markets: &Shared, venue: &str, alias: &str, books: &Books) -> Pr
     // A spot holding with no quote of its own is valued at its token's mark,
     // as `book-risk` values spot.
     for (ticker, leg) in &held {
-        if *leg == Leg::Spot
+        if leg.leg == Some(Leg::Spot)
             && !p.marks.contains_key(ticker)
-            && let Some(m) =
-                factor_of(venue, ticker, *leg, &markets.assets).and_then(|f| p.factors.get(&f))
+            && let Some(m) = factor_of(ticker, leg).and_then(|f| p.factors.get(&f))
         {
             p.marks.insert(ticker.clone(), *m);
         }
@@ -1513,15 +1216,12 @@ fn instrument_json(
     let unrealised = mark
         .filter(|_| !unknown)
         .map(|m| money(book.size * (m - book.entry)));
-    let leg = book.leg.unwrap_or(Leg::Perp);
+    let leg = book.leg;
     let holding = (!book.size.is_zero()).then(|| {
         book_holding(
-            account.venue,
-            book.venue.as_deref(),
-            account.alias,
+            account,
             ticker,
-            leg,
-            as_f64(book.size),
+            book,
             prices.deltas.get(ticker).copied().map(as_f64),
         )
     });
@@ -1557,40 +1257,6 @@ fn instrument_json(
 
 fn row_num(row: &Value, field: &str) -> Option<Num> {
     row[field].as_str().and_then(|s| Num::from_str(s).ok())
-}
-
-/// **What a real account holds now** (design D3), from its newest state:
-/// positions' signed size (Hyperliquid's `positions`, Derive's
-/// `position_state`), and every token but a stablecoin in spot
-/// (Hyperliquid's `balances`, Derive's `collateral`).
-fn held_now(now: &Value, assets: &Assets) -> Held {
-    let rows = |kind: &str| -> Vec<Value> {
-        now["kinds"][kind]["rows"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-    };
-    let mut held = Held::new();
-    for (kind, size) in [("positions", "size"), ("position_state", "amount")] {
-        for row in rows(kind) {
-            if let (Some(t), Some(n)) = (row["ticker"].as_str(), row_num(&row, size))
-                && !n.is_zero()
-            {
-                held.insert(t.to_string(), (n, leg_of(t)));
-            }
-        }
-    }
-    for (kind, amount) in [("balances", "total"), ("collateral", "amount")] {
-        for row in rows(kind) {
-            if let (Some(asset), Some(n)) = (row["asset"].as_str(), row_num(&row, amount))
-                && matches!(assets.kind(asset), AssetKind::Factor(_))
-                && !n.is_zero()
-            {
-                held.insert(spot_instrument(asset), (n, Leg::Spot));
-            }
-        }
-    }
-    held
 }
 
 /// How many of a kind's oldest rows are looked through for each
@@ -1653,7 +1319,6 @@ pub struct Cache {
     folds: Arc<Mutex<HashMap<CacheKey, Cached>>>,
     entries: Arc<Mutex<HashMap<(String, String), Entries>>>,
     reads: Arc<std::sync::atomic::AtomicU64>,
-    kept: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Cache {
@@ -1661,12 +1326,6 @@ impl Cache {
     /// each a miss of the cache.
     pub fn reads(&self) -> u64 {
         self.reads.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// How many of those were an account switched to bookings that was
-    /// answered by today's fold, its bookings not being complete.
-    pub fn kept_today(&self) -> u64 {
-        self.kept.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -1685,7 +1344,8 @@ type Version = Vec<u64>;
 
 /// The kinds whose new messages change an account's drill-down: what it
 /// folds, how its orders are named, its epochs, and what it holds now.
-const VERSIONED: [Kind; 10] = [
+const VERSIONED: [Kind; 11] = [
+    Kind::FillRevisions,
     Kind::Fills,
     Kind::FundingPayments,
     Kind::OrderUpdates,
@@ -1707,9 +1367,7 @@ pub struct Folded {
     epoch: Option<u32>,
     from: i64,
     to: i64,
-    /// Every fill, the opening holdings' first.
-    fills: Vec<Row>,
-    funding: Vec<Row>,
+    fills: BTreeMap<(String, String), Row>,
     labels: Labels,
     placed: BTreeMap<String, String>,
     client_of: BTreeMap<String, String>,
@@ -1723,37 +1381,24 @@ pub struct Folded {
     orders: BTreeMap<String, String>,
     /// Each opening holding's signed size.
     openings: BTreeMap<String, Num>,
-    /// Spot tokens whose opening is not known, and the pairs that made it so.
-    openings_unknown: BTreeSet<String>,
-    unresolved: BTreeSet<String>,
     /// The newest account stream position it reflects.
     position: u64,
-    /// Its bookings, where it is answered from them.
-    booked: Option<Arc<booked::Booked>>,
+    /// Normalized account history.
+    booked: booked::Booked,
 }
 
 impl Folded {
-    /// Whether its books are its bookings'.
-    fn serves_bookings(&self) -> bool {
-        self.booked.is_some()
+    fn strategy_of(&self, id: &str) -> String {
+        self.orders
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| self.venue.clone())
     }
-
-    fn strategy_of(&self, order_id: &str) -> String {
-        match order_id.strip_prefix(OPENING_ORDER) {
-            Some(ticker) => match self.owner_of(ticker) {
-                // What an owned instrument held from before the history
-                // is its algo's, as galata-exec's window adopts it.
-                Some((_, strategy)) => strategy.clone(),
-                None => self.labels.opening(ticker),
-            },
-            None => self
-                .orders
-                .get(order_id)
-                .cloned()
-                .unwrap_or_else(|| self.venue.clone()),
-        }
+    fn opening_strategy(&self, ticker: &str) -> String {
+        self.owner_of(ticker)
+            .map(|(_, s)| s.clone())
+            .unwrap_or_else(|| self.labels.opening(ticker))
     }
-
     /// The algo that owns `ticker` and its strategy, where one does.
     fn owner_of(&self, ticker: &str) -> Option<&(String, String)> {
         self.owned.get(galata_wire::ownership::ticker_of(ticker))
@@ -1761,12 +1406,12 @@ impl Folded {
 
     /// The fold, with the books copied at `since`, a period's start; each
     /// strategy from its PnL start (`strategy-pnl-start`).
-    fn run(&self, since: Option<i64>) -> (Books, Option<Books>, Vec<Attributed>) {
+    fn run(&self, since: Option<i64>) -> (Books, Option<Books>) {
         self.run_with(since, &self.labels.starts)
     }
 
     /// The fold over the whole history, every PnL start ignored.
-    fn run_lifetime(&self, since: Option<i64>) -> (Books, Option<Books>, Vec<Attributed>) {
+    fn run_lifetime(&self, since: Option<i64>) -> (Books, Option<Books>) {
         self.run_with(since, &BTreeMap::new())
     }
 
@@ -1774,21 +1419,14 @@ impl Folded {
         &self,
         since: Option<i64>,
         starts: &BTreeMap<String, Start>,
-    ) -> (Books, Option<Books>, Vec<Attributed>) {
+    ) -> (Books, Option<Books>) {
         let strategy_of = |id: &str| self.strategy_of(id);
-        let today = fold_until(&self.fills, &self.funding, strategy_of, since, starts);
-        // The fills listed are the account's rows either way.
-        match &self.booked {
-            Some(booked) => {
-                let (books, earlier) = booked.run(&strategy_of, since, starts);
-                (books, earlier, today.2)
-            }
-            None => today,
-        }
+        self.booked
+            .run(&strategy_of, &|t| self.opening_strategy(t), since, starts)
     }
 
     /// The fold as `lifetime` asks.
-    fn read(&self, since: Option<i64>, lifetime: bool) -> (Books, Option<Books>, Vec<Attributed>) {
+    fn read(&self, since: Option<i64>, lifetime: bool) -> (Books, Option<Books>) {
         if lifetime {
             self.run_lifetime(since)
         } else {
@@ -1816,7 +1454,7 @@ pub async fn positions(
     strategy: &str,
 ) -> Result<BTreeMap<String, Num>, Response> {
     let folded = folded(markets, venue, alias, None).await?;
-    let (books, _, _) = folded.run(None);
+    let (books, _) = folded.run(None);
     Ok(books
         .get(strategy)
         .map(|instruments| {
@@ -1841,11 +1479,11 @@ pub async fn fill_times(
     epoch: Option<u32>,
 ) -> Result<(Option<u32>, i64, i64, Vec<i64>), Response> {
     let folded = folded(markets, venue, alias, epoch).await?;
-    let (_, _, attributed) = folded.run(None);
+    let attributed = folded.booked.attributed(&folded);
     let times = attributed
         .iter()
         .filter(|a| a.strategy == strategy)
-        .filter(|a| !text(&a.row, "order_id").is_some_and(|id| id.starts_with(OPENING_ORDER)))
+        .filter(|a| !a.opening)
         .map(|a| time_of(&a.row))
         .collect();
     Ok((folded.epoch, folded.from, folded.to, times))
@@ -1908,6 +1546,19 @@ async fn folded(
     alias: &str,
     asked: Option<u32>,
 ) -> Result<Arc<Folded>, Response> {
+    let f = inputs(markets, venue, alias, asked).await?;
+    if let Some(reason) = f.booked.incomplete() {
+        return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, reason));
+    }
+    Ok(f)
+}
+
+async fn inputs(
+    markets: &Shared,
+    venue: &str,
+    alias: &str,
+    asked: Option<u32>,
+) -> Result<Arc<Folded>, Response> {
     let mut version = version(markets, venue, alias).await;
     // Who owns what is part of what a fold reflects: a scope that changes
     // changes how the same fills are attributed.
@@ -1936,8 +1587,7 @@ async fn folded(
     if let Ok(cache) = markets.strategies.folds.lock()
         && let Some((v, read, f)) = cache.get(&cache_key)
         && *v == version
-        && (!markets.on_bookings(venue, alias)
-            || booked::lasts(f.serves_bookings(), read.elapsed()))
+        && booked::lasts(f.booked.incomplete().is_none(), read.elapsed())
     {
         return Ok(f.clone());
     }
@@ -1945,7 +1595,7 @@ async fn folded(
         .strategies
         .reads
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let (mut rows, from, to) = match span {
+    let (rows, from, to) = match span {
         Some(span) => (epoch(markets, alias, span).await?, span.from, span.to),
         None => {
             let mut rows = history(markets, venue, alias).await?;
@@ -1993,47 +1643,24 @@ async fn folded(
     // **An order no algo placed, in an instrument one algo owns, is that
     // algo's** (`resync-algo-to-venue`), above any override.
     let mut owned_orders: BTreeMap<String, String> = BTreeMap::new();
-    for row in &rows.fills {
-        let Some(order_id) = text(row, "order_id") else {
-            continue;
-        };
-        if algo_of.contains_key(order_id)
-            || order_id.starts_with("settlement-")
-            || order_id.starts_with(OPENING_ORDER)
+
+    let booked = booked::of(markets, venue, alias, &rows, from, to)
+        .await
+        .map_err(|e| refuse(StatusCode::SERVICE_UNAVAILABLE, e))?;
+    let trades = booked.orders();
+    for (&id, ticker) in &trades {
+        if !algo_of.contains_key(id)
+            && let Some((algo, strategy)) = owned.get(galata_wire::ownership::ticker_of(ticker))
         {
-            continue;
+            owned_orders.insert(id.to_string(), strategy.clone());
+            algo_of.insert(id.to_string(), (algo.clone(), strategy.clone()));
         }
-        let ticker = ticker_of(row);
-        if let Some((algo, strategy)) = owned.get(galata_wire::ownership::ticker_of(&ticker)) {
-            owned_orders.insert(order_id.to_string(), strategy.clone());
-            algo_of.insert(order_id.to_string(), (algo.clone(), strategy.clone()));
-        }
-    }
-    let (mut openings_at, mut openings_unknown, mut unresolved) =
-        (BTreeMap::new(), BTreeSet::new(), BTreeSet::new());
-    if span.is_none() {
-        if venue == "hyperliquid" {
-            unresolved = resolve_spot(&mut rows.fills, &markets.assets);
-        }
-        let now = accounts_now(markets, venue, alias).await?;
-        let held = held_now(&now, &markets.assets);
-        let entries = entries(markets, venue, alias).await;
-        let (opening_rows, unknown) = openings(&held, &rows.fills, &entries, from, &unresolved);
-        for row in &opening_rows {
-            let (signed, _) = effect(row);
-            openings_at.insert(ticker_of(row), signed);
-        }
-        openings_unknown = unknown;
-        let mut fills = opening_rows;
-        fills.append(&mut rows.fills);
-        rows.fills = fills;
     }
     let by_order = labels.by_order(&client_of);
     let orders = placed
         .keys()
         .map(String::as_str)
-        .chain(rows.fills.iter().filter_map(|r| text(r, "order_id")))
-        .filter(|id| !id.starts_with("settlement-") && !id.starts_with(OPENING_ORDER))
+        .chain(trades.keys().copied())
         .map(|id| {
             let strategy = match owned_orders.get(id) {
                 Some(owner) => owner.clone(),
@@ -2048,41 +1675,34 @@ async fn folded(
         .copied()
         .max()
         .unwrap_or(0);
-    let mut f = Folded {
+    let f = Folded {
         venue: venue.to_string(),
         epoch: span.map(|s| s.number),
         from,
         to,
-        fills: rows.fills,
-        funding: rows.funding,
+        fills: rows
+            .fills
+            .into_iter()
+            .map(|r| {
+                (
+                    (
+                        text(&r, "order_id").unwrap_or_default().into(),
+                        text(&r, "trade_id").unwrap_or_default().into(),
+                    ),
+                    r,
+                )
+            })
+            .collect(),
         labels,
         placed,
         client_of,
         algo_of,
         owned,
         orders,
-        openings: openings_at,
-        openings_unknown,
-        unresolved,
+        openings: booked.openings(),
         position,
-        booked: None,
+        booked,
     };
-    if markets.on_bookings(venue, alias) {
-        let made = booked::of(markets, &f, alias).await;
-        match made.and_then(|b| b.incomplete().map_or(Ok(b), Err)) {
-            Ok(booked) => f.booked = Some(Arc::new(booked)),
-            Err(why) => {
-                let kept = &markets.strategies.kept;
-                kept.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                tracing::warn!(
-                    venue,
-                    alias,
-                    why,
-                    "answered by today's fold: its bookings are not complete"
-                );
-            }
-        }
-    }
     let f = Arc::new(f);
     if let Ok(mut cache) = markets.strategies.folds.lock() {
         cache.insert(cache_key, (version, std::time::Instant::now(), f.clone()));
@@ -2134,8 +1754,8 @@ fn heading(f: &Folded, alias: &str, period: Option<&str>, lifetime: bool) -> Val
         "total_includes_unrealised": period.unwrap_or("all") == "all",
         "computed_at": crate::now_micros(),
         "position": f.position,
-        "openings_unknown": f.openings_unknown,
-        "unresolved_pairs": f.unresolved,
+        "openings_unknown": [],
+        "unresolved_pairs": [],
     })
 }
 
@@ -2158,8 +1778,8 @@ pub async fn list_route(
         let length = period(q.period.as_deref())?;
         let all = length.is_none();
         let f = folded(&markets, &venue, &alias, q.epoch).await?;
-        let (books, earlier, attributed) =
-            f.read(length.map(|l| crate::now_micros() - l), q.lifetime);
+        let attributed = f.booked.attributed(&f);
+        let (books, earlier) = f.read(length.map(|l| crate::now_micros() - l), q.lifetime);
         let prices = prices(&markets, &venue, &alias, &books).await;
         let mut strategies = Vec::new();
         for (strategy, instruments) in &books {
@@ -2236,7 +1856,7 @@ pub async fn strategy_route(
         let length = period(q.period.as_deref())?;
         let all = length.is_none();
         let f = folded(&markets, &venue, &alias, q.epoch).await?;
-        let (books, earlier, _) = f.read(length.map(|l| crate::now_micros() - l), q.lifetime);
+        let (books, earlier) = f.read(length.map(|l| crate::now_micros() - l), q.lifetime);
         let Some(instruments) = books.get(&strategy) else {
             let within = f
                 .epoch
@@ -2316,7 +1936,7 @@ pub async fn fills_route(
     let answer = async {
         attributed(&markets, client, &venue, &alias)?;
         let f = folded(&markets, &venue, &alias, q.epoch).await?;
-        let (_, _, attributed) = f.run(None);
+        let attributed = f.booked.attributed(&f);
         // An opening holding is stated just before the history's start.
         let (from, to) = (q.from.unwrap_or(f.from - 1), q.to.unwrap_or(f.to));
         let mut rows: Vec<&Row> = attributed
@@ -2972,7 +2592,7 @@ pub async fn set_start_route(
             }
         }
         let f = folded(&markets, &venue, &alias, None).await?;
-        let (books, held_then, _) = f.run_with(Some(at), &BTreeMap::new());
+        let (books, held_then) = f.run_with(Some(at), &BTreeMap::new());
         if !books.contains_key(&strategy) {
             return Err(refuse(
                 StatusCode::NOT_FOUND,
@@ -3206,7 +2826,7 @@ pub async fn rolling_account(
     now: i64,
 ) -> Result<Value, Response> {
     let f = folded(markets, venue, alias, None).await?;
-    let (books, _, _) = f.read(None, true);
+    let (books, _) = f.read(None, true);
     let prices = prices(markets, venue, alias, &books).await;
     // Each window's books at its start, then every close at a start a
     // position held then needs, read together (at most CLOSES_AT_ONCE at a
@@ -3215,7 +2835,7 @@ pub async fn rolling_account(
         .iter()
         .map(|(name, length)| {
             let start = now - length;
-            let (_, earlier, _) = f.read(Some(start), true);
+            let (_, earlier) = f.read(Some(start), true);
             (*name, start, earlier.unwrap_or_default())
         })
         .collect();
@@ -3533,7 +3153,7 @@ mod tests {
 
     fn fill(order: &str, side: &str, size: &str, price: &str, at: i64) -> Row {
         let v = json!({"ticker": "BTC", "order_id": order, "side": side, "size": size,
-            "price": price, "fee": "0", "at_micros": at, "direction": "Open Long"});
+            "price": price, "fee": "0", "at_micros": at});
         v.as_object().unwrap().clone()
     }
 
@@ -3581,6 +3201,48 @@ mod tests {
             .clone()
     }
 
+    fn sample(
+        venue: &str,
+        stated: Option<&str>,
+        alias: &str,
+        ticker: &str,
+        leg: Leg,
+        amount: f64,
+        delta: Option<f64>,
+    ) -> holdings::Holding {
+        let underlying = match ticker {
+            "ETH/USDC" | "ETH-20261225-2000-C" => "ETH",
+            "UBTC/USDC" => "UBTC",
+            "BTC-PERP" => "BTC",
+            "xyz:30Y" => "30Y",
+            other => other,
+        };
+        let mut book = Book {
+            underlying: Some(underlying.into()),
+            venue: stated.map(String::from),
+            leg: Some(leg),
+            ..Default::default()
+        };
+        book.size = n(&amount.to_string());
+        book_holding(Account { venue, alias }, ticker, &book, delta)
+    }
+
+    fn fixture(
+        fills: &[Row],
+        funding: &[Row],
+        owner: impl Fn(&str) -> String,
+    ) -> (Books, Option<Books>) {
+        booked::fixture(fills, funding).run(&owner, &|_| OPENING.into(), None, &BTreeMap::new())
+    }
+    fn fixture_at(
+        fills: &[Row],
+        funding: &[Row],
+        owner: impl Fn(&str) -> String,
+        since: Option<i64>,
+        starts: &BTreeMap<String, Start>,
+    ) -> (Books, Option<Books>) {
+        booked::fixture(fills, funding).run(&owner, &|_| OPENING.into(), since, starts)
+    }
     fn by_order(id: &str) -> String {
         match id {
             "a" => "hyperliquid".into(),
@@ -3590,8 +3252,18 @@ mod tests {
     }
 
     #[test]
+    fn arbitrary_order_ids_and_direction_text_do_not_change_the_contract() {
+        let mut trade = fill("settlement-opaque", "bid", "2", "1000", 1);
+        trade.insert("direction".into(), json!("Buy"));
+        let (books, _) = fixture(&[trade], &[], by_order);
+        let book = &books["trend"]["BTC"];
+        assert_eq!((book.leg, book.size), (Some(Leg::Perp), n("2")));
+        assert_eq!(book.underlying.as_deref(), Some("BTC"));
+    }
+
+    #[test]
     fn opposite_strategies_hold_their_own_positions() {
-        let (books, _) = fold(
+        let (books, _) = fixture(
             &[
                 fill("a", "bid", "2", "91000", 1),
                 fill("b", "ask", "1", "93000", 2),
@@ -3610,7 +3282,7 @@ mod tests {
 
     #[test]
     fn a_partial_close_realises_by_the_strategys_average_cost() {
-        let (books, _) = fold(
+        let (books, _) = fixture(
             &[
                 fill("t", "bid", "2", "90000", 1),
                 fill("t", "ask", "1", "92000", 2),
@@ -3627,7 +3299,7 @@ mod tests {
     #[test]
     fn totals_reconcile_when_strategies_trade_against_each_other() {
         // `hyperliquid` +2 at 91,000, then `basis-carry` −1 at 93,000; mark 92,000.
-        let (books, _) = fold(
+        let (books, _) = fixture(
             &[
                 fill("a", "bid", "2", "91000", 1),
                 fill("b", "ask", "1", "93000", 2),
@@ -3647,7 +3319,7 @@ mod tests {
 
     #[test]
     fn funding_on_opposite_positions_splits_by_signed_share_and_sums_exactly() {
-        let (books, _) = fold(
+        let (books, _) = fixture(
             &[
                 fill("a", "bid", "2", "91000", 1),
                 fill("b", "ask", "1", "93000", 2),
@@ -3658,7 +3330,7 @@ mod tests {
         assert_eq!(books["hyperliquid"]["BTC"].funding, n("-18"));
         assert_eq!(books["basis-carry"]["BTC"].funding, n("9"));
         // An awkward payment still sums to the cent and beyond.
-        let (books, _) = fold(
+        let (books, _) = fixture(
             &[
                 fill("a", "bid", "2", "91000", 1),
                 fill("b", "bid", "1", "91000", 2),
@@ -3673,7 +3345,7 @@ mod tests {
 
     #[test]
     fn funding_with_no_net_position_is_unattributed() {
-        let (books, _) = fold(
+        let (books, _) = fixture(
             &[
                 fill("a", "bid", "1", "91000", 1),
                 fill("b", "ask", "1", "93000", 2),
@@ -3682,25 +3354,6 @@ mod tests {
             by_order,
         );
         assert_eq!(books[UNATTRIBUTED]["BTC"].funding, n("-1"));
-    }
-
-    #[test]
-    fn a_settlement_closes_each_strategys_own_position() {
-        let mut settle = fill("settlement-BTC", "ask", "3", "2000", 9);
-        settle.insert("ticker".into(), json!("BTC"));
-        let (books, attributed) = fold(
-            &[
-                fill("a", "bid", "2", "1000", 1),
-                fill("b", "bid", "1", "1500", 2),
-                settle,
-            ],
-            &[],
-            by_order,
-        );
-        assert_eq!(books["hyperliquid"]["BTC"].realised, n("2000"));
-        assert_eq!(books["basis-carry"]["BTC"].realised, n("500"));
-        assert!(books.values().all(|i| i["BTC"].size.is_zero()));
-        assert_eq!(attributed.len(), 4);
     }
 
     #[test]
@@ -3768,7 +3421,7 @@ mod tests {
                 account.fill(signed, price);
                 fills.push(fill(order, side, &size.to_string(), &price.to_string(), i));
             }
-            let (books, _) = fold(&fills, &[], by_order);
+            let (books, _) = fixture(&fills, &[], by_order);
             let mark = Num::from(91_500);
             let net: Num = books
                 .values()
@@ -3805,7 +3458,7 @@ mod tests {
                 .collect();
             let usdc =
                 (Num::from(rng.next(10_000_000)) - Num::from(5_000_000)) / Num::from(1_000_000);
-            let (books, _) = fold(&fills, &[funding(&usdc.to_string(), 9)], by_order);
+            let (books, _) = fixture(&fills, &[funding(&usdc.to_string(), 9)], by_order);
             let parts: Num = books
                 .values()
                 .filter_map(|i| i.get("BTC"))
@@ -3818,6 +3471,7 @@ mod tests {
     #[test]
     fn a_stale_mark_states_no_unrealised_and_no_total() {
         let book = Book {
+            underlying: Some("BTC".into()),
             venue: None,
             leg: Some(Leg::Perp),
             ledger: Ledger {
@@ -3914,162 +3568,6 @@ mod tests {
         }
     }
 
-    fn real_fill(ticker: &str, side: &str, size: &str, price: &str, at: i64) -> Row {
-        row(
-            json!({"ticker": ticker, "order_id": format!("o{at}"), "side": side,
-            "size": size, "price": price, "fee": "0", "at_micros": at,
-            "direction": "Open Long"}),
-        )
-    }
-
-    #[test]
-    fn a_position_older_than_the_history_is_an_opening_holding() {
-        let held = Held::from([("BTC".to_string(), (n("1.5"), Leg::Perp))]);
-        let fills = [real_fill("BTC", "bid", "1", "90000", 10)];
-        let entries = BTreeMap::from([("BTC".to_string(), n("80000"))]);
-        let (rows, unknown) = openings(&held, &fills, &entries, 10, &BTreeSet::new());
-        assert!(unknown.is_empty());
-        assert_eq!(rows.len(), 1);
-        assert_eq!(
-            (rows[0]["size"].as_str(), rows[0]["side"].as_str()),
-            (Some("0.5"), Some("bid"))
-        );
-        assert_eq!(rows[0]["price"].as_str(), Some("80000"));
-        assert!(time_of(&rows[0]) < 10, "held from before the history");
-        // Folded: positions sum to the account's now, `opening` holds 0.5.
-        let mut all = rows;
-        all.extend(fills);
-        let (books, _) = fold(&all, &[], |id| {
-            if id.starts_with(OPENING_ORDER) {
-                OPENING.into()
-            } else {
-                "hyperliquid".into()
-            }
-        });
-        assert_eq!(books[OPENING]["BTC"].size, n("0.5"));
-        assert_eq!(books["hyperliquid"]["BTC"].size, n("1"));
-    }
-
-    #[test]
-    fn everything_explained_by_fills_holds_no_opening() {
-        let held = Held::from([("ETH".to_string(), (n("2"), Leg::Perp))]);
-        let fills = [
-            real_fill("ETH", "bid", "3", "3000", 1),
-            real_fill("ETH", "ask", "1", "3100", 2),
-        ];
-        let (rows, _) = openings(&held, &fills, &BTreeMap::new(), 1, &BTreeSet::new());
-        assert!(rows.is_empty());
-    }
-
-    #[test]
-    fn a_spot_token_deposited_later_is_an_opening_holding() {
-        let held = Held::from([(spot_instrument("HYPE"), (n("100"), Leg::Spot))]);
-        let (rows, _) = openings(&held, &[], &BTreeMap::new(), 5, &BTreeSet::new());
-        assert_eq!(rows[0]["ticker"].as_str(), Some("HYPE/USDC"));
-        assert_eq!(rows[0]["direction"].as_str(), Some("Buy"));
-        assert!(rows[0]["price"].is_null(), "no entry stated: unknown");
-    }
-
-    #[test]
-    fn spot_pairs_are_named_by_the_token_their_buys_paid_fees_in() {
-        let mut fills = vec![
-            row(
-                json!({"ticker": "@107", "order_id": "1", "side": "bid", "size": "10",
-                "price": "40", "fee": "0.01", "fee_token": "HYPE", "at_micros": 1,
-                "direction": "Buy"}),
-            ),
-            row(
-                json!({"ticker": "@107", "order_id": "2", "side": "ask", "size": "4",
-                "price": "41", "fee": "0.1", "fee_token": "USDC", "at_micros": 2,
-                "direction": "Sell"}),
-            ),
-            row(
-                json!({"ticker": "@200", "order_id": "3", "side": "ask", "size": "1",
-                "price": "1", "fee": "0", "fee_token": "USDC", "at_micros": 3,
-                "direction": "Sell"}),
-            ),
-            row(
-                json!({"ticker": "PURR/USDC", "order_id": "4", "side": "bid", "size": "5",
-                "price": "0.2", "fee": "0", "at_micros": 4, "direction": "Buy"}),
-            ),
-        ];
-        let unresolved = resolve_spot(&mut fills, &Assets::default());
-        assert_eq!(unresolved, BTreeSet::from(["@200".to_string()]));
-        assert_eq!(ticker_of(&fills[0]), "HYPE/USDC");
-        assert_eq!(ticker_of(&fills[1]), "HYPE/USDC");
-        assert_eq!(ticker_of(&fills[3]), "PURR/USDC");
-        // A buy's fee paid in the token holds that much less of it, and is
-        // worth its size at the price.
-        assert_eq!(effect(&fills[0]), (n("9.99"), n("0.4")));
-        // With HYPE held now as the fills leave it, no opening; while @200 is
-        // unresolved, no spot opening is stated at all.
-        let held = Held::from([(spot_instrument("HYPE"), (n("5.99"), Leg::Spot))]);
-        let (rows, unknown) = openings(&held, &fills, &BTreeMap::new(), 1, &unresolved);
-        assert!(rows.is_empty());
-        assert!(unknown.contains("HYPE/USDC"));
-        let (rows, _) = openings(&held, &fills[..2], &BTreeMap::new(), 1, &BTreeSet::new());
-        assert!(rows.is_empty(), "{rows:?}");
-    }
-
-    #[test]
-    fn strategy_positions_sum_to_the_accounts_position_now() {
-        let mut rng = Lcg(11);
-        for _ in 0..200 {
-            let held_size = Num::from(rng.next(9)) - Num::from(4);
-            let held = Held::from([("BTC".to_string(), (held_size, Leg::Perp))]);
-            let mut fills = Vec::new();
-            for i in 0..8 {
-                let side = if rng.next(2) == 0 { "bid" } else { "ask" };
-                let size = Num::from(rng.next(5) + 1) / Num::from(2);
-                fills.push(real_fill("BTC", side, &size.to_string(), "90000", 10 + i));
-            }
-            let (mut rows, _) = openings(&held, &fills, &BTreeMap::new(), 10, &BTreeSet::new());
-            rows.extend(fills);
-            let (books, _) = fold(&rows, &[], |id| {
-                if id.starts_with(OPENING_ORDER) {
-                    OPENING.into()
-                } else if id.ends_with('1') {
-                    "trend".into()
-                } else {
-                    "hyperliquid".into()
-                }
-            });
-            let sum: Num = books
-                .values()
-                .filter_map(|i| i.get("BTC"))
-                .map(|b| b.size)
-                .sum();
-            assert_eq!(sum, held_size);
-        }
-    }
-
-    #[test]
-    fn a_close_of_an_opening_with_no_known_entry_realises_an_unknown() {
-        let mut book = Book::default();
-        book.fill_at(n("2"), None);
-        assert!(book.entry_unknown);
-        let before = book.clone();
-        book.fill(n("-1"), n("95000"));
-        assert_eq!(book.unknown_closes, 1);
-        let (realised, _, _) = book.since(None);
-        assert_eq!(realised, None);
-        // Over a period before the close, the realised PnL is known: none.
-        assert_eq!(before.since(None).0, Some(Num::ZERO));
-        let prices = Prices {
-            marks: BTreeMap::from([("BTC".into(), n("96000"))]),
-            ..Prices::default()
-        };
-        book.leg = Some(Leg::Perp);
-        let (row, figures, _) = instrument_json(MAIN, "BTC", &book, None, true, &prices);
-        assert!(row["realised"].is_null() && row["unrealised"].is_null());
-        assert!(row["total"].is_null() && row["entry_unknown"] == json!(true));
-        assert_eq!(figures.total(true), None);
-        // Closed out entirely, a new position has a known entry again.
-        book.fill(n("-1"), n("95000"));
-        book.fill(n("1"), n("97000"));
-        assert!(!book.entry_unknown);
-    }
-
     #[test]
     fn a_period_states_what_was_realised_inside_it_by_the_whole_average_cost() {
         const DAY: i64 = 86_400_000_000;
@@ -4090,7 +3588,7 @@ mod tests {
             "size": "1", "price": "1500", "fee": "0", "at_micros": now - 20 * DAY + 1,
             "direction": "Close Long"}),
         ));
-        let (books, earlier, _) = fold_until(
+        let (books, earlier) = fixture_at(
             &fills,
             &[],
             |_| "trend".into(),
@@ -4148,7 +3646,7 @@ mod tests {
     #[test]
     fn a_strategy_counts_from_its_start_with_what_it_held_entered_at_the_price_then() {
         let (fills, funding) = started();
-        let (books, _, _) = fold_until(&fills, &funding, of, None, &starts(30, &[("BTC", "120")]));
+        let (books, _) = fixture_at(&fills, &funding, of, None, &starts(30, &[("BTC", "120")]));
         let momentum = &books["momentum"]["BTC"];
         assert_eq!(momentum.size, Num::ZERO, "sizes are untouched");
         assert_eq!(momentum.realised, n("5"), "only the move from 120 to 130");
@@ -4158,7 +3656,7 @@ mod tests {
             n("-10"),
             "trend is not reset"
         );
-        let (lifetime, _, _) = fold_until(&fills, &funding, of, None, &BTreeMap::new());
+        let (lifetime, _) = fixture_at(&fills, &funding, of, None, &BTreeMap::new());
         assert_eq!(lifetime["momentum"]["BTC"].realised, n("20"));
         assert_eq!(lifetime["momentum"]["BTC"].fees, n("1"));
     }
@@ -4166,7 +3664,7 @@ mod tests {
     #[test]
     fn a_strategys_pnl_is_zero_at_its_start() {
         let (fills, funding) = started();
-        let (books, _, _) = fold_until(
+        let (books, _) = fixture_at(
             &fills[..2],
             &funding,
             of,
@@ -4188,7 +3686,7 @@ mod tests {
         let (fills, funding) = started();
         let start = starts(30, &[("BTC", "120")]);
         for since in [0, 15, 30] {
-            let (books, earlier, _) = fold_until(&fills, &funding, of, Some(since), &start);
+            let (books, earlier) = fixture_at(&fills, &funding, of, Some(since), &start);
             let before = earlier
                 .as_ref()
                 .and_then(|e| e.get("momentum"))
@@ -4202,7 +3700,7 @@ mod tests {
             );
         }
         // A period that begins after the start and after the last close.
-        let (books, earlier, _) = fold_until(&fills, &funding, of, Some(45), &start);
+        let (books, earlier) = fixture_at(&fills, &funding, of, Some(45), &start);
         let before = earlier
             .as_ref()
             .and_then(|e| e.get("momentum"))
@@ -4213,7 +3711,7 @@ mod tests {
     #[test]
     fn a_position_held_at_the_start_with_no_price_has_no_known_entry() {
         let (fills, funding) = started();
-        let (books, _, _) = fold_until(&fills[..2], &funding, of, None, &starts(30, &[]));
+        let (books, _) = fixture_at(&fills[..2], &funding, of, None, &starts(30, &[]));
         assert!(books["momentum"]["BTC"].entry_unknown);
         let (_, figures, _) = instrument_json(
             MAIN,
@@ -4229,7 +3727,7 @@ mod tests {
     #[test]
     fn a_start_after_every_event_still_applies() {
         let (fills, funding) = started();
-        let (books, _, _) = fold_until(
+        let (books, _) = fixture_at(
             &fills[..2],
             &funding,
             of,
@@ -4285,7 +3783,7 @@ mod tests {
     #[test]
     fn a_hedged_strategy_nets_to_zero() {
         let held = [
-            book_holding(
+            sample(
                 "hyperliquid",
                 None,
                 "acct",
@@ -4294,7 +3792,7 @@ mod tests {
                 3.0,
                 None,
             ),
-            book_holding("hyperliquid", None, "acct", "ETH", Leg::Perp, -3.0, None),
+            sample("hyperliquid", None, "acct", "ETH", Leg::Perp, -3.0, None),
         ];
         let (legs, unvalued) = exposure_json(
             &held,
@@ -4310,7 +3808,7 @@ mod tests {
 
     #[test]
     fn a_derive_perpetual_is_under_its_underlying_as_the_books_risk_names_it() {
-        let held = [book_holding(
+        let held = [sample(
             "derive-xyz",
             None,
             "acct_s1",
@@ -4328,8 +3826,8 @@ mod tests {
         assert_eq!(legs["BTC"]["units"], -0.5);
         assert!(legs.get("BTC-PERP").is_none());
         assert_eq!(unvalued, json!([]));
-        // On a paper account too: a `-PERP` is Derive's.
-        let paper = [book_holding(
+        // Paper uses the same explicit reference.
+        let paper = [sample(
             PAPER,
             None,
             "alpha",
@@ -4348,7 +3846,7 @@ mod tests {
 
     #[test]
     fn a_paper_holding_is_named_by_the_venue_its_rows_state() {
-        let stated = book_holding(
+        let stated = sample(
             PAPER,
             Some("derive-xyz"),
             "alpha",
@@ -4359,33 +3857,16 @@ mod tests {
         );
         assert_eq!(
             stated.venue, "derive-xyz",
-            "not Hyperliquid's, as the name reads"
+            "the listing venue is authoritative"
         );
         assert_eq!(stated.delta, Some(1.0), "a Derive perpetual's delta");
-        let older = book_holding(PAPER, None, "alpha", "BTC", Leg::Perp, 1.0, None);
-        assert_eq!(older.venue, "hyperliquid");
-        // The fold keeps the venue its fills state.
-        let mut fill = serde_json::Map::new();
-        for (k, v) in [
-            ("ticker", json!("BTC")),
-            ("instrument_venue", json!("derive-xyz")),
-            ("side", json!("bid")),
-            ("price", json!("90000")),
-            ("size", json!("1")),
-            ("order_id", json!("o1")),
-            ("at_micros", json!(1)),
-        ] {
-            fill.insert(k.into(), v);
-        }
-        let (books, _, _) = fold_until(&[fill], &[], |_| "s1".into(), None, &BTreeMap::new());
-        assert_eq!(books["s1"]["BTC"].venue.as_deref(), Some("derive-xyz"));
     }
 
     #[test]
     fn a_wrapped_token_is_under_the_asset_it_wraps() {
         let table: toml::Table = toml::from_str("aliases = { UBTC = \"BTC\" }").unwrap();
         let assets = Assets::parse(Some(&table)).unwrap();
-        let held = [book_holding(
+        let held = [sample(
             "hyperliquid",
             None,
             "acct",
@@ -4397,7 +3878,7 @@ mod tests {
         let (legs, _) = exposure_json(&held, &factor_prices(&[("BTC", "90000")]), &assets);
         assert_eq!(legs["BTC"]["spot"], "45000");
         assert_eq!(
-            factor_of("hyperliquid", "UBTC/USDC", Leg::Spot, &assets).as_deref(),
+            holdings::factor(&held[0], &assets).unwrap().as_deref(),
             Some("BTC")
         );
     }
@@ -4406,7 +3887,7 @@ mod tests {
     fn exposure_is_stated_to_the_cent_and_an_option_without_a_delta_is_named() {
         assert_eq!(cents(50.025), "50.03");
         assert_eq!(cents(-0.004), "0");
-        let held = [book_holding(
+        let held = [sample(
             PAPER,
             None,
             "alpha",
@@ -4430,7 +3911,7 @@ mod tests {
 
     #[test]
     fn a_factor_with_no_price_states_its_units_and_names_the_holding_as_unpriced() {
-        let held = [book_holding(
+        let held = [sample(
             "hyperliquid",
             None,
             "acct",
