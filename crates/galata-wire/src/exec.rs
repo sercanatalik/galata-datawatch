@@ -1855,6 +1855,43 @@ mod tests {
         m
     }
 
+    /// Schemas 2, 3 and 4 exactly as the deployed build writes them. A
+    /// change to any of these bytes changes what a stored message or a
+    /// rollback candidate reads, so it needs a schema of its own.
+    const STORED_SCHEMAS: [&str; 6] = [
+        r#"{"schema":2,"venue":"hyperliquid","alias":"acct_s1","algo":"","client":"mcp","strategy":"s1","received_micros":7,"command":"place","cloid":"0x67610007000000010000000000000029","ticker":"BTC","side":"ask","size":"0","price":"80000","time_in_force":"gtc","reduce_only":true,"venue_reduce_only":true,"trigger":{"kind":"stop_loss","price":"80000"}}"#,
+        r#"{"schema":2,"venue":"hyperliquid","alias":"acct_s1","algo":"","client":"mcp","strategy":"s1","received_micros":7,"command":"place","cloid":"0x67610007000000010000000000000029","ticker":"BTC","side":"bid","size":"0.001","price":"90000","time_in_force":"alo","reduce_only":false,"attached":{"take_profit":"99000","stop_loss":"85000"}}"#,
+        r#"{"schema":3,"venue":"hyperliquid","alias":"acct","algo":"","client":"mcp","strategy":"s1","received_micros":7,"command":"place_twap","cloid":"0x67610007000000010000000000000031","ticker":"BTC","side":"bid","size":"2","minutes":60,"mid":"100000"}"#,
+        r#"{"schema":3,"venue":"hyperliquid","alias":"acct","algo":"","client":"mcp","strategy":"s1","received_micros":7,"command":"cancel_twap","cloid":"0x67610007000000010000000000000031","ticker":"BTC"}"#,
+        r#"{"schema":4,"venue":"hyperliquid","alias":"acct","algo":"","client":"telegram","strategy":"s1","received_micros":7,"command":"cancel_oid","oid":"9100","of":"venue","login":"owner@example.com","ticker":"BTC"}"#,
+        r#"{"schema":4,"venue":"hyperliquid","alias":"acct","algo":"","client":"telegram","strategy":"s1","received_micros":7,"command":"amend_oid","oid":"9101","cloid":"0x67630001000000000000000000000009","of":"mcp","ticker":"BTC","dex":"xyz","side":"ask","price":"101","size":"1"}"#,
+    ];
+
+    #[test]
+    fn schemas_two_to_four_read_and_write_byte_for_byte() {
+        let built = [
+            stop(),
+            entry_with_both(),
+            twap(),
+            twap_cancel(),
+            owner_cancel(),
+            owner_amend(),
+        ];
+        for (stored, built) in STORED_SCHEMAS.iter().zip(built) {
+            let read: Message = serde_json::from_str(stored).unwrap();
+            assert!(read.schema_read().is_ok(), "{stored}");
+            assert_eq!(read, built, "{stored}");
+            assert_eq!(&serde_json::to_string(&read).unwrap(), stored);
+        }
+        // A number no reader knows yet is refused, naming the ones it does.
+        let mut unknown = place();
+        unknown.schema = 5;
+        assert_eq!(
+            unknown.schema_read().unwrap_err(),
+            "schema 5 is not one this reader knows (1, 2, 3, 4)"
+        );
+    }
+
     #[test]
     fn each_trigger_shape_round_trips_under_its_own_schema() {
         for (m, expect) in [

@@ -1534,6 +1534,40 @@ fn linked_exit_race_reconciles_and_withdrawal_or_expiry_precedes_matching() {
 }
 
 #[test]
+fn a_linked_member_is_not_amended_alone() {
+    use galata_exec_core::composite::Link;
+    use galata_wire::execution::Permission;
+    let mut r = Rig::new();
+    r.btc();
+    r.place("held", "hyperliquid", "BTC", Side::Bid, "2", None);
+    let legs = vec![
+        linked_leg("a", Side::Ask, "90100"),
+        linked_leg("b", Side::Ask, "90200"),
+    ];
+    r.engine
+        .link(
+            alpha(),
+            Link::Oco("a".into(), "b".into()),
+            legs,
+            None,
+            Permission::AllowManaged,
+        )
+        .unwrap();
+    let step = r.command(Command::Amend {
+        order_id: "a".into(),
+        price: Some(n("90150")),
+        size: None,
+    });
+    assert!(
+        step.refusals
+            .iter()
+            .any(|s| s == "withdraw the linked group before amending")
+    );
+    assert_eq!(state(&r).open.len(), 2);
+    assert_eq!(state(&r).open["a"].place.limit_price, Some(n("90100")));
+}
+
+#[test]
 fn advertised_paper_policies_match_across_products() {
     for (venue, ticker, bid, ask) in [
         ("rh-crypto", "ETH", "2999", "3001"),

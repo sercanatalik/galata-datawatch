@@ -697,6 +697,14 @@ async fn intent_route(
     let response = match result {
         Ok(r) | Err(r) => r,
     };
+    enveloped(response).await
+}
+
+/// **The client-order answer in a protocol 1 envelope**, under its status.
+/// An answer that cannot be read is an unknown outcome: the caller reads the
+/// order back by its id before sending anything else.
+async fn enveloped(response: Response) -> Response {
+    use galata_wire::execution::Envelope;
     let (mut parts, body) = response.into_parts();
     let payload = axum::body::to_bytes(body, 64 * 1024)
         .await
@@ -709,6 +717,42 @@ async fn intent_route(
     let mut reply = (parts.status, Json(Envelope::V1(payload))).into_response();
     reply.extensions_mut().extend(parts.extensions);
     reply
+}
+
+#[cfg(test)]
+mod enveloped_tests {
+    use super::*;
+
+    async fn read(response: Response) -> (StatusCode, Value) {
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_readable_answer_keeps_its_status_inside_the_envelope() {
+        let answer = (StatusCode::ACCEPTED, Json(json!({"cloid": "0x01"}))).into_response();
+        let (status, body) = read(enveloped(answer).await).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(body, json!({"protocol": "1", "body": {"cloid": "0x01"}}));
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_answer_is_an_unknown_outcome() {
+        let not_json = (StatusCode::ACCEPTED, "not json").into_response();
+        let too_long = (StatusCode::ACCEPTED, "x".repeat(64 * 1024 + 1)).into_response();
+        for answer in [not_json, too_long] {
+            let (status, body) = read(enveloped(answer).await).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                body,
+                json!({"protocol": "1",
+                       "body": {"error": "unknown outcome, reconcile before retry"}})
+            );
+        }
+    }
 }
 
 /// `POST /v1/exec/{venue}/{alias}/orders`.

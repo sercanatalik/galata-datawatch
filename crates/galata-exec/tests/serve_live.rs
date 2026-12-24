@@ -1023,6 +1023,87 @@ async fn durable_placements_survive_restart_and_store_failure_does_not_hold_a_ca
     let _ = stop.send(());
 }
 
+/// A refused placement stays refused, and a record that names another
+/// command is never sent: neither is signed at a later delivery.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_or_conflicting_journal_record_is_never_sent() {
+    let broker = Broker::start();
+    let admin = as_identity(&broker, BUS_ADMIN, BUS_ADMIN_INBOX).await;
+    streams::apply(&admin).await;
+    let markets = as_identity(&broker, GALATA_MARKETS, GALATA_MARKETS_INBOX).await;
+    record(&markets, "a1", "s1", 7).await;
+    let exec = as_identity(&broker, GALATA_EXEC, GALATA_EXEC_INBOX).await;
+    let kv = async_nats::jetstream::new(exec)
+        .get_key_value(streams::PLACEMENTS_BUCKET)
+        .await
+        .unwrap();
+    let key = |n| {
+        format!(
+            "v1.hyperliquid.acct_s1.{}",
+            place(n).command.cloid().unwrap()
+        )
+    };
+    let mut other = place(3);
+    other.strategy = "s2".into();
+    for (n, command, state) in [
+        (1, place(1), "refused"),
+        (2, place(2), "venue_refused"),
+        (3, other, "sent"),
+    ] {
+        let value = serde_json::json!({"protocol":"1","body":{"command":command,"state":state}});
+        kv.update(key(n), serde_json::to_vec(&value).unwrap().into(), 0)
+            .await
+            .unwrap();
+    }
+    let venue = Standin::default();
+    let status = tempfile::tempdir().unwrap();
+    let stop = start_through(&broker, &venue, venue.clone(), status.path(), true).await;
+    until("worker started", || {
+        galata_exec::run::heartbeat(status.path(), "hyperliquid").is_some()
+    })
+    .await;
+    for (n, by, reason) in [
+        (1, "exec", "previously refused by executor"),
+        (2, "venue", "previously refused by venue"),
+    ] {
+        publish(&markets, &place(n), &format!("journal-refused-{n}")).await;
+        until_async("refusal repeated", || async {
+            newest(&broker, "s1", "refusals")
+                .await
+                .is_some_and(|r| r["cloid"] == place(n).command.cloid().unwrap())
+        })
+        .await;
+        let refusal = newest(&broker, "s1", "refusals").await.unwrap();
+        assert_eq!(refusal["by"], by);
+        assert_eq!(refusal["reason"], reason);
+    }
+    publish(&markets, &place(3), "journal-conflict").await;
+    until_async("conflict reported unknown", || async {
+        newest(&broker, "s1", "order_updates")
+            .await
+            .is_some_and(|u| u["cloid"] == place(3).command.cloid().unwrap())
+    })
+    .await;
+    assert_eq!(
+        newest(&broker, "s1", "order_updates").await.unwrap()["status"],
+        "unknown"
+    );
+    publish(&markets, &place(4), "journal-fresh").await;
+    until_async("fresh placement sent", || async {
+        kv.get(key(4)).await.unwrap().is_some_and(|bytes| {
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["body"]["state"] == "sent"
+        })
+    })
+    .await;
+    assert_eq!(placed(&venue), 1);
+    for (n, state) in [(1, "refused"), (2, "venue_refused"), (3, "sent")] {
+        let record: serde_json::Value =
+            serde_json::from_slice(&kv.get(key(n)).await.unwrap().unwrap()).unwrap();
+        assert_eq!(record["body"]["state"], state);
+    }
+    let _ = stop.send(());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn startup_replays_verified_history_and_keeps_cancels_available_on_drift() {
     use galata_exec::checkpoint::Checkpoint;
@@ -1244,6 +1325,96 @@ async fn enrolled_account_keeps_live_fills_and_yields_to_a_new_revision() {
     })
     .await;
     assert_eq!(placed(&venue), 1);
+    let _ = stop.send(());
+}
+
+/// An enrolled account takes plain strategy placements only: a trigger, a
+/// TWAP and an amend are refused before anything is reserved or signed.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_enrolled_account_refuses_triggers_twaps_and_amends() {
+    use galata_exec::checkpoint::Checkpoint;
+    use galata_exec_core::recovery::Snapshot;
+    use galata_wire::exec::{PlaceTwap, Trigger, TriggerKind};
+    let broker = Broker::start();
+    let admin = as_identity(&broker, BUS_ADMIN, BUS_ADMIN_INBOX).await;
+    streams::apply(&admin).await;
+    let markets = as_identity(&broker, GALATA_MARKETS, GALATA_MARKETS_INBOX).await;
+    record(&markets, "a1", "s1", 7).await;
+    let exec = as_identity(&broker, GALATA_EXEC, GALATA_EXEC_INBOX).await;
+    let kv = async_nats::jetstream::new(exec)
+        .get_key_value(streams::PLACEMENTS_BUCKET)
+        .await
+        .unwrap();
+    let base = place(1);
+    let key = Checkpoint::new(&kv, base.venue.clone(), base.alias.clone());
+    let initial = key
+        .commit(
+            0,
+            &Snapshot::new(base.venue.clone(), base.alias.clone(), ()),
+        )
+        .await
+        .unwrap();
+    let venue = Standin::default();
+    let status = tempfile::tempdir().unwrap();
+    let stop = start_through(&broker, &venue, venue.clone(), status.path(), true).await;
+    until_async("ownership verified", || async {
+        key.read::<()>().await.unwrap().unwrap().0 > initial
+    })
+    .await;
+
+    let mut trigger = place(2);
+    if let Command::Place(p) = &mut trigger.command {
+        p.reduce_only = true;
+        p.trigger = Some(Trigger {
+            kind: TriggerKind::StopLoss,
+            price: rust_decimal::Decimal::from_str("40000").unwrap(),
+        });
+    }
+    let mut twap = place(3);
+    twap.command = Command::PlaceTwap(PlaceTwap {
+        cloid: AlgoId {
+            number: 7,
+            run: 1,
+            seq: 3,
+        }
+        .to_cloid(),
+        ticker: Ticker::new("BTC").unwrap(),
+        dex: None,
+        side: Side::Bid,
+        size: rust_decimal::Decimal::from_str("0.001").unwrap(),
+        minutes: 30,
+        mid: rust_decimal::Decimal::from_str("41000").unwrap(),
+        venue_reduce_only: false,
+    });
+    let mut amend = place(4);
+    amend.command = Command::Amend {
+        cloid: AlgoId {
+            number: 7,
+            run: 1,
+            seq: 1,
+        }
+        .to_cloid(),
+        ticker: Ticker::new("BTC").unwrap(),
+        dex: None,
+        side: Side::Bid,
+        price: rust_decimal::Decimal::from_str("41001").unwrap(),
+        size: rust_decimal::Decimal::from_str("0.001").unwrap(),
+        venue_reduce_only: false,
+        trigger: None,
+    };
+    for (n, mut m) in [(2, trigger), (3, twap), (4, amend)] {
+        m.schema = m.command.schema();
+        let id = format!("enrolled-unsupported-{n}");
+        publish(&markets, &m, &id).await;
+        let cloid = m.command.cloid().unwrap().to_owned();
+        until_async("unsupported refused", || async {
+            newest(&broker, "s1", "refusals").await.is_some_and(|r| {
+                r["cloid"] == cloid && r["reason"] == "unsupported for a checkpointed account"
+            })
+        })
+        .await;
+    }
+    assert_eq!(placed(&venue), 0);
     let _ = stop.send(());
 }
 

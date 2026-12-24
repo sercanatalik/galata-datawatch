@@ -153,3 +153,42 @@ fn reserved_and_managed_schedules_are_unavailable() {
         Ok(Mode::Native)
     );
 }
+
+#[test]
+fn a_slice_is_counted_once_and_only_when_well_formed() {
+    let mut twap = Twap {
+        alias: "acct".into(),
+        twap_id: 1,
+        cloid: "0x01".into(),
+        client: "mcp".into(),
+        strategy: "s1".into(),
+        ticker: galata_wire::Ticker::new("BTC").unwrap(),
+        dex: None,
+        coin: "BTC".into(),
+        side: Side::Bid,
+        size: Decimal::MAX,
+        filled: Decimal::ZERO,
+        counted: BTreeSet::new(),
+        minutes: 30,
+        started_ms: 0,
+    };
+    let half = Decimal::MAX / Decimal::TWO;
+    assert!(!twap.slice("t1", half));
+    assert!(
+        !twap.slice("t1", half),
+        "a repeated trade id is counted once"
+    );
+    assert!(
+        !twap.slice(" ", Decimal::ONE),
+        "a blank trade id is skipped"
+    );
+    assert!(
+        !twap.slice("t2", -Decimal::ONE),
+        "a negative size is skipped"
+    );
+    assert_eq!(twap.filled, half);
+    // A slice that would overflow the count is skipped, not saturated.
+    assert!(!twap.slice("t3", Decimal::MAX));
+    assert_eq!(twap.filled, half);
+    assert!(!twap.counted.contains("t3"));
+}
