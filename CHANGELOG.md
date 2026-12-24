@@ -33,12 +33,13 @@ and identity rule for every venue. `Terms` states what an instrument is, so
 nothing is read from its name, and `Attribution` holds the owning strategy
 apart from the booking.
 
-**An account's strategies from its bookings, beside today's figures**
-(`add-normalized-trade-model`). `GET /v1/strategies/{venue}/{alias}/bookings`
-computes both and lists where they differ, by strategy, instrument and part,
-with the possible causes, and every event that made no booking. `[markets]
-bookings` names the accounts to answer from bookings, none by default; an
-account that does not convert whole keeps today's figures. `bookings` can no
+**Strategy P&L and risk now use bookings for every account**
+(`add-normalized-trade-model`). Risk reads product terms and quantities from
+`GET /v1/strategies/{venue}/{alias}/bookings` and checks the current positions.
+Incomplete conversions withhold figures. The route now returns diagnostics
+and risk positions. The old comparison fields and calculation have been
+removed. Existing account selections are ignored. Upgrade Markets before
+Risk. The reserved word `bookings` can no
 longer be a strategy's name. `galata_wire::watchlist::Listing` gains `quote`,
 the currency of a dex's perpetuals, a new public field.
 

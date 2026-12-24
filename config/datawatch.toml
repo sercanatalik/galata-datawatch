@@ -544,11 +544,8 @@ aliases = { UBTC = "BTC", UETH = "ETH", USOL = "SOL" }
 #   # cache reads the tape's new signal segments, in seconds.
 #   signals_lookback_days = 7
 #   signals_refresh_secs = 30
-#   # The accounts whose strategies are answered from bookings and not from
-#   # today's fold (add-normalized-trade-model): <venue>/<alias>, or
-#   # <venue>/* for all of a venue's. None when not set. Compare the two at
-#   # /v1/strategies/<venue>/<alias>/bookings before naming one here.
-#   bookings = ["paper/*"]
+#   # Every account uses bookings. Conversion diagnostics are available at
+#   # /v1/strategies/<venue>/<alias>/bookings.
 #
 #   # WHICH ENVIRONMENT THIS IS (tailnet-admission). The name the admitted
 #   # listener's open health check states, so that a desk can tell one

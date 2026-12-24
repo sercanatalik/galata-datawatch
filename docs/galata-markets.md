@@ -524,7 +524,7 @@ executions are grouped here.
 GET    /v1/strategies/{venue}/{alias}[?epoch=n&period=p&lifetime=true]   every strategy, totals
 GET    /v1/strategies/{venue}/{alias}/{strategy}[?epoch=n&period=p&lifetime=true]  its instruments
 GET    /v1/strategies/{venue}/{alias}/{strategy}/fills[?ticker&from&to&epoch]   newest first
-GET    /v1/strategies/{venue}/{alias}/bookings[?epoch=n]                 by its bookings, beside today's fold
+GET    /v1/strategies/{venue}/{alias}/bookings[?epoch=n]                 booking diagnostics and risk positions
 GET    /v1/strategies/{venue}/{alias}/orders/{order_id}/history          each move: strategy, from, by, at
 PUT    /v1/strategies/{venue}/{alias}/orders/{order_id}  {strategy}      move one order
 DELETE /v1/strategies/{venue}/{alias}/orders/{order_id}                  clear its override
@@ -563,18 +563,12 @@ GET    /v1/strategies/{venue}/{alias}/{strategy}/pnl-from/history        each st
 - **A paper account** answers one epoch: the newest, or `?epoch=n`. **A real
   account** answers its whole history, from its oldest fill or funding
   payment (`history_from`); `?epoch` is refused (400).
-- **A real account's opening holding** is what its fills do not explain: per
-  instrument, its position now less every fill since the history began, held
-  from that start under `opening`, its entry the oldest the history states
-  (a position's entry price, a spot balance's entry notional over its total)
-  or `entry_unknown`. A token deposited after the start is part of it. It is
-  moved, and renamed, as a whole; its fill reads as order `opening:<ticker>`.
-  A close of what has no known entry realises an unknown: no realised PnL or
-  total is stated over it.
-- **Spot** is its own instrument, `<TOKEN>/USDC`, beside the token's
-  perpetual. Hyperliquid names a spot pair `@107`: it is resolved to the token
-  a buy of it paid its fee in. While a pair has no buy to resolve it by, no
-  spot opening is stated (`openings_unknown`, `unresolved_pairs`).
+- **Opening holdings** equal current holdings less the net changes in the
+  normalized record, including transfers and settlements. Each belongs to
+  `opening` until assigned. A missing entry leaves realised P&L unknown when
+  the position closes. The fills view displays an opening as `opening:<ticker>`.
+- **Spot holdings** use the base asset in the venue listing. This also resolves
+  indexed pairs such as `@107` when the record contains only sales.
 - **Periods**: `?period=3h|6h|24h|7d|30d|all`, `all` by default. Realised PnL, fees
   and funding are the period's, by the whole history's average cost;
   positions, entries, unrealised PnL and exposure are now's. Over a period the
@@ -592,9 +586,8 @@ GET    /v1/strategies/{venue}/{alias}/{strategy}/pnl-from/history        each st
   settlement closes each strategy's own position at the settlement price.
 - **Exposure** per strategy is stated in USD by risk factor, to the cent, in
   spot, perpetual and options' delta legs and their net. Each holding is named
-  by the book's own rules (galata-book, `consolidate-valuation`): a Derive
-  instrument is its name's first field (`BTC-PERP` is `BTC`), its units its
-  amount times its delta per contract; a HIP-3 dex is stripped; a spot token
+  by its reference underlying. Spot and perpetual units have delta one.
+  Options use their priced delta per unit. A spot token
   goes through the committed `[risk_assets]` table (an alias values `UBTC` as
   `BTC`, a stablecoin has no exposure), which galata-markets reads at start
   as galata-risk does, and refuses to start on when malformed. It is folded
@@ -650,36 +643,27 @@ are synthetic.
 
 ### From bookings
 
-An account's strategies can be computed two ways: by today's fold of its fills
-and funding, or from its [bookings](../crates/galata-wire/README.md), which
-also hold settlements, liquidations, transfers and restated fills, under one
-rule for every venue (`add-normalized-trade-model`).
+All strategy and rolling PnL calculations use [bookings](../crates/galata-wire/README.md).
+The old `[markets] bookings` selection is accepted for configuration compatibility
+and has no effect. Upgrade Markets before Risk.
 
-`GET /v1/strategies/{venue}/{alias}/bookings` computes both over the whole
-history, with no PnL start, and changes nothing. It answers:
+`GET /v1/strategies/{venue}/{alias}/bookings` reports the conversion status for
+the requested account and paper epoch.
 
-- `differences`: each strategy, instrument and part (`size`, `entry`,
-  `realised`, `fees`, `funding`) that differs by more than 0.000001, with both
-  figures, `null` where unknown. `causes` names what the record holds that the
-  two read apart: `settlement`, `fee_not_stated`, `transfer`, `liquidation`,
-  `token_moved`, `account_fee`, `restated`. A cause is that instrument's, not
-  proof of the whole difference. It is `accepted` where every cause is one of
-  the first three.
-- `unexplained`: how many are not accepted. It must be zero before a switch.
-- `unconverted` and `openings_unknown`: events that made no booking, counted by
-  reason, and holdings with no known opening.
-- `serving`: `today` or `bookings`, what every other strategy route and rolling
-  PnL answer this account from; `switched`, whether the setting names it.
+- A complete record returns `serving = bookings`, `totals.bookings` and
+  `risk_positions`. Each position supplies signed contract quantity and
+  instrument terms including venue, dex, underlying and multiplier. Risk checks
+  these quantities against current account state and reads Greeks, balances,
+  collateral and borrowing from that state.
+- An incomplete record returns `serving = unavailable`, an `incomplete` reason,
+  `unconverted` events by cause and `openings_unknown`. Totals and risk positions
+  are null. Strategy calculations return HTTP 503. A changed account invalidates
+  the cache and incomplete records are retried after 30 seconds.
+- A missing fee leaves costs and the total unknown. Costs with no instrument
+  appear under `account`.
 
-`[markets] bookings = ["paper/*", "hyperliquid/acct"]` switches accounts, by
-name or by venue; none is switched by default. Taking a name out switches it
-back, and nothing is stored either way. **An account with anything under
-`unconverted` or `openings_unknown` keeps today's fold**, whatever the setting
-says, with a warning in the log, and is tried again after 30 seconds. A
-restated fill is read within ten minutes. On bookings, a fee the venue did not state
-makes `fees`, `funding` and the total `null`, where today it counts as zero,
-and a cost on no instrument is listed under `account`. Fills are listed as
-before either way.
+The comparison fields `switched`, `totals.today`, `differences` and `unexplained`
+have been retired.
 
 ## Rolling PnL
 
