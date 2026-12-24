@@ -963,6 +963,16 @@ fn a_listed_perpetual_no_capture_states_is_known_by_its_dexs_currency() {
     r.listing(&listing(None, Some("USDC"), "GONE"));
     r.listing(&listing(Some("abc"), None, "OTHER"));
     let hl = Venue::new("hyperliquid").unwrap();
+    r.listing(&listing(None, None, "BTC"));
+    r.instrument(&instrument("hyperliquid", "BTC", json!({"observed_at":0})));
+    assert_eq!(r.get(&hl, None, "BTC").unwrap().quote, "USDC");
+    r.instrument(&instrument(
+        "hyperliquid",
+        "BAD",
+        json!({"ui_multiplier":"10"}),
+    ));
+    r.listing(&listing(None, Some("USDC"), "BAD"));
+    assert!(r.get(&hl, None, "BAD").unwrap_err().contains("multiplier"));
     let gone = r.get(&hl, None, "GONE").unwrap();
     assert_eq!(gone.contract, Contract::Perpetual);
     assert_eq!((gone.quote.as_str(), gone.multiplier), ("USDC", Num::ONE));

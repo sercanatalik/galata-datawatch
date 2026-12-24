@@ -20,6 +20,9 @@ type Name = (Venue, Option<String>, String);
 pub struct Reference {
     /// The terms, or why this instrument has none.
     by_name: BTreeMap<Name, (i64, Result<Terms, String>)>,
+    // Whole-market listings are a fallback. Their refresh time must never
+    // outrank an explicit instrument statement (including a refusal).
+    listed: BTreeMap<Name, (i64, Result<Terms, String>)>,
     by_ticker: BTreeMap<(Venue, Ticker), InstrumentId>,
 }
 
@@ -96,9 +99,6 @@ impl Reference {
             }
             let id = InstrumentId::new(venue.clone(), listing.dex.clone(), &*listed.ticker);
             let name = (venue.clone(), listing.dex.clone(), listed.ticker.clone());
-            if matches!(self.by_name.get(&name), Some((_, Ok(_)))) {
-                continue;
-            }
             let terms = match &listing.quote {
                 Some(quote) => Ok(Terms {
                     instrument: id.clone(),
@@ -110,7 +110,13 @@ impl Reference {
                 }),
                 None => Err("its venue's listing states no currency for it".into()),
             };
-            self.insert(name, listing.read_at_micros, terms);
+            if self
+                .listed
+                .get(&name)
+                .is_none_or(|(at, _)| *at <= listing.read_at_micros)
+            {
+                self.listed.insert(name, (listing.read_at_micros, terms));
+            }
             if let Ok(ticker) = Ticker::new(&listed.ticker) {
                 self.by_ticker.entry((venue.clone(), ticker)).or_insert(id);
             }
@@ -136,7 +142,7 @@ impl Reference {
             return Ok(terms);
         }
         let name = (venue.clone(), dex.map(str::to_string), market.to_string());
-        match self.by_name.get(&name) {
+        match self.by_name.get(&name).or_else(|| self.listed.get(&name)) {
             Some((_, terms)) => terms.clone(),
             None => Err(format!("no reference data is held for it on {venue}")),
         }

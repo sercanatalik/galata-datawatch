@@ -81,6 +81,15 @@ impl InstrumentId {
     }
 }
 
+/// A net booked position with the reference used to measure it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RiskPosition {
+    /// Reference data for this position.
+    pub terms: Terms,
+    /// Signed number of contracts before applying the multiplier.
+    pub quantity: Num,
+}
+
 /// What an instrument is, from reference data and never from its name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Terms {
