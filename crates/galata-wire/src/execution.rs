@@ -286,6 +286,21 @@ mod tests {
         assert!(serde_json::from_str::<Envelope<Intent>>(&s.replace('1', "2")).is_err());
         assert!(serde_json::from_str::<crate::exec::Message>(&s).is_err());
     }
+    #[test]
+    fn an_envelope_without_its_protocol_or_with_an_unknown_field_is_refused() {
+        let s = serde_json::to_string(&Envelope::V1(Intent::Close)).unwrap();
+        let body = serde_json::to_value(Envelope::V1(Intent::Close)).unwrap()["body"].clone();
+        let bare = serde_json::json!({ "body": body }).to_string();
+        assert!(
+            serde_json::from_str::<Envelope<Intent>>(&bare).is_err(),
+            "{bare}"
+        );
+        let extra = s.replacen('{', r#"{"extra":true,"#, 1);
+        assert!(
+            serde_json::from_str::<Envelope<Intent>>(&extra).is_err(),
+            "{extra}"
+        );
+    }
 }
 
 /// Execution route.
@@ -407,4 +422,68 @@ fn unsupported_trigger_is_never_resolved_as_a_plain_limit() {
     assert_eq!(resolve(&order), Ok(Mode::Native));
     order.reduce_only = false;
     assert_eq!(resolve(&order), Err(Error::Invalid));
+}
+
+#[test]
+fn an_order_with_an_unknown_field_is_refused() {
+    let order = Order {
+        side: Side::Bid,
+        size: Num::ONE,
+        instruction: Instruction::Limit(99.into()),
+        policy: Some(Policy::Gtc),
+        reduce_only: false,
+        trigger: None,
+    };
+    let text = serde_json::to_string(&order).unwrap();
+    assert_eq!(serde_json::from_str::<Order>(&text).unwrap(), order);
+    let extra = text.replacen('{', r#"{"extra":true,"#, 1);
+    assert!(serde_json::from_str::<Order>(&extra).is_err(), "{extra}");
+}
+
+/// What each route resolves as native, on a perpetual; everything else is
+/// unsupported, and nothing is managed.
+#[test]
+fn each_route_resolves_only_what_it_lists_as_native() {
+    use Instruction::*;
+    use Policy::*;
+    use Route::*;
+    let routes = [HyperliquidAlgo, HyperliquidClient, DeriveAlgo, Paper];
+    let shapes: [(Instruction, Option<Policy>); 11] = [
+        (Limit(99.into()), Some(Gtc)),
+        (Limit(99.into()), Some(Ioc)),
+        (Limit(99.into()), Some(PostOnly)),
+        (Limit(99.into()), Some(Fok)),
+        (Limit(99.into()), None),
+        (Market, None),
+        (Market, Some(Ioc)),
+        (Twap(60), None),
+        (Twap(60), Some(Gtc)),
+        (Vwap, None),
+        (Iceberg, None),
+    ];
+    // Rows follow `shapes`; columns follow `routes`.
+    let native = [
+        [true, true, true, true],
+        [true, true, true, true],
+        [true, true, true, false],
+        [false, false, false, false],
+        [false, false, false, false],
+        [false, false, false, true],
+        [false, false, false, true],
+        [false, true, false, false],
+        [false, false, false, false],
+        [false, false, false, false],
+        [false, false, false, false],
+    ];
+    for ((instruction, policy), row) in shapes.iter().zip(native) {
+        for (route, expect) in routes.iter().zip(row) {
+            let mode = route.support(&Product::Perpetual, instruction, policy.as_ref());
+            let want = if expect {
+                Mode::Native
+            } else {
+                Mode::Unsupported
+            };
+            assert_eq!(mode, want, "{route:?} {instruction:?} {policy:?}");
+        }
+    }
 }
