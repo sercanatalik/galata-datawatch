@@ -1277,6 +1277,11 @@ take tens of seconds.
 
 ### Fixed
 
+**Paper trading resumes both readers after a broker restart** (GAL-182).
+The service reopens the market and order streams from their next unapplied
+sequences. It pauses commands while the market reader catches up. An idle
+market can resume without waiting for a new quote.
+
 **A venue slow to answer a routine read no longer makes the exec guard
 cancel** (`galata-exec`, `bound-exec-routine-reads`). On both venues each
 read galata-exec makes on its own timer has 4 s and a round of them 8 s, and

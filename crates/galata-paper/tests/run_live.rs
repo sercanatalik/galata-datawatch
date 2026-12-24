@@ -218,6 +218,15 @@ fn fills(seen: &[(String, String)]) -> usize {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_paper_order_fills_and_is_published_once_through_a_broker_outage() {
+    outage(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_reconnect_restores_readiness_and_the_order_reader() {
+    outage(true).await;
+}
+
+async fn outage(idle: bool) {
     let _ = tracing_subscriber::fmt()
         .with_env_filter("galata_paper=debug,async_nats=warn")
         .with_test_writer()
@@ -263,13 +272,54 @@ async fn a_paper_order_fills_and_is_published_once_through_a_broker_outage() {
     })
     .await;
 
+    let readiness = |expected: bool, min_order: u64| {
+        let report = dir.path().join("paper.json");
+        async move {
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    let state: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+                    if state["caught_up"] == expected
+                        && state["order_seq"].as_u64().unwrap() >= min_order
+                        && state["unpublished"] == 0
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("paper readiness must follow the connection");
+        }
+    };
     // The broker goes down, and comes back on the same port with its store.
+    // Isolate the idle reader case from outstanding publisher acknowledgements.
+    if idle {
+        readiness(true, 3).await;
+    }
     broker.stop();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    if idle {
+        readiness(false, 3).await;
+    } else {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
     let broker = Broker::start_on(&broker_dir, port);
-    // A public trade through the resting limit, once the broker is back.
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    capture(&broker, &[quote(T0 + 5), trade(T0 + 6, "100")]).await;
+    // An idle market must not keep the new command reader waiting.
+    if idle {
+        readiness(true, 3).await;
+        place(&broker, "4", T0 + 5, order("c", Some("90"))).await;
+        until(&broker, "the post-reconnect order resting", |s| {
+            s.iter()
+                .filter(|(_, x)| x.ends_with(".order_updates"))
+                .count()
+                >= 4
+        })
+        .await;
+    } else {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    // A public trade through only the first resting limit.
+    capture(&broker, &[quote(T0 + 6), trade(T0 + 7, "100")]).await;
     let seen = until(&broker, "the limit's fill", |s| fills(s) == 2).await;
 
     // Every output once, numbered without a hole.

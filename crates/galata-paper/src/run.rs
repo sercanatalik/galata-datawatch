@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use async_nats::jetstream::consumer::pull::Ordered;
 use async_nats::jetstream::{self, consumer::DeliverPolicy, consumer::pull::OrderedConfig};
 use futures_util::StreamExt;
 use galata_broker::{
@@ -211,6 +212,62 @@ impl Publication {
     }
 }
 
+async fn market_reader(
+    js: &jetstream::Context,
+    deliver: DeliverPolicy,
+) -> Result<(Ordered, bool), String> {
+    let consumer = js
+        .get_stream(galata_broker::streams::MARKET_STREAM)
+        .await
+        .map_err(|e| format!("the market window: {e}"))?
+        .create_consumer(OrderedConfig {
+            filter_subject: "markets.>".into(),
+            deliver_policy: deliver,
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| format!("the market window's consumer: {e}"))?;
+    let backlog = consumer.cached_info().num_pending > 0;
+    let messages = consumer.messages().await.map_err(|e| e.to_string())?;
+    Ok((messages, backlog))
+}
+
+async fn order_reader(js: &jetstream::Context, from: u64) -> Result<Ordered, String> {
+    js.get_stream(galata_broker::streams::PAPER_ORDER_STREAM)
+        .await
+        .map_err(|e| format!("the paper order stream: {e}"))?
+        .create_consumer(OrderedConfig {
+            filter_subject: "paper.orders.>".into(),
+            deliver_policy: DeliverPolicy::ByStartSequence {
+                start_sequence: from,
+            },
+            ..Default::default()
+        })
+        .await
+        .map_err(|e| format!("the paper order stream's consumer: {e}"))?
+        .messages()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+// Ordered consumers are ephemeral. A broker can forget both while the
+// connection is down. Resume from applied sequences, never a fresh snapshot.
+async fn resume_readers(
+    js: &jetstream::Context,
+    market: u64,
+    order: u64,
+) -> Result<(Ordered, Ordered, bool), String> {
+    let orders = order_reader(js, order).await?;
+    let (markets, backlog) = market_reader(
+        js,
+        DeliverPolicy::ByStartSequence {
+            start_sequence: market,
+        },
+    )
+    .await?;
+    Ok((markets, orders, backlog))
+}
+
 /// Run until `stop` resolves, or something cannot go on.
 pub async fn run(
     settings: Settings,
@@ -230,11 +287,25 @@ pub async fn run(
         JetStreamPublisher::connect(&settings.broker_url, &identity, GALATA_PAPER_INBOX)
             .await
             .map_err(|e| e.to_string())?;
+    // A watch version preserves a fast disconnect/reconnect even when the
+    // runner is waiting for an account publication to be acknowledged.
+    let (link, mut connected) = tokio::sync::watch::channel(true);
     let client = async_nats::ConnectOptions::with_user_and_password(
         GALATA_PAPER.into(),
         settings.password.clone(),
     )
     .custom_inbox_prefix(GALATA_PAPER_INBOX)
+    .event_callback(move |event| {
+        let state = match event {
+            async_nats::Event::Connected => Some(true),
+            async_nats::Event::Disconnected => Some(false),
+            _ => None,
+        };
+        if let Some(up) = state {
+            link.send_if_modified(|old| std::mem::replace(old, up) != up);
+        }
+        std::future::ready(())
+    })
     .retry_on_initial_connect()
     .connect(&settings.broker_url)
     .await
@@ -262,20 +333,7 @@ pub async fn run(
             start_sequence: runner.market_from(),
         }
     };
-    let mut markets = js
-        .get_stream(galata_broker::streams::MARKET_STREAM)
-        .await
-        .map_err(|e| format!("the market window: {e}"))?
-        .create_consumer(OrderedConfig {
-            filter_subject: "markets.>".into(),
-            deliver_policy: deliver,
-            ..Default::default()
-        })
-        .await
-        .map_err(|e| format!("the market window's consumer: {e}"))?
-        .messages()
-        .await
-        .map_err(|e| e.to_string())?;
+    let (mut markets, _) = market_reader(&js, deliver).await?;
     tracing::info!(
         fresh = runner.started_fresh(),
         from = runner.market_from(),
@@ -327,52 +385,76 @@ pub async fn run(
     );
     reporter.write(&runner, publication.published, true, true);
 
-    let mut orders = js
-        .get_stream(galata_broker::streams::PAPER_ORDER_STREAM)
-        .await
-        .map_err(|e| format!("the paper order stream: {e}"))?
-        .create_consumer(OrderedConfig {
-            filter_subject: "paper.orders.>".into(),
-            deliver_policy: DeliverPolicy::ByStartSequence {
-                start_sequence: runner.orders_from(),
-            },
-            ..Default::default()
-        })
-        .await
-        .map_err(|e| format!("the paper order stream's consumer: {e}"))?
-        .messages()
-        .await
-        .map_err(|e| e.to_string())?;
-
+    let mut orders = order_reader(&js, runner.orders_from()).await?;
+    let mut reopen = false;
+    let mut catching_up = false;
     let mut projection = tokio::time::interval(settings.projection_every);
     let mut reporting = tokio::time::interval(REPORT_EVERY);
     tokio::pin!(stop);
     loop {
+        if reopen || connected.has_changed().map_err(|e| e.to_string())? {
+            reporter.write(&runner, publication.published, false, true);
+            let recovery = async {
+                loop {
+                    connected
+                        .wait_for(|up| *up)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    match resume_readers(&js, runner.market_from(), runner.orders_from()).await {
+                        Ok(readers) => return Ok::<_, String>(readers),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "retrying paper readers");
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        }
+                    }
+                }
+            };
+            (markets, orders, catching_up) = tokio::select! {
+                () = &mut stop => break,
+                result = recovery => result?,
+            };
+            reopen = false;
+            // A quiet market has no next message to signal catch-up.
+            if !connected.has_changed().map_err(|e| e.to_string())? {
+                reporter.write(&runner, publication.published, !catching_up, true);
+            }
+            continue;
+        }
         tokio::select! {
-            () = &mut stop => {
-                runner.checkpoint().map_err(|e| e.to_string())?;
-                publication.project(&settings.tape)?;
-                return Ok(());
+            () = &mut stop => break,
+            change = connected.changed() => {
+                change.map_err(|e| e.to_string())?;
+                reopen = true;
             }
             message = markets.next() => {
                 let message = match message.ok_or("the market window closed")? {
                     Ok(message) => message,
                     Err(e) => {
                         tracing::warn!(error = %e, "the market window's consumer: recovering");
+                        reopen = true;
                         continue;
                     }
                 };
-                let seq = message.info().map_err(|e| e.to_string())?.stream_sequence;
+                let info = message.info().map_err(|e| e.to_string())?;
+                let (seq, pending) = (info.stream_sequence, info.pending);
                 if let Ok(envelope) = decode(&message.payload) {
                     let out = runner.market(seq, envelope).map_err(|e| e.to_string())?;
                     publication.send(out).await?;
                 }
+                if catching_up && pending == 0 {
+                    catching_up = false;
+                    reporter.write(&runner, publication.published, true, true);
+                }
             }
-            message = orders.next() => {
+            message = orders.next(), if !catching_up => {
+                if connected.has_changed().map_err(|e| e.to_string())? {
+                    continue;
+                }
                 let message = match message.ok_or("the paper order stream closed")? {
                     Ok(message) => message,
                     Err(e) => {
                         tracing::warn!(error = %e, "the paper order stream's consumer: recovering");
+                        reopen = true;
                         continue;
                     }
                 };
@@ -386,7 +468,7 @@ pub async fn run(
                 }
             }
             _ = reporting.tick() => {
-                reporter.write(&runner, publication.published, true, true);
+                reporter.write(&runner, publication.published, !catching_up, true);
             }
             _ = projection.tick() => {
                 if let Err(e) = publication.project(&settings.tape) {
@@ -395,6 +477,9 @@ pub async fn run(
             }
         }
     }
+    runner.checkpoint().map_err(|e| e.to_string())?;
+    publication.project(&settings.tape)?;
+    Ok(())
 }
 
 fn project_root(tape: &std::path::Path) -> Result<(), String> {

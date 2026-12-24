@@ -176,3 +176,17 @@ The strategy window carries an executor update with status `withdrawal_owned` an
 A fresh real runner reads its strategy's positions and open orders. A broker response indicating there is no publication retains the existing empty default. Other read errors, malformed projections, incomplete rows and duplicate identities prevent startup. The strategy window can lag the venue. A clean read cannot substitute for independent reconciliation during a transfer.
 
 The chain probe follows and adopts a single eligible existing bid. If competing bids or invalid terms prevent a unique choice, it pauses new option bids until the operator reconciles the book and restarts or re-enables the strategy. Position-based hedging continues independently. Punter uses the existing open-order book to recover each side as its instrument becomes active.
+
+### Paper broker recovery
+
+After initial catch-up, a reader disconnect or an ordered consumer error causes
+the paper service to reopen both consumers. The service marks `caught_up` false
+when it enters recovery. A pending account publication can delay this transition
+until it is acknowledged. Check report freshness as well as the flag.
+
+The replacement consumers start at the runner's next market and order sequences.
+A pending market backlog holds new commands until the reader reports no more
+pending messages. An empty backlog requires no new quote. The existing journal,
+output numbers and publication cursor stay in use. This procedure assumes the
+broker retained its streams and sequence history. It cannot reconstruct events
+that have already expired or recover from a replacement store with reset sequences.
