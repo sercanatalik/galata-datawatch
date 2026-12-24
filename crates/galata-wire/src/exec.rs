@@ -1883,6 +1883,13 @@ mod tests {
             assert_eq!(read, built, "{stored}");
             assert_eq!(&serde_json::to_string(&read).unwrap(), stored);
         }
+        // A number no reader knows yet is refused, naming the ones it does.
+        let mut unknown = place();
+        unknown.schema = 5;
+        assert_eq!(
+            unknown.schema_read().unwrap_err(),
+            "schema 5 is not one this reader knows (1, 2, 3, 4)"
+        );
     }
 
     #[test]

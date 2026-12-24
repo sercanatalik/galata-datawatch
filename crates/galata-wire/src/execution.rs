@@ -487,3 +487,46 @@ fn each_route_resolves_only_what_it_lists_as_native() {
         }
     }
 }
+
+#[test]
+fn a_scoped_request_without_its_permission_is_refused() {
+    let scoped = Scoped {
+        venue: crate::Venue::new("hyperliquid").unwrap(),
+        alias: crate::Account::new("acct").unwrap(),
+        ticker: crate::Ticker::new("BTC").unwrap(),
+        owner: Owner::Client("mcp".into()),
+        intent_id: "i1".into(),
+        logical_id: "i1".into(),
+        permission: Permission::NativeOnly,
+        value: Intent::Close,
+    };
+    let mut value = serde_json::to_value(&scoped).unwrap();
+    assert_eq!(
+        serde_json::from_value::<Scoped<Intent>>(value.clone()).unwrap(),
+        scoped
+    );
+    value.as_object_mut().unwrap().remove("permission");
+    assert!(serde_json::from_value::<Scoped<Intent>>(value).is_err());
+}
+
+#[test]
+fn an_order_of_no_size_or_price_is_invalid() {
+    let resolve = |size: Num, price: Num| {
+        Order {
+            side: Side::Bid,
+            size,
+            instruction: Instruction::Limit(price),
+            policy: Some(Policy::Gtc),
+            reduce_only: false,
+            trigger: None,
+        }
+        .resolve(
+            &Route::HyperliquidAlgo,
+            &Product::Perpetual,
+            Permission::NativeOnly,
+        )
+    };
+    assert_eq!(resolve(Num::ZERO, 99.into()), Err(Error::Invalid));
+    assert_eq!(resolve(Num::ONE, Num::ZERO), Err(Error::Invalid));
+    assert_eq!(resolve(Num::ONE, 99.into()), Ok(Mode::Native));
+}
