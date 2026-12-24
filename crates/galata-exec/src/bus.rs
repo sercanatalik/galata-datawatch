@@ -1034,6 +1034,38 @@ pub fn halt_key(venue: &str, alias: &str) -> String {
     format!("{venue}.{alias}")
 }
 
+/// Reads after subscribing overlap the watch. Track each key independently
+/// so a buffered resume cannot overwrite a newer halted snapshot.
+#[derive(Default)]
+pub(crate) struct HaltRevisions(BTreeMap<String, u64>);
+
+impl HaltRevisions {
+    pub(crate) fn advance(&mut self, alias: &str, revision: u64) -> bool {
+        let last = self.0.entry(alias.to_owned()).or_default();
+        if revision <= *last {
+            return false;
+        }
+        *last = revision;
+        true
+    }
+
+    pub(crate) async fn snapshot(
+        &mut self,
+        halts: &kv::Store,
+        venue: &str,
+        alias: &str,
+    ) -> Result<Option<kv::Entry>, String> {
+        let entry = halts
+            .entry(halt_key(venue, alias))
+            .await
+            .map_err(|e| format!("cannot reconcile the halt for {alias}: {e}"))?;
+        if let Some(value) = &entry {
+            self.advance(alias, value.revision);
+        }
+        Ok(entry)
+    }
+}
+
 /// Whether a halt record says halted.
 pub(crate) fn halted(value: &[u8]) -> bool {
     serde_json::from_slice::<Value>(value).is_ok_and(|v| v["halted"] == true)
@@ -1389,6 +1421,21 @@ pub async fn serve<V: Venue>(
         );
     }
 
+    // A halt may have arrived during startup, before the watch existed.
+    // Read again with the watch active, before polling the first order.
+    let mut revisions = crate::bus::HaltRevisions::default();
+    for alias in aliases {
+        let entry = revisions.snapshot(&halts, venue_name, alias).await?;
+        let active = entry
+            .as_ref()
+            .filter(|e| e.operation == kv::Operation::Put && halted(&e.value));
+        exec.set_halt(alias, active.is_some()).await;
+        let (by, at) = active.map(|e| who(&e.value)).unwrap_or_default();
+        exec.halted_by(alias, by, at);
+    }
+    publish_twaps(&js, &mut exec, venue_name, twap_records.as_ref()).await;
+    write(&exec);
+
     let mut withdrawal_tick = tokio::time::interval(std::time::Duration::from_secs(1));
     withdrawal_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
@@ -1662,9 +1709,10 @@ pub async fn serve<V: Venue>(
                         exec.set_window(alias, window, unbuilt);
                     }
                 }
-                Some(entry) = halt_changes.next() => {
-                    let entry = entry.map_err(|e| format!("the halts' watch ended: {e}"))?;
+                change = halt_changes.next() => {
+                    let entry = change.ok_or("the halt watch closed")?.map_err(|e| format!("the halts' watch ended: {e}"))?;
                     let alias = entry.key.strip_prefix(&format!("{venue_name}.")).unwrap_or_default().to_string();
+                    if !revisions.advance(&alias, entry.revision) { continue; }
                     let on = entry.operation == kv::Operation::Put && halted(&entry.value);
                     exec.set_halt(&alias, on).await;
                 let (by, at) = if on { who(&entry.value) } else { (None, None) };
@@ -1810,6 +1858,16 @@ pub async fn serve<V: Venue>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn buffered_halt_changes_cannot_rewind_an_account() {
+        let mut seen = super::HaltRevisions::default();
+        assert!(seen.advance("one", 4));
+        assert!(!seen.advance("one", 3));
+        assert!(!seen.advance("one", 4));
+        assert!(seen.advance("two", 2));
+        assert!(seen.advance("one", 5));
+    }
+
     // --- The wallet asked again soon when the venue did not answer.
 
     #[test]

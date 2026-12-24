@@ -2323,3 +2323,58 @@ async fn enrolled_withdrawals_survive_runner_loss_and_fence_stale_retries() {
     }
     assert_eq!(placed(&venue), 2);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_halt_during_startup_precedes_the_first_order() {
+    use galata_exec::venue::VenueError;
+    use serde_json::Value;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    #[derive(Clone)]
+    struct HaltDuringCleanup(Standin, async_nats::Client, Arc<AtomicBool>);
+    impl galata_exec::venue::Venue for HaltDuringCleanup {
+        async fn info(&self, body: Value) -> Result<Value, VenueError> {
+            if body["type"] == "frontendOpenOrders" && !self.2.swap(true, Ordering::SeqCst) {
+                halt(&self.1, true).await;
+            }
+            self.0.info(body).await
+        }
+        async fn exchange(&self, body: Value) -> Result<Value, VenueError> {
+            self.0.exchange(body).await
+        }
+    }
+
+    let broker = Broker::start();
+    let admin = as_identity(&broker, BUS_ADMIN, BUS_ADMIN_INBOX).await;
+    streams::apply(&admin).await;
+    let markets = as_identity(&broker, GALATA_MARKETS, GALATA_MARKETS_INBOX).await;
+    record(&markets, "a1", "s1", 7).await;
+    let venue = Standin::default();
+    let status = tempfile::tempdir().unwrap();
+    let through = HaltDuringCleanup(venue.clone(), markets.clone(), Arc::default());
+    let (stop, worker) = start_joinable(&broker, &venue, through, status.path(), true).await;
+    let reported = |on| {
+        std::fs::read(status.path().join("exec-hyperliquid.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .is_some_and(|r| r["accounts"]["acct_s1"]["halted"].as_bool() == Some(on))
+    };
+    until("halt persisted during startup", || reported(true)).await;
+    publish(&markets, &place(1), "startup-halt-1").await;
+    until_async("refusal while halted", || async {
+        newest(&broker, "s1", "refusals")
+            .await
+            .is_some_and(|r| r["reason"].as_str().unwrap_or_default().contains("halted"))
+    })
+    .await;
+    assert_eq!(placed(&venue), 0);
+    halt(&markets, false).await;
+    until("resume after startup", || reported(false)).await;
+    publish(&markets, &place(2), "startup-halt-2").await;
+    until("order after resume", || placed(&venue) == 1).await;
+    stop.send(()).unwrap();
+    worker.await.unwrap();
+}

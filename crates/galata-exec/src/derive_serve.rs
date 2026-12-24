@@ -594,6 +594,21 @@ pub async fn serve<V: DeriveVenue>(
         );
     }
 
+    // A halt may have arrived during startup, before the watch existed.
+    // Read again with the watch active, before polling the first order.
+    let mut revisions = crate::bus::HaltRevisions::default();
+    for alias in &aliases {
+        let entry = revisions.snapshot(&halts, VENUE, alias).await?;
+        let active = entry
+            .as_ref()
+            .filter(|e| e.operation == kv::Operation::Put && halted(&e.value));
+        exec.set_halt(alias, active.is_some()).await;
+        let (by, at) = active.map(|e| who(&e.value)).unwrap_or_default();
+        exec.halted_by(alias, by, at);
+    }
+    exec.refresh_report();
+    write(&exec);
+
     let mut withdrawal_tick = tokio::time::interval(std::time::Duration::from_secs(1));
     withdrawal_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut heartbeat = tokio::time::interval(HEARTBEAT);
@@ -729,9 +744,10 @@ pub async fn serve<V: DeriveVenue>(
                 exec.set_numbers(numbers_of(&held));
                 exec.set_limits(limits_of(&held));
             }
-            Some(entry) = halt_changes.next() => {
-                let entry = entry.map_err(|e| format!("the halts' watch ended: {e}"))?;
+            change = halt_changes.next() => {
+                let entry = change.ok_or("the halt watch closed")?.map_err(|e| format!("the halts' watch ended: {e}"))?;
                 let alias = entry.key.strip_prefix(&format!("{VENUE}.")).unwrap_or_default().to_string();
+                if !revisions.advance(&alias, entry.revision) { continue; }
                 let on = entry.operation == kv::Operation::Put && halted(&entry.value);
                 exec.set_halt(&alias, on).await;
                 let (by, at) = if on { who(&entry.value) } else { (None, None) };
