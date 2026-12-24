@@ -988,6 +988,19 @@ fn exec(reports: &ExecReports, now: i64) -> (String, Judged) {
                 None,
             );
         }
+        // A failed request clears the timestamp, even when its outcome is unknown.
+        if !a["deadline_refused"].is_null() {
+            judged.say(
+                State::Warning,
+                format!("{service}/deadline-unconfirmed/{alias}"),
+                "deadline-unconfirmed",
+                format!(
+                    "The venue did not confirm the automatic cancellation deadline for {alias}"
+                ),
+                "Verify the deadline and outstanding orders at the venue".into(),
+                None,
+            );
+        }
         if let Some(until) = ms(&a["deadline_until_ms"])
             && until < now
         {
@@ -2296,6 +2309,41 @@ mod tests {
         let text = serde_json::to_string(halted).unwrap();
         assert!(text.contains("by operator"), "{text}");
         assert!(findings_of(&j, "exec-guard:hyperliquid").is_empty());
+    }
+
+    #[test]
+    fn an_unconfirmed_deadline_warns_until_the_venue_confirms_it() {
+        let now = T / 1_000;
+        let assess = |account: serde_json::Value| {
+            let reports = exec_reports(
+                json!({"heartbeat_ms": now - 3_000, "accounts": {
+                    "acct_s1": account,
+                    "shared": {"deadline_unused": "shared account"},
+                    "legacy": {"window_rebuilt": true}
+                }}),
+                json!({"checked_ms": now - 2_000, "last_cancelled": null}),
+            );
+            judge(&reports, T)
+        };
+        let failed = assess(json!({
+            "deadline_refused": "scheduleCancel: 502 Bad Gateway",
+            "deadline_until_ms": null
+        }));
+        let worker = service(&failed, "exec:hyperliquid");
+        assert_eq!(worker.state, State::Warning);
+        assert_eq!(
+            findings_of(&failed, "exec:hyperliquid"),
+            ["exec:hyperliquid/deadline-unconfirmed/acct_s1"]
+        );
+        assert!(
+            !serde_json::to_string(worker)
+                .unwrap()
+                .contains("Bad Gateway")
+        );
+        let recovered = assess(json!({
+            "deadline_refused": null, "deadline_until_ms": now + 30_000
+        }));
+        assert!(findings_of(&recovered, "exec:hyperliquid").is_empty());
     }
 
     #[test]
